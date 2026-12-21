@@ -23,12 +23,15 @@ def test_generate_boards_writes_printable_sheets(tmp_path: Path):
     assert "200 × 112 mm" in page
     assert "central ID 0" in page
     assert "ID 14" in page
+    pdf = tmp_path / "markers" / "boards.pdf"
+    assert pdf.is_file()
+    assert pdf.read_bytes().startswith(b"%PDF-")
     pngs = sorted(path.name for path in (tmp_path / "markers").glob("*.png"))
     assert len(pngs) == 15
     assert "hmd_id_000.png" in pngs
     assert "right_id_014.png" in pngs
     readme = (tmp_path / "markers" / "README.txt").read_text(encoding="utf-8")
-    assert "A4/Letter" in readme
+    assert "A4 portrait" in readme
     assert "DICT_3X3_15" in readme
 
 

@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
             output, boards, dictionary_name, args.dpi, args.margin_mm
         )
         print(f"wrote {sheet}")
+        print(f"wrote {output / 'boards.pdf'}")
         print(f"wrote {output / 'README.txt'}")
         if args.calibration:
             calibration = generate_calibration_board(

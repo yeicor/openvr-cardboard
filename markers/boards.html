@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenVR Cardboard board sheets</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #fff; color: #111;
+    font-family: system-ui, sans-serif;
+  }
+  .sheet {
+    page-break-after: always; break-after: page;
+    padding-top: 2mm;
+  }
+  .sheet:last-child { page-break-after: auto; break-after: auto; }
+  header { margin: 0 0 7mm; }
+  h1 { font-size: 17pt; margin: 0 0 2mm; letter-spacing: 0.02em; }
+  .meta { font-size: 10pt; margin: 0; color: #333; }
+  .top-label {
+    width: 200mm; max-width: 100%; text-align: center;
+    font-size: 9pt; letter-spacing: 0.2em; margin: 0 0 2mm;
+  }
+  .board {
+    position: relative; margin: 0 auto; background: #fff;
+  }
+  .cut {
+    position: absolute; border: 0.3mm dashed #777;
+    pointer-events: none;
+  }
+  .marker {
+    position: absolute; display: block;
+    image-rendering: pixelated; background: #fff;
+  }
+  .ruler {
+    height: 4mm; margin: 8mm auto 3mm;
+    border-bottom: 0.35mm solid #111;
+    background-image: repeating-linear-gradient(
+      to right, #111 0 0.25mm, transparent 0.25mm 10mm
+    );
+    background-size: 100% 2.5mm; background-repeat: no-repeat;
+    background-position: left bottom;
+  }
+  .ruler span { font-size: 7pt; color: #444; }
+  .ids { font-size: 9pt; line-height: 1.4; margin: 2mm 0 0; }
+</style>
+</head>
+<body>
+
+<section class="sheet">
+  <header>
+    <h1>HMD board</h1>
+    <p class="meta">DICT_3X3_15 · central ID 0
+      · cut size 200 × 112 mm
+      · sheet 216 × 128 mm</p>
+  </header>
+  <div class="top-label">TOP ↑</div>
+  <div class="board" style="width:216.000mm;height:128.000mm">
+    <div class="cut" style="inset:8.000mm"></div>
+    <img class="marker" style="left:68.000mm;top:24.000mm;width:80.000mm;height:80.000mm" src="hmd_id_000.png" alt="marker 0"><img class="marker" style="left:18.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="hmd_id_001.png" alt="marker 1"><img class="marker" style="left:18.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="hmd_id_002.png" alt="marker 2"><img class="marker" style="left:158.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="hmd_id_003.png" alt="marker 3"><img class="marker" style="left:158.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="hmd_id_004.png" alt="marker 4">
+  </div>
+  <div class="ruler" style="width:100mm"><span>100 mm check</span></div>
+  <p class="ids">
+    Cut along the dashed outline. Marker IDs:
+    centre ID 0 (80 mm);
+    peripheral 1: ID 1 (40 mm), peripheral 2: ID 2 (40 mm), peripheral 3: ID 3 (40 mm), peripheral 4: ID 4 (40 mm).
+  </p>
+  <p class="ids">Mount this board flat and rigid on the
+    hmd device. Do not fold or trim inside the outline.</p>
+</section>
+
+<section class="sheet">
+  <header>
+    <h1>LEFT board</h1>
+    <p class="meta">DICT_3X3_15 · central ID 5
+      · cut size 200 × 112 mm
+      · sheet 216 × 128 mm</p>
+  </header>
+  <div class="top-label">TOP ↑</div>
+  <div class="board" style="width:216.000mm;height:128.000mm">
+    <div class="cut" style="inset:8.000mm"></div>
+    <img class="marker" style="left:68.000mm;top:24.000mm;width:80.000mm;height:80.000mm" src="left_id_005.png" alt="marker 5"><img class="marker" style="left:18.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="left_id_006.png" alt="marker 6"><img class="marker" style="left:18.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="left_id_007.png" alt="marker 7"><img class="marker" style="left:158.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="left_id_008.png" alt="marker 8"><img class="marker" style="left:158.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="left_id_009.png" alt="marker 9">
+  </div>
+  <div class="ruler" style="width:100mm"><span>100 mm check</span></div>
+  <p class="ids">
+    Cut along the dashed outline. Marker IDs:
+    centre ID 5 (80 mm);
+    peripheral 1: ID 6 (40 mm), peripheral 2: ID 7 (40 mm), peripheral 3: ID 8 (40 mm), peripheral 4: ID 9 (40 mm).
+  </p>
+  <p class="ids">Mount this board flat and rigid on the
+    left device. Do not fold or trim inside the outline.</p>
+</section>
+
+<section class="sheet">
+  <header>
+    <h1>RIGHT board</h1>
+    <p class="meta">DICT_3X3_15 · central ID 10
+      · cut size 200 × 112 mm
+      · sheet 216 × 128 mm</p>
+  </header>
+  <div class="top-label">TOP ↑</div>
+  <div class="board" style="width:216.000mm;height:128.000mm">
+    <div class="cut" style="inset:8.000mm"></div>
+    <img class="marker" style="left:68.000mm;top:24.000mm;width:80.000mm;height:80.000mm" src="right_id_010.png" alt="marker 10"><img class="marker" style="left:18.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="right_id_011.png" alt="marker 11"><img class="marker" style="left:18.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="right_id_012.png" alt="marker 12"><img class="marker" style="left:158.000mm;top:18.000mm;width:40.000mm;height:40.000mm" src="right_id_013.png" alt="marker 13"><img class="marker" style="left:158.000mm;top:70.000mm;width:40.000mm;height:40.000mm" src="right_id_014.png" alt="marker 14">
+  </div>
+  <div class="ruler" style="width:100mm"><span>100 mm check</span></div>
+  <p class="ids">
+    Cut along the dashed outline. Marker IDs:
+    centre ID 10 (80 mm);
+    peripheral 1: ID 11 (40 mm), peripheral 2: ID 12 (40 mm), peripheral 3: ID 13 (40 mm), peripheral 4: ID 14 (40 mm).
+  </p>
+  <p class="ids">Mount this board flat and rigid on the
+    right device. Do not fold or trim inside the outline.</p>
+</section>
+
+</body>
+</html>
