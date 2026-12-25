@@ -22,7 +22,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import MutableMapping, Optional
 
 from .monado_ipc import monado_socket_fits
 
@@ -97,6 +97,34 @@ def choose_vulkan_icd() -> Optional[Path]:
         return _find_vulkan_icd(("intel_icd",))
     # Mesa software rendering, or an unknown/absent GLX vendor.
     return _find_vulkan_icd(("lvp_icd", "swrast"))
+
+
+def apply_vulkan_icd_environment(
+    env: MutableMapping[str, str],
+) -> str:
+    """Make ``env`` use one consistent, GL-vendor-matching Vulkan ICD.
+
+    Both the OpenXR runtime service and the client process must load the same
+    Vulkan driver when the null compositor shares textures with the
+    application's graphics API. Preserve an explicit choice from either
+    variable and mirror it to the other; otherwise pick the ICD matching the
+    current GL vendor once and mirror it into both variables. Returns the
+    selected filename (or ``""`` when none could be found).
+    """
+    existing = str(
+        env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or ""
+    ).strip()
+    if existing:
+        env["VK_DRIVER_FILES"] = existing
+        env["VK_ICD_FILENAMES"] = existing
+        return existing
+    icd = choose_vulkan_icd()
+    if icd is None:
+        return ""
+    value = str(icd)
+    env["VK_DRIVER_FILES"] = value
+    env["VK_ICD_FILENAMES"] = value
+    return value
 
 
 def _repository_root() -> Path:
@@ -242,7 +270,7 @@ class OpenXRStack:
         preferred = self.work_dir / "xdg-runtime"
         if monado_socket_fits(preferred):
             return preferred
-        if self._temporary_runtime_dir is None:
+        if self._temporary_runtime_dir is None or not self._temporary_runtime_dir.is_dir():
             self._temporary_runtime_dir = Path(
                 tempfile.mkdtemp(prefix="openvrcardboard-openxr-")
             )
@@ -295,10 +323,7 @@ class OpenXRStack:
         env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
         if self.display:
             env["DISPLAY"] = self.display
-        if not env.get("VK_ICD_FILENAMES") and not env.get("VK_DRIVER_FILES"):
-            icd = choose_vulkan_icd()
-            if icd is not None:
-                env["VK_ICD_FILENAMES"] = str(icd)
+        apply_vulkan_icd_environment(env)
         return env
 
     # ------------------------------------------------------------------
@@ -307,75 +332,85 @@ class OpenXRStack:
     def start(self, timeout: float = 25.0) -> None:
         if self.running:
             return
-        self._ensure_installed()
-        env = self._environment()
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-        self.service_log.write_text("", encoding="utf-8")
-        self.example_log.write_text("", encoding="utf-8")
-
-        service_out = self.service_log.open("ab")
+        self._error = ""
         try:
-            self._service = subprocess.Popen(
-                [str(self.service)],
-                stdin=subprocess.PIPE,
-                stdout=service_out,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
-        finally:
-            service_out.close()
-        LOGGER.info("started monado-service (pid %d)", self._service.pid)
+            self._ensure_installed()
+            env = self._environment()
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            self.service_log.write_text("", encoding="utf-8")
+            self.example_log.write_text("", encoding="utf-8")
 
-        deadline = time.monotonic() + timeout
-        ready = False
-        while time.monotonic() < deadline:
-            if self._service.poll() is not None:
+            service_out = self.service_log.open("ab")
+            try:
+                self._service = subprocess.Popen(
+                    [str(self.service)],
+                    stdin=subprocess.PIPE,
+                    stdout=service_out,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+            finally:
+                service_out.close()
+            LOGGER.info("started monado-service (pid %d)", self._service.pid)
+
+            deadline = time.monotonic() + timeout
+            ready = False
+            while time.monotonic() < deadline:
+                if self._service.poll() is not None:
+                    raise OpenXRStackError(
+                        "monado-service exited during startup:\n"
+                        + _tail(self.service_log, 40)
+                    )
+                content = self.service_log.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                if "Config selected remote" in content and "null_compositor" in content:
+                    ready = True
+                    break
+                time.sleep(0.1)
+            if not ready:
                 raise OpenXRStackError(
-                    "monado-service exited during startup:\n"
+                    "monado-service did not become ready:\n"
                     + _tail(self.service_log, 40)
                 )
-            content = self.service_log.read_text(encoding="utf-8", errors="replace")
-            if "Config selected remote" in content and "null_compositor" in content:
-                ready = True
-                break
-            time.sleep(0.1)
-        if not ready:
-            raise OpenXRStackError(
-                "monado-service did not become ready:\n" + _tail(self.service_log, 40)
-            )
 
-        example_env = dict(env)
-        example_env["LD_PRELOAD"] = str(self.shim)
-        example_env["OVRC_CAPTURE_HOST"] = "127.0.0.1"
-        example_env["OVRC_CAPTURE_PORT"] = str(self.capture_port)
-        example_env["OVRC_CAPTURE_FPS"] = str(self.capture_fps)
-        example_env["OVRC_CAPTURE_QUALITY"] = str(self.capture_quality)
-        # Capture at the runtime's native per-eye size. The example's
-        # recommended views are half of the configured stereo display, so the
-        # resulting side-by-side frame has the same 16:9 aspect as the phone
-        # panel and fills it without letterboxing.
-        example_env["OVRC_CAPTURE_EYE_WIDTH"] = str(max(1, self.view_width // 2))
-        example_env["OVRC_CAPTURE_EYE_HEIGHT"] = str(max(1, self.view_height))
-        example_out = self.example_log.open("ab")
-        try:
-            self._example = subprocess.Popen(
-                [str(self.example)],
-                stdout=example_out,
-                stderr=subprocess.STDOUT,
-                env=example_env,
-                start_new_session=True,
-            )
-        finally:
-            example_out.close()
-        self._started_at = time.monotonic()
-        LOGGER.info("started openxr-simple-example (pid %d)", self._example.pid)
+            example_env = dict(env)
+            example_env["LD_PRELOAD"] = str(self.shim)
+            example_env["OVRC_CAPTURE_HOST"] = "127.0.0.1"
+            example_env["OVRC_CAPTURE_PORT"] = str(self.capture_port)
+            example_env["OVRC_CAPTURE_FPS"] = str(self.capture_fps)
+            example_env["OVRC_CAPTURE_QUALITY"] = str(self.capture_quality)
+            # Capture at the runtime's native per-eye size. The example's
+            # recommended views are half of the configured stereo display, so
+            # the resulting side-by-side frame has the same 16:9 aspect as the
+            # phone panel and fills it without letterboxing.
+            example_env["OVRC_CAPTURE_EYE_WIDTH"] = str(max(1, self.view_width // 2))
+            example_env["OVRC_CAPTURE_EYE_HEIGHT"] = str(max(1, self.view_height))
+            example_out = self.example_log.open("ab")
+            try:
+                self._example = subprocess.Popen(
+                    [str(self.example)],
+                    stdout=example_out,
+                    stderr=subprocess.STDOUT,
+                    env=example_env,
+                    start_new_session=True,
+                )
+            finally:
+                example_out.close()
+            self._started_at = time.monotonic()
+            LOGGER.info("started openxr-simple-example (pid %d)", self._example.pid)
+        except BaseException as exc:
+            self._error = str(exc) or exc.__class__.__name__
+            self.stop()
+            raise
 
     def wait_example_connected(self, timeout: float = 20.0) -> None:
         """Wait until the shim reports that the desktop capture server accepted it."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self._example is not None and self._example.poll() is not None:
+                self._error = "openxr-example exited before connecting"
                 raise OpenXRStackError(
                     "openxr-example exited before connecting:\n"
                     + _tail(self.example_log, 60)
@@ -384,6 +419,7 @@ class OpenXRStack:
             if "connected to the desktop capture server" in content:
                 return
             time.sleep(0.1)
+        self._error = "openxr-example did not connect to the capture server"
         raise OpenXRStackError(
             "openxr-example did not connect to the capture server:\n"
             + _tail(self.example_log, 60)

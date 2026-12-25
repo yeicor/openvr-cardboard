@@ -16,8 +16,9 @@ budgets behind them.
 - Keep end-to-end latency low enough for a 35 ms prediction horizon to be
   useful.
 - Survive short occlusions and reacquire smoothly without teleporting.
-- Run on OpenCV's CPU detector. Custom GPU marker work was removed after
-  measurement showed the CPU detector leaves ample headroom.
+- Run on OpenCV's CPU detector by default. The detector leaves ample headroom
+  for local webcam tracking; the optional CUDA marker pipeline accelerates the
+  high-resolution phone-camera path while preserving the same OpenCV behavior.
 - No backward compatibility with the single-marker configuration in this
   bleeding-edge release.
 
@@ -383,6 +384,8 @@ missing sensor noise/rolling-shutter effects.
 
 - No per-marker pose averaging.
 - No Euler-angle filtering.
-- No custom GPU marker path unless a measured CPU bottleneck appears.
+- No custom GPU marker path for local webcam capture while the CPU detector
+  leaves ample headroom; the optional CUDA pipeline targets the high-resolution
+  phone-camera path instead.
 - No unbounded prediction or "hold last pose forever".
 - No backward-compatible single-marker configuration in this release.

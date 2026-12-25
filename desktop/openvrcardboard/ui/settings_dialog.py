@@ -1,32 +1,74 @@
-"""Settings dialog for the OpenVR Cardboard desktop app."""
+"""Modern settings window for the OpenVR Cardboard desktop app.
+
+Every option lives in a small declarative binding (config path -> widget), so
+loading, resetting and collecting a configuration stays consistent across all
+sections.  The navigation rail splits the options into task-focused areas and
+a single disclosure toggle reveals advanced tuning without ever hiding it
+permanently.
+"""
 
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from ..config import ARUCO_DICTIONARIES, AppConfig
+from ..camera_probe import format_camera_mode, probe_camera_modes
+from ..config import ARUCO_DICTIONARIES, AppConfig, validate_config
 from ..runtime import Runtime
+from . import theme
+from .components import SectionCard, ToggleSwitch
+
+CUSTOM_CAMERA_MODE_LABEL = "Custom…"
+
+SMOOTHING_PRESETS = {
+    "Responsive": (4.0, 0.4, 7.0),
+    "Balanced": (2.0, 0.25, 4.0),
+    "Stable": (1.0, 0.15, 2.0),
+}
+
+# Board preset: (process noise, rotation noise, optional output smoothing).
+BOARD_PRESETS = {
+    "Comfort": (0.5, 1.0, 6.0),
+    "Balanced": (1.0, 2.0, 0.0),
+    "Responsive": (2.0, 4.0, 0.0),
+}
+
+SECTION_DEFINITIONS: tuple[tuple[str, str], ...] = (
+    ("camera", "Camera"),
+    ("boards", "Boards"),
+    ("tracking", "Tracking"),
+    ("phone", "Phone"),
+    ("display", "Lens & display"),
+    ("gamepad", "Gamepad"),
+    ("driver", "Driver"),
+    ("openxr", "OpenXR"),
+    ("interface", "Interface"),
+)
+
+# Everyday settings stay visible; tuning and system integration sections are
+# revealed by the single Advanced toggle so the dialog stays approachable.
+BASIC_SECTION_KEYS = frozenset({"camera", "tracking", "phone"})
 
 
 def _vector_text(values) -> str:
@@ -41,22 +83,6 @@ def _parse_vector(text: str, length: int) -> list[float]:
     return values
 
 
-SMOOTHING_PRESETS = {
-    "Responsive": (4.0, 0.4, 7.0),
-    "Balanced": (2.0, 0.25, 4.0),
-    "Stable": (1.0, 0.15, 2.0),
-}
-
-# Board preset: (process noise, rotation noise, optional output smoothing).
-# Prediction is deliberately absent: the driver owns the single configurable
-# horizon.
-BOARD_PRESETS = {
-    "Comfort": (0.5, 1.0, 6.0),
-    "Balanced": (1.0, 2.0, 0.0),
-    "Responsive": (2.0, 4.0, 0.0),
-}
-
-
 def _smoothing_preset(cutoff: float, beta: float, orientation: float) -> str:
     for name, values in SMOOTHING_PRESETS.items():
         if all(abs(a - b) < 1e-6 for a, b in zip(values, (cutoff, beta, orientation))):
@@ -64,22 +90,89 @@ def _smoothing_preset(cutoff: float, beta: float, orientation: float) -> str:
     return "Custom"
 
 
-def _board_preset(
-    process_noise: float,
-    angular_noise: float,
-    output_smoothing_hz: float,
-) -> str:
-    values = (process_noise, angular_noise, output_smoothing_hz)
+def _board_preset(process_noise: float, angular_noise: float, output_hz: float) -> str:
+    values = (process_noise, angular_noise, output_hz)
     for name, preset in BOARD_PRESETS.items():
         if all(abs(float(a) - float(b)) < 1e-6 for a, b in zip(preset, values)):
             return name
     return "Custom"
 
 
+def _get_path(config: Any, path: str) -> Any:
+    current = config
+    for part in path.split("."):
+        current = getattr(current, part)
+    return current
+
+
+def _set_path(config: Any, path: str, value: Any) -> None:
+    parts = path.split(".")
+    current = config
+    for part in parts[:-1]:
+        current = getattr(current, part)
+    setattr(current, parts[-1], value)
+
+
+@dataclass(slots=True)
+class _Binding:
+    path: str
+    widget: Any
+    kind: str
+    scale: float = 1.0
+    length: int = 0
+    label: str = ""
+
+
+class _Section:
+    """A titled card with consistently aligned setting rows."""
+
+    def __init__(
+        self,
+        dialog: "SettingsDialog",
+        page_layout: QVBoxLayout,
+        title: str,
+        subtitle: str = "",
+    ) -> None:
+        self.dialog = dialog
+        self.card = SectionCard(title, subtitle)
+        page_layout.addWidget(self.card)
+
+    def row(
+        self,
+        label: str,
+        widget: QWidget,
+        description: str = "",
+        *,
+        advanced: bool = False,
+    ) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("settingRow")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(0, 7, 0, 7)
+        layout.setSpacing(16)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(2)
+        if label:
+            title = QLabel(label)
+            title.setObjectName("settingTitle")
+            title.setWordWrap(True)
+            column.addWidget(title)
+        if description:
+            hint = QLabel(description)
+            hint.setObjectName("settingDescription")
+            hint.setWordWrap(True)
+            column.addWidget(hint)
+        layout.addLayout(column, 1)
+        layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.card.body.addWidget(frame)
+        if advanced:
+            self.dialog._register_advanced(frame)
+        return frame
 
 
 class SettingsDialog(QDialog):
-    """Edits the main configuration sections."""
+    """Edits every configuration section with a navigation rail and pages."""
 
     def __init__(
         self,
@@ -87,425 +180,1355 @@ class SettingsDialog(QDialog):
         parent: Optional[QWidget] = None,
         runtime: Optional[Runtime] = None,
         base_dir: Optional[Path] = None,
+        initial_section: Optional[str] = None,
     ):
         super().__init__(parent)
-        self.config = config
+        theme.ensure_theme(bool(config.ui.dark_theme))
+        self._base_config = copy.deepcopy(config)
         self.runtime = runtime
         self.base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
-        self.setWindowTitle("OpenVR Cardboard settings")
-        self.resize(620, 560)
-        layout = QVBoxLayout(self)
-        tabs = QTabWidget()
-        tabs.addTab(self._camera_tab(), "Camera && markers")
-        tabs.addTab(self._boards_tab(), "Boards")
-        tabs.addTab(self._tracking_tab(), "Tracking")
-        tabs.addTab(self._phone_tab(), "Phone video")
-        tabs.addTab(self._lens_tab(), "Lens && display")
-        tabs.addTab(self._gamepad_tab(), "Gamepad")
-        tabs.addTab(self._driver_tab(), "Driver")
-        tabs.addTab(self._openxr_tab(), "OpenXR")
-        layout.addWidget(tabs)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.initial_section = initial_section
+        self._bindings: dict[str, _Binding] = {}
+        self._advanced_sections: list[QWidget] = []
+        self._loading = True
+        self._updating_camera_mode = False
+        self._updating_smoothing = False
+        self._updating_board = False
 
-    # -- widget helpers -------------------------------------------------
-    def _spin(self, value: int, low: int, high: int, suffix: str = "") -> QSpinBox:
+        self.setWindowTitle("Settings — OpenVR Cardboard")
+        self.resize(1020, 740)
+        self.setMinimumSize(780, 540)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(16)
+
+        outer.addLayout(self._build_header())
+
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("settingsNav")
+        self.nav_list.setFixedWidth(205)
+        self.nav_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.section_keys: list[str] = []
+        self.section_titles: list[str] = []
+        self._page_scrolls: dict[str, QScrollArea] = {}
+        self._stack = QStackedWidget()
+        for key, title in SECTION_DEFINITIONS:
+            self.section_keys.append(key)
+            self.section_titles.append(title)
+            self.nav_list.addItem(title)
+            self._stack.addWidget(self._build_page(key))
+        self.nav_list.currentRowChanged.connect(self._stack.setCurrentIndex)
+        body.addWidget(self.nav_list)
+        body.addWidget(self._stack, 1)
+        outer.addLayout(body, 1)
+
+        outer.addLayout(self._build_footer())
+
+        self._load_bindings(self._base_config)
+        self._sync_presets()
+        self._sync_paired_phones()
+        self._loading = False
+        self._refresh_camera_modes()
+        self._apply_advanced_visibility(self.show_advanced.isChecked())
+
+        if self.initial_section is None or not self.select_section(self.initial_section):
+            self.nav_list.setCurrentRow(0)
+
+    # ------------------------------------------------------------------
+    # Shell
+    # ------------------------------------------------------------------
+    def _build_header(self) -> QHBoxLayout:
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        title = QLabel("Settings")
+        title.setObjectName("pageTitle")
+        subtitle = QLabel(
+            "Common settings first. Turn on advanced options for tuning and "
+            "VR integration."
+        )
+        subtitle.setObjectName("pageSubtitle")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        header.addLayout(titles, 1)
+
+        advanced_label = QLabel("Advanced tuning")
+        advanced_label.setObjectName("settingTitle")
+        self.show_advanced = ToggleSwitch()
+        self.show_advanced.setToolTip(
+            "Reveal low-level timing, filtering, encoder and transport options."
+        )
+        self.show_advanced.toggled.connect(self._apply_advanced_visibility)
+        header.addWidget(advanced_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.show_advanced, 0, Qt.AlignmentFlag.AlignVCenter)
+        return header
+
+    def _build_footer(self) -> QHBoxLayout:
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setProperty("variant", "ghost")
+        self.reset_button.setToolTip(
+            "Restore every setting to its default. Nothing is saved until you apply."
+        )
+        self.reset_button.clicked.connect(self._reset_defaults)
+        footer.addWidget(self.reset_button)
+        footer.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        self.apply_button = QPushButton("Apply settings")
+        self.apply_button.setProperty("variant", "primary")
+        self.apply_button.clicked.connect(self.accept)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.apply_button)
+        return footer
+
+    def _new_page(self) -> tuple[QScrollArea, QVBoxLayout]:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(2, 0, 10, 20)
+        layout.setSpacing(14)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        scroll.setObjectName("settingsPage")
+        self._page_layouts = getattr(self, "_page_layouts", {})
+        return scroll, layout
+
+    def _build_page(self, key: str) -> QScrollArea:
+        scroll, layout = self._new_page()
+        self._page_scrolls[key] = scroll
+        builder = getattr(self, f"_build_{key}_page")
+        builder(layout)
+        return scroll
+
+    def _register_advanced(self, widget: QWidget) -> None:
+        self._advanced_sections.append(widget)
+
+    def _apply_advanced_visibility(self, visible: bool) -> None:
+        visible = bool(visible)
+        for section in self._advanced_sections:
+            section.setVisible(visible)
+        for row, key in enumerate(self.section_keys):
+            self.nav_list.setRowHidden(
+                row, not visible and key not in BASIC_SECTION_KEYS
+            )
+        if not visible and self.current_section not in BASIC_SECTION_KEYS:
+            for row, key in enumerate(self.section_keys):
+                if key in BASIC_SECTION_KEYS:
+                    self.nav_list.setCurrentRow(row)
+                    break
+
+    def _page(
+        self, key: str
+    ) -> tuple[QVBoxLayout, Callable[..., _Section]]:
+        scroll = self._page_scrolls[key]
+        page = scroll.widget()
+        assert page is not None
+        layout = page.layout()
+        assert isinstance(layout, QVBoxLayout)
+
+        def section(title: str, subtitle: str = "") -> _Section:
+            return _Section(self, layout, title, subtitle)
+
+        return layout, section
+
+    def select_section(self, name: Optional[str]) -> bool:
+        """Select a section by key or title (used by setup-guide shortcuts)."""
+        if not name:
+            return False
+        needle = str(name).strip().lower()
+        for index, (key, title) in enumerate(
+            zip(self.section_keys, self.section_titles)
+        ):
+            if needle in (key.lower(), title.lower()):
+                if self.nav_list.isRowHidden(index):
+                    self.show_advanced.setChecked(True)
+                self.nav_list.setCurrentRow(index)
+                return True
+        return False
+
+    @property
+    def current_section(self) -> str:
+        row = self.nav_list.currentRow()
+        if 0 <= row < len(self.section_keys):
+            return self.section_keys[row]
+        return ""
+
+    # ------------------------------------------------------------------
+    # Widget + binding helpers
+    # ------------------------------------------------------------------
+    def _bind(
+        self,
+        path: str,
+        widget: QWidget,
+        kind: str,
+        *,
+        scale: float = 1.0,
+        length: int = 0,
+        label: str = "",
+    ) -> Any:
+        self._bindings[path] = _Binding(path, widget, kind, scale, length, label)
+        return widget
+
+    def field(self, path: str) -> Any:
+        """Return the widget bound to *path* (for example ``camera.source``)."""
+        return self._bindings[path].widget
+
+    def _spin(
+        self,
+        minimum: int,
+        maximum: int,
+        suffix: str = "",
+        *,
+        special: str = "",
+        width: int = 140,
+    ) -> QSpinBox:
         widget = QSpinBox()
-        widget.setRange(low, high)
-        widget.setValue(int(value))
+        widget.setRange(minimum, maximum)
         if suffix:
             widget.setSuffix(suffix)
+        if special:
+            widget.setSpecialValueText(special)
+        widget.setMinimumWidth(width)
         return widget
 
-    def _double(self, value: float, low: float, high: float, suffix: str = "", decimals: int = 3) -> QDoubleSpinBox:
+    def _double(
+        self,
+        minimum: float,
+        maximum: float,
+        suffix: str = "",
+        decimals: int = 3,
+        *,
+        special: str = "",
+        width: int = 140,
+    ) -> QDoubleSpinBox:
         widget = QDoubleSpinBox()
-        widget.setRange(low, high)
+        widget.setRange(minimum, maximum)
         widget.setDecimals(decimals)
-        widget.setValue(float(value))
         if suffix:
             widget.setSuffix(suffix)
+        if special:
+            widget.setSpecialValueText(special)
+        widget.setMinimumWidth(width)
         return widget
 
-    def _tab(self) -> tuple[QWidget, QFormLayout]:
-        widget = QWidget()
-        form = QFormLayout(widget)
-        return widget, form
+    def _bool_field(self, path: str) -> ToggleSwitch:
+        widget = ToggleSwitch()
+        return self._bind(path, widget, "bool")
 
-    # -- tabs -----------------------------------------------------------
-    def _camera_tab(self) -> QWidget:
-        cfg = self.config.camera
-        widget, form = self._tab()
-        self.camera_source = QComboBox()
-        self.camera_source.addItems(["webcam", "synthetic"])
-        self.camera_source.setCurrentText(cfg.source)
-        self.camera_index = self._spin(cfg.index, 0, 32)
-        self.camera_width = self._spin(cfg.width, 320, 7680)
-        self.camera_height = self._spin(cfg.height, 240, 4320)
-        self.camera_fps = self._spin(cfg.fps, 5, 240, " fps")
-        self.camera_fov = self._double(cfg.horizontal_fov_deg, 10.0, 150.0, "°", 1)
-        self.camera_max_error = self._double(cfg.max_reprojection_error, 0.1, 50.0, " px", 1)
-        self.camera_dictionary = QComboBox()
-        self.camera_dictionary.addItems(ARUCO_DICTIONARIES)
-        self.camera_dictionary.setCurrentText(cfg.dictionary)
-        self.camera_dictionary.setToolTip(
-            "The dictionary must match the printed boards. DICT_3X3_15 is the "
-            "default: its larger modules survive blur and distance better, and "
-            "its fifteen codes cover the HMD and both hands exactly."
+    def _int_field(
+        self,
+        path: str,
+        minimum: int,
+        maximum: int,
+        suffix: str = "",
+        *,
+        special: str = "",
+        width: int = 140,
+    ) -> QSpinBox:
+        widget = self._spin(minimum, maximum, suffix, special=special, width=width)
+        return self._bind(path, widget, "int")
+
+    def _double_field(
+        self,
+        path: str,
+        minimum: float,
+        maximum: float,
+        suffix: str = "",
+        decimals: int = 3,
+        *,
+        special: str = "",
+        scale: float = 1.0,
+        width: int = 140,
+    ) -> QDoubleSpinBox:
+        widget = self._double(
+            minimum,
+            maximum,
+            suffix,
+            decimals,
+            special=special,
+            width=width,
         )
-        self.camera_detection_width = self._spin(
-            cfg.marker_detection_width, 0, 3840, " px"
-        )
-        self.camera_detection_width.setSpecialValueText("full resolution")
-        self.camera_detection_width.setToolTip(
-            "Marker detection runs on this width and corners are refined at "
-            "capture resolution. Full resolution is the most accurate but "
-            "slower; 960 px is a good 720p/1080p default."
-        )
-        self.camera_refine_pose = QCheckBox("Refine board pose with Levenberg–Marquardt")
-        self.camera_refine_pose.setChecked(cfg.marker_refine_pose)
-        self.camera_calibration = QLineEdit(cfg.calibration_file)
-        self.camera_phone_calibration = QLineEdit(cfg.phone_calibration_file)
-        self.camera_phone_calibration.setToolTip(
-            "Calibrations keyed by the phone's reported camera ID. Use "
-            "Tools → Calibrate phone camera while the phone is streaming."
-        )
-        self.camera_calibrate = QPushButton("Calibrate camera…")
-        self.camera_calibrate.setToolTip(
-            "Run the guided chessboard calibration to measure lens distortion "
-            "and focal length. Recalibrate whenever the camera, resolution or "
-            "focus distance changes."
-        )
-        self.camera_calibrate.clicked.connect(self._calibrate_clicked)
-        self.camera_position = QLineEdit(_vector_text(cfg.position))
-        self.camera_rotation = QLineEdit(_vector_text(cfg.rotation))
-        self.camera_fourcc = QLineEdit(cfg.fourcc)
-        self.camera_fourcc.setPlaceholderText("MJPG, YUYV, or blank")
-        self.camera_backend = QComboBox()
-        self.camera_backend.addItems(["auto", "v4l2", "dshow", "msmf", "any"])
-        self.camera_backend.setCurrentText(cfg.backend)
-        self.camera_allow_fallback = QCheckBox("Accept a lower camera mode if the requested one is unsupported")
-        self.camera_allow_fallback.setChecked(cfg.allow_mode_fallback)
-        self.camera_verify_mode = QCheckBox("Read back the negotiated mode after opening")
-        self.camera_verify_mode.setChecked(cfg.verify_mode)
-        self.camera_autofocus = QCheckBox("Autofocus")
-        self.camera_autofocus.setChecked(cfg.autofocus)
-        self.camera_focus = self._double(cfg.focus, -1.0, 500.0, "", 1)
-        self.camera_auto_exposure = QCheckBox("Camera automatic exposure")
-        self.camera_auto_exposure.setChecked(cfg.auto_exposure)
-        self.camera_exposure = self._double(cfg.exposure, -13.0, 13.0, "", 2)
-        self.camera_gain = self._double(cfg.gain, -1.0, 100.0, "", 1)
-        self.camera_auto_marker = QCheckBox("Marker-aware exposure and gain")
-        self.camera_auto_marker.setChecked(cfg.auto_marker_control)
-        self.camera_auto_marker.setToolTip(
-            "Shortens exposure for the least motion blur that still detects "
-            "every visible marker, then raises gain only as far as needed. "
-            "Disable for full manual control."
-        )
-        self.camera_aggressiveness = self._double(
-            cfg.camera_aggressiveness, 0.0, 1.0, "", 2
-        )
-        self.camera_aggressiveness.setToolTip(
-            "How quickly the marker-aware loop changes exposure and gain. "
-            "0 disables adaptation; 1 reacts within a few frames."
-        )
-        self.camera_target_brightness = self._double(
-            cfg.camera_target_brightness, 0.1, 0.9, "", 2
-        )
-        self.camera_max_gain = self._double(cfg.camera_max_gain, 0.0, 1024.0, "", 1)
-        self.camera_timestamp_offset = self._double(
-            cfg.camera_timestamp_offset_ms, -1000.0, 1000.0, " ms", 1
-        )
-        self.camera_timestamp_source = QComboBox()
-        self.camera_timestamp_source.addItems(["auto", "pos_msec", "read"])
-        self.camera_timestamp_source.setCurrentText(cfg.camera_timestamp_source)
-        self.camera_auto_wb = QCheckBox("Automatic white balance")
-        self.camera_auto_wb.setChecked(cfg.auto_white_balance)
-        self.camera_white_balance = self._double(cfg.white_balance, 1000.0, 10000.0, " K", 0)
-        self.camera_mirror = QCheckBox("Mirror camera preview")
-        self.camera_mirror.setChecked(cfg.mirror_preview)
-        self.camera_board_cols = self._spin(cfg.calibration_board_cols, 3, 20, " cols")
-        self.camera_board_rows = self._spin(cfg.calibration_board_rows, 3, 20, " rows")
-        self.camera_board_square = self._double(
-            cfg.calibration_square_mm, 5.0, 200.0, " mm", 1
-        )
-        self.camera_min_views = self._spin(cfg.calibration_min_views, 4, 60)
-        self.camera_board_cols.setToolTip("Inner corners of the printed chessboard (not squares).")
-        self.camera_board_rows.setToolTip("Inner corners of the printed chessboard (not squares).")
-        self.camera_board_square.setToolTip("Measured square edge length on the printed board.")
-        form.addRow("Camera source", self.camera_source)
-        form.addRow("Camera index", self.camera_index)
-        form.addRow("Capture size", self._pair(self.camera_width, self.camera_height))
-        form.addRow("Capture rate", self.camera_fps)
-        form.addRow("Pixel format (FourCC)", self.camera_fourcc)
-        form.addRow("Backend", self.camera_backend)
-        form.addRow("", self.camera_verify_mode)
-        form.addRow("", self.camera_allow_fallback)
-        form.addRow("", self.camera_autofocus)
-        form.addRow("Focus (manual)", self.camera_focus)
-        form.addRow("", self.camera_auto_exposure)
-        form.addRow("Exposure (manual)", self.camera_exposure)
-        form.addRow("Gain", self.camera_gain)
-        form.addRow("", self.camera_auto_marker)
-        form.addRow("Adaptation aggressiveness", self.camera_aggressiveness)
-        form.addRow("Target brightness", self.camera_target_brightness)
-        form.addRow("Maximum auto gain", self.camera_max_gain)
-        form.addRow("Timestamp source", self.camera_timestamp_source)
-        form.addRow("Timestamp offset", self.camera_timestamp_offset)
-        form.addRow("", self.camera_auto_wb)
-        form.addRow("White balance (manual)", self.camera_white_balance)
-        form.addRow("Horizontal FOV (estimate)", self.camera_fov)
-        form.addRow("ArUco dictionary", self.camera_dictionary)
-        form.addRow("Marker detection width", self.camera_detection_width)
-        form.addRow("", self.camera_refine_pose)
-        form.addRow("Max marker reprojection error", self.camera_max_error)
-        form.addRow("Calibration file", self.camera_calibration)
-        form.addRow("", self.camera_calibrate)
-        form.addRow("Phone calibration store", self.camera_phone_calibration)
-        form.addRow("Calibration board inner corners", self._pair(self.camera_board_cols, self.camera_board_rows))
-        form.addRow("Calibration square size", self.camera_board_square)
-        form.addRow("Minimum calibration views", self.camera_min_views)
-        form.addRow("Camera position (x, y, z)", self.camera_position)
-        form.addRow("Camera rotation (x, y, z, w)", self.camera_rotation)
-        form.addRow("", self.camera_mirror)
-        return widget
+        return self._bind(path, widget, "float", scale=scale)
+
+    def _choice_field(
+        self,
+        path: str,
+        items: list[str] | tuple[str, ...],
+        *,
+        width: int = 190,
+    ) -> QComboBox:
+        widget = QComboBox()
+        widget.addItems(list(items))
+        widget.setMinimumWidth(width)
+        return self._bind(path, widget, "choice")
+
+    def _text_field(
+        self,
+        path: str,
+        placeholder: str = "",
+        *,
+        password: bool = False,
+        width: int = 240,
+    ) -> QLineEdit:
+        widget = QLineEdit()
+        widget.setPlaceholderText(placeholder)
+        widget.setMinimumWidth(width)
+        if password:
+            widget.setEchoMode(QLineEdit.EchoMode.Password)
+        return self._bind(path, widget, "text")
+
+    def _vector_field(
+        self,
+        path: str,
+        length: int,
+        label: str,
+        *,
+        width: int = 240,
+    ) -> QLineEdit:
+        widget = QLineEdit()
+        widget.setPlaceholderText("comma-separated numbers")
+        widget.setMinimumWidth(width)
+        return self._bind(path, widget, "vector", length=length, label=label)
+
+    def _list_field(self, path: str, placeholder: str = "") -> QLineEdit:
+        widget = QLineEdit()
+        widget.setPlaceholderText(placeholder)
+        widget.setMinimumWidth(240)
+        return self._bind(path, widget, "list_text")
 
     def _pair(self, left: QWidget, right: QWidget) -> QWidget:
         container = QWidget()
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         layout.addWidget(left)
         layout.addWidget(right)
         return container
 
-    def _boards_tab(self) -> QWidget:
-        cfg = self.config.tracking
-        widget = QWidget()
-        outer = QVBoxLayout(widget)
-        self.board_widgets: dict[str, dict[str, QWidget]] = {}
-        for name, label in (("hmd", "HMD"), ("left", "Left hand"), ("right", "Right hand")):
-            board = getattr(cfg.boards, name)
-            group = QGroupBox(f"{label} board (IDs {getattr(cfg, f'{name}_marker_id')}-{getattr(cfg, f'{name}_marker_id') + 4})")
-            form = QFormLayout(group)
-            fields = {
-                "width": self._double(board.width_m * 1000.0, 50.0, 3000.0, " mm", 1),
-                "height": self._double(board.height_m * 1000.0, 30.0, 2000.0, " mm", 1),
-                "central": self._double(board.central_marker_m * 1000.0, 5.0, 500.0, " mm", 1),
-                "peripheral": self._double(board.peripheral_marker_m * 1000.0, 4.0, 500.0, " mm", 1),
-                "peripheral_x": self._double(board.peripheral_x_m * 1000.0, 5.0, 1500.0, " mm", 1),
-                "peripheral_y": self._double(board.peripheral_y_m * 1000.0, 4.0, 1000.0, " mm", 1),
-                "object_position": QLineEdit(_vector_text(board.object_position)),
-                "object_rotation": QLineEdit(_vector_text(board.object_rotation)),
-            }
-            fields["object_position"].setToolTip(
-                "Board origin in the tracked object frame, in metres."
-            )
-            fields["object_rotation"].setToolTip(
-                "Board orientation in the tracked object frame, quaternion x, y, z, w."
-            )
-            form.addRow("Plate width", fields["width"])
-            form.addRow("Plate height", fields["height"])
-            form.addRow("Central marker", fields["central"])
-            form.addRow("Peripheral marker", fields["peripheral"])
-            form.addRow("Peripheral X", fields["peripheral_x"])
-            form.addRow("Peripheral Y", fields["peripheral_y"])
-            form.addRow("Object offset (m)", fields["object_position"])
-            form.addRow("Object rotation", fields["object_rotation"])
-            self.board_widgets[name] = fields
-            outer.addWidget(group)
-        note = QLabel(
-            "Print at 100% scale on A4/Letter landscape. The validator rejects "
-            "layouts where markers overlap or leave the plate, and falls back "
-            "to the default geometry."
-        )
-        note.setWordWrap(True)
-        outer.addWidget(note)
-        outer.addStretch(1)
-        return widget
+    def _button_container(self, *buttons: QPushButton) -> QWidget:
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        for button in buttons:
+            layout.addWidget(button)
+        return container
 
-    def _tracking_tab(self) -> QWidget:
-        cfg = self.config.tracking
-        widget, form = self._tab()
-        self.track_markers = QCheckBox("ArUco marker tracking")
-        self.track_markers.setChecked(cfg.markers_enabled)
-        self.track_markers.setToolTip(
-            "Detects square ArUco markers, refines their corners to sub-pixel "
-            "accuracy and solves a full 6DoF pose. Print markers with "
-            "scripts/generate_markers.py and attach them to the headset and "
-            "controllers."
+    # ------------------------------------------------------------------
+    # Config <-> widgets
+    # ------------------------------------------------------------------
+    def _load_bindings(self, config: AppConfig) -> None:
+        for binding in self._bindings.values():
+            value = _get_path(config, binding.path)
+            widget = binding.widget
+            kind = binding.kind
+            if kind == "bool":
+                widget.setChecked(bool(value))
+            elif kind == "int":
+                widget.setValue(int(value))
+            elif kind == "float":
+                widget.setValue(float(value) * binding.scale)
+            elif kind == "choice":
+                _set_combo(widget, str(value))
+            elif kind == "text":
+                widget.setText(str(value))
+            elif kind == "vector":
+                widget.setText(_vector_text(value or []))
+            elif kind == "list_text":
+                widget.setText(", ".join(str(item) for item in (value or [])))
+
+    def _collect_into(self, config: AppConfig) -> None:
+        for binding in self._bindings.values():
+            widget = binding.widget
+            kind = binding.kind
+            if kind == "bool":
+                value: Any = bool(widget.isChecked())
+            elif kind == "int":
+                value = int(widget.value())
+            elif kind == "float":
+                value = float(widget.value()) / binding.scale if binding.scale else float(widget.value())
+            elif kind == "choice":
+                value = widget.currentText()
+            elif kind == "text":
+                value = widget.text().strip()
+            elif kind == "vector":
+                try:
+                    value = _parse_vector(widget.text(), binding.length)
+                except ValueError as exc:
+                    raise ValueError(f"{binding.label or binding.path}: {exc}") from exc
+            elif kind == "list_text":
+                value = [
+                    part.strip()
+                    for part in widget.text().split(",")
+                    if part.strip()
+                ]
+            else:  # pragma: no cover - defensive
+                continue
+            _set_path(config, binding.path, value)
+
+    def result_config(self) -> AppConfig:
+        config = copy.deepcopy(self._base_config)
+        self._collect_into(config)
+        return config
+
+    def accept(self) -> None:  # noqa: D401 - Qt override
+        """Validate before closing so bad input keeps the editor open."""
+        try:
+            validate_config(self.result_config())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Settings", str(exc))
+            return
+        super().accept()
+
+    def _reset_defaults(self) -> None:
+        defaults = AppConfig()
+        self._base_config = defaults
+        current = self.current_section
+        self._loading = True
+        try:
+            self._load_bindings(defaults)
+            self._sync_presets()
+        finally:
+            self._loading = False
+        self._refresh_camera_modes()
+        self._sync_paired_phones()
+        if current:
+            self.select_section(current)
+
+    # ------------------------------------------------------------------
+    # Camera page
+    # ------------------------------------------------------------------
+    def _build_camera_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("camera")
+
+        capture = section(
+            "Capture device",
+            "Select the camera and the mode it should open. Probed modes come "
+            "from the selected device; Custom accepts any supported target.",
         )
-        self.track_hands = QCheckBox("MediaPipe hand tracking")
-        self.track_hands.setChecked(cfg.hands_enabled)
-        self.track_body = QCheckBox("MediaPipe body tracking")
-        self.track_body.setChecked(cfg.body_enabled)
-        self.track_hand_inputs = QCheckBox("Hand pinch/grip drives controller inputs")
-        self.track_hand_inputs.setChecked(cfg.hand_inputs)
-        self.track_hand_swap = QCheckBox("Swap left/right hands")
-        self.track_hand_swap.setChecked(cfg.hand_swap)
-        self.track_pinch = self._double(cfg.hand_trigger_pinch, 0.05, 0.95, "", 2)
-        self.track_mediapipe_fps = self._spin(cfg.mediapipe_max_fps, 1, 120, " fps")
-        self.track_inference_width = self._spin(cfg.inference_width, 0, 4096, " px")
-        self.track_inference_height = self._spin(cfg.inference_height, 0, 4096, " px")
-        self.track_body_model = QComboBox()
-        self.track_body_model.addItems(["lite", "full", "heavy"])
-        self.track_body_model.setCurrentText(cfg.body_model)
-        self.track_body_model.setToolTip(
-            "Pose model size: lite is fastest, heavy is most accurate. "
-            "The hand model has a single rate."
+        capture.row(
+            "Camera source",
+            self._choice_field("camera.source", ["webcam", "synthetic"]),
+            "Synthetic renders a known test scene without a physical camera.",
         )
-        self.track_delegate = QComboBox()
-        self.track_delegate.addItems(["auto", "gpu", "cpu"])
-        self.track_delegate.setCurrentText(cfg.mediapipe_delegate)
-        self.track_delegate.setToolTip(
-            "auto prefers the GPU delegate and always falls back to CPU."
+        capture.row("Camera index", self._int_field("camera.index", 0, 32))
+        self.camera_mode = QComboBox()
+        self.camera_mode.setMinimumWidth(210)
+        self.camera_mode.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
         )
-        self.track_model_dir = QLineEdit(cfg.model_dir)
-        self.track_model_dir.setPlaceholderText(
-            "empty = per-user cache or models bundled with the app"
+        self.camera_mode.setToolTip(
+            "Modes advertised by the selected camera. Choose Custom… to enter "
+            "any width, height and frame rate the driver accepts."
         )
-        self.track_smoothing_preset = QComboBox()
-        self.track_smoothing_preset.addItems(
-            ["Balanced", "Responsive", "Stable", "Custom"]
+        self.camera_mode.currentIndexChanged.connect(self._camera_mode_changed)
+        capture.row("Camera mode", self.camera_mode)
+
+        self.camera_width = self._int_field("camera.width", 320, 7680)
+        self.camera_height = self._int_field("camera.height", 240, 4320)
+        self.camera_fps = self._int_field("camera.fps", 5, 240, " fps")
+        for spin in (self.camera_width, self.camera_height, self.camera_fps):
+            spin.valueChanged.connect(self._camera_spins_changed)
+        self.camera_custom_mode = QWidget()
+        custom_layout = QHBoxLayout(self.camera_custom_mode)
+        custom_layout.setContentsMargins(0, 0, 0, 0)
+        custom_layout.setSpacing(6)
+        custom_layout.addWidget(self.camera_width)
+        custom_layout.addWidget(QLabel("×"))
+        custom_layout.addWidget(self.camera_height)
+        custom_layout.addWidget(QLabel("@"))
+        custom_layout.addWidget(self.camera_fps)
+        self._camera_custom_row = capture.row(
+            "Custom mode",
+            self.camera_custom_mode,
+            "Width × height @ frame rate for a custom target mode.",
         )
-        self.track_smoothing_preset.setToolTip(
-            "Presets only change the smoothing fields below; the marker "
-            "detector itself is not masked by extra filtering."
+        capture.row(
+            "Pixel format (FourCC)",
+            self._text_field("camera.fourcc", "MJPG, YUYV, or blank", width=180),
+            "MJPG enables high frame rates on most USB webcams.",
         )
-        self.track_smoothing_preset.setCurrentText(
-            _smoothing_preset(cfg.smoothing_min_cutoff, cfg.smoothing_beta, cfg.orientation_cutoff)
+        capture.row(
+            "Backend",
+            self._choice_field(
+                "camera.backend", ["auto", "v4l2", "dshow", "msmf", "any"]
+            ),
         )
-        self._updating_smoothing = False
-        self.track_smoothing_preset.currentTextChanged.connect(self._apply_smoothing_preset)
-        self.track_roles = QLineEdit(", ".join(cfg.tracker_roles))
-        self.track_roles.setPlaceholderText("waist, chest, left_foot, right_foot")
-        self.track_hmd_source = QComboBox()
-        self.track_hmd_source.addItems(["auto", "markers", "hands", "body", "phone", "manual"])
-        self.track_hmd_source.setCurrentText(cfg.hmd_source)
-        self.track_left_source = QComboBox()
-        self.track_left_source.addItems(["auto", "markers", "hands", "body", "synthetic"])
-        self.track_left_source.setCurrentText(cfg.left_source)
-        self.track_right_source = QComboBox()
-        self.track_right_source.addItems(["auto", "markers", "hands", "body", "synthetic"])
-        self.track_right_source.setCurrentText(cfg.right_source)
-        self.track_hmd_marker = self._spin(cfg.hmd_marker_id, 0, 999)
-        self.track_left_marker = self._spin(cfg.left_marker_id, 0, 999)
-        self.track_right_marker = self._spin(cfg.right_marker_id, 0, 999)
-        self.track_smoothing = self._double(cfg.smoothing_min_cutoff, 0.0, 100.0, " Hz", 2)
-        self.track_beta = self._double(cfg.smoothing_beta, 0.0, 10.0, "", 3)
-        self.track_orientation = self._double(cfg.orientation_cutoff, 0.0, 100.0, " Hz", 2)
-        self.track_pose_prediction = self._spin(cfg.pose_prediction_ms, 0, 200, " ms")
-        self.track_pose_prediction.setToolTip(
-            "The single prediction horizon, applied by the driver through "
-            "poseTimeOffset. 0 sends poses exactly as measured."
+        capture.row(
+            "Read back negotiated mode",
+            self._bool_field("camera.verify_mode"),
+            "Verify the camera actually opened the requested resolution and rate.",
         )
-        self.track_marker_preset = QComboBox()
-        self.track_marker_preset.addItems(
-            ["Balanced", "Comfort", "Responsive", "Custom"]
+        capture.row(
+            "Accept lower camera mode",
+            self._bool_field("camera.allow_mode_fallback"),
+            "Fall back to a supported mode when the requested one is unavailable.",
         )
-        self.track_marker_preset.setToolTip(
-            "Comfort uses a quieter board filter and a little output smoothing "
-            "for motion-sensitive users. Responsive follows fast games with "
-            "higher process noise. Prediction is the driver horizon below."
+        capture.row(
+            "Mirror camera preview",
+            self._bool_field("camera.mirror_preview"),
+            "Preview only; tracking always uses the original image orientation.",
         )
-        self.track_marker_preset.setCurrentText(
-            _board_preset(
-                cfg.marker_process_noise,
-                cfg.marker_angular_noise,
-                cfg.marker_output_smoothing_hz,
+
+        identity_source = self.field("camera.source")
+        identity_backend = self.field("camera.backend")
+        identity_index = self.field("camera.index")
+        identity_fourcc = self.field("camera.fourcc")
+        identity_source.currentTextChanged.connect(self._camera_identity_changed)
+        identity_backend.currentTextChanged.connect(self._camera_identity_changed)
+        identity_index.valueChanged.connect(self._camera_identity_changed)
+        identity_fourcc.editingFinished.connect(self._camera_identity_changed)
+
+        calibration = section(
+            "Calibration & printed chessboard",
+            "Print the calibration chessboard at 100% / actual size, measure a "
+            "square, then collect views from varied angles in the wizard.",
+        )
+        self.calibrate_button = QPushButton("Calibrate camera…")
+        self.calibrate_button.clicked.connect(self._calibrate_clicked)
+        calibration.row(
+            "Camera calibration wizard",
+            self.calibrate_button,
+            "Measures lens distortion and focal length. Recalibrate whenever "
+            "the camera, resolution or focus distance changes.",
+        )
+        self.camera_board_cols = self._int_field(
+            "camera.calibration_board_cols", 3, 20, " cols"
+        )
+        self.camera_board_rows = self._int_field(
+            "camera.calibration_board_rows", 3, 20, " rows"
+        )
+        calibration.row(
+            "Board inner corners",
+            self._pair(self.camera_board_cols, self.camera_board_rows),
+            "Count inner corners, not squares.",
+        )
+        self.camera_board_square = self._double_field(
+            "camera.calibration_square_mm", 5.0, 200.0, " mm", 1
+        )
+        calibration.row(
+            "Square size",
+            self.camera_board_square,
+            "Measured edge length of one printed square.",
+        )
+
+        exposure = section(
+            "Focus, exposure & timing",
+            "Marker-aware mode keeps exposure short to suppress motion blur.",
+        )
+        exposure.row(
+            "Autofocus",
+            self._bool_field("camera.autofocus"),
+            advanced=True,
+        )
+        exposure.row(
+            "Focus (manual)",
+            self._double_field("camera.focus", -1.0, 1023.0, decimals=1),
+            "−1 leaves focus at the camera default.",
+            advanced=True,
+        )
+        exposure.row(
+            "Camera automatic exposure",
+            self._bool_field("camera.auto_exposure"),
+            advanced=True,
+        )
+        exposure.row(
+            "Exposure (manual)",
+            self._double_field("camera.exposure", -1.0, 100000.0, decimals=2),
+            "V4L2 absolute units or DirectShow log2 seconds; −1 keeps current.",
+            advanced=True,
+        )
+        exposure.row(
+            "Gain",
+            self._double_field("camera.gain", -1.0, 1024.0, decimals=1),
+            advanced=True,
+        )
+        exposure.row(
+            "Marker-aware exposure & gain",
+            self._bool_field("camera.auto_marker_control"),
+            "Shortens exposure for the least blur that still sees every marker.",
+            advanced=True,
+        )
+        exposure.row(
+            "Adaptation aggressiveness",
+            self._double_field("camera.camera_aggressiveness", 0.0, 1.0, decimals=2),
+            "How quickly the marker-aware loop adapts (0 disables, 1 is fast).",
+            advanced=True,
+        )
+        exposure.row(
+            "Target brightness",
+            self._double_field(
+                "camera.camera_target_brightness", 0.1, 0.9, decimals=2
+            ),
+            advanced=True,
+        )
+        exposure.row(
+            "Maximum auto gain",
+            self._double_field("camera.camera_max_gain", 0.0, 1024.0, decimals=1),
+            advanced=True,
+        )
+        exposure.row(
+            "Timestamp source",
+            self._choice_field(
+                "camera.camera_timestamp_source", ["auto", "pos_msec", "read"]
+            ),
+            advanced=True,
+        )
+        exposure.row(
+            "Timestamp offset",
+            self._double_field(
+                "camera.camera_timestamp_offset_ms",
+                -1000.0,
+                1000.0,
+                " ms",
+                1,
+            ),
+            advanced=True,
+        )
+        exposure.row(
+            "Automatic white balance",
+            self._bool_field("camera.auto_white_balance"),
+            advanced=True,
+        )
+        exposure.row(
+            "White balance (manual)",
+            self._double_field(
+                "camera.white_balance",
+                -1.0,
+                10000.0,
+                " K",
+                0,
+                special="camera default",
+            ),
+            advanced=True,
+        )
+
+        markers = section(
+            "Marker detection",
+            "ArUco dictionary and sub-pixel refinement for the printed boards.",
+        )
+        markers.row(
+            "ArUco dictionary",
+            self._choice_field("camera.dictionary", ARUCO_DICTIONARIES),
+            "Must match the printed boards. DICT_3X3_15 is the default.",
+            advanced=True,
+        )
+        markers.row(
+            "Marker detection width",
+            self._int_field(
+                "camera.marker_detection_width",
+                0,
+                3840,
+                " px",
+                special="full resolution",
+            ),
+            "0 detects at full capture resolution; 960 px is a faster 720p/1080p choice.",
+            advanced=True,
+        )
+        markers.row(
+            "Refine board pose (Levenberg–Marquardt)",
+            self._bool_field("camera.marker_refine_pose"),
+            advanced=True,
+        )
+        markers.row(
+            "Maximum reprojection error",
+            self._double_field(
+                "camera.max_reprojection_error", 0.1, 50.0, " px", 1
+            ),
+            advanced=True,
+        )
+
+        files = section(
+            "Calibration file, lens estimate & pose",
+            "Advanced: stored calibration paths, fallback field of view and "
+            "camera extrinsics in play space.",
+        )
+        files.row(
+            "Calibration file",
+            self._text_field("camera.calibration_file"),
+            advanced=True,
+        )
+        files.row(
+            "Minimum calibration views",
+            self._int_field("camera.calibration_min_views", 4, 60),
+            advanced=True,
+        )
+        files.row(
+            "Horizontal FOV (fallback)",
+            self._double_field("camera.horizontal_fov_deg", 10.0, 150.0, "°", 1),
+            "Used only when no calibration file is available.",
+            advanced=True,
+        )
+        files.row(
+            "Phone calibration store",
+            self._text_field("camera.phone_calibration_file"),
+            advanced=True,
+        )
+        files.row(
+            "Camera position (x, y, z)",
+            self._vector_field("camera.position", 3, "Camera position (x, y, z)"),
+            "Metres in play space.",
+            advanced=True,
+        )
+        files.row(
+            "Camera rotation (x, y, z, w)",
+            self._vector_field("camera.rotation", 4, "Camera rotation (x, y, z, w)"),
+            "Quaternion in play space.",
+            advanced=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Camera mode helpers
+    # ------------------------------------------------------------------
+    def _set_camera_spin_values(self, values) -> None:
+        self._updating_camera_mode = True
+        try:
+            for widget, value in zip(
+                (self.camera_width, self.camera_height, self.camera_fps), values
+            ):
+                widget.setValue(int(value))
+        finally:
+            self._updating_camera_mode = False
+
+    def _set_camera_custom_visible(self, visible: bool) -> None:
+        self._camera_custom_row.setVisible(bool(visible))
+
+    def _refresh_camera_modes(self, _value=None) -> None:
+        if not hasattr(self, "camera_mode"):
+            return
+        target = (
+            self.camera_width.value(),
+            self.camera_height.value(),
+            self.camera_fps.value(),
+        )
+        try:
+            modes = list(
+                probe_camera_modes(
+                    source=self.field("camera.source").currentText(),
+                    index=self.field("camera.index").value(),
+                    backend=self.field("camera.backend").currentText(),
+                    fourcc=self.field("camera.fourcc").text().strip(),
+                )
             )
+        except Exception:
+            modes = []
+        self._updating_camera_mode = True
+        try:
+            self.camera_mode.blockSignals(True)
+            try:
+                self.camera_mode.clear()
+                for mode in modes:
+                    self.camera_mode.addItem(
+                        format_camera_mode(mode),
+                        (int(mode.width), int(mode.height), int(mode.fps)),
+                    )
+                self.camera_mode.addItem(CUSTOM_CAMERA_MODE_LABEL, None)
+                selected = len(modes)
+                for index, mode in enumerate(modes):
+                    if (
+                        int(mode.width),
+                        int(mode.height),
+                        int(mode.fps),
+                    ) == target:
+                        selected = index
+                        break
+                self.camera_mode.setCurrentIndex(selected)
+            finally:
+                self.camera_mode.blockSignals(False)
+            self._set_camera_custom_visible(selected == len(modes))
+        finally:
+            self._updating_camera_mode = False
+
+    def _camera_identity_changed(self, _value=None) -> None:
+        if self._loading or self._updating_camera_mode:
+            return
+        self._refresh_camera_modes()
+
+    def _camera_mode_changed(self, index: int) -> None:
+        if self._loading or self._updating_camera_mode:
+            return
+        data = self.camera_mode.itemData(index)
+        if data is None:
+            self._set_camera_custom_visible(True)
+            return
+        self._set_camera_spin_values(data)
+        self._set_camera_custom_visible(False)
+
+    def _camera_spins_changed(self, _value=None) -> None:
+        if self._loading or self._updating_camera_mode:
+            return
+        if self.camera_mode.currentData() is None:
+            return
+        target = (
+            self.camera_width.value(),
+            self.camera_height.value(),
+            self.camera_fps.value(),
         )
-        self._updating_board = False
-        self.track_marker_preset.currentTextChanged.connect(
-            self._apply_board_preset
+        for index in range(self.camera_mode.count()):
+            data = self.camera_mode.itemData(index)
+            if data is not None and tuple(int(value) for value in data) == target:
+                self._updating_camera_mode = True
+                try:
+                    self.camera_mode.setCurrentIndex(index)
+                    self._set_camera_custom_visible(False)
+                finally:
+                    self._updating_camera_mode = False
+                return
+        self._updating_camera_mode = True
+        try:
+            self.camera_mode.setCurrentIndex(self.camera_mode.count() - 1)
+            self._set_camera_custom_visible(True)
+        finally:
+            self._updating_camera_mode = False
+
+    def _calibrate_clicked(self) -> None:
+        if self.runtime is None:
+            QMessageBox.information(
+                self,
+                "Calibrate camera",
+                "Open Settings from the main window to run the camera "
+                "calibration wizard.",
+            )
+            return
+        from .calibration_dialog import CalibrationDialog
+
+        was_running = bool(self.runtime.tracking.running)
+        if was_running:
+            self.runtime.stop_tracking()
+        try:
+            try:
+                camera_config = self.result_config().camera
+            except Exception:
+                camera_config = copy.deepcopy(self._base_config.camera)
+            dialog = CalibrationDialog(
+                camera_config,
+                base_dir=self.base_dir,
+                output=self.field("camera.calibration_file").text().strip() or None,
+                parent=self,
+            )
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                if dialog.calibration_file:
+                    self.field("camera.calibration_file").setText(
+                        str(dialog.calibration_file)
+                    )
+                self.camera_board_cols.setValue(dialog.board_cols.value())
+                self.camera_board_rows.setValue(dialog.board_rows.value())
+                self.camera_board_square.setValue(dialog.square_mm.value())
+        except Exception as exc:
+            QMessageBox.critical(self, "Calibrate camera", str(exc))
+        finally:
+            if was_running and not self.runtime.tracking.running:
+                self.runtime.start_tracking()
+
+    # ------------------------------------------------------------------
+    # Boards page
+    # ------------------------------------------------------------------
+    def _build_boards_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("boards")
+        intro = section(
+            "Printed marker boards",
+            "All dimensions are millimetres on the printed sheet. Print at 100% "
+            "scale and measure the 100 mm ruler before cutting. Marker IDs are "
+            "set in Tracking.",
         )
-        self.track_marker_process = self._double(
-            cfg.marker_process_noise, 0.05, 100.0, "", 2
-        )
-        self.track_marker_angular = self._double(
-            cfg.marker_angular_noise, 0.05, 400.0, "", 2
-        )
-        self.track_marker_output = self._double(
-            cfg.marker_output_smoothing_hz, 0.0, 60.0, " Hz", 1
-        )
-        self.track_marker_adaptive = QCheckBox("Adaptive board noise at rest")
-        self.track_marker_adaptive.setChecked(cfg.marker_adaptive_noise)
-        self.track_marker_adaptive.setToolTip(
-            "Uses the full process noise only while the board moves. "
-            "Disable only when comparing manual filter settings."
-        )
-        self.track_marker_static_scale = self._double(
-            cfg.marker_static_noise_scale, 0.0, 1.0, "", 2
-        )
-        self.track_marker_static_scale.setToolTip(
-            "Process-noise fraction used when the board is still. "
-            "Lower values give a calmer image but react more slowly to "
-            "the first motion. 1.0 disables the reduction."
-        )
-        self.track_marker_hold = self._double(cfg.marker_hold_s, 0.02, 2.0, " s", 2)
-        self.track_marker_lost = self._double(cfg.marker_lost_s, 0.05, 5.0, " s", 2)
-        self.track_marker_reacquire = self._spin(cfg.marker_reacquire_frames, 1, 30)
-        self.track_marker_min_markers = self._spin(cfg.marker_min_markers, 1, 5)
-        self.track_marker_confidence = self._double(cfg.marker_min_confidence, 0.0, 1.0, "", 2)
-        self.track_body_visibility = self._double(cfg.body_min_visibility, 0.0, 1.0, "", 2)
-        self.track_landmark = self._double(cfg.landmark_cutoff, 0.0, 100.0, " Hz", 2)
-        self.track_landmark_beta = self._double(cfg.landmark_beta, 0.0, 10.0, "", 3)
-        self.track_body_scale = self._double(cfg.body_scale, 0.2, 3.0, "", 2)
-        for field_widget in (
-            self.track_smoothing,
-            self.track_beta,
-            self.track_orientation,
+        del intro
+        for name, label, base in (
+            ("hmd", "HMD", 0),
+            ("left", "Left controller", 5),
+            ("right", "Right controller", 10),
         ):
-            field_widget.valueChanged.connect(self._smoothing_edited)
+            del base
+            card = section(
+                f"{label} board",
+                "Width and marker geometry. The validator falls back to a safe "
+                "layout if markers overlap or leave the plate.",
+            )
+            card.row(
+                "Plate width",
+                self._double_field(
+                    f"tracking.boards.{name}.width_m",
+                    50.0,
+                    3000.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+            )
+            card.row(
+                "Plate height",
+                self._double_field(
+                    f"tracking.boards.{name}.height_m",
+                    30.0,
+                    2000.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+            )
+            card.row(
+                "Central marker",
+                self._double_field(
+                    f"tracking.boards.{name}.central_marker_m",
+                    5.0,
+                    500.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+                "Edge length of the large central marker.",
+            )
+            card.row(
+                "Peripheral marker",
+                self._double_field(
+                    f"tracking.boards.{name}.peripheral_marker_m",
+                    4.0,
+                    500.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+                "Edge length of each of the four corner markers.",
+            )
+            card.row(
+                "Peripheral X offset",
+                self._double_field(
+                    f"tracking.boards.{name}.peripheral_x_m",
+                    5.0,
+                    1500.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+                advanced=True,
+            )
+            card.row(
+                "Peripheral Y offset",
+                self._double_field(
+                    f"tracking.boards.{name}.peripheral_y_m",
+                    4.0,
+                    1000.0,
+                    " mm",
+                    1,
+                    scale=1000.0,
+                ),
+                advanced=True,
+            )
+            card.row(
+                "Object offset (x, y, z)",
+                self._vector_field(
+                    f"tracking.boards.{name}.object_position",
+                    3,
+                    f"{label} board object offset",
+                ),
+                "Board origin in the tracked object frame, in metres.",
+                advanced=True,
+            )
+            card.row(
+                "Object rotation (x, y, z, w)",
+                self._vector_field(
+                    f"tracking.boards.{name}.object_rotation",
+                    4,
+                    f"{label} board object rotation",
+                ),
+                "Board orientation in the tracked object frame.",
+                advanced=True,
+            )
+
+    # ------------------------------------------------------------------
+    # Tracking page
+    # ------------------------------------------------------------------
+    def _build_tracking_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("tracking")
+
+        modes = section(
+            "Tracking modes & sources",
+            "Choose which trackers run and which source drives the headset and "
+            "each controller.",
+        )
+        modes.row(
+            "ArUco marker tracking",
+            self._bool_field("tracking.markers_enabled"),
+            "Detects the printed marker boards and solves 6DoF board poses.",
+        )
+        modes.row(
+            "MediaPipe hand tracking",
+            self._bool_field("tracking.hands_enabled"),
+            "Tracks bare hands and can drive controller inputs.",
+        )
+        modes.row(
+            "MediaPipe body tracking",
+            self._bool_field("tracking.body_enabled"),
+            "Tracks a sparse body skeleton for generic VR trackers.",
+        )
+        modes.row(
+            "HMD source",
+            self._choice_field(
+                "tracking.hmd_source",
+                ["auto", "markers", "hands", "body", "phone", "manual"],
+            ),
+        )
+        modes.row(
+            "Left controller source",
+            self._choice_field(
+                "tracking.left_source",
+                ["auto", "markers", "hands", "body", "synthetic"],
+            ),
+        )
+        modes.row(
+            "Right controller source",
+            self._choice_field(
+                "tracking.right_source",
+                ["auto", "markers", "hands", "body", "synthetic"],
+            ),
+        )
+        modes.row(
+            "HMD marker ID",
+            self._int_field("tracking.hmd_marker_id", 0, 999),
+            "First of five consecutive marker IDs on the HMD board.",
+        )
+        modes.row(
+            "Left marker ID",
+            self._int_field("tracking.left_marker_id", 0, 999),
+            "First of five consecutive marker IDs on the left controller board.",
+        )
+        modes.row(
+            "Right marker ID",
+            self._int_field("tracking.right_marker_id", 0, 999),
+            "First of five consecutive marker IDs on the right controller board.",
+        )
+
+        smoothing = section(
+            "Pose smoothing & prediction",
+            "Presets set the filter below. The driver owns the single prediction "
+            "horizon applied to every tracked pose.",
+        )
+        self.smoothing_preset = QComboBox()
+        self.smoothing_preset.addItems(["Balanced", "Responsive", "Stable", "Custom"])
+        self.smoothing_preset.setMinimumWidth(160)
+        self.smoothing_preset.setToolTip(
+            "Presets only change the smoothing fields; the board detector is "
+            "never masked by extra filtering."
+        )
+        self.smoothing_preset.currentTextChanged.connect(self._apply_smoothing_preset)
+        smoothing.row(
+            "Camera smoothing preset",
+            self.smoothing_preset,
+            "Applies to MediaPipe hand/body poses only.",
+        )
+        smoothing.row(
+            "Driver pose prediction",
+            self._int_field("tracking.pose_prediction_ms", 0, 200, " ms"),
+            "0 sends poses exactly as measured.",
+            advanced=True,
+        )
+        self.track_smoothing = self._double_field(
+            "tracking.smoothing_min_cutoff", 0.0, 100.0, " Hz", 2
+        )
+        self.track_beta = self._double_field(
+            "tracking.smoothing_beta", 0.0, 10.0, decimals=3
+        )
+        self.track_orientation = self._double_field(
+            "tracking.orientation_cutoff", 0.0, 100.0, " Hz", 2
+        )
+        smoothing.row(
+            "Position smoothing",
+            self.track_smoothing,
+            "Lower cutoff is smoother; higher is more responsive.",
+            advanced=True,
+        )
+        smoothing.row("Smoothing beta", self.track_beta, advanced=True)
+        smoothing.row("Orientation smoothing", self.track_orientation, advanced=True)
+
+        self.board_preset = QComboBox()
+        self.board_preset.addItems(["Balanced", "Comfort", "Responsive", "Custom"])
+        self.board_preset.setMinimumWidth(160)
+        self.board_preset.setToolTip(
+            "Comfort uses quieter board filtering and output smoothing; "
+            "Responsive follows fast motion with higher process noise."
+        )
+        self.board_preset.currentTextChanged.connect(self._apply_board_preset)
+        smoothing.row(
+            "Board tracking preset",
+            self.board_preset,
+            "A calmer image versus lower latency for fast motion.",
+        )
+        self.track_marker_process = self._double_field(
+            "tracking.marker_process_noise", 0.05, 100.0, decimals=2
+        )
+        self.track_marker_angular = self._double_field(
+            "tracking.marker_angular_noise", 0.05, 400.0, decimals=2
+        )
+        self.track_marker_output = self._double_field(
+            "tracking.marker_output_smoothing_hz", 0.0, 60.0, " Hz", 1
+        )
         for field_widget in (
             self.track_marker_process,
             self.track_marker_angular,
             self.track_marker_output,
         ):
             field_widget.valueChanged.connect(self._board_edited)
-        form.addRow(self.track_markers)
-        form.addRow(self.track_hands)
-        form.addRow(self.track_body)
-        form.addRow("HMD source", self.track_hmd_source)
-        form.addRow("Left controller source", self.track_left_source)
-        form.addRow("Right controller source", self.track_right_source)
-        form.addRow("HMD marker ID", self.track_hmd_marker)
-        form.addRow("Left marker ID", self.track_left_marker)
-        form.addRow("Right marker ID", self.track_right_marker)
-        form.addRow("Camera smoothing preset", self.track_smoothing_preset)
-        form.addRow("Position smoothing", self.track_smoothing)
-        form.addRow("Smoothing beta", self.track_beta)
-        form.addRow("Orientation smoothing", self.track_orientation)
-        form.addRow("Driver pose prediction", self.track_pose_prediction)
-        form.addRow("Board tracking preset", self.track_marker_preset)
-        form.addRow("Board process noise", self.track_marker_process)
-        form.addRow("Board rotation noise", self.track_marker_angular)
-        form.addRow("Board output smoothing", self.track_marker_output)
-        form.addRow("", self.track_marker_adaptive)
-        form.addRow("Idle noise scale", self.track_marker_static_scale)
-        form.addRow("Board hold time", self.track_marker_hold)
-        form.addRow("Board lost timeout", self.track_marker_lost)
-        form.addRow("Reacquisition frames", self.track_marker_reacquire)
-        form.addRow("Minimum board markers", self.track_marker_min_markers)
-        form.addRow("Minimum board confidence", self.track_marker_confidence)
-        form.addRow("Body min visibility", self.track_body_visibility)
-        form.addRow("Landmark smoothing", self.track_landmark)
-        form.addRow("Landmark beta", self.track_landmark_beta)
-        form.addRow("Body scale", self.track_body_scale)
-        form.addRow("MediaPipe rate", self.track_mediapipe_fps)
-        form.addRow("Inference size (0 = no limit)", self._pair(self.track_inference_width, self.track_inference_height))
-        form.addRow("Body tracker roles", self.track_roles)
-        form.addRow("Pose model", self.track_body_model)
-        form.addRow("MediaPipe delegate", self.track_delegate)
-        form.addRow("Model directory", self.track_model_dir)
-        form.addRow("Pinch trigger threshold", self.track_pinch)
-        form.addRow("", self.track_hand_inputs)
-        form.addRow("", self.track_hand_swap)
-        return widget
+        smoothing.row("Board process noise", self.track_marker_process, advanced=True)
+        smoothing.row("Board rotation noise", self.track_marker_angular, advanced=True)
+        smoothing.row(
+            "Board output smoothing", self.track_marker_output, advanced=True
+        )
+        smoothing.row(
+            "Adaptive board noise at rest",
+            self._bool_field("tracking.marker_adaptive_noise"),
+            "Uses full process noise only while the board moves.",
+            advanced=True,
+        )
+        smoothing.row(
+            "Idle noise scale",
+            self._double_field(
+                "tracking.marker_static_noise_scale", 0.0, 1.0, decimals=2
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Board hold time",
+            self._double_field("tracking.marker_hold_s", 0.02, 2.0, " s", 2),
+            advanced=True,
+        )
+        smoothing.row(
+            "Board lost timeout",
+            self._double_field("tracking.marker_lost_s", 0.05, 10.0, " s", 2),
+            advanced=True,
+        )
+        smoothing.row(
+            "Reacquisition frames",
+            self._int_field("tracking.marker_reacquire_frames", 1, 60),
+            advanced=True,
+        )
+        smoothing.row(
+            "Minimum board markers",
+            self._int_field("tracking.marker_min_markers", 1, 5),
+            advanced=True,
+        )
+        smoothing.row(
+            "Minimum board confidence",
+            self._double_field(
+                "tracking.marker_min_confidence", 0.0, 1.0, decimals=2
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Marker exposure window",
+            self._double_field(
+                "tracking.marker_exposure_s", 0.0, 0.05, " s", 3
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Marker loss position uncertainty",
+            self._double_field(
+                "tracking.marker_lost_position_sigma_m", 0.01, 10.0, decimals=2
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Marker loss orientation uncertainty",
+            self._double_field(
+                "tracking.marker_lost_orientation_sigma_deg",
+                0.1,
+                180.0,
+                "°",
+                1,
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Reinitialize gap",
+            self._double_field(
+                "tracking.marker_reinitialize_gap_s", 0.0, 5.0, " s", 2
+            ),
+            advanced=True,
+        )
+        smoothing.row(
+            "Pose max age",
+            self._double_field("tracking.pose_max_age_s", 0.05, 5.0, " s", 2),
+            advanced=True,
+        )
+
+        hands = section(
+            "Hands & body (MediaPipe)",
+            "Landmark tracking runs on a downscaled copy of the camera frame. "
+            "GPU is preferred when available and falls back to CPU automatically.",
+        )
+        hands.row(
+            "Pinch threshold",
+            self._double_field(
+                "tracking.hand_trigger_pinch", 0.05, 0.95, decimals=2
+            ),
+            advanced=True,
+        )
+        hands.row(
+            "Pinch/grip drives controller inputs",
+            self._bool_field("tracking.hand_inputs"),
+            advanced=True,
+        )
+        hands.row(
+            "Swap left/right hands",
+            self._bool_field("tracking.hand_swap"),
+            advanced=True,
+        )
+        hands.row(
+            "Body minimum visibility",
+            self._double_field("tracking.body_min_visibility", 0.0, 1.0, decimals=2),
+            advanced=True,
+        )
+        hands.row(
+            "Landmark smoothing",
+            self._double_field("tracking.landmark_cutoff", 0.0, 100.0, " Hz", 2),
+            advanced=True,
+        )
+        hands.row(
+            "Landmark beta",
+            self._double_field("tracking.landmark_beta", 0.0, 10.0, decimals=3),
+            advanced=True,
+        )
+        hands.row(
+            "Body scale",
+            self._double_field("tracking.body_scale", 0.2, 3.0, decimals=2),
+            advanced=True,
+        )
+        hands.row(
+            "MediaPipe rate",
+            self._int_field("tracking.mediapipe_max_fps", 1, 120, " fps"),
+            advanced=True,
+        )
+        inference_width = self._int_field("tracking.inference_width", 0, 3840, " px")
+        inference_height = self._int_field(
+            "tracking.inference_height", 0, 2160, " px"
+        )
+        hands.row(
+            "Inference size (0 = no limit)",
+            self._pair(inference_width, inference_height),
+            advanced=True,
+        )
+        hands.row(
+            "Body tracker roles",
+            self._list_field(
+                "tracking.tracker_roles", "waist, chest, left_foot, right_foot"
+            ),
+            "Comma-separated roles assigned to generic body trackers.",
+            advanced=True,
+        )
+        hands.row(
+            "Pose model",
+            self._choice_field("tracking.body_model", ["lite", "full", "heavy"]),
+            "Lite is fastest; heavy is most accurate.",
+        )
+        hands.row(
+            "MediaPipe delegate",
+            self._choice_field(
+                "tracking.mediapipe_delegate", ["auto", "gpu", "cpu"]
+            ),
+            "Auto prefers the GPU delegate and always falls back to CPU.",
+        )
+        hands.row(
+            "Model directory",
+            self._text_field(
+                "tracking.model_dir",
+                "empty = per-user cache or bundled models",
+            ),
+            advanced=True,
+        )
+
+        offsets = section(
+            "Manual poses & recentering",
+            "Advanced fallbacks used when a source is missing or when tuning "
+            "phone and body alignment.",
+        )
+        offsets.row(
+            "Manual HMD position (x, y, z)",
+            self._vector_field(
+                "tracking.manual_hmd_position", 3, "Manual HMD position"
+            ),
+            advanced=True,
+        )
+        offsets.row(
+            "Manual HMD rotation (x, y, z, w)",
+            self._vector_field(
+                "tracking.manual_hmd_rotation", 4, "Manual HMD rotation"
+            ),
+            advanced=True,
+        )
+        offsets.row(
+            "Left controller offset (x, y, z)",
+            self._vector_field(
+                "tracking.controller_offset_left", 3, "Left controller offset"
+            ),
+            advanced=True,
+        )
+        offsets.row(
+            "Right controller offset (x, y, z)",
+            self._vector_field(
+                "tracking.controller_offset_right", 3, "Right controller offset"
+            ),
+            advanced=True,
+        )
+        offsets.row(
+            "Body position offset (x, y, z)",
+            self._vector_field(
+                "tracking.body_position_offset", 3, "Body position offset"
+            ),
+            advanced=True,
+        )
+        offsets.row(
+            "Phone auto recenter",
+            self._bool_field("tracking.phone_auto_recenter"),
+            advanced=True,
+        )
+        offsets.row(
+            "Phone recenter on start",
+            self._bool_field("tracking.phone_recenter_on_start"),
+            advanced=True,
+        )
+
+        for field_widget in (
+            self.track_smoothing,
+            self.track_beta,
+            self.track_orientation,
+        ):
+            field_widget.valueChanged.connect(self._smoothing_edited)
+
+    def _sync_presets(self) -> None:
+        self._updating_smoothing = True
+        try:
+            name = _smoothing_preset(
+                self.field("tracking.smoothing_min_cutoff").value(),
+                self.field("tracking.smoothing_beta").value(),
+                self.field("tracking.orientation_cutoff").value(),
+            )
+            _set_combo(self.smoothing_preset, name)
+        finally:
+            self._updating_smoothing = False
+        self._updating_board = True
+        try:
+            board_name = _board_preset(
+                self.field("tracking.marker_process_noise").value(),
+                self.field("tracking.marker_angular_noise").value(),
+                self.field("tracking.marker_output_smoothing_hz").value(),
+            )
+            _set_combo(self.board_preset, board_name)
+        finally:
+            self._updating_board = False
 
     def _apply_smoothing_preset(self, name: str) -> None:
+        if self._loading or self._updating_smoothing:
+            return
         values = SMOOTHING_PRESETS.get(name)
         if values is None:
             return
@@ -520,21 +1543,23 @@ class SettingsDialog(QDialog):
             self._updating_smoothing = False
 
     def _smoothing_edited(self, _value=None) -> None:
-        if self._updating_smoothing:
+        if self._loading or self._updating_smoothing:
             return
         name = _smoothing_preset(
             self.track_smoothing.value(),
             self.track_beta.value(),
             self.track_orientation.value(),
         )
-        if self.track_smoothing_preset.currentText() != name:
+        if self.smoothing_preset.currentText() != name:
             self._updating_smoothing = True
             try:
-                self.track_smoothing_preset.setCurrentText(name)
+                _set_combo(self.smoothing_preset, name)
             finally:
                 self._updating_smoothing = False
 
     def _apply_board_preset(self, name: str) -> None:
+        if self._loading or self._updating_board:
+            return
         values = BOARD_PRESETS.get(name)
         if values is None:
             return
@@ -553,414 +1578,593 @@ class SettingsDialog(QDialog):
             self._updating_board = False
 
     def _board_edited(self, _value=None) -> None:
-        if self._updating_board:
+        if self._loading or self._updating_board:
             return
         name = _board_preset(
             self.track_marker_process.value(),
             self.track_marker_angular.value(),
             self.track_marker_output.value(),
         )
-        if self.track_marker_preset.currentText() != name:
+        if self.board_preset.currentText() != name:
             self._updating_board = True
             try:
-                self.track_marker_preset.setCurrentText(name)
+                _set_combo(self.board_preset, name)
             finally:
                 self._updating_board = False
 
-    def _calibrate_clicked(self) -> None:
-        if self.runtime is None:
-            QMessageBox.information(
-                self,
-                "Calibrate camera",
-                "Open the settings from the main window to run the camera "
-                "calibration wizard.",
-            )
-            return
-        from .calibration_dialog import CalibrationDialog
+    # ------------------------------------------------------------------
+    # Phone page
+    # ------------------------------------------------------------------
+    def _build_phone_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("phone")
 
-        was_running = self.runtime.tracking.running
-        if was_running:
-            self.runtime.stop_tracking()
-        try:
-            dialog = CalibrationDialog(
-                copy.deepcopy(self.config.camera),
-                base_dir=self.base_dir,
-                output=self.camera_calibration.text().strip() or None,
-                parent=self,
-            )
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                if dialog.calibration_file:
-                    self.camera_calibration.setText(str(dialog.calibration_file))
-                self.camera_board_cols.setValue(dialog.board_cols)
-                self.camera_board_rows.setValue(dialog.board_rows)
-                self.camera_board_square.setValue(dialog.square_mm)
-        except Exception as exc:
-            QMessageBox.critical(self, "Calibrate camera", str(exc))
-        finally:
-            if was_running:
-                self.runtime.start_tracking()
+        connection = section(
+            "Phone connection",
+            "The Android app finds this desktop automatically over Wi‑Fi, "
+            "Ethernet or USB (adb reverse). First-time pairing shows the same "
+            "6-digit code on both devices; paired phones are remembered.",
+        )
+        connection.row(
+            "Enable phone video streaming",
+            self._bool_field("phone.video_enabled"),
+            "Desktop-to-phone stereo or mono video for Headset mode.",
+        )
+        connection.row(
+            "Start streaming on launch",
+            self._bool_field("phone.stream_on_launch"),
+            "Open the phone video server automatically with the app.",
+        )
+        connection.row(
+            "Use the phone camera as the tracking camera",
+            self._bool_field("phone.camera_enabled"),
+            "Fresh phone frames replace the local webcam for marker tracking.",
+        )
+        connection.row(
+            "Allow phones to discover this desktop",
+            self._bool_field("phone.discovery_enabled"),
+            "Runs the UDP/TCP discovery responder on the discovery port.",
+        )
+        connection.row(
+            "Set up USB automatically with adb reverse",
+            self._bool_field("phone.usb_bridge"),
+            "Requires adb from the Android SDK while a USB device is connected.",
+        )
+        self.forget_phones_button = QPushButton("Forget paired phones")
+        self.forget_phones_button.setProperty("variant", "danger")
+        self.forget_phones_button.clicked.connect(self._forget_paired_phones)
+        connection.row(
+            "Remembered phones",
+            self.forget_phones_button,
+            "Each phone has its own token for automatic reconnects.",
+        )
 
-    def _phone_tab(self) -> QWidget:
-        cfg = self.config.phone
-        widget, form = self._tab()
-        self.phone_video_enabled = QCheckBox("Enable phone video streaming")
-        self.phone_video_enabled.setChecked(cfg.video_enabled)
-        self.phone_stream_launch = QCheckBox("Start streaming on launch")
-        self.phone_stream_launch.setChecked(cfg.stream_on_launch)
-        self.phone_imu_port = self._spin(cfg.imu_port, 1, 65535)
-        self.phone_video_port = self._spin(cfg.video_port, 1, 65535)
-        self.phone_camera_enabled = QCheckBox(
-            "Use a phone camera as the tracking camera while it streams"
+        camera = section(
+            "Phone tracking camera",
+            "While fresh phone-camera frames arrive the desktop releases its "
+            "local webcam and reopens it after the fallback timeout. "
+            "Resolution, frame rate and lens are chosen on the phone.",
         )
-        self.phone_camera_enabled.setChecked(cfg.camera_enabled)
-        self.phone_camera_port = self._spin(cfg.camera_port, 1, 65535)
-        self.phone_camera_bitrate = self._double(
-            cfg.camera_bitrate_mbps, 1.0, 200.0, " Mbps", 1
+        camera.row(
+            "Phone camera upload bitrate",
+            self._double_field(
+                "phone.camera_bitrate_mbps", 1.0, 200.0, " Mbps", 1
+            ),
+            "H.264 upload rate. 40–80 Mbps keeps 1080p or 720p crisp.",
         )
-        self.phone_camera_bitrate.setToolTip(
-            "H.264 upload rate for the phone-as-webcam stream. 40-80 Mbps "
-            "keeps 720p120 crisp; USB tethering has ample bandwidth."
+        camera.row(
+            "Local webcam fallback timeout",
+            self._double_field("phone.camera_timeout_s", 0.1, 10.0, " s", 2),
+            "How long without phone frames before reopening the local webcam.",
         )
-        self.phone_camera_timeout = self._double(
-            cfg.camera_timeout_s, 0.1, 10.0, " s", 2
+
+        stream = section(
+            "Desktop-to-phone video",
+            "Encoded stereo or mono output sent to the phone display. Defaults "
+            "work for most phones and links.",
         )
-        self.phone_camera_width = self._spin(cfg.camera_width, 160, 7680)
-        self.phone_camera_height = self._spin(cfg.camera_height, 120, 4320)
-        self.phone_camera_fps = self._spin(cfg.camera_fps, 1, 240, " fps")
-        self.phone_camera_width.setToolTip(
-            "Preferred phone-camera mode. If the phone cannot open it, the "
-            "shared ladder falls back from the closest supported mode."
+        stream.row(
+            "Stereo layout",
+            self._choice_field(
+                "phone.layout", ["sbs", "mono", "top_bottom"]
+            ),
+            advanced=True,
         )
-        self.phone_token = QLineEdit(cfg.token)
-        self.phone_token.setPlaceholderText("optional pairing token")
-        self.phone_token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.phone_token_show = QCheckBox("Show pairing token")
-        self.phone_token_show.toggled.connect(
-            lambda shown: self.phone_token.setEchoMode(
+        stream.row(
+            "Per-eye width / height",
+            self._pair(
+                self._int_field("phone.width", 160, 3840),
+                self._int_field("phone.height", 120, 2160),
+            ),
+            advanced=True,
+        )
+        stream.row(
+            "Stream rate",
+            self._int_field("phone.fps", 1, 240, " fps"),
+            advanced=True,
+        )
+        stream.row(
+            "Video codec",
+            self._choice_field(
+                "phone.codec", ["auto", "jpeg", "hevc", "av1", "h264"]
+            ),
+            advanced=True,
+        )
+        stream.row(
+            "Encoder backend",
+            self._choice_field("phone.encoder", ["auto", "nvenc", "x264"]),
+            advanced=True,
+        )
+        stream.row(
+            "Target bitrate",
+            self._double_field("phone.bitrate_mbps", 2.0, 400.0, " Mbps", 1),
+            "Desktop-to-phone bitrate. Raise for USB, lower for congested Wi‑Fi.",
+            advanced=True,
+        )
+        stream.row(
+            "Keyframe interval",
+            self._double_field(
+                "phone.keyframe_interval_s", 0.1, 10.0, " s", 2
+            ),
+            advanced=True,
+        )
+        stream.row(
+            "JPEG quality (fallback)",
+            self._int_field("phone.jpeg_quality", 20, 95),
+            advanced=True,
+        )
+        stream.row(
+            "Capture source",
+            self._choice_field(
+                "phone.capture_source",
+                ["test", "screen", "camera", "game", "openxr"],
+            ),
+            advanced=True,
+        )
+        stream.row(
+            "Test pattern",
+            self._choice_field(
+                "phone.test_pattern", ["sbs", "grid", "bars"]
+            ),
+            advanced=True,
+        )
+        stream.row(
+            "Monitor index",
+            self._int_field("phone.capture_monitor", 0, 16),
+            advanced=True,
+        )
+        stream.row(
+            "Desktop capture camera index",
+            self._int_field("phone.camera_index", 0, 32),
+            advanced=True,
+        )
+
+        advanced = section(
+            "Advanced connection (manual / Tailscale)",
+            "Only needed for custom networks such as Tailscale or when automatic "
+            "discovery is blocked. Defaults match the Android app's automatic mode.",
+        )
+        advanced.row(
+            "Discovery port",
+            self._int_field("phone.discovery_port", 1, 65535),
+            advanced=True,
+        )
+        advanced.row(
+            "IMU UDP port",
+            self._int_field("phone.imu_port", 1, 65535),
+            advanced=True,
+        )
+        advanced.row(
+            "Video WebSocket port",
+            self._int_field("phone.video_port", 1, 65535),
+            advanced=True,
+        )
+        advanced.row(
+            "Phone camera WebSocket port",
+            self._int_field("phone.camera_port", 1, 65535),
+            advanced=True,
+        )
+        self.phone_token_field = self._text_field(
+            "phone.token", "optional legacy shared token", password=True
+        )
+        advanced.row(
+            "Legacy pairing token",
+            self.phone_token_field,
+            "Only for older apps or manual connections.",
+            advanced=True,
+        )
+        self.token_show_toggle = ToggleSwitch()
+        self.token_show_toggle.toggled.connect(
+            lambda shown: self.phone_token_field.setEchoMode(
                 QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
             )
         )
-        self.phone_layout = QComboBox()
-        self.phone_layout.addItems(["sbs", "mono", "top_bottom"])
-        self.phone_layout.setCurrentText(cfg.layout)
-        self.phone_width = self._spin(cfg.width, 160, 3840)
-        self.phone_height = self._spin(cfg.height, 120, 2160)
-        self.phone_fps = self._spin(cfg.fps, 1, 120, " fps")
-        self.phone_quality = self._spin(cfg.jpeg_quality, 20, 95)
-        self.phone_codec = QComboBox()
-        self.phone_codec.addItems(["auto", "jpeg", "hevc", "av1", "h264"])
-        self.phone_codec.setCurrentText(cfg.codec)
-        self.phone_encoder = QComboBox()
-        self.phone_encoder.addItems(["auto", "nvenc", "x264"])
-        self.phone_encoder.setCurrentText(cfg.encoder)
-        self.phone_bitrate = self._double(cfg.bitrate_mbps, 2.0, 400.0, " Mbps", 1)
-        self.phone_bitrate.setToolTip(
-            "Desktop-to-phone video bitrate. Raise it for quality on USB "
-            "tethering and lower it when the Wi-Fi link is congested."
+        advanced.row(
+            "Show legacy token",
+            self.token_show_toggle,
+            advanced=True,
         )
-        self.phone_keyframe = self._double(cfg.keyframe_interval_s, 0.1, 10.0, " s", 2)
-        self.phone_source = QComboBox()
-        self.phone_source.addItems(["test", "screen", "camera", "game", "openxr"])
-        self.phone_source.setCurrentText(cfg.capture_source)
-        self.phone_pattern = QComboBox()
-        self.phone_pattern.addItems(["sbs", "grid", "bars"])
-        self.phone_pattern.setCurrentText(cfg.test_pattern)
-        self.phone_monitor = self._spin(cfg.capture_monitor, 0, 16)
-        self.phone_camera_index = self._spin(cfg.camera_index, 0, 32)
-        form.addRow(self.phone_video_enabled)
-        form.addRow(self.phone_stream_launch)
-        form.addRow("IMU UDP port", self.phone_imu_port)
-        form.addRow("Video WebSocket port", self.phone_video_port)
-        form.addRow(self.phone_camera_enabled)
-        form.addRow("Phone camera WebSocket port", self.phone_camera_port)
-        form.addRow("Phone camera bitrate (phone → desktop)", self.phone_camera_bitrate)
-        form.addRow(
-            "Phone camera target size",
-            self._pair(self.phone_camera_width, self.phone_camera_height),
+
+    def _sync_paired_phones(self) -> None:
+        if not hasattr(self, "forget_phones_button"):
+            return
+        if self.runtime is None:
+            self.forget_phones_button.setText("Forget paired phones")
+            self.forget_phones_button.setEnabled(False)
+            self.forget_phones_button.setToolTip(
+                "Available while the desktop runtime is running."
+            )
+            return
+        try:
+            paired = int(self.runtime.pairing_store.count())
+        except Exception:
+            paired = 0
+        self.forget_phones_button.setText(f"Forget paired phones ({paired})")
+        self.forget_phones_button.setEnabled(paired > 0)
+        self.forget_phones_button.setToolTip("")
+
+    def _forget_paired_phones(self) -> None:
+        if self.runtime is None:
+            return
+        count = self.runtime.pairing_store.count()
+        if count <= 0:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Forget paired phones",
+            f"Forget {count} paired phone(s)?\n\n"
+            "Each phone will need to confirm a new 6-digit pairing code the "
+            "next time it connects.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        form.addRow("Phone camera target rate", self.phone_camera_fps)
-        form.addRow("Phone camera fallback timeout", self.phone_camera_timeout)
-        form.addRow("Pairing token", self.phone_token)
-        form.addRow("", self.phone_token_show)
-        form.addRow("Stereo layout", self.phone_layout)
-        form.addRow("Per-eye width / height", self._pair(self.phone_width, self.phone_height))
-        form.addRow("Stream rate", self.phone_fps)
-        form.addRow("Video codec", self.phone_codec)
-        form.addRow("Encoder backend", self.phone_encoder)
-        form.addRow("Target bitrate (desktop → phone)", self.phone_bitrate)
-        form.addRow("Keyframe interval", self.phone_keyframe)
-        form.addRow("JPEG quality (fallback)", self.phone_quality)
-        form.addRow("Capture source", self.phone_source)
-        form.addRow("Test pattern", self.phone_pattern)
-        form.addRow("Monitor index", self.phone_monitor)
-        form.addRow("Camera index (desktop capture)", self.phone_camera_index)
-        return widget
-
-    def _lens_tab(self) -> QWidget:
-        cfg = self.config.phone.lens
-        widget, form = self._tab()
-        self.lens_separation = self._double(cfg.lens_separation_mm, 0.0, 150.0, " mm", 1)
-        self.lens_eye_distance = self._double(cfg.eye_screen_distance_mm, 10.0, 150.0, " mm", 1)
-        self.lens_screen_width = self._double(cfg.screen_width_mm, 0.0, 500.0, " mm", 1)
-        self.lens_screen_height = self._double(cfg.screen_height_mm, 0.0, 500.0, " mm", 1)
-        self.lens_fov = self._double(cfg.fov_deg, 30.0, 150.0, "°", 1)
-        self.lens_k1 = self._double(cfg.distortion_k1, -1.0, 1.0, "", 3)
-        self.lens_k2 = self._double(cfg.distortion_k2, -1.0, 1.0, "", 3)
-        self.lens_chromatic = self._double(cfg.chromatic_aberration, -0.2, 0.2, "", 3)
-        self.lens_scale = self._double(cfg.image_scale, 0.5, 2.0, "", 3)
-        self.lens_offset_x = self._double(cfg.eye_offset_x, -0.5, 0.5, "", 3)
-        self.lens_offset_y = self._double(cfg.eye_offset_y, -0.5, 0.5, "", 3)
-        self.lens_overscan = self._double(cfg.overscan, 0.0, 1.0, "", 3)
-        form.addRow("Lens separation", self.lens_separation)
-        form.addRow("Eye-to-screen distance", self.lens_eye_distance)
-        form.addRow("Panel width (0 = phone reports it)", self.lens_screen_width)
-        form.addRow("Panel height (0 = phone reports it)", self.lens_screen_height)
-        form.addRow("Nominal field of view", self.lens_fov)
-        form.addRow("Barrel distortion k1", self.lens_k1)
-        form.addRow("Barrel distortion k2", self.lens_k2)
-        form.addRow("Chromatic aberration", self.lens_chromatic)
-        form.addRow("Image scale", self.lens_scale)
-        form.addRow("Eye offset X", self.lens_offset_x)
-        form.addRow("Eye offset Y", self.lens_offset_y)
-        form.addRow("Overscan", self.lens_overscan)
-        return widget
-
-    def _openxr_tab(self) -> QWidget:
-        cfg = self.config.openxr
-        widget, form = self._tab()
-        self.openxr_enabled = QCheckBox("Run the bundled OpenXR runtime (Monado)")
-        self.openxr_enabled.setChecked(cfg.enabled)
-        self.openxr_manage = QCheckBox("Start the Monado service with the desktop app")
-        self.openxr_manage.setChecked(cfg.manage_service)
-        self.openxr_remote_host = QLineEdit(cfg.remote_host)
-        self.openxr_remote_port = self._spin(cfg.remote_port, 1, 65535)
-        self.openxr_capture_host = QLineEdit(cfg.capture_host)
-        self.openxr_capture_port = self._spin(cfg.capture_port, 1, 65535)
-        self.openxr_rate = self._spin(cfg.send_rate_hz, 10, 500, " Hz")
-        self.openxr_view_width = self._spin(cfg.view_width, 320, 7680)
-        self.openxr_view_height = self._spin(cfg.view_height, 240, 4320)
-        self.openxr_ipd = self._double(cfg.ipd_m * 1000.0, 30.0, 100.0, " mm", 1)
-        form.addRow(self.openxr_enabled)
-        form.addRow(self.openxr_manage)
-        form.addRow("Remote driver host", self.openxr_remote_host)
-        form.addRow("Remote driver port", self.openxr_remote_port)
-        form.addRow("Capture shim host", self.openxr_capture_host)
-        form.addRow("Capture shim port", self.openxr_capture_port)
-        form.addRow("Pose send rate", self.openxr_rate)
-        form.addRow("Stereo view size", self._pair(self.openxr_view_width, self.openxr_view_height))
-        form.addRow("IPD", self.openxr_ipd)
-        return widget
-
-    def _gamepad_tab(self) -> QWidget:
-        cfg = self.config.gamepad
-        widget, form = self._tab()
-        self.pad_enabled = QCheckBox("Emulate controllers from gamepads")
-        self.pad_enabled.setChecked(cfg.enabled)
-        self.pad_rumble = QCheckBox("Route haptics to gamepad rumble")
-        self.pad_rumble.setChecked(cfg.rumble)
-        self.pad_left = self._spin(cfg.left_index, 0, 15)
-        self.pad_right = self._spin(cfg.right_index, 0, 15)
-        self.pad_deadzone = self._double(cfg.deadzone, 0.0, 0.6, "", 2)
-        self.pad_trigger = self._double(cfg.trigger_threshold, 0.05, 0.95, "", 2)
-        self.pad_poll = self._spin(cfg.poll_hz, 20, 1000, " Hz")
-        self.pad_hotplug = self._double(cfg.hotplug_interval_s, 0.25, 10.0, " s", 2)
-        self.pad_invert_left = QCheckBox("Invert left stick Y")
-        self.pad_invert_left.setChecked(cfg.invert_left_y)
-        self.pad_invert_right = QCheckBox("Invert right stick Y")
-        self.pad_invert_right.setChecked(cfg.invert_right_y)
-        form.addRow(self.pad_enabled)
-        form.addRow(self.pad_rumble)
-        form.addRow("Left gamepad index", self.pad_left)
-        form.addRow("Right gamepad index", self.pad_right)
-        form.addRow("Stick deadzone", self.pad_deadzone)
-        form.addRow("Trigger/grip click threshold", self.pad_trigger)
-        form.addRow("Polling rate", self.pad_poll)
-        form.addRow("Hotplug rescan interval", self.pad_hotplug)
-        form.addRow("", self.pad_invert_left)
-        form.addRow("", self.pad_invert_right)
-        return widget
-
-    def _driver_tab(self) -> QWidget:
-        cfg = self.config.driver
-        widget, form = self._tab()
-        self.driver_host = QLineEdit(cfg.udp_host)
-        self.driver_port = self._spin(cfg.udp_port, 1, 65535)
-        self.driver_rate = self._spin(cfg.state_rate_hz, 30, 500, " Hz")
-        self.driver_profile = QComboBox()
-        self.driver_profile.addItems(["vive_controller", "knuckles", "oculus_touch"])
-        self.driver_profile.setCurrentText(cfg.controller_profile)
-        self.driver_hmd = QCheckBox("Create a virtual HMD")
-        self.driver_hmd.setChecked(cfg.enable_virtual_hmd)
-        self.driver_trackers = self._spin(cfg.tracker_count, 0, 16)
-        form.addRow("Driver UDP host", self.driver_host)
-        form.addRow("Driver UDP port", self.driver_port)
-        form.addRow("State rate", self.driver_rate)
-        form.addRow("Controller profile", self.driver_profile)
-        form.addRow("", self.driver_hmd)
-        form.addRow("Generic tracker count", self.driver_trackers)
-        return widget
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        removed = self.runtime.clear_paired_phones()
+        self._sync_paired_phones()
+        QMessageBox.information(
+            self,
+            "Paired phones",
+            f"Forgot {removed} paired phone(s).",
+        )
 
     # ------------------------------------------------------------------
-    # Result
+    # Lens & display page
     # ------------------------------------------------------------------
-    def result_config(self) -> AppConfig:
-        cfg = self.config
-        cfg.camera.source = self.camera_source.currentText()
-        cfg.camera.index = self.camera_index.value()
-        cfg.camera.width = self.camera_width.value()
-        cfg.camera.height = self.camera_height.value()
-        cfg.camera.fps = self.camera_fps.value()
-        cfg.camera.horizontal_fov_deg = self.camera_fov.value()
-        cfg.camera.dictionary = self.camera_dictionary.currentText()
-        cfg.camera.marker_detection_width = self.camera_detection_width.value()
-        cfg.camera.marker_refine_pose = self.camera_refine_pose.isChecked()
-        cfg.camera.max_reprojection_error = self.camera_max_error.value()
-        cfg.camera.calibration_file = self.camera_calibration.text().strip()
-        cfg.camera.phone_calibration_file = (
-            self.camera_phone_calibration.text().strip()
+    def _build_display_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("display")
+        geometry = section(
+            "Cardboard geometry",
+            "How the two eye images align with the lenses and the phone panel. "
+            "These values only affect the displayed image, not tracking.",
         )
-        cfg.camera.calibration_board_cols = self.camera_board_cols.value()
-        cfg.camera.calibration_board_rows = self.camera_board_rows.value()
-        cfg.camera.calibration_square_mm = self.camera_board_square.value()
-        cfg.camera.calibration_min_views = self.camera_min_views.value()
-        cfg.camera.position = _parse_vector(self.camera_position.text(), 3)
-        cfg.camera.rotation = _parse_vector(self.camera_rotation.text(), 4)
-        cfg.camera.backend = self.camera_backend.currentText()
-        cfg.camera.fourcc = self.camera_fourcc.text().strip()
-        cfg.camera.allow_mode_fallback = self.camera_allow_fallback.isChecked()
-        cfg.camera.verify_mode = self.camera_verify_mode.isChecked()
-        cfg.camera.autofocus = self.camera_autofocus.isChecked()
-        cfg.camera.focus = self.camera_focus.value()
-        cfg.camera.auto_exposure = self.camera_auto_exposure.isChecked()
-        cfg.camera.exposure = self.camera_exposure.value()
-        cfg.camera.gain = self.camera_gain.value()
-        cfg.camera.auto_marker_control = self.camera_auto_marker.isChecked()
-        cfg.camera.camera_aggressiveness = self.camera_aggressiveness.value()
-        cfg.camera.camera_target_brightness = self.camera_target_brightness.value()
-        cfg.camera.camera_max_gain = self.camera_max_gain.value()
-        cfg.camera.camera_timestamp_source = self.camera_timestamp_source.currentText()
-        cfg.camera.camera_timestamp_offset_ms = self.camera_timestamp_offset.value()
-        cfg.camera.auto_white_balance = self.camera_auto_wb.isChecked()
-        cfg.camera.white_balance = self.camera_white_balance.value()
-        cfg.camera.mirror_preview = self.camera_mirror.isChecked()
-
-        cfg.tracking.markers_enabled = self.track_markers.isChecked()
-        cfg.tracking.hands_enabled = self.track_hands.isChecked()
-        cfg.tracking.body_enabled = self.track_body.isChecked()
-        cfg.tracking.hmd_source = self.track_hmd_source.currentText()
-        cfg.tracking.left_source = self.track_left_source.currentText()
-        cfg.tracking.right_source = self.track_right_source.currentText()
-        cfg.tracking.hmd_marker_id = self.track_hmd_marker.value()
-        cfg.tracking.left_marker_id = self.track_left_marker.value()
-        cfg.tracking.right_marker_id = self.track_right_marker.value()
-        for name in ("hmd", "left", "right"):
-            board = getattr(cfg.tracking.boards, name)
-            fields = self.board_widgets[name]
-            board.width_m = fields["width"].value() / 1000.0
-            board.height_m = fields["height"].value() / 1000.0
-            board.central_marker_m = fields["central"].value() / 1000.0
-            board.peripheral_marker_m = fields["peripheral"].value() / 1000.0
-            board.peripheral_x_m = fields["peripheral_x"].value() / 1000.0
-            board.peripheral_y_m = fields["peripheral_y"].value() / 1000.0
-            board.object_position = _parse_vector(fields["object_position"].text(), 3)
-            board.object_rotation = _parse_vector(fields["object_rotation"].text(), 4)
-        cfg.tracking.smoothing_min_cutoff = self.track_smoothing.value()
-        cfg.tracking.smoothing_beta = self.track_beta.value()
-        cfg.tracking.orientation_cutoff = self.track_orientation.value()
-        cfg.tracking.pose_prediction_ms = self.track_pose_prediction.value()
-        cfg.tracking.marker_process_noise = self.track_marker_process.value()
-        cfg.tracking.marker_angular_noise = self.track_marker_angular.value()
-        cfg.tracking.marker_output_smoothing_hz = self.track_marker_output.value()
-        cfg.tracking.marker_adaptive_noise = self.track_marker_adaptive.isChecked()
-        cfg.tracking.marker_static_noise_scale = (
-            self.track_marker_static_scale.value()
+        geometry.row(
+            "Lens separation",
+            self._double_field(
+                "phone.lens.lens_separation_mm", 20.0, 120.0, " mm", 1
+            ),
         )
-        cfg.tracking.marker_hold_s = self.track_marker_hold.value()
-        cfg.tracking.marker_lost_s = self.track_marker_lost.value()
-        cfg.tracking.marker_reacquire_frames = self.track_marker_reacquire.value()
-        cfg.tracking.marker_min_markers = self.track_marker_min_markers.value()
-        cfg.tracking.marker_min_confidence = self.track_marker_confidence.value()
-        cfg.tracking.body_min_visibility = self.track_body_visibility.value()
-        cfg.tracking.landmark_cutoff = self.track_landmark.value()
-        cfg.tracking.landmark_beta = self.track_landmark_beta.value()
-        cfg.tracking.body_scale = self.track_body_scale.value()
-        cfg.tracking.mediapipe_max_fps = self.track_mediapipe_fps.value()
-        cfg.tracking.inference_width = self.track_inference_width.value()
-        cfg.tracking.inference_height = self.track_inference_height.value()
-        cfg.tracking.body_model = self.track_body_model.currentText()
-        cfg.tracking.mediapipe_delegate = self.track_delegate.currentText()
-        cfg.tracking.model_dir = self.track_model_dir.text().strip()
-        cfg.tracking.tracker_roles = [
-            role.strip() for role in self.track_roles.text().split(",") if role.strip()
-        ]
-        cfg.tracking.hand_trigger_pinch = self.track_pinch.value()
-        cfg.tracking.hand_inputs = self.track_hand_inputs.isChecked()
-        cfg.tracking.hand_swap = self.track_hand_swap.isChecked()
+        geometry.row(
+            "Eye-to-screen distance",
+            self._double_field(
+                "phone.lens.eye_screen_distance_mm", 10.0, 200.0, " mm", 1
+            ),
+        )
+        geometry.row(
+            "Panel width",
+            self._double_field(
+                "phone.lens.screen_width_mm",
+                0.0,
+                400.0,
+                " mm",
+                1,
+                special="Phone reports it",
+            ),
+            "0 uses the panel size reported by the phone.",
+        )
+        geometry.row(
+            "Panel height",
+            self._double_field(
+                "phone.lens.screen_height_mm",
+                0.0,
+                400.0,
+                " mm",
+                1,
+                special="Phone reports it",
+            ),
+        )
+        geometry.row(
+            "Nominal field of view",
+            self._double_field("phone.lens.fov_deg", 30.0, 150.0, "°", 1),
+        )
+        geometry.row(
+            "Image scale",
+            self._double_field("phone.lens.image_scale", 0.5, 1.5, decimals=3),
+        )
+        geometry.row(
+            "Eye offset X",
+            self._double_field("phone.lens.eye_offset_x", -0.25, 0.25, decimals=3),
+        )
+        geometry.row(
+            "Eye offset Y",
+            self._double_field("phone.lens.eye_offset_y", -0.25, 0.25, decimals=3),
+        )
+        geometry.row(
+            "Overscan",
+            self._double_field("phone.lens.overscan", 0.0, 0.25, decimals=3),
+        )
 
-        cfg.phone.video_enabled = self.phone_video_enabled.isChecked()
-        cfg.phone.stream_on_launch = self.phone_stream_launch.isChecked()
-        cfg.phone.imu_port = self.phone_imu_port.value()
-        cfg.phone.video_port = self.phone_video_port.value()
-        cfg.phone.camera_enabled = self.phone_camera_enabled.isChecked()
-        cfg.phone.camera_port = self.phone_camera_port.value()
-        cfg.phone.camera_bitrate_mbps = self.phone_camera_bitrate.value()
-        cfg.phone.camera_width = self.phone_camera_width.value()
-        cfg.phone.camera_height = self.phone_camera_height.value()
-        cfg.phone.camera_fps = self.phone_camera_fps.value()
-        cfg.phone.camera_timeout_s = self.phone_camera_timeout.value()
-        cfg.phone.token = self.phone_token.text().strip()
-        cfg.phone.layout = self.phone_layout.currentText()
-        cfg.phone.width = self.phone_width.value()
-        cfg.phone.height = self.phone_height.value()
-        cfg.phone.fps = self.phone_fps.value()
-        cfg.phone.codec = self.phone_codec.currentText()
-        cfg.phone.encoder = self.phone_encoder.currentText()
-        cfg.phone.bitrate_mbps = self.phone_bitrate.value()
-        cfg.phone.keyframe_interval_s = self.phone_keyframe.value()
-        cfg.phone.jpeg_quality = self.phone_quality.value()
-        cfg.phone.capture_source = self.phone_source.currentText()
-        cfg.phone.test_pattern = self.phone_pattern.currentText()
-        cfg.phone.capture_monitor = self.phone_monitor.value()
-        cfg.phone.camera_index = self.phone_camera_index.value()
-        cfg.phone.lens.lens_separation_mm = self.lens_separation.value()
-        cfg.phone.lens.eye_screen_distance_mm = self.lens_eye_distance.value()
-        cfg.phone.lens.screen_width_mm = self.lens_screen_width.value()
-        cfg.phone.lens.screen_height_mm = self.lens_screen_height.value()
-        cfg.phone.lens.fov_deg = self.lens_fov.value()
-        cfg.phone.lens.distortion_k1 = self.lens_k1.value()
-        cfg.phone.lens.distortion_k2 = self.lens_k2.value()
-        cfg.phone.lens.chromatic_aberration = self.lens_chromatic.value()
-        cfg.phone.lens.image_scale = self.lens_scale.value()
-        cfg.phone.lens.eye_offset_x = self.lens_offset_x.value()
-        cfg.phone.lens.eye_offset_y = self.lens_offset_y.value()
-        cfg.phone.lens.overscan = self.lens_overscan.value()
+        distortion = section(
+            "Lens distortion",
+            "Optional barrel distortion and chromatic correction for custom "
+            "Cardboard lenses. Zero uses a plain perspective view.",
+        )
+        distortion.row(
+            "Barrel distortion k1",
+            self._double_field("phone.lens.distortion_k1", -1.0, 1.0, decimals=3),
+        )
+        distortion.row(
+            "Barrel distortion k2",
+            self._double_field("phone.lens.distortion_k2", -1.0, 1.0, decimals=3),
+        )
+        distortion.row(
+            "Chromatic aberration",
+            self._double_field(
+                "phone.lens.chromatic_aberration", 0.0, 0.1, decimals=3
+            ),
+        )
 
-        cfg.gamepad.enabled = self.pad_enabled.isChecked()
-        cfg.gamepad.rumble = self.pad_rumble.isChecked()
-        cfg.gamepad.left_index = self.pad_left.value()
-        cfg.gamepad.right_index = self.pad_right.value()
-        cfg.gamepad.deadzone = self.pad_deadzone.value()
-        cfg.gamepad.trigger_threshold = self.pad_trigger.value()
-        cfg.gamepad.poll_hz = self.pad_poll.value()
-        cfg.gamepad.hotplug_interval_s = self.pad_hotplug.value()
-        cfg.gamepad.invert_left_y = self.pad_invert_left.isChecked()
-        cfg.gamepad.invert_right_y = self.pad_invert_right.isChecked()
+    # ------------------------------------------------------------------
+    # Gamepad page
+    # ------------------------------------------------------------------
+    def _build_gamepad_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("gamepad")
+        controllers = section(
+            "Gamepad controllers",
+            "Plug in one Xbox-style pad per hand. Pads can supplement or replace "
+            "hand tracking for controller inputs.",
+        )
+        controllers.row(
+            "Emulate controllers from gamepads",
+            self._bool_field("gamepad.enabled"),
+        )
+        controllers.row(
+            "Route haptics to gamepad rumble",
+            self._bool_field("gamepad.rumble"),
+        )
+        controllers.row(
+            "Left gamepad index",
+            self._int_field("gamepad.left_index", 0, 15),
+        )
+        controllers.row(
+            "Right gamepad index",
+            self._int_field("gamepad.right_index", 0, 15),
+        )
 
-        cfg.driver.udp_host = self.driver_host.text().strip() or "127.0.0.1"
-        cfg.driver.udp_port = self.driver_port.value()
-        cfg.driver.state_rate_hz = self.driver_rate.value()
-        cfg.driver.controller_profile = self.driver_profile.currentText()
-        cfg.driver.enable_virtual_hmd = self.driver_hmd.isChecked()
-        cfg.driver.tracker_count = self.driver_trackers.value()
+        tuning = section(
+            "Stick & polling tuning",
+            "Adjust only if a pad drifts or feels too twitchy.",
+        )
+        tuning.row(
+            "Backend",
+            self._choice_field("gamepad.backend", ["auto", "pygame", "evdev"]),
+            advanced=True,
+        )
+        tuning.row(
+            "Controller profile",
+            self._choice_field(
+                "gamepad.controller_profile",
+                ["auto", "vive_controller", "knuckles", "oculus_touch"],
+            ),
+            "Auto follows the SteamVR driver controller profile.",
+            advanced=True,
+        )
+        tuning.row(
+            "Synthetic test gamepad",
+            self._bool_field("gamepad.synthetic"),
+            advanced=True,
+        )
+        tuning.row(
+            "Stick deadzone",
+            self._double_field("gamepad.deadzone", 0.0, 0.6, decimals=2),
+            advanced=True,
+        )
+        tuning.row(
+            "Trigger/grip click threshold",
+            self._double_field(
+                "gamepad.trigger_threshold", 0.05, 0.95, decimals=2
+            ),
+            advanced=True,
+        )
+        tuning.row(
+            "Polling rate",
+            self._int_field("gamepad.poll_hz", 50, 1000, " Hz"),
+            advanced=True,
+        )
+        tuning.row(
+            "Hotplug rescan interval",
+            self._double_field(
+                "gamepad.hotplug_interval_s", 0.25, 10.0, " s", 2
+            ),
+            advanced=True,
+        )
+        tuning.row(
+            "Invert left stick Y",
+            self._bool_field("gamepad.invert_left_y"),
+            advanced=True,
+        )
+        tuning.row(
+            "Invert right stick Y",
+            self._bool_field("gamepad.invert_right_y"),
+            advanced=True,
+        )
 
-        cfg.openxr.enabled = self.openxr_enabled.isChecked()
-        cfg.openxr.manage_service = self.openxr_manage.isChecked()
-        cfg.openxr.remote_host = self.openxr_remote_host.text().strip() or "127.0.0.1"
-        cfg.openxr.remote_port = self.openxr_remote_port.value()
-        cfg.openxr.capture_host = self.openxr_capture_host.text().strip() or "127.0.0.1"
-        cfg.openxr.capture_port = self.openxr_capture_port.value()
-        cfg.openxr.send_rate_hz = self.openxr_rate.value()
-        cfg.openxr.view_width = self.openxr_view_width.value()
-        cfg.openxr.view_height = self.openxr_view_height.value()
-        cfg.openxr.ipd_m = self.openxr_ipd.value() / 1000.0
-        return cfg
+    # ------------------------------------------------------------------
+    # Driver page
+    # ------------------------------------------------------------------
+    def _build_driver_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("driver")
+        driver = section(
+            "SteamVR driver",
+            "Poses are sent to the installed SteamVR driver. Install or remove "
+            "the driver on the Integration page of the main window.",
+        )
+        driver.row(
+            "Controller profile",
+            self._choice_field(
+                "driver.controller_profile",
+                ["vive_controller", "knuckles", "oculus_touch"],
+            ),
+        )
+        driver.row(
+            "Create a virtual HMD",
+            self._bool_field("driver.enable_virtual_hmd"),
+        )
+        driver.row(
+            "Generic tracker count",
+            self._int_field("driver.tracker_count", 0, 16),
+        )
+
+        transport = section(
+            "Driver transport",
+            "Internal UDP link between the desktop app and the SteamVR driver "
+            "process. Defaults work unless another service uses the same port.",
+        )
+        transport.row(
+            "Driver UDP host",
+            self._text_field("driver.udp_host", width=180),
+            advanced=True,
+        )
+        transport.row(
+            "Driver UDP port",
+            self._int_field("driver.udp_port", 1, 65535),
+            advanced=True,
+        )
+        transport.row(
+            "State rate",
+            self._int_field("driver.state_rate_hz", 30, 500, " Hz"),
+            advanced=True,
+        )
+        transport.row(
+            "Pose timeout",
+            self._int_field("driver.pose_timeout_ms", 100, 10000, " ms"),
+            advanced=True,
+        )
+
+    # ------------------------------------------------------------------
+    # OpenXR page
+    # ------------------------------------------------------------------
+    def _build_openxr_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("openxr")
+        runtime = section(
+            "Bundled OpenXR runtime",
+            "On Linux, OpenXR applications can use the bundled Monado runtime "
+            "alongside SteamVR games. Register it from the Integration page.",
+        )
+        runtime.row(
+            "Run the bundled OpenXR runtime (Monado)",
+            self._bool_field("openxr.enabled"),
+        )
+        runtime.row(
+            "Start the Monado service with the desktop app",
+            self._bool_field("openxr.manage_service"),
+        )
+
+        transport = section(
+            "OpenXR transport & stereo view",
+            "Internal IPC ports, pose rate and runtime view size. Defaults match "
+            "the bundled integration.",
+        )
+        transport.row(
+            "Remote driver host",
+            self._text_field("openxr.remote_host", width=180),
+            advanced=True,
+        )
+        transport.row(
+            "Remote driver port",
+            self._int_field("openxr.remote_port", 1, 65535),
+            advanced=True,
+        )
+        transport.row(
+            "Capture shim host",
+            self._text_field("openxr.capture_host", width=180),
+            advanced=True,
+        )
+        transport.row(
+            "Capture shim port",
+            self._int_field("openxr.capture_port", 1, 65535),
+            advanced=True,
+        )
+        transport.row(
+            "Pose send rate",
+            self._int_field("openxr.send_rate_hz", 20, 250, " Hz"),
+            advanced=True,
+        )
+        transport.row(
+            "Stereo view size",
+            self._pair(
+                self._int_field("openxr.view_width", 320, 7680),
+                self._int_field("openxr.view_height", 240, 4320),
+            ),
+            advanced=True,
+        )
+        transport.row(
+            "IPD",
+            self._double_field(
+                "openxr.ipd_m", 30.0, 100.0, " mm", 1, scale=1000.0
+            ),
+            advanced=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Interface page
+    # ------------------------------------------------------------------
+    def _build_interface_page(self, layout: QVBoxLayout) -> None:
+        _, section = self._page("interface")
+        appearance = section(
+            "Appearance & startup",
+            "Interface preferences are stored with the rest of the configuration.",
+        )
+        appearance.row(
+            "Dark theme",
+            self._bool_field("ui.dark_theme"),
+            "Takes effect when the settings are applied.",
+        )
+        appearance.row(
+            "Start tracking on launch",
+            self._bool_field("ui.start_tracking_on_launch"),
+            "Open the camera and start tracking as soon as the app opens.",
+        )
+        appearance.row(
+            "Minimize to tray",
+            self._bool_field("ui.minimize_to_tray"),
+        )
+
+        preview = section(
+            "Preview pipeline",
+            "Advanced: resolution and frame cap of the annotated camera preview.",
+        )
+        preview.row(
+            "Preview width",
+            self._int_field("ui.preview_width", 240, 1920, " px"),
+            advanced=True,
+        )
+        preview.row(
+            "Preview frame rate",
+            self._int_field("ui.preview_fps", 1, 60, " fps"),
+            advanced=True,
+        )
+
+
+def _set_combo(combo: QComboBox, value: str) -> None:
+    index = combo.findText(value)
+    if index < 0:
+        combo.addItem(value)
+        index = combo.count() - 1
+    combo.setCurrentIndex(index)
+
+
+__all__ = [
+    "CUSTOM_CAMERA_MODE_LABEL",
+    "SECTION_DEFINITIONS",
+    "SettingsDialog",
+]

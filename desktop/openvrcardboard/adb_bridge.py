@@ -1,0 +1,220 @@
+"""Best-effort USB bridge through ADB reverse port forwards.
+
+ADB only supports TCP reverse forwards, so the desktop exposes its discovery
+control port, the framed TCP IMU port and the two WebSocket ports on the
+phone's loopback interface.  The phone probes ``127.0.0.1`` and uses the TCP
+IMU transport when it connects this way.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+LOGGER = logging.getLogger(__name__)
+
+
+def find_adb() -> Optional[str]:
+    override = os.environ.get("ADB", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if path.exists():
+            return str(path)
+    found = shutil.which("adb")
+    if found:
+        return found
+    home = Path.home()
+    candidates: list[Path] = []
+    for env_name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            candidates.extend(
+                [
+                    Path(value) / "platform-tools" / "adb",
+                    Path(value) / "platform-tools" / "adb.exe",
+                ]
+            )
+    candidates.extend(
+        [
+            home / "Projects" / "Android" / "Sdk" / "platform-tools" / "adb",
+            home / "Android" / "Sdk" / "platform-tools" / "adb",
+            home / "Library" / "Android" / "sdk" / "platform-tools" / "adb",
+        ]
+    )
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.append(
+            Path(local_app_data) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
+        )
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+class AdbBridge:
+    """Re-applies ``adb reverse`` for connected devices while the runtime runs."""
+
+    def __init__(self, config, interval: float = 2.0):
+        self.config = config
+        self.interval = max(0.2, float(interval))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._applied: dict[str, set[int]] = {}
+        self._adb_path: Optional[str] = None
+        self._adb_checked = False
+        self._next_adb_check = 0.0
+
+    def _ports(self) -> list[int]:
+        ports = [int(getattr(self.config, "discovery_port", 39103))]
+        ports.append(int(getattr(self.config, "imu_port", 39101)))
+        ports.append(int(getattr(self.config, "video_port", 8765)))
+        if getattr(self.config, "camera_enabled", True):
+            ports.append(int(getattr(self.config, "camera_port", 8766)))
+        return list(dict.fromkeys(port for port in ports if 1 <= port <= 65535))
+
+    @property
+    def running(self) -> bool:
+        with self._lifecycle_lock:
+            thread = self._thread
+            return thread is not None and thread.is_alive()
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                return
+            self._thread = None
+            self._stop.clear()
+            thread = threading.Thread(
+                target=self._loop,
+                name="openvrcardboard-adb-bridge",
+                daemon=True,
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                if self._thread is thread:
+                    self._thread = None
+                self._stop.set()
+                raise
+
+    def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop.set()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+            if self._thread is thread and (
+                thread is None or not thread.is_alive()
+            ):
+                self._thread = None
+            self._remove_all()
+
+    def _run(self, adb: str, args: Iterable[str], timeout: float = 3.0) -> Optional[str]:
+        try:
+            result = subprocess.run(
+                [adb, *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._tick()
+            self._stop.wait(self.interval)
+
+    def _tick(self) -> None:
+        if self._stop.is_set():
+            return
+        with self._lock:
+            now = time.monotonic()
+            if not self._adb_checked or (
+                not self._adb_path and now >= self._next_adb_check
+            ):
+                self._adb_path = find_adb()
+                self._adb_checked = True
+                self._next_adb_check = now + 5.0 if not self._adb_path else 0.0
+            adb = self._adb_path
+        if not adb:
+            return
+        output = self._run(adb, ["devices"], timeout=3.0)
+        if output is None or self._stop.is_set():
+            return
+        serials: set[str] = set()
+        for line in output.splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serials.add(parts[0])
+        with self._lock:
+            for serial in list(self._applied):
+                if serial not in serials:
+                    self._applied.pop(serial, None)
+        ports = self._ports()
+        for serial in serials:
+            if self._stop.is_set():
+                return
+            for port in ports:
+                with self._lock:
+                    if self._stop.is_set():
+                        return
+                    if port in self._applied.get(serial, ()):
+                        continue
+                spec = f"tcp:{port}"
+                if self._run(adb, ["-s", serial, "reverse", spec, spec]) is not None:
+                    stale = False
+                    with self._lock:
+                        if self._stop.is_set():
+                            stale = True
+                        else:
+                            self._applied.setdefault(serial, set()).add(port)
+                    if stale:
+                        # stop() may have sampled _applied while this adb
+                        # command was in flight.  Remove the forward now so a
+                        # late completion cannot leave an orphan behind.
+                        self._run(
+                            adb,
+                            ["-s", serial, "reverse", "--remove", spec],
+                            timeout=2.0,
+                        )
+                        return
+                    LOGGER.debug("adb reverse %s ready for %s", spec, serial)
+            with self._lock:
+                applied = sorted(self._applied.get(serial, ()))
+            if applied:
+                LOGGER.debug(
+                    "USB bridge active for %s on ports %s",
+                    serial,
+                    applied,
+                )
+
+    def _remove_all(self) -> None:
+        with self._lock:
+            adb = self._adb_path
+            applied = {serial: set(ports) for serial, ports in self._applied.items()}
+            self._applied.clear()
+        if not adb:
+            return
+        for serial, ports in applied.items():
+            for port in ports:
+                self._run(
+                    adb,
+                    ["-s", serial, "reverse", "--remove", f"tcp:{port}"],
+                    timeout=2.0,
+                )

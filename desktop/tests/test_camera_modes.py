@@ -34,7 +34,7 @@ def test_fallback_attempts_match_shared_cases():
         .splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    assert len(cases) == 15
+    assert len(cases) == 17
     for line in cases:
         target_text, attempts_text = line.split("|", 1)
         target = _parse_mode(target_text.split())

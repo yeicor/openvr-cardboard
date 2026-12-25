@@ -168,3 +168,228 @@ def test_gamepad_hotplug_scan_is_rate_limited_without_pads(monkeypatch):
     finally:
         manager.stop()
     assert 1 <= len(calls) <= 2
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_gamepad_inputs_are_sanitised(bad):
+    assert normalize_trigger(bad) == 0.0
+    config = GamepadConfig(deadzone=bad, trigger_threshold=bad)
+    item = map_gamepad(
+        int(DeviceId.LEFT),
+        config,
+        left_stick=(bad, bad),
+        right_stick=(-bad, bad),
+        trigger=bad,
+        grip=bad,
+        pressed={"a"},
+    )
+    assert item.joystick_x == 0.0
+    assert item.joystick_y == 0.0
+    assert item.trackpad_x == 0.0
+    assert item.trackpad_y == 0.0
+    assert item.trigger == 0.0
+    assert item.grip == 0.0
+    assert int(item.buttons) == int(Buttons.A)
+
+
+def test_gamepad_scan_error_clears_after_recovery():
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    manager = GamepadManager(
+        SharedState(), GamepadConfig(synthetic=False), poll_hz=50
+    )
+
+    def fail_init():
+        raise RuntimeError("sdl failed")
+
+    manager._pygame = SimpleNamespace(
+        joystick=SimpleNamespace(quit=lambda: None, init=fail_init, get_count=lambda: 0)
+    )
+    manager._scan()
+    assert "sdl failed" in manager.error
+
+    manager._pygame = SimpleNamespace(
+        joystick=SimpleNamespace(quit=lambda: None, init=lambda: None, get_count=lambda: 0)
+    )
+    manager._scan()
+    assert manager.error == ""
+
+
+def test_gamepad_event_mode_uses_joystick_events_instead_of_periodic_scans(
+    monkeypatch,
+):
+    import time
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    class FakeJoystick:
+        @staticmethod
+        def init():
+            return None
+
+        @staticmethod
+        def quit():
+            return None
+
+        @staticmethod
+        def get_count():
+            return 0
+
+    event_state = {"pending": False, "calls": 0, "requested": []}
+
+    def get_events(types):
+        event_state["calls"] += 1
+        if event_state["pending"]:
+            event_state["pending"] = False
+            event_state["requested"].append(tuple(types))
+            return [SimpleNamespace(type=1541)]
+        return []
+
+    class FakeEvent:
+        @staticmethod
+        def pump():
+            return None
+
+        @staticmethod
+        def get(types):
+            return get_events(types)
+
+    pygame = SimpleNamespace(
+        init=lambda: None,
+        joystick=FakeJoystick,
+        event=FakeEvent,
+        JOYDEVICEADDED=1541,
+        JOYDEVICEREMOVED=1542,
+    )
+    manager = GamepadManager(
+        SharedState(),
+        GamepadConfig(synthetic=False, hotplug_interval_s=0.05),
+        poll_hz=250,
+    )
+    calls: list[float] = []
+    monkeypatch.setattr(manager, "_load_pygame", lambda: pygame)
+    monkeypatch.setattr(manager, "_scan", lambda: calls.append(time.monotonic()))
+    manager.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) == 1
+        # With event support no periodic SDL joystick re-init scan runs.
+        time.sleep(0.35)
+        assert len(calls) == 1
+        assert event_state["calls"] > 5
+
+        event_state["pending"] = True
+        deadline = time.monotonic() + 2.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) == 2
+        assert event_state["requested"]
+        assert set(event_state["requested"][0]) == {1541, 1542}
+        time.sleep(0.1)
+        assert len(calls) == 2
+    finally:
+        manager.stop()
+
+
+def test_gamepad_without_event_support_keeps_periodic_rescans(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    class FakeJoystick:
+        @staticmethod
+        def init():
+            return None
+
+        @staticmethod
+        def quit():
+            return None
+
+        @staticmethod
+        def get_count():
+            return 0
+
+    class FakeEvent:
+        @staticmethod
+        def pump():
+            return None
+
+        @staticmethod
+        def get(types):
+            return []
+
+    # Older pygame/SDL builds without joystick hotplug event constants.
+    pygame = SimpleNamespace(
+        init=lambda: None,
+        joystick=FakeJoystick,
+        event=FakeEvent,
+    )
+    manager = GamepadManager(
+        SharedState(),
+        GamepadConfig(synthetic=False, hotplug_interval_s=1.0),
+        poll_hz=250,
+    )
+    manager.hotplug_interval_s = 0.05
+    calls: list[float] = []
+    monkeypatch.setattr(manager, "_load_pygame", lambda: pygame)
+    monkeypatch.setattr(manager, "_scan", lambda: calls.append(time.monotonic()))
+    manager.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) >= 3
+        # Rescans stay rate-limited instead of running every poll iteration.
+        assert calls[1] - calls[0] >= 0.03
+        assert calls[2] - calls[1] >= 0.03
+    finally:
+        manager.stop()
+
+
+def test_gamepad_manager_does_not_overlap_after_stop_timeout():
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    class StuckThread:
+        def __init__(self):
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            pass
+
+    manager = GamepadManager(
+        SharedState(), GamepadConfig(synthetic=True), poll_hz=100
+    )
+    stuck = StuckThread()
+    manager._running = True
+    manager._thread = stuck
+    manager.stop()
+    assert manager._thread is stuck
+    assert manager._stop.is_set()
+
+    manager.start()
+    assert manager._thread is stuck
+    assert not manager.running
+    assert manager._stop.is_set()
+
+    stuck.alive = False
+    manager.start()
+    try:
+        assert manager.running
+        assert manager._thread is not stuck
+        assert not manager._stop.is_set()
+    finally:
+        manager.stop()
+    assert not manager.running

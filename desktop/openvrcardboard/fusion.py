@@ -64,6 +64,28 @@ SCREEN_ROTATIONS = {
 }
 
 
+def _finite_quaternion(value) -> Optional[np.ndarray]:
+    """Return a normalized finite quaternion, or ``None`` for corrupt input.
+
+    Unlike :func:`normalize`, this distinguishes an invalid quaternion from a
+    valid one instead of silently substituting identity for NaN/zero values.
+    Tracking paths use it to hold the previous orientation on noisy frames.
+    """
+    try:
+        raw = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if raw.size < 4:
+        return None
+    raw = raw[:4]
+    if not np.all(np.isfinite(raw)):
+        return None
+    length = float(np.linalg.norm(raw))
+    if not math.isfinite(length) or length < 1e-12:
+        return None
+    return raw / length
+
+
 class PoseSmoother:
     """Smooths position and orientation and derives velocities."""
 
@@ -121,7 +143,9 @@ class PoseSmoother:
             return None
 
         velocity = self._last_velocity.copy()
-        speed = float(np.linalg.norm(velocity))
+        speed = math.hypot(
+            float(velocity[0]), float(velocity[1]), float(velocity[2])
+        )
         if speed < 0.02:
             velocity[:] = 0.0
         elif speed * horizon > max_displacement:
@@ -129,7 +153,9 @@ class PoseSmoother:
         position = self._last_position + velocity * horizon
 
         omega = self._last_angular_velocity.copy()
-        angular_speed = float(np.linalg.norm(omega))
+        angular_speed = math.hypot(
+            float(omega[0]), float(omega[1]), float(omega[2])
+        )
         if angular_speed < 0.05:
             omega[:] = 0.0
         elif angular_speed * horizon > max_angle:
@@ -157,17 +183,44 @@ class PoseSmoother:
         if not math.isfinite(stamp):
             stamp = time.monotonic()
 
-        position = _finite_vector(pose.position, 3)
-        rotation = normalize(pose.rotation)
+        try:
+            position = np.asarray(pose.position, dtype=np.float64).reshape(3)
+        except (TypeError, ValueError):
+            position = None
+        if position is not None and not np.all(np.isfinite(position)):
+            position = None
+        rotation = _finite_quaternion(pose.rotation)
+        if position is None or rotation is None:
+            # Reject a corrupt measurement instead of feeding a zeroed
+            # position or normalized identity into the smoother.
+            if self._initialized:
+                held = pose.copy()
+                held.position = self._last_position.copy()
+                held.rotation = self._last_rotation.copy()
+                held.velocity = self._last_velocity.copy()
+                held.angular_velocity = self._last_angular_velocity.copy()
+                held.timestamp = stamp
+                return held
+            result = pose.copy()
+            result.position = np.zeros(3, dtype=np.float64)
+            result.rotation = IDENTITY.copy()
+            result.velocity = np.zeros(3, dtype=np.float64)
+            result.angular_velocity = np.zeros(3, dtype=np.float64)
+            result.timestamp = stamp
+            result.valid = False
+            return result
 
         if not self._initialized:
+            # Seed the One-Euro filters with the first valid sample so later
+            # measurements are smoothed relative to it. Without this the
+            # *second* valid sample would bypass filtering entirely.
             self._initialized = True
             self._last_time = stamp
-            self._last_position = position
-            self._last_rotation = rotation
+            self._last_position = self.position_filter.filter(position, stamp)
+            self._last_rotation = self.rotation_filter.filter(rotation, stamp)
             result = pose.copy()
-            result.position = position
-            result.rotation = rotation
+            result.position = self._last_position.copy()
+            result.rotation = self._last_rotation.copy()
             result.velocity = _finite_vector(pose.velocity, 3)
             result.angular_velocity = _finite_vector(pose.angular_velocity, 3)
             result.timestamp = stamp
@@ -230,10 +283,28 @@ def apply_local_offset(pose: Pose, offset) -> Pose:
     if offset is None:
         return pose
     vector = _finite_vector(offset, 3)
-    if float(np.linalg.norm(vector)) < 1e-12:
+    if math.hypot(float(vector[0]), float(vector[1]), float(vector[2])) < 1e-12:
         return pose
     result = pose.copy()
     result.position = result.position + rotate(result.rotation, vector)
+    return result
+
+
+def apply_local_rotation(pose: Pose, rotation) -> Pose:
+    """Rotate ``pose`` about its local axes (marker mounting rotation).
+
+    ``rotation`` is an ``x, y, z, w`` quaternion in the marker's local frame,
+    matching ``marker_rotation_offsets``. A zero/invalid quaternion is treated
+    as identity by :func:`normalize`. World-frame angular velocity is
+    unchanged because a constant body-frame rotation does not alter it.
+    """
+    if rotation is None:
+        return pose
+    quaternion = normalize(rotation)
+    if float(np.max(np.abs(quaternion - IDENTITY))) < 1e-12:
+        return pose
+    result = pose.copy()
+    result.rotation = normalize(multiply(result.rotation, quaternion))
     return result
 
 
@@ -302,6 +373,132 @@ class ComposedFrame:
         return self.trackers.get(int(device_id))
 
 
+PREVIEW_STALE_AFTER_S = 0.5
+
+
+@dataclass(slots=True)
+class DriverPosePreview:
+    """Preview-only view of one pose the driver will use at a target time.
+
+    The composed pose is already smoothed and propagated to its composition
+    tick.  The driver receives it in a STATE packet and maps the packet's
+    ``prediction_ms`` horizon to OpenVR's ``poseTimeOffset``.  This structure
+    evaluates that same velocity/angular-velocity extrapolation to the preview
+    instant without touching driver-owned prediction semantics.
+
+    ``age_ms`` is how old the published frame is at the preview instant,
+    regardless of staleness, so the UI can report the real age.  ``horizon_ms``
+    is the extrapolation actually applied: ``prediction_ms`` plus the frame age
+    while fresh, and only ``prediction_ms`` once the frame is stale so a stalled
+    fusion thread freezes the overlay instead of flinging it away.
+    """
+
+    device_id: int
+    pose: Pose
+    source: str = ""
+    prediction_ms: float = 0.0
+    age_ms: float = 0.0
+    horizon_ms: float = 0.0
+    stale: bool = False
+
+
+def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
+    """Extrapolate ``pose`` with the velocity fields sent to the driver.
+
+    OpenVR predicts a ``DriverPose_t`` forward with its linear velocity and
+    world-frame angular velocity.  The desktop wire format carries exactly
+    those two quantities, so the preview uses the same constant-velocity
+    model (left-multiplied world angular velocity) instead of peeking at the
+    EKF's acceleration estimate, which the driver never receives.
+    """
+    result = pose.copy()
+    try:
+        horizon = float(horizon_s)
+    except (TypeError, ValueError):
+        horizon = 0.0
+    if not math.isfinite(horizon) or horizon <= 0.0 or not pose.valid:
+        return result
+    velocity = _finite_vector(pose.velocity, 3)
+    angular = _finite_vector(pose.angular_velocity, 3)
+    result.position = np.asarray(pose.position, dtype=np.float64).reshape(3) + velocity * horizon
+    rotation = normalize(pose.rotation)
+    if math.hypot(float(angular[0]), float(angular[1]), float(angular[2])) > 1e-12:
+        rotation = normalize(multiply(from_rotvec(angular * horizon), rotation))
+    result.rotation = rotation
+    result.velocity = velocity
+    result.angular_velocity = angular
+    if float(pose.timestamp) > 0.0:
+        result.timestamp = float(pose.timestamp) + horizon
+    return result
+
+
+def _device_source(frame: ComposedFrame, device_id: int) -> str:
+    if device_id == int(DeviceId.HMD):
+        return frame.sources.get("hmd", "")
+    if device_id == int(DeviceId.LEFT):
+        return frame.sources.get("left", "")
+    if device_id == int(DeviceId.RIGHT):
+        return frame.sources.get("right", "")
+    return frame.sources.get(f"tracker:{int(device_id)}", "")
+
+
+def build_driver_previews(
+    frame: ComposedFrame,
+    frame_time: float,
+    now: float,
+    prediction_ms: float,
+    stale_after_s: float = PREVIEW_STALE_AFTER_S,
+) -> dict[int, DriverPosePreview]:
+    """Evaluate every driver device pose at the preview target time.
+
+    The target horizon is the age of the latest published frame (how long the
+    VR runtime has been extrapolating it since the last STATE packet) plus the
+    configured driver prediction horizon, mirroring what OpenVR is asked to
+    render for the current instant.  A stale frame stops accumulating age so a
+    paused fusion thread cannot fling the overlay across the room; its
+    ``age_ms`` still reports the true frame age for diagnostics.
+    """
+    try:
+        horizon_ms = float(prediction_ms)
+    except (TypeError, ValueError):
+        horizon_ms = 0.0
+    if not math.isfinite(horizon_ms):
+        horizon_ms = 0.0
+    horizon_ms = clamp(horizon_ms, 0.0, 1000.0)
+    try:
+        published = float(frame_time)
+        stamp = float(now)
+    except (TypeError, ValueError):
+        published = stamp = 0.0
+    age_s = 0.0
+    if math.isfinite(published) and published > 0.0 and math.isfinite(stamp):
+        age_s = max(0.0, stamp - published)
+    try:
+        stale_after = max(0.0, float(stale_after_s))
+    except (TypeError, ValueError):
+        stale_after = PREVIEW_STALE_AFTER_S
+    stale = bool(age_s > stale_after and published > 0.0)
+    effective_age = 0.0 if stale else age_s
+    total_horizon = horizon_ms / 1000.0 + effective_age
+    previews: dict[int, DriverPosePreview] = {}
+    for device_id, pose in frame.devices():
+        preview_pose = (
+            extrapolate_pose(pose, total_horizon)
+            if pose.valid
+            else pose.copy()
+        )
+        previews[int(device_id)] = DriverPosePreview(
+            device_id=int(device_id),
+            pose=preview_pose,
+            source=_device_source(frame, int(device_id)),
+            prediction_ms=horizon_ms,
+            age_ms=age_s * 1000.0,
+            horizon_ms=total_horizon * 1000.0,
+            stale=stale,
+        )
+    return previews
+
+
 class PoseComposer:
     """Merges tracking snapshots into a single frame for the driver.
 
@@ -337,6 +534,7 @@ class PoseComposer:
         self._ever_tracked_hmd = False
         self._ever_tracked_controller = {"left": False, "right": False}
         self._last_hmd: Optional[Pose] = None
+        self._hmd_held_position: Optional[np.ndarray] = None
         self._last_controller: dict[str, Optional[Pose]] = {"left": None, "right": None}
 
     # ------------------------------------------------------------------
@@ -345,13 +543,18 @@ class PoseComposer:
     def reset(self) -> None:
         self._smoothers.clear()
         self._smoothed_cache.clear()
+        self._board_smoothers.clear()
         self._ever_tracked_hmd = False
         self._ever_tracked_controller = {"left": False, "right": False}
         self._last_hmd = None
+        self._hmd_held_position = None
         self._last_controller = {"left": None, "right": None}
 
     def update(self, snapshot: TrackingSnapshot, now: Optional[float] = None) -> ComposedFrame:
         if now is None:
+            now = time.monotonic()
+        now = float(now)
+        if not math.isfinite(now):
             now = time.monotonic()
         frame = ComposedFrame()
         frame.hmd = self._compose_hmd(snapshot, now, frame)
@@ -501,6 +704,13 @@ class PoseComposer:
     def _marker_offset(self, key: str):
         return self.tracking.marker_offsets.get(key)
 
+    def _marker_rotation_offset(self, key: str):
+        return self.tracking.marker_rotation_offsets.get(key)
+
+    def _apply_marker_mount(self, pose: Pose, key: str) -> Pose:
+        pose = apply_local_offset(pose, self._marker_offset(key))
+        return apply_local_rotation(pose, self._marker_rotation_offset(key))
+
     def _hand_offset(self, key: str):
         return self.tracking.hand_offsets.get(key)
 
@@ -516,10 +726,11 @@ class PoseComposer:
         mode = (self.tracking.hmd_source or "auto").lower()
 
         if mode == "manual":
-            pose = self._manual_hmd(now)
-            self._last_hmd = pose.copy()
+            manual_pose = self._manual_hmd(now)
+            self._last_hmd = manual_pose.copy()
+            self._hmd_held_position = manual_pose.position.copy()
             frame.sources["hmd"] = "manual"
-            return pose
+            return manual_pose
 
         marker = None
         marker_filtered = False
@@ -542,7 +753,7 @@ class PoseComposer:
         elif mode == "markers":
             if marker is not None:
                 pose = marker if marker_filtered else self._smooth("hmd", marker, now)
-                pose = apply_local_offset(pose, self._marker_offset("hmd"))
+                pose = self._apply_marker_mount(pose, "hmd")
                 source = "markers"
         elif mode == "body":
             if body is not None:
@@ -551,7 +762,7 @@ class PoseComposer:
         else:  # auto
             if marker is not None:
                 pose = marker if marker_filtered else self._smooth("hmd", marker, now)
-                pose = apply_local_offset(pose, self._marker_offset("hmd"))
+                pose = self._apply_marker_mount(pose, "hmd")
                 source = "markers"
                 if phone is not None:
                     # Hybrid: webcam gives the position and the slow absolute
@@ -575,13 +786,18 @@ class PoseComposer:
                 source = "phone"
                 # The webcam position was lost but the phone IMU is still
                 # alive. Hold the last known position instead of snapping
-                # back to the neutral standing point.
-                if self._last_hmd is not None and not self._last_hmd.orientation_only:
-                    pose.position = self._last_hmd.position.copy()
+                # back to the neutral standing point.  Remember the raw
+                # tracked position separately from the stored pose so the
+                # hold survives beyond the first phone-only frame and the
+                # HMD pose offset is not applied twice.
+                if self._hmd_held_position is not None:
+                    pose.position = self._hmd_held_position.copy()
                     pose.orientation_only = True
                     source = "phone+held"
 
         if pose is not None:
+            if source != "phone+held" and not pose.orientation_only:
+                self._hmd_held_position = pose.position.copy()
             pose = apply_local_offset(pose, self._pose_offset("hmd"))
             self._ever_tracked_hmd = True
             self._last_hmd = pose.copy()
@@ -651,7 +867,7 @@ class PoseComposer:
                 if marker_filtered
                 else self._smooth(f"{side}:markers", marker, now)
             )
-            pose = apply_local_offset(pose, self._marker_offset(side))
+            pose = self._apply_marker_mount(pose, side)
             source = "markers"
         elif hand is not None:
             pose = self._smooth(f"{side}:hands", hand, now)
@@ -709,7 +925,7 @@ class PoseComposer:
                 source = f"body:{role}"
             else:
                 external = snapshot.tracker_poses.get(device_id)
-                if pose_is_fresh(external, now, self.max_age):
+                if external is not None and pose_is_fresh(external, now, self.max_age):
                     pose = external.copy()
                     source = "tracker"
 
@@ -857,6 +1073,9 @@ class PhonePoseEstimator:
         self._marker_update_time = 0.0
         self._recenter_pending = False
         stamp = time.monotonic() if now is None else float(now)
+        if not math.isfinite(stamp):
+            stamp = time.monotonic()
+        self._body_angular_velocity = np.zeros(3, dtype=np.float64)
         self._base_rotation = IDENTITY.copy()
         self._base_timestamp = stamp
         self._sample_timestamp = stamp
@@ -870,16 +1089,22 @@ class PhonePoseEstimator:
         """
         if self._last_q_screen is None:
             return
-        target = normalize(play_rotation)
+        target = _finite_quaternion(play_rotation)
+        if target is None:
+            return
         self._reference = normalize(multiply(self._last_q_screen, conjugate(target)))
         self._reference_base = self._reference.copy()
         self._marker_correction = IDENTITY.copy()
         self._marker_update_time = 0.0
         self._recenter_pending = False
         stamp = time.monotonic() if now is None else float(now)
+        if not math.isfinite(stamp):
+            stamp = time.monotonic()
+        self._body_angular_velocity = np.zeros(3, dtype=np.float64)
         self._base_rotation = target
         self._base_timestamp = stamp
         self._sample_timestamp = stamp
+        self._last_pose = self._build_pose(target, stamp, valid=True)
 
     def align_to_marker_orientation(
         self, marker_rotation, now: Optional[float] = None
@@ -894,8 +1119,8 @@ class PhonePoseEstimator:
         """
         if self._last_q_screen is None or self._reference is None:
             return None
-        marker = normalize(marker_rotation)
-        if not np.all(np.isfinite(marker)):
+        marker = _finite_quaternion(marker_rotation)
+        if marker is None:
             return None
         stamp = time.monotonic() if now is None else float(now)
         if not math.isfinite(stamp):
@@ -1027,6 +1252,8 @@ class PhonePoseEstimator:
         if now is None:
             now = time.monotonic()
         now = float(now)
+        if not math.isfinite(now):
+            now = time.monotonic()
         age = max(0.0, now - self._base_timestamp)
         horizon = min(age, self.max_prediction_s)
         rotation = self._predict(self._base_rotation, self._body_angular_velocity, horizon)

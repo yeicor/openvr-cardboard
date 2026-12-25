@@ -25,10 +25,23 @@ class HardwareVideoDecoder(
     companion object {
         private const val TAG = "OpenVRCardboard"
 
-        fun mimeFor(codec: String): String = when (codec.lowercase()) {
-            "hevc", "h265" -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            "av1" -> MediaFormat.MIMETYPE_VIDEO_AV1
-            "h264", "avc" -> MediaFormat.MIMETYPE_VIDEO_AVC
+        /** Normalize wire and control aliases to one canonical codec name. */
+        fun canonicalCodec(codec: String): String = when (val lower = codec.trim().lowercase()) {
+            "hevc", "h265" -> "hevc"
+            "av1" -> "av1"
+            "h264", "avc" -> "h264"
+            "jpeg", "jpg" -> "jpeg"
+            else -> lower
+        }
+
+        fun mimeFor(codec: String): String = when (canonicalCodec(codec)) {
+            "hevc" -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            "av1" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaFormat.MIMETYPE_VIDEO_AV1
+            } else {
+                "video/av01"
+            }
+            "h264" -> MediaFormat.MIMETYPE_VIDEO_AVC
             else -> ""
         }
 
@@ -52,8 +65,10 @@ class HardwareVideoDecoder(
          * control frame can leave us without codec-specific data.
          */
         fun parameterSets(codec: String, data: ByteArray, offset: Int, length: Int): ByteArray {
-            if (codec != "hevc" && codec != "h264") return ByteArray(0)
-            val wanted = if (codec == "hevc") setOf(32, 33, 34) else setOf(7, 8)
+            val canonical = canonicalCodec(codec)
+            if (canonical != "hevc" && canonical != "h264") return ByteArray(0)
+            val isHevc = canonical == "hevc"
+            val wanted = if (isHevc) setOf(32, 33, 34) else setOf(7, 8)
             val output = java.io.ByteArrayOutputStream()
             var index = findStartCode(data, offset, offset + length)
             while (index >= 0) {
@@ -61,7 +76,7 @@ class HardwareVideoDecoder(
                 if (nal >= offset + length) break
                 val next = findStartCode(data, nal, offset + length)
                 val end = if (next < 0) offset + length else next
-                val type = if (codec == "hevc") {
+                val type = if (isHevc) {
                     (data[nal].toInt() shr 1) and 0x3F
                 } else {
                     data[nal].toInt() and 0x1F
@@ -111,6 +126,7 @@ class HardwareVideoDecoder(
         frameHeight: Int,
         csd: ByteArray,
         surface: Surface,
+        fps: Int = 90,
     ): Boolean {
         release()
         val targetMime = mimeFor(codecName)
@@ -137,7 +153,7 @@ class HardwareVideoDecoder(
             MediaFormat.KEY_MAX_INPUT_SIZE,
             maxOf(1 shl 20, frameWidth * frameHeight / 4),
         )
-        applyLowLatencyHints(format)
+        applyLowLatencyHints(format, fps)
         applyCodecSpecificData(format, codecName, csd)
         return try {
             decoder.configure(format, surface, null, 0)
@@ -200,9 +216,14 @@ class HardwareVideoDecoder(
      * platform low-latency mode. Unknown keys are ignored by most devices and
      * must never prevent configuration.
      */
-    private fun applyLowLatencyHints(format: MediaFormat) {
+    private fun applyLowLatencyHints(format: MediaFormat, fps: Int) {
         runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
-        runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, 90) }
+        runCatching {
+            format.setInteger(
+                MediaFormat.KEY_OPERATING_RATE,
+                fps.takeIf { it > 0 } ?: 90,
+            )
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
         }
@@ -211,7 +232,7 @@ class HardwareVideoDecoder(
     private fun applyCodecSpecificData(format: MediaFormat, codecName: String, csd: ByteArray) {
         if (csd.isEmpty()) return
         val buffer = ByteBuffer.wrap(csd)
-        if (codecName == "h264") {
+        if (mimeFor(codecName) == MediaFormat.MIMETYPE_VIDEO_AVC) {
             // Android's AVC decoder expects SPS and PPS separately.
             val sps = java.io.ByteArrayOutputStream()
             val pps = java.io.ByteArrayOutputStream()
@@ -250,11 +271,29 @@ class HardwareVideoDecoder(
         val decoder = codec ?: return false
         if (length <= 0) return true
         if (waitingForKeyframe && !keyframe) return false
-        val inputIndex = try {
+        // Releasing completed output frames first frees input buffers and
+        // keeps the decoder from stalling behind undrained output.
+        drain(decoder)
+        var inputIndex = try {
             decoder.dequeueInputBuffer(8_000L)
         } catch (error: Exception) {
             onError("decoder input failed: ${error.message ?: "unknown"}")
+            waitingForKeyframe = true
             return false
+        }
+        if (inputIndex < 0) {
+            // An output may have completed while we waited for an input
+            // buffer. Drain once more and retry immediately instead of
+            // dropping the frame (especially a keyframe) with outputs left
+            // queued inside the codec.
+            drain(decoder)
+            inputIndex = try {
+                decoder.dequeueInputBuffer(0L)
+            } catch (error: Exception) {
+                onError("decoder input failed: ${error.message ?: "unknown"}")
+                waitingForKeyframe = true
+                return false
+            }
         }
         if (inputIndex < 0) {
             // Never feed a dependent frame after losing its predecessor.
@@ -267,18 +306,15 @@ class HardwareVideoDecoder(
             onError("decoder buffer failed: ${error.message ?: "unknown"}")
             return false
         }
-        if (input == null || length > input.remaining()) {
-            try {
-                decoder.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    0,
-                    0L,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                )
-            } catch (_: Exception) {
-            }
+        if (input == null) {
             waitingForKeyframe = true
+            return false
+        }
+        if (length > input.remaining()) {
+            // The access unit cannot fit this codec's input buffer. Release
+            // the decoder instead of queueing EOS so the next job can
+            // reconfigure it cleanly.
+            release()
             return false
         }
         input.clear()

@@ -1,5 +1,6 @@
 import socket
 import threading
+import time
 
 import pytest
 
@@ -35,6 +36,26 @@ def feed(receiver, sequence, now, phone_time=None, address=("192.168.1.20", 5555
     return accepted
 
 
+def test_receiver_closes_socket_if_udp_bind_fails():
+    class FailingSocket:
+        def __init__(self):
+            self.closed = False
+
+        def setsockopt(self, *args):
+            pass
+
+        def bind(self, address):
+            raise OSError("bind failed")
+
+        def close(self):
+            self.closed = True
+
+    failing = FailingSocket()
+    with pytest.raises(OSError):
+        PhoneImuReceiver(port=0, socket_factory=lambda *args: failing)
+    assert failing.closed
+
+
 def test_receiver_accepts_samples_and_rejects_out_of_order():
     events = []
     receiver = PhoneImuReceiver(port=0, on_sample=events.append)
@@ -55,6 +76,64 @@ def test_receiver_accepts_samples_and_rejects_out_of_order():
         assert sample.quaternion == pytest.approx([0.0, 0.0, 0.0, 1.0])
         assert sample.received_at == 1.03
         assert sample.timestamp == pytest.approx(1.03)
+    finally:
+        receiver.stop()
+
+
+def test_receiver_rejects_malformed_packet_from_other_source_without_takeover():
+    events = []
+    receiver = PhoneImuReceiver(port=0, on_sample=events.append)
+    address = ("10.0.0.2", 1000)
+    other = ("10.0.0.3", 2000)
+    try:
+        assert feed(receiver, 500, 1.0, phone_time=10.0, address=address)
+        before = receiver.stats(now=1.05)
+        assert not receiver.handle_datagram(
+            valid_imu(1, timestamp=10.01, quaternion=[0.0, 0.0, float("nan"), 1.0]),
+            other,
+            now=1.01,
+        )
+        assert not receiver.handle_datagram(
+            valid_imu(1, timestamp=10.01, quaternion=[0.0, 0.0, 0.0, 0.0]),
+            other,
+            now=1.01,
+        )
+        assert not receiver.handle_datagram(
+            valid_imu(1, timestamp=float("inf")), other, now=1.01
+        )
+        after = receiver.stats(now=1.05)
+        assert after.address == before.address == "10.0.0.2:1000"
+        assert after.last_sequence == 500
+        assert after.clock_offset_ms == pytest.approx(before.clock_offset_ms)
+        assert after.buffered_samples == before.buffered_samples == 0
+        # The original phone keeps streaming from sequence 501.
+        assert feed(receiver, 501, 1.04, phone_time=10.04, address=address)
+        assert [sample.sequence for sample in events] == [500, 501]
+    finally:
+        receiver.stop()
+
+
+def test_malformed_packet_from_other_source_keeps_pending_reorder_buffer():
+    events = []
+    receiver = PhoneImuReceiver(port=0, on_sample=events.append)
+    address = ("10.0.0.2", 1000)
+    other = ("10.0.0.3", 2000)
+    try:
+        assert receiver.handle_datagram(
+            valid_imu(2, timestamp=10.05), address, now=1.05
+        )
+        assert receiver.stats(now=1.05).buffered_samples == 1
+        assert not receiver.handle_datagram(
+            valid_imu(1, timestamp=10.01, quaternion=[0.0, 0.0, float("nan"), 1.0]),
+            other,
+            now=1.051,
+        )
+        assert receiver.stats(now=1.051).buffered_samples == 1
+        assert receiver.handle_datagram(
+            valid_imu(3, timestamp=10.06), address, now=1.052
+        )
+        receiver.flush(2.0)
+        assert [sample.sequence for sample in events] == [2, 3]
     finally:
         receiver.stop()
 
@@ -208,3 +287,180 @@ def test_receiver_thread_receives_sample_and_restarts():
     finally:
         receiver.stop()
         client.close()
+
+
+def _send_tcp_frame(connection, packet: bytes, chunked: bool = False) -> None:
+    frame = len(packet).to_bytes(4, "big") + packet
+    if chunked:
+        for byte in frame:
+            connection.sendall(bytes([byte]))
+    else:
+        connection.sendall(frame)
+
+
+def _recv_tcp_exact(connection, count: int) -> bytes:
+    data = bytearray()
+    while len(data) < count:
+        chunk = connection.recv(count - len(data))
+        assert chunk, "connection closed before frame completed"
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _recv_tcp_frame(connection) -> bytes:
+    header = _recv_tcp_exact(connection, 4)
+    length = int.from_bytes(header, "big")
+    return _recv_tcp_exact(connection, length)
+
+
+def test_receiver_accepts_framed_tcp_imu_across_socket_timeouts():
+    events = []
+    receiver = PhoneImuReceiver(port=0, tcp=True, on_sample=events.append)
+    connection = None
+    try:
+        receiver.start()
+        connection = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        connection.settimeout(3.0)
+        packet = valid_imu(7, timestamp=10.0)
+        frame = len(packet).to_bytes(4, "big") + packet
+        # Pause longer than the server's 0.5 s socket timeout both in the
+        # middle of the length header and in the middle of the payload. The
+        # receiver must retain partial bytes instead of desynchronising.
+        connection.sendall(frame[:2])
+        time.sleep(0.65)
+        connection.sendall(frame[2:10])
+        time.sleep(0.65)
+        connection.sendall(frame[10:])
+        deadline = time.monotonic() + 2.0
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert [sample.sequence for sample in events] == [7]
+
+        # Framing is still aligned for a following time ping.
+        _send_tcp_frame(connection, pack_time_ping(8, 25.5))
+        pong = unpack_time_pong(_recv_tcp_frame(connection))
+        assert pong.sequence == 8
+        assert pong.client_time == pytest.approx(25.5)
+    finally:
+        if connection is not None:
+            connection.close()
+        receiver.stop()
+
+
+def test_receiver_accepts_framed_tcp_imu_and_time_pings():
+    from openvrcardboard.pairing import TokenRegistry
+
+    registry = TokenRegistry(["paired-token"])
+    events = []
+    receiver = PhoneImuReceiver(
+        port=0,
+        tcp=True,
+        token_registry=registry,
+        on_sample=events.append,
+    )
+    connection = socket.create_connection(("127.0.0.1", receiver.tcp_port), timeout=3.0)
+    connection.settimeout(3.0)
+    try:
+        receiver.start()
+        # Unauthenticated samples are rejected even over loopback TCP.
+        _send_tcp_frame(connection, valid_imu(1, timestamp=10.0))
+        # The framed TIME_PONG confirms the server processed the bad frame
+        # before the next authenticated frame in order.
+        _send_tcp_frame(
+            connection, pack_time_ping(5, 123.25, token="paired-token")
+        )
+        pong = unpack_time_pong(_recv_tcp_frame(connection))
+        assert pong.sequence == 5
+        assert pong.client_time == pytest.approx(123.25)
+        assert receiver.stats().auth_failures == 1
+        assert receiver.stats().samples == 0
+
+        # Split frames across TCP writes to verify length-prefix framing.
+        _send_tcp_frame(
+            connection,
+            valid_imu(2, timestamp=10.1, token="paired-token"),
+            chunked=True,
+        )
+        deadline = time.monotonic() + 2.0
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert [sample.sequence for sample in events] == [2]
+        sample = receiver.latest()
+        assert sample.source_address.startswith("127.0.0.1:")
+        assert sample.timestamp > 0.0
+        assert sample.screen_rotation == 2
+
+        # The legacy per-socket token path still rejects wrong tokens.
+        _send_tcp_frame(
+            connection, valid_imu(3, timestamp=10.2, token="legacy")
+        )
+        _send_tcp_frame(
+            connection, pack_time_ping(6, 200.0, token="paired-token")
+        )
+        pong = unpack_time_pong(_recv_tcp_frame(connection))
+        assert pong.sequence == 6
+        assert receiver.stats().auth_failures == 2
+        assert receiver.stats().samples == 1
+        assert receiver.stats().pings == 2
+    finally:
+        connection.close()
+        receiver.stop()
+
+
+def test_receiver_bounds_tcp_clients_and_accepts_after_disconnect():
+    receiver = PhoneImuReceiver(port=0, tcp=True)
+    receiver.MAX_TCP_CLIENTS = 1
+    first = None
+    second = None
+    try:
+        receiver.start()
+        first = socket.create_connection(("127.0.0.1", receiver.tcp_port), timeout=3.0)
+        deadline = time.monotonic() + 2.0
+        while len(receiver._tcp_clients) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(receiver._tcp_clients) == 1
+
+        second = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        second.settimeout(2.0)
+        try:
+            closed = second.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        assert closed
+        assert len(receiver._tcp_clients) == 1
+
+        # The accepted connection still works with length-prefixed framing.
+        first.settimeout(3.0)
+        _send_tcp_frame(first, pack_time_ping(9, 33.5))
+        pong = unpack_time_pong(_recv_tcp_frame(first))
+        assert pong.sequence == 9
+
+        second.close()
+        second = None
+        first.close()
+        first = None
+        deadline = time.monotonic() + 2.0
+        while receiver._tcp_clients and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not receiver._tcp_clients
+
+        replacement = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        try:
+            replacement.settimeout(3.0)
+            _send_tcp_frame(replacement, pack_time_ping(10, 44.5))
+            pong = unpack_time_pong(_recv_tcp_frame(replacement))
+            assert pong.sequence == 10
+        finally:
+            replacement.close()
+    finally:
+        if first is not None:
+            first.close()
+        if second is not None:
+            second.close()
+        receiver.stop()

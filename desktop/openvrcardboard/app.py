@@ -84,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="import optional dependencies and exit (diagnose a portable build)",
     )
     parser.add_argument(
+        "--print-vulkan-icd",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--log-level",
         default="info",
         choices=("debug", "info", "warning", "error"),
@@ -164,25 +169,33 @@ def run_self_test() -> int:
         suffix = f"ffmpeg={caps.ffmpeg}" if caps.ffmpeg else "no ffmpeg"
         return f"{codec} ({reason}; {suffix})"
 
+    def cuda_pipeline() -> str:
+        from .gpu import cuda_extension_status, detect_gpu
+
+        available, reason = cuda_extension_status()
+        if not available:
+            return f"unavailable ({reason})"
+        caps = detect_gpu()
+        return f"{caps.name or 'NVIDIA GPU'} (NVDEC + fused preprocessing)"
+
     def qt_version() -> str:
         from PySide6 import QtCore
         from PySide6.QtWidgets import QApplication
 
-        existing = QApplication.instance()
-        created = existing is None
-        if created:
+        application = QApplication.instance()
+        created = application is None
+        if application is None:
             old_platform = os.environ.get("QT_QPA_PLATFORM")
             if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
                 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-            app = QApplication([])
+            application = QApplication([])
         else:
-            app = existing
             old_platform = None
         try:
             return str(QtCore.qVersion())
         finally:
-            if created:
-                app.quit()
+            if created and application is not None:
+                application.quit()
                 if old_platform is None:
                     os.environ.pop("QT_QPA_PLATFORM", None)
                 else:
@@ -193,6 +206,7 @@ def run_self_test() -> int:
     check("pygame", pygame_version)
     check("mss", mss_version)
     check("video", video_codec)
+    check("cuda", cuda_pipeline)
     check("qt", qt_version)
     print(json.dumps({"version": __version__, "checks": checks, "failures": failures}, indent=2))
     return 0 if not failures else 1
@@ -221,10 +235,12 @@ def _install_signal_handlers(stop_event) -> None:
             except (ValueError, OSError):
                 pass
     if os.name == "nt":
-        try:
-            signal.signal(signal.SIGBREAK, handler)
-        except (AttributeError, ValueError, OSError):
-            pass
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            try:
+                signal.signal(sigbreak, handler)
+            except (ValueError, OSError):
+                pass
 
 
 class StatusJsonWriter:
@@ -235,21 +251,37 @@ class StatusJsonWriter:
         self.path = Path(path).expanduser()
         self.interval = max(0.1, float(interval))
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._error = ""
 
     def start(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-status-json", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            old = self._thread
+            if old is not None and old.is_alive():
+                return
+            self._thread = None
+            self._stop.clear()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-status-json", daemon=True
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._stop.set()
+                raise
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        with self._lifecycle_lock:
+            self._stop.set()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if not thread.is_alive():
+                    self._thread = None
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
@@ -314,6 +346,7 @@ def run_gui(runtime: Runtime, start_tracking: bool) -> int:
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError:
+        runtime.stop()
         print(
             "PySide6 is not installed. Install the desktop extra with\n"
             "  pip install -e '.[ui]'\n"
@@ -327,9 +360,9 @@ def run_gui(runtime: Runtime, start_tracking: bool) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("OpenVR Cardboard")
     app.setApplicationVersion(__version__)
-    window = MainWindow(runtime, start_tracking=start_tracking)
-    window.show()
     try:
+        window = MainWindow(runtime, start_tracking=start_tracking)
+        window.show()
         return int(app.exec())
     finally:
         runtime.stop()
@@ -339,6 +372,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(args.log_level)
+
+    if args.print_vulkan_icd:
+        from .openxr_stack import choose_vulkan_icd
+
+        icd = choose_vulkan_icd()
+        if icd is not None:
+            print(icd)
+        return 0
 
     if args.self_test:
         return run_self_test()

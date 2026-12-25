@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import ssl
 import sys
 import threading
 import time
@@ -216,6 +217,35 @@ def _progress_printer(spec: ModelSpec) -> Callable[[int, int], None]:
 ProgressCallback = Callable[[int, int], None]
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """Return a TLS context with a usable CA bundle.
+
+    Portable and frozen builds can run on systems with no ``ca-certificates``
+    package or with a stale ``SSL_CERT_FILE``, which makes the default
+    ``urllib`` context fail with ``CERTIFICATE_VERIFY_FAILED``. Prefer
+    certifi's bundled roots when available and fall back to the platform
+    store otherwise.
+    """
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _open_url(request: urllib.request.Request, timeout: float):
+    """Open a URL with the bundled CA bundle while keeping test doubles happy."""
+    context = _ssl_context()
+    try:
+        return urllib.request.urlopen(request, timeout=timeout, context=context)
+    except TypeError as exc:
+        # Some lightweight test doubles only accept (request, timeout).
+        if "context" not in str(exc):
+            raise
+        return urllib.request.urlopen(request, timeout=timeout)
+
+
 def download_model(
     name: str | ModelSpec,
     target_dir: str | Path | None = None,
@@ -239,41 +269,40 @@ def download_model(
         headers={"User-Agent": "openvrcardboard model fetcher"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            total = int(response.headers.get("Content-Length") or spec.size)
-            received = 0
-            with partial.open("wb") as handle:
-                while True:
-                    chunk = response.read(1 << 20)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    received += len(chunk)
-                    callback(received, total)
-                    if received > spec.size:
-                        raise ModelUnavailable(
-                            f"{spec.filename} is larger than the pinned size"
-                        )
-    except (OSError, urllib.error.URLError) as exc:
         try:
-            partial.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise ModelUnavailable(
-            f"could not download {spec.filename}: {exc}. "
-            f"Place it in {directory} or set {MODEL_DIR_ENV}."
-        ) from exc
+            with _open_url(request, timeout) as response:
+                total = int(response.headers.get("Content-Length") or spec.size)
+                received = 0
+                with partial.open("wb") as handle:
+                    while True:
+                        chunk = response.read(1 << 20)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        received += len(chunk)
+                        callback(received, total)
+                        if received > spec.size:
+                            raise ModelUnavailable(
+                                f"{spec.filename} is larger than the pinned size"
+                            )
+        except (OSError, urllib.error.URLError) as exc:
+            raise ModelUnavailable(
+                f"could not download {spec.filename}: {exc}. "
+                f"Place it in {directory} or set {MODEL_DIR_ENV}."
+            ) from exc
 
-    if not verify_model(partial, spec):
+        if not verify_model(partial, spec):
+            raise ModelUnavailable(
+                f"downloaded {spec.filename} failed its SHA-256/size check; "
+                f"delete {directory / spec.filename} and retry"
+            )
+        os.replace(partial, target)
+    except BaseException:
         try:
             partial.unlink(missing_ok=True)
         except OSError:
             pass
-        raise ModelUnavailable(
-            f"downloaded {spec.filename} failed its SHA-256/size check; "
-            f"delete {directory / spec.filename} and retry"
-        )
-    os.replace(partial, target)
+        raise
     LOGGER.info("MediaPipe model ready: %s", target)
     return target
 

@@ -89,23 +89,56 @@ class TsDemuxer:
         self._unit = bytearray()
         self._unit_keyframe = False
         self._unit_started = False
+        self._synced = False
 
     def feed(self, data: bytes) -> list[tuple[bytes, bool]]:
         if data:
             self._buffer.extend(data)
         units: list[tuple[bytes, bool]] = []
         while len(self._buffer) >= self.PACKET:
+            if not self._synced or self._buffer[0] != 0x47:
+                # Resynchronise after lost bytes rather than reordering the
+                # remainder of the stream.
+                if not self._resync():
+                    break
             packet = bytes(self._buffer[: self.PACKET])
             del self._buffer[: self.PACKET]
-            if packet[0] != 0x47:
-                # Resynchronise after a lost byte rather than poisoning the
-                # whole stream.
-                self._buffer.extend(packet[1:])
-                continue
             unit = self._packet(packet)
             if unit is not None:
                 units.append(unit)
         return units
+
+    def _resync(self) -> bool:
+        """Align the buffer on a TS packet boundary.
+
+        Returns ``True`` when a complete packet is ready at the start of the
+        buffer. If only a partial packet candidate is available, the prefix is
+        trimmed and ``False`` is returned until more data arrives.
+        """
+        buffer = self._buffer
+        length = len(buffer)
+        limit = length - self.PACKET
+        for index in range(limit + 1):
+            if buffer[index] != 0x47:
+                continue
+            next_index = index + self.PACKET
+            if (
+                next_index + self.PACKET <= length
+                and buffer[next_index] != 0x47
+            ):
+                continue
+            del buffer[:index]
+            self._synced = True
+            return True
+        # No full packet is verifiable yet; keep the earliest possible partial
+        # packet at the tail so the next feed can complete it.
+        self._synced = False
+        for index in range(limit + 1, length):
+            if buffer[index] == 0x47:
+                del buffer[:index]
+                return False
+        buffer.clear()
+        return False
 
     def flush(self) -> list[tuple[bytes, bool]]:
         units = self.feed(b"")
@@ -119,11 +152,15 @@ class TsDemuxer:
         pid = ((packet[1] & 0x1F) << 8) | packet[2]
         pusi = bool(packet[1] & 0x40)
         offset = 4
+        random_access = False
         adaptation = (packet[3] >> 4) & 0x03
         if adaptation & 0x02:
             if offset >= self.PACKET:
                 return None
-            offset += 1 + packet[4]
+            adaptation_length = packet[4]
+            if adaptation_length >= 1 and offset + 1 < self.PACKET:
+                random_access = bool(packet[offset + 1] & 0x40)
+            offset += 1 + adaptation_length
         if not adaptation & 0x01 or offset >= self.PACKET:
             return None
         payload = packet[offset:]
@@ -136,7 +173,7 @@ class TsDemuxer:
             return None
         if self._video_pid is None or pid != self._video_pid:
             return None
-        return self._video_payload(payload, pusi)
+        return self._video_payload(payload, pusi, random_access)
 
     def _section(self, payload: bytes, pusi: bool) -> Optional[bytes]:
         if pusi:
@@ -186,20 +223,20 @@ class TsDemuxer:
                 return
             index += 5 + info_length
 
-    def _video_payload(self, payload: bytes, pusi: bool) -> Optional[tuple[bytes, bool]]:
+    def _video_payload(
+        self, payload: bytes, pusi: bool, random_access: bool = False
+    ) -> Optional[tuple[bytes, bool]]:
         if pusi:
             finished = None
             if self._unit_started and self._unit:
                 finished = (bytes(self._unit), self._unit_keyframe)
             self._unit = bytearray()
             self._unit_started = True
-            self._unit_keyframe = False
+            self._unit_keyframe = bool(random_access)
             if len(payload) < 9 or payload[:3] != b"\x00\x00\x01":
                 # Not a PES start; keep it as the beginning of an access unit.
                 self._unit.extend(payload)
                 return finished
-            flags2 = payload[7]
-            self._unit_keyframe = bool(flags2 & 0x40)
             header_length = payload[8]
             start = 9 + header_length
             if start <= len(payload):
@@ -338,6 +375,7 @@ class FfmpegVideoEncoder:
         if not self.ffmpeg:
             raise EncoderError("ffmpeg is not installed or not bundled")
         self._preset = preset
+        self._lifecycle_lock = threading.RLock()
         self._queue: queue.Queue = queue.Queue(maxsize=8)
         self._process: Optional[subprocess.Popen] = None
         self._reader: Optional[threading.Thread] = None
@@ -449,22 +487,32 @@ class FfmpegVideoEncoder:
         return command
 
     def start(self) -> None:
-        if self._process is not None:
-            return
-        try:
-            self._process = subprocess.Popen(
-                self._command(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
+        with self._lifecycle_lock:
+            if self._process is not None:
+                return
+            try:
+                process = subprocess.Popen(
+                    self._command(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+            except OSError as exc:
+                raise EncoderError(f"could not start ffmpeg: {exc}") from exc
+            self._process = process
+            reader = threading.Thread(
+                target=self._read_loop,
+                name=f"openvrcardboard-{self.codec}-encoder",
+                daemon=True,
             )
-        except OSError as exc:
-            raise EncoderError(f"could not start ffmpeg: {exc}") from exc
-        self._reader = threading.Thread(
-            target=self._read_loop, name=f"openvrcardboard-{self.codec}-encoder", daemon=True
-        )
-        self._reader.start()
+            try:
+                reader.start()
+            except BaseException:
+                self._process = None
+                self._terminate_process(process)
+                raise
+            self._reader = reader
 
     def _read_loop(self) -> None:
         process = self._process
@@ -477,7 +525,7 @@ class FfmpegVideoEncoder:
                 chunk = process.stdout.read(188 * 8)
                 if not chunk:
                     break
-                if self.container == "ivf":
+                if isinstance(demuxer, IvfDemuxer):
                     units = [(unit, False) for unit in demuxer.feed(chunk)]
                 else:
                     units = demuxer.feed(chunk)
@@ -488,7 +536,7 @@ class FfmpegVideoEncoder:
                         keyframe = index % self.keyframe_interval == 0
                     index += 1
                     self._enqueue(unit, keyframe)
-            if self.container == "ivf":
+            if isinstance(demuxer, IvfDemuxer):
                 tail = [(unit, False) for unit in demuxer.feed(b"")]
             else:
                 tail = demuxer.flush()
@@ -619,26 +667,31 @@ class FfmpegVideoEncoder:
                 time.sleep(0.05)
         raise EncoderError("ffmpeg did not become ready")
 
-    def close(self) -> None:
-        process = self._process
-        self._process = None
-        if process is not None:
-            if process.stdin is not None:
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            process.terminate()
             try:
                 process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2.0)
-        reader = self._reader
-        self._reader = None
+                process.kill()
+                process.wait(timeout=2.0)
+
+    def close(self) -> None:
+        with self._lifecycle_lock:
+            process = self._process
+            self._process = None
+            if process is not None:
+                self._terminate_process(process)
+            reader = self._reader
+            self._reader = None
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
 

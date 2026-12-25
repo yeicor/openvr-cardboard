@@ -33,6 +33,176 @@ from .mathutil import (
 LOGGER = logging.getLogger(__name__)
 
 
+def _distortion_coefficients(distortion):
+    """Return ``(k1, k2, p1, p2, k3, k4, k5, k6, rational)``.
+
+    Matches OpenCV's 4/5 coefficient plumb-bob model and the 8 coefficient
+    rational model used by marker projection.  Non-finite values are ignored
+    rather than poisoning every projected pixel with NaNs.
+    """
+    values = np.asarray(distortion, dtype=np.float64).reshape(-1)
+    if values.size == 0 or not np.all(np.isfinite(values)):
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
+    count = int(values.size)
+    k1 = float(values[0]) if count > 0 else 0.0
+    k2 = float(values[1]) if count > 1 else 0.0
+    p1 = float(values[2]) if count > 2 else 0.0
+    p2 = float(values[3]) if count > 3 else 0.0
+    k3 = float(values[4]) if count > 4 else 0.0
+    rational = count >= 8
+    k4 = float(values[5]) if rational else 0.0
+    k5 = float(values[6]) if rational else 0.0
+    k6 = float(values[7]) if rational else 0.0
+    return (k1, k2, p1, p2, k3, k4, k5, k6, rational)
+
+
+def _distort_normalized(x: float, y: float, coefficients):
+    k1, k2, p1, p2, k3, k4, k5, k6, rational = coefficients
+    r2 = x * x + y * y
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    if rational:
+        denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+        if abs(denominator) < 1e-15 or not math.isfinite(denominator):
+            return float("nan"), float("nan")
+        radial /= denominator
+    xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+    yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+    return xd, yd
+
+
+def _distort_normalized_jacobian(x: float, y: float, coefficients):
+    k1, k2, p1, p2, k3, k4, k5, k6, rational = coefficients
+    r2 = x * x + y * y
+    r4 = r2 * r2
+    r6 = r4 * r2
+    numerator = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    d_numerator = k1 + 2.0 * k2 * r2 + 3.0 * k3 * r4
+    if rational:
+        denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+        if abs(denominator) < 1e-15 or not math.isfinite(denominator):
+            nan = float("nan")
+            return nan, nan, nan, nan, nan, nan
+        d_denominator = k4 + 2.0 * k5 * r2 + 3.0 * k6 * r4
+        radial = numerator / denominator
+        d_radial = (
+            d_numerator * denominator - numerator * d_denominator
+        ) / (denominator * denominator)
+    else:
+        radial = numerator
+        d_radial = d_numerator
+    xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+    yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+    j00 = radial + 2.0 * x * x * d_radial + 2.0 * p1 * y + 6.0 * p2 * x
+    j01 = 2.0 * x * y * d_radial + 2.0 * p1 * x + 2.0 * p2 * y
+    j10 = j01
+    j11 = radial + 2.0 * y * y * d_radial + 6.0 * p1 * y + 2.0 * p2 * x
+    return xd, yd, j00, j01, j10, j11
+
+
+def _undistort_normalized(xd: float, yd: float, coefficients):
+    """Invert the distortion model with Newton iterations."""
+    x = float(xd)
+    y = float(yd)
+    for _ in range(16):
+        fx, fy, j00, j01, j10, j11 = _distort_normalized_jacobian(
+            x, y, coefficients
+        )
+        if not all(math.isfinite(value) for value in (fx, fy, j00, j01, j10, j11)):
+            return xd, yd
+        error_x = fx - xd
+        error_y = fy - yd
+        if max(abs(error_x), abs(error_y)) <= 1e-12:
+            return x, y
+        determinant = j00 * j11 - j01 * j10
+        if not math.isfinite(determinant) or abs(determinant) < 1e-15:
+            break
+        step_x = (j11 * error_x - j01 * error_y) / determinant
+        step_y = (-j10 * error_x + j00 * error_y) / determinant
+        next_x = x - step_x
+        next_y = y - step_y
+        if not (math.isfinite(next_x) and math.isfinite(next_y)):
+            break
+        x, y = next_x, next_y
+    return x, y
+
+
+_MAX_FOCAL_ASPECT_RATIO = 2.0
+_MAX_TANGENTIAL_DISTORTION = 0.25
+_MAX_RADIAL_DISTORTION = 5.0
+
+
+def _calibration_problem(
+    width: int,
+    height: int,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    distortion: np.ndarray,
+    *,
+    dimensions_declared: bool,
+) -> str:
+    """Return why intrinsics look unusable, or ``""`` when plausible.
+
+    A checkerboard run with mismatched object/image point ordering (or a hand
+    edited file) can produce finite but wildly anisotropic focal lengths,
+    far-off principal points or huge tangential distortion.  Feeding such a
+    model into PnP makes every board estimate fail even though the markers are
+    detected perfectly, so reject it and let callers fall back to the estimated
+    pinhole model with a visible warning.
+    """
+    if not all(math.isfinite(value) for value in (fx, fy, cx, cy)):
+        return "camera intrinsics contain non-finite values"
+    if fx <= 0.0 or fy <= 0.0:
+        return f"focal lengths must be positive (got fx={fx:g}, fy={fy:g})"
+    if distortion.size and not np.all(np.isfinite(distortion)):
+        return "distortion coefficients contain non-finite values"
+    aspect = fx / fy
+    if aspect < 1.0 / _MAX_FOCAL_ASPECT_RATIO or aspect > _MAX_FOCAL_ASPECT_RATIO:
+        return (
+            f"implausible focal length aspect ratio fx/fy={aspect:.3g} "
+            f"(fx={fx:g}, fy={fy:g})"
+        )
+    if dimensions_declared:
+        # A pinhole lens with a 10-150 degree field of view has fx/width
+        # between ~0.13 and ~5.7; keep a generous margin so unusual optics are
+        # still accepted while degenerate calibrations are rejected.
+        fx_ratio = fx / float(width)
+        fy_ratio = fy / float(height)
+        if not (0.05 <= fx_ratio <= 10.0 and 0.05 <= fy_ratio <= 10.0):
+            return (
+                f"focal lengths fx={fx:g}, fy={fy:g} are implausible for "
+                f"{width}x{height} (fx/width={fx_ratio:.3g}, "
+                f"fy/height={fy_ratio:.3g})"
+            )
+        if not (
+            -0.25 * width <= cx <= 1.25 * width
+            and -0.25 * height <= cy <= 1.25 * height
+        ):
+            return (
+                f"principal point ({cx:g}, {cy:g}) lies outside "
+                f"the {width}x{height} image"
+            )
+    k1, k2, p1, p2, k3, k4, k5, k6, _rational = _distortion_coefficients(
+        distortion
+    )
+    tangential = max(abs(p1), abs(p2))
+    if tangential > _MAX_TANGENTIAL_DISTORTION:
+        return (
+            f"implausible tangential distortion p1={p1:g}, p2={p2:g} "
+            f"(limit {_MAX_TANGENTIAL_DISTORTION:g})"
+        )
+    radial = max(abs(k1), abs(k2), abs(k3), abs(k4), abs(k5), abs(k6))
+    if radial > _MAX_RADIAL_DISTORTION:
+        return (
+            f"implausible radial distortion {radial:g} "
+            f"(limit {_MAX_RADIAL_DISTORTION:g})"
+        )
+    return ""
+
+
 @dataclass(slots=True)
 class CameraModel:
     width: int
@@ -44,8 +214,11 @@ class CameraModel:
     distortion: np.ndarray = field(
         default_factory=lambda: np.zeros(5, dtype=np.float64)
     )
+    _matrix: np.ndarray = field(init=False, repr=False, compare=False)
+    _dimensions_declared: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self._dimensions_declared = self.width > 0 and self.height > 0
         self.width = max(1, int(self.width))
         self.height = max(1, int(self.height))
         self.fx = float(self.fx)
@@ -57,6 +230,22 @@ class CameraModel:
             padded = np.zeros(5, dtype=np.float64)
             padded[: self.distortion.size] = self.distortion
             self.distortion = padded
+        problem = _calibration_problem(
+            self.width,
+            self.height,
+            self.fx,
+            self.fy,
+            self.cx,
+            self.cy,
+            self.distortion,
+            dimensions_declared=self._dimensions_declared,
+        )
+        if problem:
+            raise ValueError(problem)
+        self._matrix = np.array(
+            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
 
     @classmethod
     def estimate(
@@ -70,10 +259,7 @@ class CameraModel:
 
     @property
     def matrix(self) -> np.ndarray:
-        return np.array(
-            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
+        return self._matrix
 
     def scaled(self, width: int, height: int) -> "CameraModel":
         width = max(1, int(width))
@@ -93,19 +279,40 @@ class CameraModel:
         )
 
     def unproject(self, u: float, v: float, depth: float) -> np.ndarray:
-        """Unproject a pixel at a given optical depth (metres, +Z forward)."""
-        depth = max(1e-4, float(depth))
-        x = (float(u) - self.cx) * depth / self.fx
-        y = (float(v) - self.cy) * depth / self.fy
-        return np.array([x, y, depth], dtype=np.float64)
+        """Unproject a pixel at a given optical depth (metres, +Z forward).
+
+        When calibration distortion is present the pixel is first undistorted
+        back to a normalized ray so landmark geometry uses the same camera
+        model as marker PnP.
+        """
+        depth = float(depth)
+        if not math.isfinite(depth) or depth < 1e-4:
+            depth = 1e-4
+        xd = (float(u) - self.cx) / self.fx
+        yd = (float(v) - self.cy) / self.fy
+        coefficients = _distortion_coefficients(self.distortion)
+        if any(coefficients[:8]):
+            x, y = _undistort_normalized(xd, yd, coefficients)
+        else:
+            x, y = xd, yd
+        return np.array([x * depth, y * depth, depth], dtype=np.float64)
 
     def project(self, point) -> tuple[float, float]:
         point = np.asarray(point, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(point)):
+            return (float("nan"), float("nan"))
         z = float(point[2])
         if abs(z) < 1e-9:
             return (float("nan"), float("nan"))
-        u = self.fx * point[0] / z + self.cx
-        v = self.fy * point[1] / z + self.cy
+        x = float(point[0]) / z
+        y = float(point[1]) / z
+        coefficients = _distortion_coefficients(self.distortion)
+        if any(coefficients[:8]):
+            x, y = _distort_normalized(x, y, coefficients)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return (float("nan"), float("nan"))
+        u = self.fx * x + self.cx
+        v = self.fy * y + self.cy
         return (float(u), float(v))
 
     def to_dict(self) -> dict:
@@ -118,8 +325,26 @@ class CameraModel:
 
     @classmethod
     def from_dict(cls, values: dict) -> "CameraModel":
-        width = int(values.get("width", 0))
-        height = int(values.get("height", 0))
+        raw_width = values.get("width")
+        raw_height = values.get("height")
+        if raw_width is None and raw_height is None:
+            # Legacy files omit dimensions; load()/the store fills them in
+            # from the active frame size without rescaling.
+            width = height = 0
+        else:
+            if raw_width is None or raw_height is None:
+                raise ValueError("calibration must specify both width and height")
+            try:
+                width = int(raw_width)
+                height = int(raw_height)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "calibration dimensions must be integers"
+                ) from exc
+            if width <= 0 or height <= 0:
+                raise ValueError(
+                    f"invalid calibration dimensions {width}x{height}"
+                )
         matrix = values.get("camera_matrix")
         if matrix is not None:
             matrix = np.asarray(matrix, dtype=np.float64)
@@ -149,8 +374,16 @@ class CameraModel:
         if not isinstance(values, dict):
             raise ValueError("calibration root is not an object")
         model = cls.from_dict(values)
-        if model.width <= 0 or model.height <= 0:
-            model = cls(width, height, model.fx, model.fy, model.cx, model.cy, model.distortion)
+        if not model._dimensions_declared:
+            model = cls(
+                width,
+                height,
+                model.fx,
+                model.fy,
+                model.cx,
+                model.cy,
+                model.distortion,
+            )
         return model.scaled(width, height)
 
 
@@ -205,7 +438,23 @@ class CameraCalibrationStore:
                     exc,
                 )
                 return None
+            if not model._dimensions_declared:
+                model = CameraModel(
+                    width,
+                    height,
+                    model.fx,
+                    model.fy,
+                    model.cx,
+                    model.cy,
+                    model.distortion,
+                )
             return model.scaled(width, height)
+
+    def count(self) -> int:
+        """Number of stored phone-camera calibrations."""
+        with self._lock:
+            self._refresh_locked()
+            return len(self._entries)
 
     def save(
         self,
@@ -391,7 +640,12 @@ def checkerboard_object_points(
     rows = max(2, int(rows))
     square_mm = max(0.1, float(square_mm))
     points = np.zeros((rows * cols, 3), dtype=np.float32)
-    grid = np.mgrid[0:cols, 0:rows].reshape(2, -1).T
+    # OpenCV reports chessboard corners row by row: the column index changes
+    # fastest and the row index changes slowest.  ``np.mgrid[0:cols, 0:rows]``
+    # has shape (2, cols, rows), so transpose it before flattening; the old
+    # reshape(2, -1).T produced column-major points and corrupted every
+    # calibration solved by the desktop wizard.
+    grid = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
     points[:, :2] = grid * square_mm
     return points
 
@@ -550,11 +804,8 @@ def local_point_from_pixel(
 def direction_from_pixel(
     model: CameraModel, camera_rotation, u: float, v: float
 ) -> np.ndarray:
-    """Unit direction in play space for a pixel ray."""
-    optical = np.array(
-        [(u - model.cx) / model.fx, (v - model.cy) / model.fy, 1.0],
-        dtype=np.float64,
-    )
+    """Unit direction in play space for a pixel ray (distortion-aware)."""
+    optical = model.unproject(u, v, 1.0)
     length = float(np.linalg.norm(optical))
     if length < 1e-12:
         return np.array([0.0, 0.0, -1.0], dtype=np.float64)

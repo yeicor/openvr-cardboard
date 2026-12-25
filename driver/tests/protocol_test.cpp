@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "driver_link.h"
 #include "protocol.h"
 
 using namespace ovrc;
@@ -104,6 +105,15 @@ int main()
 {
 	CHECK( proto::IsLittleEndian() );
 	CHECK( sizeof( proto::Header ) == 12 );
+
+	CHECK( AcceptStateSequence( 43, 42, 0.004 ) );
+	CHECK( !AcceptStateSequence( 42, 42, 0.004 ) );
+	CHECK( !AcceptStateSequence( 40, 42, 0.02 ) );
+	CHECK( AcceptStateSequence( 0, 42, 0.004 ) );
+	CHECK( AcceptStateSequence( 1, 0xFFFFFFFEu, 0.004 ) );
+	CHECK( !AcceptStateSequence( 0, 1, 0.004 ) );
+	CHECK( AcceptStateSequence( 0, 1, 1.0 ) );
+	CHECK( AcceptStateSequence( 0, 1, 0.6 ) );
 	CHECK( sizeof( proto::DevicePose ) == 56 );
 	CHECK( sizeof( proto::ControllerInput ) == 36 );
 	CHECK( sizeof( proto::Imu ) == 64 );

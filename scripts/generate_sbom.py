@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 import uuid
 from pathlib import Path
 from typing import Iterable, Optional
 
-# Fixed namespace so repeated SBOMs for the same lock file are byte-identical.
+# Fixed namespace so repeated SBOMs for the same lock file and version are
+# byte-identical.
 SBOM_NAMESPACE = uuid.UUID("6f6d2c1e-6a1c-5c1e-9f3b-2b1b2d4c5e6f")
 
 
@@ -25,7 +27,8 @@ class SbomError(RuntimeError):
 
 
 def _purl(name: str, version: str) -> str:
-    return f"pkg:pypi/{name.lower().replace('_', '-')}@{version}"
+    normalized = re.sub(r"[-_.]+", "-", name).lower()
+    return f"pkg:pypi/{normalized}@{version}"
 
 
 def components_from_lock(lock_path: Path) -> list[dict]:
@@ -56,7 +59,9 @@ def components_from_lock(lock_path: Path) -> list[dict]:
 
 
 def build_sbom(components: list[dict], version: str) -> dict:
-    digest = json.dumps(components, sort_keys=True).encode("utf-8")
+    digest = json.dumps(
+        {"components": components, "version": version}, sort_keys=True
+    ).encode("utf-8")
     serial = uuid.uuid5(SBOM_NAMESPACE, digest.hex())
     return {
         "bomFormat": "CycloneDX",

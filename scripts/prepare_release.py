@@ -113,8 +113,15 @@ def collect(
 
     wheel = _require(_first(python, "*.whl"), "Python wheel")
     sdist = _require(_first(python, "*.tar.gz"), "Python source distribution")
+    # Preserve the wheel's compatibility tags: when the optional native
+    # extension is compiled the wheel is platform/ABI-specific, while a
+    # pure-Python build stays ``py3-none-any``.
+    tags = wheel.name.split("-")[2:]
+    wheel_suffix = "-".join(tags) if tags else "py3-none-any.whl"
+    if not wheel_suffix.endswith(".whl"):
+        wheel_suffix = f"{wheel_suffix}.whl"
     outputs.append(
-        _copy(wheel, output / f"openvrcardboard-{version}-py3-none-any.whl")
+        _copy(wheel, output / f"openvrcardboard-{version}-{wheel_suffix}")
     )
     outputs.append(
         _copy(sdist, output / f"openvrcardboard-{version}.tar.gz")

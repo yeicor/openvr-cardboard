@@ -596,7 +596,7 @@ def generate_boards_pdf(
     boards: dict[str, BoardSpec],
     dictionary_name: str,
 ) -> Path:
-    """Write the vector marker-board PDF (A4 landscape) to ``output``."""
+    """Write the vector marker-board PDF (A4 portrait for the default set)."""
     cv2 = load_cv2()
     try:
         dictionary = get_dictionary(cv2, dictionary_name)
@@ -820,11 +820,11 @@ def generate_boards(
         "OpenVR Cardboard marker boards",
         f"Dictionary: {dictionary_name}",
         "",
-        "Print boards.pdf (preferred, vector) or boards.html at 100% / actual",
-        "size on white paper (A4 portrait). Disable 'fit to page',",
-        "'shrink to fit' and borderless scaling. Measure the printed 100 mm",
-        "ruler with a real ruler before cutting. Cut along the dashed line",
-        "and keep the white border outside the board.",
+        "Print boards.pdf (preferred vector, A4 portrait) or boards.html",
+        "(A4/Letter landscape) at 100% / actual size on white paper. Disable",
+        "'fit to page', 'shrink to fit' and borderless scaling. Measure the",
+        "printed 100 mm ruler with a real ruler before cutting. Cut along the",
+        "dashed line and keep the white border outside the board.",
         "",
     ]
     for board in boards.values():
@@ -873,17 +873,17 @@ def generate_calibration_board(
     sheet_w = board_w + 2.0 * margin
     sheet_h = board_h + 2.0 * margin
 
-    cells = []
+    rects = []
     for row in range(squares_y):
         for col in range(squares_x):
             if (row + col) % 2 == 0:
                 continue
-            cells.append(
+            rects.append(
                 f'<rect x="{margin + col * square:.3f}" '
                 f'y="{margin + row * square:.3f}" '
                 f'width="{square:.3f}" height="{square:.3f}" fill="#000"/>'
             )
-    cells = "\n    ".join(cells)
+    cells = "\n    ".join(rects)
     page = f"""<!doctype html>
 <html lang="en">
 <head>

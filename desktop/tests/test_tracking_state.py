@@ -1,8 +1,10 @@
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
+import openvrcardboard.tracking_state as tracking_state
 from openvrcardboard.config import TrackingConfig
 from openvrcardboard.fusion import PoseComposer
 from openvrcardboard.mathutil import (
@@ -106,6 +108,29 @@ def test_prediction_moves_with_velocity_and_grows_uncertainty():
     assert not far.valid
 
 
+def test_predicted_pose_angular_velocity_does_not_alias_filter(monkeypatch):
+    """Predicted snapshots must own their vectors on native and Python paths."""
+    times = np.arange(0.0, 0.5, 1.0 / 30.0)
+    for module in (getattr(tracking_state, "_native", None), None):
+        monkeypatch.setattr(tracking_state, "_native", module)
+        tracked = tracker()
+        yaw = from_axis_angle((0.0, 1.0, 0.0), 0.25)
+        feed(
+            tracked,
+            times,
+            (0.0, 1.5, 0.0),
+            lambda index: multiply(
+                from_axis_angle((0.0, 1.0, 0.0), 0.004 * index), yaw
+            ),
+        )
+        predicted = tracked.pose_at(times[-1] + 0.2)
+        assert predicted is not None
+        assert predicted.angular_velocity is not tracked.filter.angular_velocity
+        expected = predicted.angular_velocity.copy()
+        tracked.filter.angular_velocity[:] = expected + 5.0
+        assert predicted.angular_velocity == pytest.approx(expected)
+
+
 def test_rotation_is_filtered_as_a_quaternion():
     tracked = tracker()
     times = np.arange(0.0, 1.0, 1.0 / 30.0)
@@ -154,6 +179,111 @@ def test_reacquisition_after_a_long_gap_blends_without_snapping():
     assert blended.state == TrackingState.REACQUIRING
 
 
+def test_incomplete_first_measurement_does_not_acquire_tracking():
+    tracked = tracker()
+    assert (
+        tracked.observe(
+            measurement(
+                0.0,
+                (0.0, 1.5, 0.0),
+                marker_count=1,
+                marker_ids=(1,),
+            )
+        )
+        == TrackingState.LOST
+    )
+    assert tracked.pose_at(0.0) is None
+    # The next complete board measurement acquires normally.
+    assert tracked.observe(measurement(1.0 / 30.0, (0.0, 1.5, 0.0))) == TrackingState.TRACKING
+
+
+def test_close_central_marker_acquires_degraded_tracking():
+    tracked = tracker()
+    state = tracked.observe(
+        measurement(
+            0.0,
+            (0.0, 1.5, 0.0),
+            marker_count=1,
+            marker_ids=(0,),
+            primary_marker_side_px=320.0,
+            primary_marker_fraction=0.44,
+        )
+    )
+    assert state == TrackingState.DEGRADED
+    pose = tracked.pose_at(0.0)
+    assert pose is not None
+    assert pose.valid
+    assert pose.state == TrackingState.DEGRADED
+
+
+def test_distant_central_marker_does_not_seed_tracking():
+    tracked = tracker()
+    assert (
+        tracked.observe(
+            measurement(
+                0.0,
+                (0.0, 1.5, 0.0),
+                marker_count=1,
+                marker_ids=(0,),
+                primary_marker_side_px=35.0,
+                primary_marker_fraction=0.05,
+            )
+        )
+        == TrackingState.LOST
+    )
+
+
+def test_close_central_marker_reacquires_without_sticking_in_reacquiring():
+    tracked = tracker()
+    times = np.arange(0.0, 0.3, 1.0 / 30.0)
+    feed(tracked, times, (0.0, 1.5, 0.0))
+    # After a gap only the central marker is visible (peripherals out of frame).
+    state = tracked.observe(
+        measurement(
+            1.0,
+            (0.0, 1.5, 0.0),
+            marker_count=1,
+            marker_ids=(0,),
+            primary_marker_side_px=320.0,
+            primary_marker_fraction=0.44,
+        )
+    )
+    assert state == TrackingState.REACQUIRING
+    states = []
+    for index in range(1, 5):
+        states.append(
+            tracked.observe(
+                measurement(
+                    1.0 + index / 30.0,
+                    (0.0, 1.5, 0.0),
+                    marker_count=1,
+                    marker_ids=(0,),
+                    primary_marker_side_px=320.0,
+                    primary_marker_fraction=0.44,
+                )
+            )
+        )
+    assert TrackingState.DEGRADED in states
+    pose = tracked.pose_at(1.0 + 4 / 30.0)
+    assert pose is not None and pose.valid
+
+
+def test_incomplete_measurement_does_not_reacquire_after_gap():
+    tracked = tracker()
+    tracked.observe(measurement(0.0, (0.0, 1.5, 0.0)))
+    state = tracked.observe(
+        measurement(
+            1.0,
+            (0.0, 1.5, 0.0),
+            marker_count=1,
+            marker_ids=(0,),
+        )
+    )
+    assert state != TrackingState.TRACKING
+    pose = tracked.pose_at(1.0)
+    assert pose is None or not pose.valid or pose.state != TrackingState.TRACKING
+
+
 def test_degraded_state_when_markers_are_missing():
     tracked = tracker()
     tracked.observe(measurement(0.0, (0.0, 1.5, 0.0)))
@@ -184,6 +314,45 @@ def test_adaptive_noise_drops_at_rest_and_recovers_with_motion():
         static_noise_scale=0.2,
     )
     assert fixed._linear_noise_scale(0.0) == pytest.approx(1.0)
+
+
+def test_propagate_matches_dense_transition_and_process_noise():
+    rng = np.random.default_rng(11)
+    ekf = _ErrorStateEkf(
+        linear_acceleration_noise=2.5,
+        angular_acceleration_noise=7.0,
+        adaptive_noise=True,
+        static_noise_scale=0.2,
+    )
+    ekf.reset((0.0, 1.5, 0.0), (0.0, 0.0, 0.0, 1.0), 0.0)
+    ekf.velocity = rng.normal(0.0, 0.4, 3)
+    ekf.angular_velocity = rng.normal(0.0, 0.2, 3)
+    ekf.linear_acceleration = rng.normal(0.0, 0.5, 3)
+    base = rng.normal(0.0, 0.05, (12, 12))
+    ekf.covariance = base @ base.T + np.eye(12) * 1e-4
+    state = ekf._nominal_state()
+    state["covariance"] = ekf.covariance.copy()
+    state["velocity"] = ekf.velocity.copy()
+    state["angular_velocity"] = ekf.angular_velocity.copy()
+    dt = 1.0 / 120.0
+    acceleration_gain = 0.5
+    initial_covariance = ekf.covariance.copy()
+    ekf._propagate(state, dt, acceleration_gain)
+
+    transition = np.eye(12, dtype=np.float64)
+    transition[0:3, 3:6] = np.eye(3) * dt
+    transition[6:9, 9:12] = np.eye(3) * dt
+    speed = math.sqrt(float(np.dot(state["velocity"], state["velocity"])))
+    sa = ekf.linear_acceleration_noise * ekf._linear_noise_scale(speed)
+    sal = ekf.angular_acceleration_noise
+    process = np.zeros((12, 12), dtype=np.float64)
+    process[0:3, 0:3] = np.eye(3) * (sa * dt * dt * 0.5) ** 2
+    process[3:6, 3:6] = np.eye(3) * (sa * dt) ** 2
+    process[6:9, 6:9] = np.eye(3) * (sal * dt * dt * 0.5) ** 2
+    process[9:12, 9:12] = np.eye(3) * (sal * dt) ** 2
+    expected = transition @ initial_covariance @ transition.T + process
+    expected = ekf._stabilize_covariance(expected)
+    assert state["covariance"] == pytest.approx(expected, rel=1e-12, abs=1e-14)
 
 
 def test_ten_thousand_updates_keep_covariance_positive_definite():
@@ -237,3 +406,170 @@ def test_composed_stationary_hmd_is_steadier_than_raw_measurements():
     composed_jitter = jitter(composed)
     assert composed_jitter < 0.5 * raw_jitter
     assert np.mean(composed, axis=0) == pytest.approx(centre, abs=0.005)
+
+
+@pytest.mark.parametrize("native_module", ["native", None])
+def test_ekf_rejection_consumes_elapsed_time_without_double_propagation(
+    monkeypatch, native_module
+):
+    native = getattr(tracking_state, "_native", None)
+    if native_module == "native" and native is None:
+        pytest.skip("optional native extension is not built")
+    monkeypatch.setattr(
+        tracking_state, "_native", native if native_module == "native" else None
+    )
+    ekf = _ErrorStateEkf()
+    ekf.reset((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), 0.0)
+    ekf.velocity[:] = (1.0, 0.0, 0.0)
+    rejected = ekf.update(
+        np.array([10.0, 0.0, 0.0]),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        np.eye(3) * 1e-8,
+        np.eye(3) * 1e-8,
+        0.9,
+        0.1,
+    )
+    assert rejected is None
+    assert ekf.last_update_time == pytest.approx(0.1)
+    state, horizon = ekf.predict_to(0.2)
+    assert horizon == pytest.approx(0.1)
+    # 0.1 m was consumed by the rejected update and 0.1 m by the prediction.
+    assert state["position"][0] == pytest.approx(0.2, abs=0.03)
+
+
+@pytest.mark.parametrize("native_module", ["native", None])
+def test_ekf_backward_timestamp_does_not_rewind_clock(monkeypatch, native_module):
+    native = getattr(tracking_state, "_native", None)
+    if native_module == "native" and native is None:
+        pytest.skip("optional native extension is not built")
+    monkeypatch.setattr(
+        tracking_state, "_native", native if native_module == "native" else None
+    )
+    ekf = _ErrorStateEkf()
+    ekf.reset((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), 10.0)
+    accepted = ekf.update(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        np.eye(3) * 1e-4,
+        np.eye(3) * 1e-4,
+        0.9,
+        9.0,
+    )
+    assert accepted is not None and accepted["accepted"]
+    assert ekf.last_update_time == pytest.approx(10.0)
+    assert ekf.last_measurement_time == pytest.approx(10.0)
+    _, horizon = ekf.predict_to(10.5)
+    assert horizon == pytest.approx(0.5)
+
+
+def test_tracked_object_acceptance_counter_and_clock_monotonicity():
+    tracked = tracker()
+    assert tracked.observe(measurement(1.0, (0.0, 1.5, 0.0))) == TrackingState.TRACKING
+    assert tracked.accepted_count == 1
+    # A duplicate timestamp that the gate rejects must not look accepted.
+    rejected = tracked.observe(measurement(1.0, (5.0, 1.5, 0.0)))
+    assert rejected != TrackingState.TRACKING
+    assert tracked.accepted_count == 1
+    # An out-of-order observation is ignored before touching the filter.
+    state_before = tracked.state
+    update_count = tracked.filter.update_count
+    rejected_count = tracked.filter.rejected_count
+    assert tracked.observe(measurement(0.5, (5.0, 1.5, 0.0))) == state_before
+    assert tracked.accepted_count == 1
+    assert tracked.filter.update_count == update_count
+    assert tracked.filter.rejected_count == rejected_count
+    assert tracked.last_detection_time == pytest.approx(1.0)
+    assert tracked.last_capture_time == pytest.approx(1.0)
+    assert tracked.last_update_time == pytest.approx(1.0)
+    pose = tracked.pose_at(1.1)
+    assert pose is not None
+    assert pose.capture_time == pytest.approx(1.0)
+    assert pose.last_detection_time == pytest.approx(1.0)
+    assert np.linalg.norm(pose.position - [0.0, 1.5, 0.0]) < 1e-6
+
+
+def test_out_of_order_measurement_does_not_mutate_tracking_state():
+    tracked = tracker()
+    feed(tracked, [0.0, 0.1, 0.2, 0.3], (0.0, 1.5, 0.0))
+    assert tracked.state == TrackingState.TRACKING
+    pose_before = tracked.pose_at(0.3)
+    assert pose_before is not None
+    accepted_before = tracked.accepted_count
+    updates_before = tracked.filter.update_count
+    # Older capture timestamp is stale.
+    assert (
+        tracked.observe(measurement(0.15, (5.0, 1.5, 0.0)))
+        == TrackingState.TRACKING
+    )
+    # A newer capture processed at an older output timestamp is stale too.
+    assert (
+        tracked.observe(measurement(0.4, (5.0, 1.5, 0.0)), now=0.25)
+        == TrackingState.TRACKING
+    )
+    assert tracked.accepted_count == accepted_before
+    assert tracked.filter.update_count == updates_before
+    assert tracked.last_capture_time == pytest.approx(0.3)
+    assert tracked.last_update_time == pytest.approx(0.3)
+    pose_after = tracked.pose_at(0.3)
+    assert pose_after is not None
+    assert pose_after.position == pytest.approx(pose_before.position)
+    assert pose_after.capture_time == pytest.approx(0.3)
+
+def test_corrupt_measurement_fields_are_dropped_without_mutating_tracking():
+    corruptions = [
+        {"position": (float("nan"), 1.5, 0.0)},
+        {"rotation": (float("nan"), 0.0, 0.0, 1.0)},
+        {"rotation": (0.0, 0.0, 0.0, 0.0)},
+        {"position_covariance": np.full((3, 3), np.nan)},
+        {"orientation_covariance": np.full((3, 3), np.inf)},
+        {"confidence": float("nan")},
+        {"reprojection_error": float("inf")},
+    ]
+    for overrides in corruptions:
+        fresh = tracker()
+        bad = replace(measurement(0.0, (0.0, 1.5, 0.0)), **overrides)
+        assert fresh.observe(bad) == TrackingState.LOST
+        assert fresh.accepted_count == 0
+        assert fresh.pose_at(0.0) is None
+
+        tracked = tracker()
+        tracked.observe(measurement(0.0, (0.0, 1.5, 0.0)))
+        before = tracked.pose_at(0.0)
+        assert before is not None
+        state_before = tracked.state
+        updates_before = tracked.filter.update_count
+        accepted_before = tracked.accepted_count
+        bad_next = replace(
+            measurement(1.0 / 30.0, (0.0, 1.5, 0.0)), **overrides
+        )
+        assert tracked.observe(bad_next) == state_before
+        assert tracked.accepted_count == accepted_before
+        assert tracked.filter.update_count == updates_before
+        after = tracked.pose_at(0.0)
+        assert after is not None
+        assert after.position == pytest.approx(before.position)
+        assert after.rotation == pytest.approx(before.rotation)
+
+
+def test_nan_confidence_clamps_to_reject_instead_of_maximum_confidence():
+    value = replace(
+        measurement(0.0, (0.0, 1.5, 0.0)), confidence=float("nan")
+    )
+    assert value.confidence == pytest.approx(0.01)
+    tracked = tracker()
+    assert tracked.observe(value) == TrackingState.LOST
+    assert tracked.accepted_count == 0
+
+
+def test_pose_at_rejects_non_finite_timestamps_without_mutating_state():
+    tracked = tracker()
+    tracked.observe(measurement(0.0, (0.0, 1.5, 0.0)))
+    pose = tracked.pose_at(0.0)
+    assert pose is not None
+    state_before = tracked.state
+    last_output = tracked._last_output
+    assert tracked.pose_at(float("nan")) is None
+    assert tracked.pose_at(float("inf")) is None
+    assert tracked.pose_at(float("-inf")) is None
+    assert tracked.state == state_before
+    assert tracked._last_output is last_output

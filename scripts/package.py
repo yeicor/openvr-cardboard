@@ -143,6 +143,13 @@ def run_pyinstaller(out: Path, name: str, debug: bool) -> Path:
     for module in ("mediapipe", "cv2", "pygame", "mss", "imageio_ffmpeg"):
         if importlib.util.find_spec(module) is not None:
             command.extend(["--collect-all", module])
+    # The native hot-path extension is optional at runtime, but frozen builds
+    # should always ship it when it was compiled for this interpreter.
+    _sys_path()
+    if importlib.util.find_spec("openvrcardboard._native") is not None:
+        command.extend(["--hidden-import", "openvrcardboard._native"])
+    if importlib.util.find_spec("openvrcardboard._cuda") is not None:
+        command.extend(["--hidden-import", "openvrcardboard._cuda"])
     command.append(str(ROOT / "packaging" / "entry.py"))
     _run(command)
     folder = out / name
@@ -222,6 +229,22 @@ def prepare_folder(
             'export LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}"\n'
             ': "${XR_RUNTIME_JSON:=$HERE/openxr/share/openxr/1/openxr_monado.json}"\n'
             'export XR_RUNTIME_JSON\n'
+            '# The null compositor shares Vulkan textures with the application,\n'
+            '# so both processes must use the same GL-vendor-matching ICD.\n'
+            'if [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ]; then\n'
+            f'  ICD="$("$HERE/{name}" --print-vulkan-icd 2>/dev/null || true)"\n'
+            '  if [ -n "$ICD" ]; then\n'
+            '    VK_DRIVER_FILES="$ICD"\n'
+            '    VK_ICD_FILENAMES="$ICD"\n'
+            '    export VK_DRIVER_FILES VK_ICD_FILENAMES\n'
+            '  fi\n'
+            'elif [ -n "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ]; then\n'
+            '  VK_ICD_FILENAMES="$VK_DRIVER_FILES"\n'
+            '  export VK_ICD_FILENAMES\n'
+            'elif [ -n "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then\n'
+            '  VK_DRIVER_FILES="$VK_ICD_FILENAMES"\n'
+            '  export VK_DRIVER_FILES\n'
+            'fi\n'
             ': "${OVRC_CAPTURE_HOST:=127.0.0.1}"\n'
             ': "${OVRC_CAPTURE_PORT:=39102}"\n'
             ': "${OVRC_CAPTURE_FPS:=90}"\n'
@@ -307,7 +330,19 @@ def generate_markers(folder: Path) -> bool:
     except (subprocess.CalledProcessError, OSError) as error:
         print(f"warning: could not generate printable markers: {error}", file=sys.stderr)
         return False
-    return (output / "boards.html").is_file()
+    missing = [
+        name
+        for name in ("boards.html", "boards.pdf")
+        if not (output / name).is_file()
+    ]
+    if missing:
+        print(
+            "warning: printable marker generation did not write "
+            + ", ".join(missing),
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def make_archive(folder: Path, out: Path, kind: str) -> Path | None:
@@ -482,8 +517,14 @@ def main(argv: list[str] | None = None) -> int:
     ffmpeg = args.ffmpeg.expanduser().resolve() if args.ffmpeg else None
     if ffmpeg is not None and (not ffmpeg.is_file() or not os.access(ffmpeg, os.X_OK)):
         raise SystemExit(f"ffmpeg is not an executable file: {ffmpeg}")
-    prepare_folder(folder, args.name, driver, openxr, ffmpeg)
-    generate_markers(folder)
+    try:
+        prepare_folder(folder, args.name, driver, openxr, ffmpeg)
+        generate_markers(folder)
+    except BaseException:
+        # The portable folder is derived output; leave no half-prepared build
+        # behind for packaging to upload.
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
     archive = make_archive(folder, out, args.archive)
     appimage = make_appimage(folder, out, args.name) if args.appimage else None

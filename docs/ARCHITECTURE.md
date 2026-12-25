@@ -20,7 +20,7 @@ frames are used, and where each pose comes from. Wire formats are specified in
 │                                              │  ├─ CameraCapture          │ │
 │  ┌────────────────────────────┐              │  ├─ BoardTracker (ArUco)  │ │
 │  │ PySide6 window / CLI       │              │  └─ MediaPipe hands/body   │ │
-│  └────────────────────────────┘              │ GamepadManager @ 120 Hz    │ │
+│  └────────────────────────────┘              │ GamepadManager @ 250 Hz    │ │
 │                                              │ PhoneImuReceiver :39101    │ │
 │                                              │ VideoStreamServer :8765    │ │
 │                                              └──────────────┬─────────────┘ │
@@ -55,11 +55,14 @@ duplicated mono image.
 | --- | --- | --- |
 | Qt main | `MainWindow` | 4 Hz status refresh, preview repaint, settings |
 | `openvrcardboard-camera` | `CameraCapture` | Read newest webcam frame, retry on failure |
-| `openvrcardboard-tracking` | `TrackingWorker` | Run markers/hands/body on the newest frame, draw overlay |
-| `openvrcardboard-gamepad` | `GamepadManager` | Poll pygame pads, scan for hot-plug every 2 s |
+| `openvrcardboard-capture` | `TrackingWorker` | Wait for the next camera frame, grayscale + ArUco corner detection, hand off to the solver |
+| `openvrcardboard-tracking` | `TrackingWorker` | Finish board PnP/EKF updates and inference publication for each prepared frame |
+| `openvrcardboard-preview` | `TrackingWorker` | Annotate and mirror the latest preview frame at `ui.preview_fps` without blocking tracking |
+| `openvrcardboard-gamepad` | `GamepadManager` | Poll pygame pads, scan for hot-plug every 1 s |
 | `openvrcardboard-phone-imu` | `PhoneImuReceiver` | Receive IMU, order packets, answer clock pings |
-| `openvrcardboard-phone-camera` | `PhoneCameraReceiver` | Authenticate the phone camera socket, accept H.264 frames |
-| `openvrcardboard-camera-h264-*` | `_H264Decoder` | Decode Annex-B H.264 with ffmpeg, publish the newest BGR frame |
+| `openvrcardboard-phone-camera` | `PhoneCameraReceiver` | Authenticate the phone camera socket, accept H.264 frames, publish an ordered bounded FIFO |
+| `openvrcardboard-camera-cuda-decode` | `_CudaH264Decoder` | Decode Annex-B H.264 with `h264_cuvid` (or HEVC with `hevc_cuvid` for raw benchmark input), run the fused CUDA preprocessing and ArUco marker pipeline and publish pinned zero-copy planes |
+| `openvrcardboard-camera-h264-*` | `_H264Decoder` | CPU fallback: decode Annex-B H.264 with ffmpeg (`-threads 2`), publish decoded BGR frames |
 | `openvrcardboard-fusion` | `FusionWorker` | Compose and publish frames at `driver.state_rate_hz` |
 | `openvrcardboard-send` | `DriverLink` | Send the newest frame over UDP |
 | `openvrcardboard-recv` | `DriverLink` | Receive haptics/status from the driver |
@@ -69,9 +72,61 @@ duplicated mono image.
 
 Producers never block the fusion loop. `SharedState` keeps the newest marker,
 hand, body, phone and gamepad snapshots under an `RLock`; the fusion worker
-takes one consistent snapshot per frame. Camera and video each use a
+takes one consistent snapshot per frame. Local webcam and video each use a
 latest-frame buffer rather than a queue, so a slow consumer drops frames instead
-of building latency.
+of building latency. The phone camera instead keeps a small bounded FIFO of
+decoded frames (eight entries) with condition-variable wakeups: bursts from
+MediaCodec or the network are consumed in order at 240 FPS without being
+conflated, while the oldest pending frames are discarded if tracking falls
+behind so latency stays bounded. The capture/prepare thread hands at most one
+prepared frame at a time to the tracking thread; preview annotation runs on its
+own latest-job worker and throttles itself under tracking backpressure.
+
+On Linux/Windows with the optional `openvrcardboard._cuda` extension and an
+NVIDIA GPU, `PhoneCameraReceiver` selects `_CudaH264Decoder` instead of the
+ffmpeg subprocess. The extension's decode thread calls `h264_cuvid` through
+libavcodec, then a single fused CUDA kernel reads the NV12 device planes and
+writes full-resolution gray, area-downscaled detection gray (when
+`camera.marker_detection_width` is smaller than the stream), full-resolution
+BGR, area-averaged RGB for MediaPipe (when `tracking.inference_width/height`
+downscale the frame), and stripe-reduced brightness statistics. The same
+decode pass also runs an OpenCV-compatible ArUco marker pipeline on the device:
+the primary detection pass reads the downscaled detection gray when configured
+and otherwise the full-resolution gray; when that pass finds no markers, the
+detection image is downscaled and the host's empty-frame cadence allows it, a
+second pass runs on full-resolution gray. Candidate contours, component
+labelling, adaptive threshold and Otsu passes, marker identification, corner
+rotation and warp-cooperative subpixel refinement (OpenCV's IPP-equivalent
+bilinear patch, Gaussian mask and stopping rules) all run in CUDA, and accepted
+markers are sorted by ascending ID into the marker region. That region follows
+the brightness statistics in the pinned slot (256-aligned, included in
+`total_bytes`): a 64-byte magic/status/scale/count header plus fixed 40-byte
+accepted-marker records. Python parses the header, treats malformed or absent
+regions as CPU fallback, rescales downscaled corners and runs the existing
+full-resolution `cv2.cornerSubPix` refinement when needed. The host tracks the
+empty-frame counter from the synced header and passes retry eligibility to the
+next decode call.
+
+All outputs share one pinned host slot copied with asynchronous D2H transfers
+covering only the requested planes and the marker region, and are exposed
+through the buffer protocol as zero-copy NumPy views; a slot is returned to the
+pool when its views are released. The preprocessing kernel is launched once per
+decoded frame; when a plane is not requested its rows return immediately in the
+same launch and no D2H bytes are copied for it. `CudaDecoder` also accepts
+`codec="hevc"` for raw Annex-B HEVC benchmark clips; the Android phone upload
+remains H.264.
+
+Only planes requested by the pipeline are computed and copied. Gray,
+detection gray, brightness and markers are always available for tracking;
+full-resolution BGR follows the `ui.preview_fps` cadence (also serving
+calibration/`latest_copy()` via the newest colored frame), and the MediaPipe
+RGB plane follows `tracking.mediapipe_max_fps` only while hand or body tracking
+is enabled. Frames without BGR still carry `gray`/`detection_gray` and marker
+results into `BoardTracker._prepare_detection()`, and frames without a color
+image simply do not schedule preview rendering. If the extension is absent,
+extension loading or decoder creation fails, or a CUDA decoding error occurs
+mid-stream, the receiver falls back to the ffmpeg `_H264Decoder`; the rest of
+the tracking, fusion and UI pipeline is unchanged.
 
 ## 3. Coordinates
 
@@ -171,10 +226,13 @@ webcam frame
 
 ### Boards
 
-`BoardTracker.detect()` converts the frame to grayscale and runs
-`cv2.aruco.ArucoDetector` at capture resolution. Detected quads are grouped by
-their known marker IDs into the configured boards. Each board contributes all
-of its detected corners to one `solvePnPGeneric` problem; the planar IPPE
+`TrackingWorker` splits marker work into two pipelined stages.
+`BoardTracker._prepare_detection()` converts the frame to grayscale and runs
+`cv2.aruco.ArucoDetector` at capture resolution on the capture/prepare thread;
+`_finish_detection()` groups the detected quads by their known marker IDs and
+solves the boards on the tracking thread. `BoardTracker.detect()` remains the
+synchronous convenience wrapper for scripts and tests. Each board contributes
+all of its detected corners to one `solvePnPGeneric` problem; the planar IPPE
 solutions are scored by reprojection RMS and per-marker consistency, and the
 best solution is refined with Levenberg–Marquardt when
 `camera.marker_refine_pose` is true. A marker whose corners disagree with the
@@ -208,6 +266,14 @@ blends the new measurement over `marker_reacquire_frames` frames to avoid a
 visible snap. The planar PnP ambiguity (two almost equally good faces) is
 resolved by temporal continuity with the last accepted raw orientation; angular
 velocity is not extrapolated through the ambiguity.
+
+Because OpenCV releases the GIL inside `detectMarkers`, corner preparation and
+PnP/EKF solving genuinely overlap: at 720p the two stages each fit inside a
+4.17 ms frame budget even though their serialized sum is about 5 ms, which is
+what sustains 240 FPS. Annotated and mirrored preview rendering is submitted at
+`ui.preview_fps` to a separate latest-job worker. The tracking thread only
+publishes snapshots, so drawing text, projecting driver pose overlays and
+mirroring the image cannot add latency to pose updates.
 
 ### Hands
 
@@ -393,6 +459,8 @@ left and right halves optically.
 | Phone IMU gap | Estimator returns its last pose until `timeout_s` (1 s) |
 | Phone video slow | Newest frame replaces the queued one; hardware decoder skips to the next keyframe |
 | Encoder failure / no GPU | the encoder closes and the capture thread continues on the JPEG path |
+| CUDA extension / NVDEC unavailable | phone camera receiver uses the ffmpeg CPU H.264 fallback and keeps tracking |
+| CUDA decode error mid-stream | receiver requests a keyframe and replaces the failed backend with the ffmpeg fallback |
 | Phone lacks the codec decoder | Phone sends `video_fallback`; the desktop switches the session to JPEG |
 | Phone disconnects | WebSocket reconnects every 2 s on the phone; desktop drops the client |
 | Driver offline | Desktop keeps sending; haptics stop |

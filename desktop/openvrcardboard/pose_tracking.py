@@ -19,13 +19,21 @@ import numpy as np
 
 from .calibration import CameraModel
 from .filters import LandmarkSmoother, OneEuroFilter
-from .mathutil import clamp, normalize
+from .mathutil import (
+    OPTICAL_TO_VIEW,
+    clamp,
+    conjugate,
+    multiply,
+    normalize,
+    to_matrix,
+)
 from .mediapipe_models import (
     HAND_LANDMARKER,
     ModelUnavailable,
     pose_model_spec,
     resolve_model,
 )
+from .overlay import OverlayStyle, put_text
 from .pose_geometry import (
     HAND_CONNECTIONS,
     HAND_WRIST,
@@ -38,6 +46,7 @@ from .pose_geometry import (
     body_joint_names,
     body_pose_from_landmarks,
     hand_inputs_from_landmarks,
+    hand_model_points,
     hand_pose_from_landmarks,
 )
 
@@ -51,6 +60,7 @@ __all__ = [
     "body_joint_names",
     "body_pose_from_landmarks",
     "hand_inputs_from_landmarks",
+    "hand_model_points",
     "hand_pose_from_landmarks",
 ]
 
@@ -119,6 +129,26 @@ def _normalised_points(landmarks) -> np.ndarray:
     return np.array([(point.x, point.y) for point in landmarks], dtype=np.float64)
 
 
+def _rgb_image(frame_bgr, rgb=None) -> np.ndarray:
+    """Return contiguous RGB bytes for MediaPipe.
+
+    Hardware-decoded phone frames can carry a precomputed area-downscaled RGB
+    plane from the fused CUDA kernel, avoiding a per-frame BGR->RGB copy and
+    resize on the CPU.  All other camera sources keep the original path.
+    """
+    if rgb is not None:
+        image = np.asarray(rgb)
+        if image.ndim == 3 and image.shape[2] == 3:
+            if not image.flags["C_CONTIGUOUS"]:
+                image = np.ascontiguousarray(image)
+            return image
+    image = np.asarray(frame_bgr)
+    converted = image[:, :, ::-1] if image.ndim == 3 else image
+    if not converted.flags["C_CONTIGUOUS"]:
+        converted = np.ascontiguousarray(converted)
+    return converted
+
+
 def _close_landmarker(landmarker, label: str) -> None:
     """Close a MediaPipe landmarker without leaving a poisonous __del__.
 
@@ -161,6 +191,7 @@ class HandTracker:
         self.camera_position = np.asarray(camera_position, dtype=np.float64).reshape(3)
         self.camera_rotation = normalize(camera_rotation)
         self.palm_width_m = max(0.03, float(palm_width_m))
+        self._model_size = (int(model.width), int(model.height))
         self.max_fps = max(1, int(max_fps))
         self.swap_hands = bool(swap_hands)
         self.min_detection_confidence = float(min_detection_confidence)
@@ -232,22 +263,34 @@ class HandTracker:
         )
 
     def process(
-        self, frame_bgr, timestamp: Optional[float] = None
+        self,
+        frame_bgr,
+        timestamp: Optional[float] = None,
+        rgb=None,
+        model: Optional[CameraModel] = None,
     ) -> dict[str, HandObservation]:
         now = time.monotonic() if timestamp is None else float(timestamp)
         if self.max_fps > 0 and self._last_time > 0.0:
             if now - self._last_time < 1.0 / self.max_fps:
                 return self._last_result
         self._ensure()
+        active_model = self.model if model is None else model
+        model_size = (int(active_model.width), int(active_model.height))
+        if model_size != self._model_size:
+            # Landmark smoothers operate in pixel space, so a source switch
+            # that changes resolution must not blend coordinates from two
+            # different intrinsic frames.
+            self._landmark_filters.clear()
+            self._last_seen.clear()
+            self._model_size = model_size
         mp, _, _ = _load_mediapipe()
-        image = np.asarray(frame_bgr)
-        rgb = image[:, :, ::-1] if image.ndim == 3 else image
-        if not rgb.flags["C_CONTIGUOUS"]:
-            rgb = np.ascontiguousarray(rgb)
+        rgb = _rgb_image(frame_bgr, rgb)
         stamp_ms = _video_timestamp(now, self._last_timestamp_ms)
         started = time.perf_counter()
+        landmarker = self._landmarker
+        assert landmarker is not None
         try:
-            result = self._landmarker.detect_for_video(
+            result = landmarker.detect_for_video(
                 mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), stamp_ms
             )
         except Exception as exc:
@@ -257,8 +300,10 @@ class HandTracker:
                 )
                 try:
                     self._ensure(force_cpu=True)
+                    landmarker = self._landmarker
+                    assert landmarker is not None
                     stamp_ms = _video_timestamp(now, self._last_timestamp_ms)
-                    result = self._landmarker.detect_for_video(
+                    result = landmarker.detect_for_video(
                         mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
                         stamp_ms,
                     )
@@ -301,7 +346,7 @@ class HandTracker:
             if self.swap_hands:
                 label = "left" if label == "right" else "right"
             points = _normalised_points(landmarks)
-            pixels = _pixels(points, self.model.width, self.model.height)
+            pixels = _pixels(points, active_model.width, active_model.height)
             smoother = self._landmark_filters.get(label)
             last_seen = self._last_seen.get(label, 0.0)
             if smoother is None:
@@ -317,7 +362,7 @@ class HandTracker:
             pixels = smoother.filter(pixels, now)
             observation = hand_pose_from_landmarks(
                 pixels,
-                self.model,
+                active_model,
                 self.camera_position,
                 self.camera_rotation,
                 self.palm_width_m,
@@ -354,35 +399,225 @@ class HandTracker:
             "error": self._error,
         }
 
-    def draw(self, frame_bgr, observations: dict[str, HandObservation]):
-        try:
-            import cv2
-        except ImportError:  # pragma: no cover
+    def draw(
+        self,
+        frame_bgr,
+        observations: dict[str, HandObservation],
+        cv2_module=None,
+        model: Optional[CameraModel] = None,
+    ):
+        if not observations:
             return frame_bgr
-        for side, observation in observations.items():
-            points = observation.landmarks.astype(np.int32)
-            for start, end in HAND_CONNECTIONS:
-                cv2.line(
-                    frame_bgr,
-                    tuple(points[start]),
-                    tuple(points[end]),
-                    (80, 200, 255) if side == "left" else (255, 170, 80),
-                    2,
+        if cv2_module is None:
+            try:
+                import cv2
+            except ImportError:  # pragma: no cover
+                return frame_bgr
+        else:
+            cv2 = cv2_module
+        # Convert play-space points back to the optical camera frame once per
+        # preview frame; the model, axes and detected landmark overlay all
+        # share this camera transform.
+        style = OverlayStyle.for_frame(frame_bgr)
+        skeleton_thickness = style.px(2)
+        joint_radius = max(1, style.px(3))
+        dot_radius = max(1, style.px(1))
+        label_thickness = max(2, style.px(2))
+        q_camera = normalize(multiply(self.camera_rotation, OPTICAL_TO_VIEW))
+        camera_inverse = to_matrix(conjugate(q_camera))
+        pixel_model = self.model if model is None else model
+        preview_model = pixel_model
+        landmark_scale = np.ones(2, dtype=np.float64)
+        try:
+            height, width = np.asarray(frame_bgr).shape[:2]
+            if width > 0 and height > 0:
+                preview_model = pixel_model.scaled(width, height)
+                landmark_scale = np.array(
+                    [
+                        width / max(1, pixel_model.width),
+                        height / max(1, pixel_model.height),
+                    ],
+                    dtype=np.float64,
                 )
-            for point in points:
-                cv2.circle(frame_bgr, tuple(point), 2, (255, 255, 255), -1)
-            label = f"{side} pin {observation.pinch:.2f} grip {observation.grip:.2f}"
-            cv2.putText(
+        except Exception:
+            pass
+        for side, observation in observations.items():
+            color = (80, 200, 255) if side == "left" else (255, 170, 80)
+            raw_points = np.asarray(observation.landmarks, dtype=np.float64)
+            if raw_points.ndim != 2 or raw_points.shape[0] < 21 or raw_points.shape[1] < 2:
+                raw_points = np.full((21, 2), np.nan, dtype=np.float64)
+            raw_points = raw_points[:21, :2] * landmark_scale
+            valid_points = np.all(np.isfinite(raw_points), axis=1)
+            points = np.zeros((21, 2), dtype=np.int32)
+            if np.any(valid_points):
+                points[valid_points] = np.rint(raw_points[valid_points]).astype(np.int32)
+            draw_points = None
+            label_anchor = None
+            try:
+                local = hand_model_points(
+                    self.palm_width_m,
+                    observation.grip,
+                    observation.pinch,
+                    observation.side or side,
+                )
+                rotation = to_matrix(observation.rotation)
+                play_points = local @ rotation.T + observation.position
+                projected = self._project_play_points(
+                    play_points, camera_inverse, preview_model
+                )
+            except Exception:
+                projected = None
+            if projected is not None:
+                draw_points = np.rint(projected).astype(np.int32)
+                # Keep valid image landmarks visible as small dots beneath the
+                # 3D model without duplicating the skeleton.
+                for index in np.nonzero(valid_points)[0]:
+                    if np.any(points[index] != 0):
+                        cv2.circle(
+                            frame_bgr,
+                            tuple(points[index]),
+                            dot_radius,
+                            (230, 230, 230),
+                            -1,
+                        )
+                for start, end in HAND_CONNECTIONS:
+                    cv2.line(
+                        frame_bgr,
+                        tuple(draw_points[start]),
+                        tuple(draw_points[end]),
+                        color,
+                        skeleton_thickness,
+                    )
+                for point in draw_points:
+                    cv2.circle(
+                        frame_bgr,
+                        tuple(point),
+                        joint_radius,
+                        (255, 255, 255),
+                        -1,
+                    )
+                # Local X/Y/Z axes anchored at the palm pose, mirroring the
+                # board preview's RGB axis triad.
+                axis_local = np.array(
+                    [
+                        [0.0, 0.0, 0.0],
+                        [0.04, 0.0, 0.0],
+                        [0.0, 0.04, 0.0],
+                        [0.0, 0.0, 0.04],
+                    ],
+                    dtype=np.float64,
+                )
+                axis_play = axis_local @ rotation.T + observation.position
+                axis_projected = self._project_play_points(
+                    axis_play, camera_inverse, preview_model
+                )
+                if axis_projected is not None:
+                    axes = [
+                        tuple(int(round(value)) for value in point)
+                        for point in axis_projected
+                    ]
+                    origin, x_tip, y_tip, z_tip = axes
+                    cv2.line(
+                        frame_bgr,
+                        origin,
+                        x_tip,
+                        (40, 40, 240),
+                        skeleton_thickness,
+                        cv2.LINE_AA,
+                    )
+                    cv2.line(
+                        frame_bgr,
+                        origin,
+                        y_tip,
+                        (40, 220, 40),
+                        skeleton_thickness,
+                        cv2.LINE_AA,
+                    )
+                    cv2.line(
+                        frame_bgr,
+                        origin,
+                        z_tip,
+                        (240, 160, 40),
+                        skeleton_thickness,
+                        cv2.LINE_AA,
+                    )
+                    cv2.circle(
+                        frame_bgr,
+                        origin,
+                        joint_radius,
+                        (255, 255, 255),
+                        -1,
+                    )
+                label_anchor = draw_points[HAND_WRIST] + np.array(
+                    [0, style.px(18)]
+                )
+            else:
+                # Fallback when the pose cannot be projected (for example a
+                # degenerate pose): keep the raw 2D landmark overlay useful.
+                draw_points = points
+                for start, end in HAND_CONNECTIONS:
+                    if not valid_points[start] or not valid_points[end]:
+                        continue
+                    cv2.line(
+                        frame_bgr,
+                        tuple(points[start]),
+                        tuple(points[end]),
+                        color,
+                        skeleton_thickness,
+                    )
+                for index in np.nonzero(valid_points)[0]:
+                    cv2.circle(
+                        frame_bgr,
+                        tuple(points[index]),
+                        max(1, style.px(2)),
+                        (255, 255, 255),
+                        -1,
+                    )
+                if valid_points[HAND_WRIST]:
+                    anchor = points[HAND_WRIST]
+                elif np.any(valid_points):
+                    anchor = points[int(np.nonzero(valid_points)[0][0])]
+                else:
+                    anchor = np.array([style.px(12), style.px(24)], dtype=np.int32)
+                label_anchor = anchor + np.array([0, style.px(18)])
+            label = (
+                f"{side} pin {observation.pinch:.2f} "
+                f"grip {observation.grip:.2f} d={observation.depth:.2f}m"
+            )
+            put_text(
+                cv2,
                 frame_bgr,
                 label,
-                tuple(points[HAND_WRIST] + np.array([0, 18])),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                tuple(label_anchor),
                 (255, 255, 255),
-                1,
-                cv2.LINE_AA,
+                font_scale=style.font(0.65),
+                thickness=label_thickness,
+                style=style,
             )
         return frame_bgr
+
+    def _project_play_points(
+        self, positions, camera_inverse, model: Optional[CameraModel] = None
+    ) -> Optional[np.ndarray]:
+        try:
+            projection_model = self.model if model is None else model
+            points = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+            optical = (points - self.camera_position) @ camera_inverse.T
+            if np.any(optical[:, 2] <= 1e-4):
+                return None
+            matrix = projection_model.matrix
+            projected = np.empty((len(optical), 2), dtype=np.float64)
+            projected[:, 0] = (
+                matrix[0, 0] * optical[:, 0] / optical[:, 2] + matrix[0, 2]
+            )
+            projected[:, 1] = (
+                matrix[1, 1] * optical[:, 1] / optical[:, 2] + matrix[1, 2]
+            )
+            if not np.all(np.isfinite(projected)):
+                return None
+            return projected
+        except Exception:
+            return None
 
     def _release_landmarker(self) -> None:
         landmarker = self._landmarker
@@ -428,6 +663,7 @@ class BodyTracker:
         self.camera_rotation = normalize(camera_rotation)
         self.shoulder_width_m = float(shoulder_width_m)
         self.hip_width_m = float(hip_width_m)
+        self._model_size = (int(model.width), int(model.height))
         self.body_scale = float(body_scale)
         self.position_offset = tuple(float(v) for v in position_offset)
         self.max_fps = max(1, int(max_fps))
@@ -513,22 +749,32 @@ class BodyTracker:
         )
 
     def process(
-        self, frame_bgr, timestamp: Optional[float] = None
+        self,
+        frame_bgr,
+        timestamp: Optional[float] = None,
+        rgb=None,
+        model: Optional[CameraModel] = None,
     ) -> Optional[BodyObservation]:
         now = time.monotonic() if timestamp is None else float(timestamp)
         if self.max_fps > 0 and self._last_time > 0.0:
             if now - self._last_time < 1.0 / self.max_fps:
                 return self._last_result
         self._ensure()
+        active_model = self.model if model is None else model
+        model_size = (int(active_model.width), int(active_model.height))
+        if model_size != self._model_size:
+            self._landmark_filter = None
+            self._depth_filter.reset()
+            self._last_seen = 0.0
+            self._model_size = model_size
         mp, _, _ = _load_mediapipe()
-        image = np.asarray(frame_bgr)
-        rgb = image[:, :, ::-1] if image.ndim == 3 else image
-        if not rgb.flags["C_CONTIGUOUS"]:
-            rgb = np.ascontiguousarray(rgb)
+        rgb = _rgb_image(frame_bgr, rgb)
         stamp_ms = _video_timestamp(now, self._last_timestamp_ms)
         started = time.perf_counter()
+        landmarker = self._landmarker
+        assert landmarker is not None
         try:
-            result = self._landmarker.detect_for_video(
+            result = landmarker.detect_for_video(
                 mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), stamp_ms
             )
         except Exception as exc:
@@ -538,8 +784,10 @@ class BodyTracker:
                 )
                 try:
                     self._ensure(force_cpu=True)
+                    landmarker = self._landmarker
+                    assert landmarker is not None
                     stamp_ms = _video_timestamp(now, self._last_timestamp_ms)
-                    result = self._landmarker.detect_for_video(
+                    result = landmarker.detect_for_video(
                         mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
                         stamp_ms,
                     )
@@ -570,7 +818,7 @@ class BodyTracker:
             [float(getattr(point, "visibility", 1.0)) for point in landmarks],
             dtype=np.float64,
         )
-        pixels = _pixels(points, self.model.width, self.model.height)
+        pixels = _pixels(points, active_model.width, active_model.height)
         if self._landmark_filter is None:
             self._landmark_filter = LandmarkSmoother(
                 33,
@@ -582,19 +830,29 @@ class BodyTracker:
         elif self._last_seen > 0.0 and now - self._last_seen > 1.0:
             self._landmark_filter.reset()
             self._depth_filter.reset()
-        pixels = self._landmark_filter.filter(pixels, now)
+        pixels = self._landmark_filter.filter(
+            pixels,
+            now,
+            weights=visibility,
+            min_weight=self.min_visibility,
+        )
         raw_depth = _body_depth(
             pixels,
-            self.model,
+            active_model,
             self.shoulder_width_m,
             self.hip_width_m,
             visibility=visibility,
             min_visibility=self.min_visibility,
         )
+        if raw_depth is None:
+            # No visible body width or torso allows a real depth estimate;
+            # publishing the old fixed 2.5 m fallback invented a pose.
+            self._last_result = None
+            return None
         depth = self._depth_filter.filter(raw_depth, now)
         observation = body_pose_from_landmarks(
             pixels,
-            self.model,
+            active_model,
             self.camera_position,
             self.camera_rotation,
             self.shoulder_width_m,
@@ -630,27 +888,81 @@ class BodyTracker:
             "error": self._error,
         }
 
-    def draw(self, frame_bgr, observation: Optional[BodyObservation]):
+    def draw(
+        self,
+        frame_bgr,
+        observation: Optional[BodyObservation],
+        cv2_module=None,
+        model: Optional[CameraModel] = None,
+    ):
         if observation is None:
             return frame_bgr
+        if cv2_module is None:
+            try:
+                import cv2
+            except ImportError:  # pragma: no cover
+                return frame_bgr
+        else:
+            cv2 = cv2_module
+        style = OverlayStyle.for_frame(frame_bgr)
+        pixel_model = self.model if model is None else model
+        points = np.asarray(observation.landmarks, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] < 2:
+            points = np.zeros((0, 2), dtype=np.float64)
+        else:
+            points = points[:, :2].copy()
         try:
-            import cv2
-        except ImportError:  # pragma: no cover
-            return frame_bgr
-        points = observation.landmarks.astype(np.int32)
+            height, width = np.asarray(frame_bgr).shape[:2]
+            if width > 0 and height > 0 and (
+                width != pixel_model.width or height != pixel_model.height
+            ):
+                points = points * np.array(
+                    [
+                        width / max(1, pixel_model.width),
+                        height / max(1, pixel_model.height),
+                    ],
+                    dtype=np.float64,
+                )
+        except Exception:
+            pass
+        valid_points = np.all(np.isfinite(points), axis=1)
+        pixel_points = np.zeros((points.shape[0], 2), dtype=np.int32)
+        if np.any(valid_points):
+            pixel_points[valid_points] = points[valid_points].astype(np.int32)
+        skeleton_thickness = style.px(2)
         for start, end in POSE_CONNECTIONS:
-            cv2.line(frame_bgr, tuple(points[start]), tuple(points[end]), (90, 230, 140), 2)
-        for point in points:
-            cv2.circle(frame_bgr, tuple(point), 2, (255, 255, 255), -1)
-        cv2.putText(
+            if (
+                start >= len(pixel_points)
+                or end >= len(pixel_points)
+                or not valid_points[start]
+                or not valid_points[end]
+            ):
+                continue
+            cv2.line(
+                frame_bgr,
+                tuple(pixel_points[start]),
+                tuple(pixel_points[end]),
+                (90, 230, 140),
+                skeleton_thickness,
+            )
+        joint_radius = max(1, style.px(2))
+        for index in np.nonzero(valid_points)[0]:
+            cv2.circle(
+                frame_bgr, tuple(pixel_points[index]), joint_radius, (255, 255, 255), -1
+            )
+        origin = (
+            style.px(8),
+            max(style.px(18), style.height - style.px(12)),
+        )
+        put_text(
+            cv2,
             frame_bgr,
             f"body depth {observation.depth:.2f} m",
-            (8, max(18, frame_bgr.shape[0] - 12) if hasattr(frame_bgr, "shape") else 18),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
+            origin,
             (220, 255, 220),
-            1,
-            cv2.LINE_AA,
+            font_scale=style.font(0.65),
+            thickness=max(2, style.px(2)),
+            style=style,
         )
         return frame_bgr
 

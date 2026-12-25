@@ -7,8 +7,10 @@ import pytest
 from openvrcardboard.calibration import (
     CameraCalibrationStore,
     CameraModel,
+    calibrate_camera_views,
     camera_model_for_config,
     camera_pose,
+    checkerboard_object_points,
     direction_from_pixel,
     local_point_from_pixel,
     optical_point_to_play,
@@ -62,6 +64,191 @@ def test_save_load_roundtrip_and_scaling(tmp_path):
     assert smaller.cx == pytest.approx(320.0)
 
 
+def test_load_legacy_file_without_dimensions_does_not_scale(tmp_path):
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "camera_matrix": [
+                    [900.0, 0.0, 640.0],
+                    [0.0, 910.0, 360.0],
+                    [0.0, 0.0, 1.0],
+                ],
+                "distortion_coefficients": [0.1, -0.2, 0.0, 0.0, 0.05],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = CameraModel.load(path, 640, 360)
+    assert loaded.width == 640
+    assert loaded.height == 360
+    assert loaded.fx == pytest.approx(900.0)
+    assert loaded.fy == pytest.approx(910.0)
+    assert loaded.cx == pytest.approx(640.0)
+    assert loaded.cy == pytest.approx(360.0)
+
+
+def test_store_legacy_entry_without_dimensions_does_not_scale(tmp_path):
+    path = tmp_path / "phone_calibrations.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cameras": {
+                    "phone:Legacy:0": {
+                        "camera_matrix": [
+                            [900.0, 0.0, 640.0],
+                            [0.0, 910.0, 360.0],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        "distortion_coefficients": [0.0] * 5,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = CameraCalibrationStore(path)
+    model = store.get("phone:Legacy:0", 640, 360)
+    assert model is not None
+    assert model.width == 640
+    assert model.height == 360
+    assert model.fx == pytest.approx(900.0)
+    assert model.fy == pytest.approx(910.0)
+    assert model.cx == pytest.approx(640.0)
+    assert model.cy == pytest.approx(360.0)
+
+
+def test_direct_constructor_still_clamps_invalid_dimensions():
+    model = CameraModel(0, -5, 900.0, 900.0, 10.0, 10.0)
+    assert model.width == 1
+    assert model.height == 1
+    assert model.to_dict()["width"] == 1
+    assert model.to_dict()["height"] == 1
+
+
+def test_checkerboard_object_points_are_row_major():
+    points = checkerboard_object_points(cols=3, rows=2, square_mm=25.0)
+    assert points.shape == (6, 3)
+    # OpenCV returns chessboard corners row by row, so X varies fastest.
+    np.testing.assert_allclose(
+        points[:3, :2], [[0.0, 0.0], [25.0, 0.0], [50.0, 0.0]]
+    )
+    np.testing.assert_allclose(
+        points[3:, :2], [[0.0, 25.0], [25.0, 25.0], [50.0, 25.0]]
+    )
+    assert np.all(points[:, 2] == 0.0)
+
+
+def test_calibrate_camera_views_recovers_synthetic_intrinsics():
+    cv2 = pytest.importorskip("cv2")
+    cols, rows, square = 5, 4, 30.0
+    truth = CameraModel(640, 480, 600.0, 600.0, 320.0, 240.0)
+    object_points = checkerboard_object_points(cols, rows, square).astype(np.float64)
+    poses = [
+        (np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 600.0])),
+        (np.array([0.5, 0.0, 0.0]), np.array([-40.0, 10.0, 650.0])),
+        (np.array([0.0, 0.6, 0.0]), np.array([30.0, -20.0, 700.0])),
+        (np.array([0.4, 0.5, 0.0]), np.array([0.0, 30.0, 750.0])),
+        (np.array([-0.5, 0.3, 0.0]), np.array([20.0, 0.0, 680.0])),
+        (np.array([0.2, -0.6, 0.0]), np.array([-20.0, -30.0, 620.0])),
+    ]
+    views = []
+    for rvec, tvec in poses:
+        projected, _ = cv2.projectPoints(
+            object_points, rvec, tvec, truth.matrix, np.zeros(5)
+        )
+        views.append(projected.astype(np.float32))
+    model, rms, errors = calibrate_camera_views(views, (640, 480), cols, rows, square)
+    # The old column-major object points produced an rms of ~5e5 and nonsense
+    # intrinsics for these exact synthetic views.
+    assert rms < 0.1
+    assert np.max(errors) < 0.1
+    assert model.fx == pytest.approx(600.0, rel=1e-3)
+    assert model.fy == pytest.approx(600.0, rel=1e-3)
+    assert model.cx == pytest.approx(320.0, abs=0.5)
+    assert model.cy == pytest.approx(240.0, abs=0.5)
+
+
+def test_load_rejects_implausible_intrinsics_and_falls_back(tmp_path):
+    path = tmp_path / "camera_calibration.json"
+    path.write_text(
+        json.dumps(
+            {
+                "width": 1280,
+                "height": 720,
+                "camera_matrix": [
+                    [810.448, 0.0, 770.047],
+                    [0.0, 174.475, 87.916],
+                    [0.0, 0.0, 1.0],
+                ],
+                "distortion_coefficients": [
+                    0.773607,
+                    -0.039455,
+                    0.197843,
+                    -0.511797,
+                    0.0,
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="implausible"):
+        CameraModel.load(path, 1280, 720)
+
+    config = CameraConfig(
+        width=1280,
+        height=720,
+        calibration_file=str(path),
+        horizontal_fov_deg=90.0,
+    )
+    model, warnings = camera_model_for_config(config, tmp_path)
+    assert model.fx == pytest.approx(640.0)
+    assert model.fy == pytest.approx(640.0)
+    assert any("could not load camera calibration" in text for text in warnings)
+
+
+def test_store_get_rejects_implausible_calibration(tmp_path):
+    path = tmp_path / "phone_calibrations.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cameras": {
+                    "phone:Bad:0": {
+                        "width": 1280,
+                        "height": 720,
+                        "camera_matrix": [
+                            [810.448, 0.0, 770.047],
+                            [0.0, 174.475, 87.916],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        "distortion_coefficients": [0.0] * 5,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = CameraCalibrationStore(path)
+    assert store.get("phone:Bad:0", 1280, 720) is None
+
+
+@pytest.mark.parametrize(
+    "intrinsics",
+    [
+        (900.0, 900.0, float("nan"), 360.0),
+        (0.0, 900.0, 640.0, 360.0),
+        (900.0, 900.0, -5000.0, 360.0),
+    ],
+    ids=("non-finite", "non-positive-focal", "far-principal-point"),
+)
+def test_direct_constructor_validates_intrinsics(intrinsics):
+    fx, fy, cx, cy = intrinsics
+    with pytest.raises(ValueError):
+        CameraModel(1280, 720, fx, fy, cx, cy)
+
+
 def test_load_rejects_bad_matrix(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text(json.dumps({"width": 100, "height": 100, "camera_matrix": [[1, 2]]}))
@@ -95,10 +282,13 @@ def test_calibration_store_keeps_one_entry_per_camera(tmp_path):
     store = CameraCalibrationStore(path)
     first = CameraModel(1280, 720, 900.0, 910.0, 640.0, 360.0, [0.1, 0.0, 0.0, 0.0, 0.0])
     second = CameraModel(1280, 720, 1000.0, 1010.0, 650.0, 370.0)
+    assert store.count() == 0
     store.save("phone:One:0", first, "One rear camera")
     store.save("phone:Two:1", second, "Two rear camera")
+    assert store.count() == 2
 
     reloaded = CameraCalibrationStore(path)
+    assert reloaded.count() == 2
     one = reloaded.get("phone:One:0", 1280, 720)
     two = reloaded.get("phone:Two:1", 1280, 720)
     assert one is not None and one.fx == pytest.approx(900.0)
@@ -193,3 +383,54 @@ def test_optical_to_view_rotates_180_about_x():
     assert rotated == pytest.approx([0.0, -1.0, 0.0])
     rotated = rotate(OPTICAL_TO_VIEW, np.array([0.0, 0.0, 1.0]))
     assert rotated == pytest.approx([0.0, 0.0, -1.0])
+
+
+@pytest.mark.parametrize(
+    "distortion",
+    [
+        [-0.18, 0.04, 0.001, -0.002, 0.01],
+        [-0.12, 0.02, -0.0005, 0.001, 0.0, 0.01, -0.003, 0.0008],
+    ],
+    ids=("plumb-bob", "rational"),
+)
+def test_distorted_project_and_unproject_roundtrip(distortion):
+    model = CameraModel(640, 480, 600.0, 610.0, 320.0, 240.0, distortion)
+    optical = np.array([0.45, -0.35, 2.5])
+    u, v = model.project(optical)
+    assert np.isfinite([u, v]).all()
+    recovered = model.unproject(u, v, 2.5)
+    assert recovered == pytest.approx(optical, abs=1e-9)
+    # Distortion actually changed the pinhole pixel.
+    assert abs(u - (model.fx * optical[0] / optical[2] + model.cx)) > 0.1
+    ray = model.unproject(u, v, 1.0)
+    assert ray[:2] == pytest.approx(optical[:2] / optical[2], abs=1e-9)
+
+
+def test_direction_from_pixel_uses_calibrated_distortion():
+    _, rotation = camera_pose(CameraConfig())
+    model = CameraModel(
+        640, 480, 600.0, 600.0, 320.0, 240.0,
+        [-0.2, 0.05, 0.002, -0.001, 0.01],
+    )
+    direction = direction_from_pixel(model, rotation, 520.0, 180.0)
+    ray = model.unproject(520.0, 180.0, 1.0)
+    expected = rotate(
+        OPTICAL_TO_VIEW,
+        ray / np.linalg.norm(ray),
+    )
+    # For the default camera rotation, the optical ray is rotated by 180 deg
+    # about X before entering play space.
+    expected = rotate(rotation, expected)
+    assert direction == pytest.approx(expected, abs=1e-9)
+
+
+def test_distortion_projection_matches_opencv():
+    cv2 = pytest.importorskip("cv2")
+    distortion = np.array([-0.18, 0.04, 0.001, -0.002, 0.01])
+    model = CameraModel(640, 480, 600.0, 610.0, 320.0, 240.0, distortion)
+    points = np.array([[0.45, -0.35, 2.5], [-0.3, 0.2, 1.8]], dtype=np.float64)
+    rvec = np.zeros(3, dtype=np.float64)
+    tvec = np.zeros(3, dtype=np.float64)
+    projected, _ = cv2.projectPoints(points, rvec, tvec, model.matrix, distortion)
+    for point, expected in zip(points, projected.reshape(-1, 2)):
+        assert model.project(point) == pytest.approx(expected, abs=1e-8)

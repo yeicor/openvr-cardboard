@@ -122,6 +122,7 @@ typedef void (*PFN_glGetTexImage)(GLenum, GLint, GLenum, GLenum, void *);
 typedef void (*PFN_glGetIntegerv)(GLenum, GLint *);
 typedef void (*PFN_glPixelStorei)(GLenum, GLint);
 typedef void (*PFN_glBindTexture)(GLenum, GLuint);
+typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -167,6 +168,7 @@ static PFN_glGetTexImage p_glGetTexImage;
 static PFN_glGetIntegerv p_glGetIntegerv;
 static PFN_glPixelStorei p_glPixelStorei;
 static PFN_glBindTexture p_glBindTexture;
+static PFN_glBindBuffer p_glBindBuffer;
 
 static XrResult (*real_xrCreateSwapchain)(XrSession, const XrSwapchainCreateInfo *, XrSwapchain *);
 static XrResult (*real_xrDestroySwapchain)(XrSwapchain);
@@ -227,6 +229,10 @@ load_gl_symbols(void)
 	p_glGetIntegerv = (PFN_glGetIntegerv)dlsym(lib, "glGetIntegerv");
 	p_glPixelStorei = (PFN_glPixelStorei)dlsym(lib, "glPixelStorei");
 	p_glBindTexture = (PFN_glBindTexture)dlsym(lib, "glBindTexture");
+	p_glBindBuffer = (PFN_glBindBuffer)dlsym(lib, "glBindBuffer");
+	if (p_glBindBuffer == NULL) {
+		p_glBindBuffer = (PFN_glBindBuffer)dlsym(RTLD_DEFAULT, "glBindBuffer");
+	}
 	if (p_glGetTexImage == NULL || p_glGetIntegerv == NULL || p_glPixelStorei == NULL ||
 	    p_glBindTexture == NULL) {
 		shim_log("libGL is missing texture readback entry points");
@@ -723,17 +729,23 @@ read_texture_rgb(GLuint texture,
 
 	GLint previous_texture = 0;
 	GLint previous_alignment = 4;
+	GLint previous_row_length = 0;
+	GLint previous_skip_rows = 0;
+	GLint previous_skip_pixels = 0;
 	GLint previous_pack_buffer = 0;
 	p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
 	p_glGetIntegerv(GL_PACK_ALIGNMENT, &previous_alignment);
+	p_glGetIntegerv(GL_PACK_ROW_LENGTH, &previous_row_length);
+	p_glGetIntegerv(GL_PACK_SKIP_ROWS, &previous_skip_rows);
+	p_glGetIntegerv(GL_PACK_SKIP_PIXELS, &previous_skip_pixels);
 	p_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
 	if (previous_pack_buffer != 0) {
 		/* A pixel pack buffer would redirect glGetTexImage; unbind it. */
-		typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
-		PFN_glBindBuffer bind_buffer = (PFN_glBindBuffer)dlsym(RTLD_DEFAULT, "glBindBuffer");
-		if (bind_buffer != NULL) {
-			bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+		if (p_glBindBuffer == NULL) {
+			free(source);
+			return -1;
 		}
+		p_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 	}
 	p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
@@ -744,12 +756,11 @@ read_texture_rgb(GLuint texture,
 
 	p_glBindTexture(GL_TEXTURE_2D, (GLuint)previous_texture);
 	p_glPixelStorei(GL_PACK_ALIGNMENT, previous_alignment);
+	p_glPixelStorei(GL_PACK_ROW_LENGTH, previous_row_length);
+	p_glPixelStorei(GL_PACK_SKIP_ROWS, previous_skip_rows);
+	p_glPixelStorei(GL_PACK_SKIP_PIXELS, previous_skip_pixels);
 	if (previous_pack_buffer != 0) {
-		typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
-		PFN_glBindBuffer bind_buffer = (PFN_glBindBuffer)dlsym(RTLD_DEFAULT, "glBindBuffer");
-		if (bind_buffer != NULL) {
-			bind_buffer(GL_PIXEL_PACK_BUFFER, (GLuint)previous_pack_buffer);
-		}
+		p_glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)previous_pack_buffer);
 	}
 
 	/* Native-size capture is the path used for high-refresh streaming. Avoid
@@ -890,18 +901,9 @@ capture_frame(const XrCompositionLayerProjection *projection)
 		    info->last_index >= info->count) {
 			continue;
 		}
+		/* OpenXR mandates that projection view index 0 is the left eye and
+		 * index 1 is the right eye, independent of head orientation. */
 		int right = view == 1;
-		if (view_count == 2) {
-			/* Eye poses share a common head offset, so compare them with
-			 * each other instead of testing against the world origin. */
-			float center_x = 0.5f * (projection->views[0].pose.position.x +
-			                         projection->views[1].pose.position.x);
-			if (projection->views[view].pose.position.x < center_x - 1e-6f) {
-				right = 0;
-			} else if (projection->views[view].pose.position.x > center_x + 1e-6f) {
-				right = 1;
-			}
-		}
 		int target_x = right ? g_eye_width : 0;
 		uint8_t *target = (uint8_t *)malloc((size_t)g_eye_width * g_eye_height * 3);
 		if (target == NULL) {
@@ -972,6 +974,7 @@ xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *create_info, X
 OVRC_EXPORT XrResult
 xrDestroySwapchain(XrSwapchain swapchain)
 {
+	pthread_once(&g_once, initialize_once);
 	if (real_xrDestroySwapchain == NULL) {
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
@@ -1025,6 +1028,7 @@ xrAcquireSwapchainImage(XrSwapchain swapchain,
                         const XrSwapchainImageAcquireInfo *acquire_info,
                         uint32_t *index)
 {
+	pthread_once(&g_once, initialize_once);
 	if (real_xrAcquireSwapchainImage == NULL) {
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
@@ -1113,6 +1117,7 @@ xrGetActionStateFloat(XrSession session,
                       const XrActionStateGetInfo *get_info,
                       XrActionStateFloat *state)
 {
+	pthread_once(&g_once, initialize_once);
 	if (real_xrGetActionStateFloat == NULL) {
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
@@ -1151,6 +1156,7 @@ xrApplyHapticFeedback(XrSession session,
                       const XrHapticActionInfo *haptic_action_info,
                       const XrHapticBaseHeader *haptic_feedback)
 {
+	pthread_once(&g_once, initialize_once);
 	if (real_xrApplyHapticFeedback == NULL) {
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}

@@ -1,294 +1,1419 @@
-"""Settings dialog wiring: every config section round-trips through the UI."""
+"""Desktop UI tests for the rebuilt interface.
+
+Coverage spans the navigation shell, declarative settings bindings, pairing
+flow, setup checklist, diagnostics, tools, integration manager and calibration
+wizard.  Every Qt test runs offscreen so it also works in headless CI.
+"""
+
+from __future__ import annotations
 
 import copy
+import math
 import os
+import socket
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QDialog, QTabWidget  # noqa: E402
+from PySide6.QtCore import QEvent  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QMessageBox,
+    QScrollArea,
+)
 
-from openvrcardboard.config import AppConfig  # noqa: E402
+from openvrcardboard import integration, printables  # noqa: E402
+from openvrcardboard.calibration import (  # noqa: E402
+    CameraCalibrationStore,
+    CameraModel,
+)
+from openvrcardboard.camera_modes import CameraMode  # noqa: E402
+from openvrcardboard.config import (  # noqa: E402
+    AppConfig,
+    CameraConfig,
+    validate_config,
+)
+from openvrcardboard.discovery import PairRequest  # noqa: E402
 from openvrcardboard.runtime import Runtime  # noqa: E402
-from openvrcardboard.ui.main_window import MainWindow, SettingsDialog  # noqa: E402
+from openvrcardboard.setup_guide import SetupItem, SetupReport  # noqa: E402
+from openvrcardboard.types import RuntimeStatus  # noqa: E402
+from openvrcardboard.ui import calibration_dialog as calibration_dialog_module  # noqa: E402
+from openvrcardboard.ui import main_window as main_window_module  # noqa: E402
+from openvrcardboard.ui import settings_dialog as settings_dialog_module  # noqa: E402
+from openvrcardboard.ui import theme  # noqa: E402
+from openvrcardboard.ui.calibration_dialog import (  # noqa: E402
+    CalibrationDialog,
+    PhoneCameraCalibrationSource,
+    calibrate_phone_camera,
+)
+from openvrcardboard.ui.home_page import _numpy_to_qimage  # noqa: E402
+from openvrcardboard.ui.integration_dialog import IntegrationDialog  # noqa: E402
+from openvrcardboard.ui.main_window import (  # noqa: E402
+    SETTINGS_SECTION_FOR_ACTION,
+    MainWindow,
+    PairingDialog,
+)
+from openvrcardboard.ui.settings_dialog import (  # noqa: E402
+    CUSTOM_CAMERA_MODE_LABEL,
+    SECTION_DEFINITIONS,
+    SettingsDialog,
+    _get_path,
+)
+
+_UNSET = object()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", autouse=True)
 def app():
     application = QApplication.instance() or QApplication([])
+    theme.apply_theme(application, True)
     yield application
+    for widget in application.topLevelWidgets():
+        widget.close()
+        widget.deleteLater()
+    _flush_deletes(application)
+    theme.apply_theme(application, True)
 
 
-def _dialog(app):
-    dialog = SettingsDialog(AppConfig())
+@pytest.fixture(autouse=True)
+def cleanup_widgets(app):
+    yield
+    for widget in app.topLevelWidgets():
+        widget.close()
+        widget.deleteLater()
+    _flush_deletes(app)
+
+
+@pytest.fixture(autouse=True)
+def no_camera_probe(monkeypatch):
+    monkeypatch.setattr(
+        settings_dialog_module, "probe_camera_modes", lambda **kwargs: []
+    )
+
+
+def _dialog(app, config=None, **kwargs):
+    dialog = SettingsDialog(
+        copy.deepcopy(config) if config is not None else AppConfig(), **kwargs
+    )
     dialog.show()
     app.processEvents()
     return dialog
 
 
-def test_settings_exposes_every_configuration_area(app):
-    dialog = _dialog(app)
-    try:
-        tabs = dialog.findChild(QTabWidget)
-        names = [tabs.tabText(index) for index in range(tabs.count())]
-        assert names == [
-            "Camera && markers",
-            "Boards",
-            "Tracking",
-            "Phone video",
-            "Lens && display",
-            "Gamepad",
-            "Driver",
-            "OpenXR",
-        ]
-    finally:
-        dialog.close()
+def _free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
-def test_settings_round_trips_camera_and_tracking(app):
-    dialog = _dialog(app)
-    try:
-        dialog.camera_source.setCurrentText("synthetic")
-        dialog.camera_width.setValue(1280)
-        dialog.camera_height.setValue(720)
-        dialog.camera_fps.setValue(60)
-        dialog.camera_fourcc.setText("YUYV")
-        dialog.camera_autofocus.setChecked(False)
-        dialog.camera_focus.setValue(12.0)
-        dialog.camera_auto_exposure.setChecked(False)
-        dialog.camera_exposure.setValue(-4.0)
-        dialog.camera_gain.setValue(3.0)
-        dialog.camera_auto_wb.setChecked(False)
-        dialog.camera_white_balance.setValue(5000.0)
-        dialog.camera_auto_marker.setChecked(False)
-        dialog.camera_aggressiveness.setValue(0.8)
-        dialog.camera_target_brightness.setValue(0.6)
-        dialog.camera_max_gain.setValue(32.0)
-        dialog.camera_timestamp_source.setCurrentText("pos_msec")
-        dialog.camera_timestamp_offset.setValue(-4.5)
-        dialog.camera_allow_fallback.setChecked(False)
-        dialog.camera_verify_mode.setChecked(False)
-        dialog.camera_max_error.setValue(2.5)
-        dialog.camera_dictionary.setCurrentText("DICT_4X4_250")
-        dialog.camera_detection_width.setValue(1280)
-        dialog.camera_refine_pose.setChecked(False)
-        dialog.camera_board_cols.setValue(7)
-        dialog.camera_board_rows.setValue(5)
-        dialog.camera_board_square.setValue(30.0)
-        dialog.camera_min_views.setValue(15)
-        dialog.track_inference_width.setValue(640)
-        dialog.track_inference_height.setValue(360)
-        dialog.track_body_model.setCurrentText("lite")
-        dialog.track_delegate.setCurrentText("cpu")
-        dialog.track_model_dir.setText("/tmp/models")
-        dialog.track_smoothing_preset.setCurrentText("Responsive")
-        dialog.track_roles.setText("waist, left_foot , ,right_hand")
-        dialog.track_marker_process.setValue(0.7)
-        dialog.track_marker_angular.setValue(1.4)
-        dialog.track_marker_output.setValue(3.5)
-        dialog.track_marker_adaptive.setChecked(False)
-        dialog.track_marker_static_scale.setValue(0.35)
-        dialog.track_marker_min_markers.setValue(4)
-        boards = dialog.board_widgets
-        boards["hmd"]["width"].setValue(210.0)
-        boards["hmd"]["height"].setValue(110.0)
-        boards["hmd"]["central"].setValue(82.0)
-        boards["hmd"]["peripheral"].setValue(42.0)
-        boards["hmd"]["peripheral_x"].setValue(72.0)
-        boards["hmd"]["peripheral_y"].setValue(25.0)
-        boards["hmd"]["object_position"].setText("0.01, 0.02, 0.03")
-        boards["hmd"]["object_rotation"].setText("0, 1, 0, 0")
-        cfg = dialog.result_config()
-        assert cfg.camera.source == "synthetic"
-        assert (cfg.camera.width, cfg.camera.height, cfg.camera.fps) == (1280, 720, 60)
-        assert cfg.camera.fourcc == "YUYV"
-        assert cfg.camera.autofocus is False
-        assert cfg.camera.focus == pytest.approx(12.0)
-        assert cfg.camera.auto_exposure is False
-        assert cfg.camera.exposure == pytest.approx(-4.0)
-        assert cfg.camera.gain == pytest.approx(3.0)
-        assert cfg.camera.auto_white_balance is False
-        assert cfg.camera.white_balance == pytest.approx(5000.0)
-        assert cfg.camera.auto_marker_control is False
-        assert cfg.camera.camera_aggressiveness == pytest.approx(0.8)
-        assert cfg.camera.camera_target_brightness == pytest.approx(0.6)
-        assert cfg.camera.camera_max_gain == pytest.approx(32.0)
-        assert cfg.camera.camera_timestamp_source == "pos_msec"
-        assert cfg.camera.camera_timestamp_offset_ms == pytest.approx(-4.5)
-        assert cfg.camera.allow_mode_fallback is False
-        assert cfg.camera.verify_mode is False
-        assert cfg.camera.max_reprojection_error == pytest.approx(2.5)
-        assert cfg.camera.dictionary == "DICT_4X4_250"
-        assert cfg.camera.marker_detection_width == 1280
-        assert cfg.camera.marker_refine_pose is False
-        assert (cfg.camera.calibration_board_cols, cfg.camera.calibration_board_rows) == (7, 5)
-        assert cfg.camera.calibration_square_mm == pytest.approx(30.0)
-        assert cfg.camera.calibration_min_views == 15
-        assert (cfg.tracking.inference_width, cfg.tracking.inference_height) == (640, 360)
-        assert cfg.tracking.body_model == "lite"
-        assert cfg.tracking.mediapipe_delegate == "cpu"
-        assert cfg.tracking.model_dir == "/tmp/models"
-        assert cfg.tracking.smoothing_min_cutoff == pytest.approx(4.0)
-        assert cfg.tracking.smoothing_beta == pytest.approx(0.4)
-        assert cfg.tracking.orientation_cutoff == pytest.approx(7.0)
-        assert cfg.tracking.tracker_roles == ["waist", "left_foot", "right_hand"]
-        assert cfg.tracking.marker_process_noise == pytest.approx(0.7)
-        assert cfg.tracking.marker_angular_noise == pytest.approx(1.4)
-        assert cfg.tracking.marker_output_smoothing_hz == pytest.approx(3.5)
-        assert cfg.tracking.marker_adaptive_noise is False
-        assert cfg.tracking.marker_static_noise_scale == pytest.approx(0.35)
-        assert cfg.tracking.marker_min_markers == 4
-        board = cfg.tracking.boards.hmd
-        assert board.width_m == pytest.approx(0.210)
-        assert board.height_m == pytest.approx(0.110)
-        assert board.central_marker_m == pytest.approx(0.082)
-        assert board.peripheral_marker_m == pytest.approx(0.042)
-        assert board.peripheral_x_m == pytest.approx(0.072)
-        assert board.peripheral_y_m == pytest.approx(0.025)
-        assert board.object_position == pytest.approx([0.01, 0.02, 0.03])
-    finally:
-        dialog.close()
+def _make_runtime(tmp_path, config=None):
+    cfg = copy.deepcopy(config) if config is not None else AppConfig()
+    cfg.driver.udp_port = _free_udp_port()
+    cfg.phone.imu_port = _free_udp_port()
+    while cfg.phone.imu_port == cfg.driver.udp_port:
+        cfg.phone.imu_port = _free_udp_port()
+    return Runtime(cfg, config_path=tmp_path / "config.json")
 
 
-def test_smoothing_preset_and_custom_round_trip(app):
-    dialog = _dialog(app)
-    try:
-        dialog.track_smoothing_preset.setCurrentText("Stable")
-        assert dialog.track_smoothing.value() == pytest.approx(1.0)
-        assert dialog.track_beta.value() == pytest.approx(0.15)
-        assert dialog.track_orientation.value() == pytest.approx(2.0)
-        dialog.track_smoothing.setValue(1.7)
-        assert dialog.track_smoothing_preset.currentText() == "Custom"
-    finally:
-        dialog.close()
+@pytest.fixture
+def make_window(app, tmp_path, monkeypatch):
+    created: list[tuple[Runtime, MainWindow]] = []
 
-
-def test_board_tracking_preset_and_custom_round_trip(app):
-    dialog = _dialog(app)
-    try:
-        dialog.track_marker_preset.setCurrentText("Comfort")
-        assert dialog.track_marker_process.value() == pytest.approx(0.5)
-        assert dialog.track_marker_angular.value() == pytest.approx(1.0)
-        assert dialog.track_marker_output.value() == pytest.approx(6.0)
-        dialog.track_marker_process.setValue(1.25)
-        assert dialog.track_marker_preset.currentText() == "Custom"
-    finally:
-        dialog.close()
-
-
-def test_settings_round_trips_stream_lens_and_openxr(app):
-    dialog = _dialog(app)
-    try:
-        dialog.phone_codec.setCurrentText("av1")
-        dialog.phone_encoder.setCurrentText("x264")
-        dialog.phone_bitrate.setValue(65.0)
-        dialog.phone_keyframe.setValue(0.5)
-        dialog.phone_camera_width.setValue(1280)
-        dialog.phone_camera_height.setValue(720)
-        dialog.phone_camera_fps.setValue(90)
-        dialog.lens_separation.setValue(64.0)
-        dialog.lens_eye_distance.setValue(42.0)
-        dialog.lens_fov.setValue(88.0)
-        dialog.lens_k1.setValue(-0.12)
-        dialog.lens_k2.setValue(0.03)
-        dialog.lens_chromatic.setValue(0.01)
-        dialog.lens_scale.setValue(0.98)
-        dialog.lens_overscan.setValue(0.02)
-        dialog.openxr_enabled.setChecked(False)
-        dialog.openxr_manage.setChecked(False)
-        dialog.openxr_remote_port.setValue(4555)
-        dialog.openxr_capture_port.setValue(4556)
-        dialog.openxr_view_width.setValue(2560)
-        dialog.openxr_view_height.setValue(1440)
-        dialog.openxr_ipd.setValue(66.0)
-        cfg = dialog.result_config()
-        assert cfg.phone.codec == "av1"
-        assert cfg.phone.encoder == "x264"
-        assert cfg.phone.bitrate_mbps == pytest.approx(65.0)
-        assert cfg.phone.keyframe_interval_s == pytest.approx(0.5)
-        assert (
-            cfg.phone.camera_width,
-            cfg.phone.camera_height,
-            cfg.phone.camera_fps,
-        ) == (1280, 720, 90)
-        assert cfg.phone.lens.lens_separation_mm == pytest.approx(64.0)
-        assert cfg.phone.lens.eye_screen_distance_mm == pytest.approx(42.0)
-        assert cfg.phone.lens.fov_deg == pytest.approx(88.0)
-        assert cfg.phone.lens.distortion_k1 == pytest.approx(-0.12)
-        assert cfg.phone.lens.distortion_k2 == pytest.approx(0.03)
-        assert cfg.phone.lens.chromatic_aberration == pytest.approx(0.01)
-        assert cfg.phone.lens.image_scale == pytest.approx(0.98)
-        assert cfg.phone.lens.overscan == pytest.approx(0.02)
-        assert cfg.openxr.enabled is False
-        assert cfg.openxr.manage_service is False
-        assert cfg.openxr.remote_port == 4555
-        assert cfg.openxr.capture_port == 4556
-        assert (cfg.openxr.view_width, cfg.openxr.view_height) == (2560, 1440)
-        assert cfg.openxr.ipd_m == pytest.approx(0.066)
-    finally:
-        dialog.close()
-
-
-def test_main_window_settings_apply_does_not_block_the_event_loop(app, monkeypatch):
-    import threading
-    import time
-    from pathlib import Path
-
-    from openvrcardboard.ui import main_window as main_window_module
-
-    runtime = Runtime(AppConfig())
-    applied = threading.Event()
-
-    def slow_apply(config):
-        time.sleep(0.4)
-        applied.set()
-        return ["calibration loaded"]
-
-    class AcceptedDialog:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def exec(self):
-            return QDialog.DialogCode.Accepted
-
-        def result_config(self):
-            return copy.deepcopy(AppConfig())
-
-    monkeypatch.setattr(main_window_module, "SettingsDialog", AcceptedDialog)
-    monkeypatch.setattr(runtime, "apply_config", slow_apply)
-    monkeypatch.setattr(runtime, "save", lambda: Path("config.json"))
-
-    window = MainWindow(runtime, start_tracking=False)
-    window._initial_start = lambda: None
-    window.show()
-    try:
-        begin = time.monotonic()
-        window._open_settings()
-        assert time.monotonic() - begin < 0.3
-        assert window._busy
-        assert not applied.is_set()
-
+    def factory(
+        config=None,
+        *,
+        start_tracking: bool = False,
+        setup_report=_UNSET,
+        real_setup: bool = False,
+    ):
+        runtime = _make_runtime(tmp_path, config)
+        if not real_setup:
+            report = (
+                SetupReport(items=(), next_item=None)
+                if setup_report is _UNSET
+                else setup_report
+            )
+            monkeypatch.setattr(
+                runtime, "setup_report", lambda *args, **kwargs: report
+            )
+        monkeypatch.setattr(runtime, "start", lambda start_tracking=None: [])
+        window = MainWindow(runtime, start_tracking=start_tracking)
+        window.show()
         deadline = time.monotonic() + 3.0
-        while (not applied.is_set() or window._busy) and time.monotonic() < deadline:
+        while (
+            window._busy or window._setup_report is None
+        ) and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(0.01)
-        assert applied.is_set()
         assert not window._busy
-        assert "calibration loaded" in window.notes.toPlainText()
-    finally:
-        window.close()
+        assert window._setup_report is not None
+        created.append((runtime, window))
+        return runtime, window
+
+    yield factory
+    for runtime, window in reversed(created):
+        if not getattr(window, "_closing", False):
+            window.close()
         app.processEvents()
         runtime.stop()
 
 
-def test_main_window_start_does_not_block_the_event_loop(app, monkeypatch):
-    import threading
-    import time
+class _PairStore:
+    def __init__(self, count: int = 0):
+        self._count = count
 
-    runtime = Runtime(AppConfig())
+    def count(self) -> int:
+        return self._count
+
+    def clear_peers(self) -> int:
+        removed = self._count
+        self._count = 0
+        return removed
+
+
+class _ForgetRuntime:
+    def __init__(self, count: int = 0):
+        self.pairing_store = _PairStore(count)
+        self.cleared: list[int] = []
+
+    def clear_paired_phones(self) -> int:
+        removed = self.pairing_store.clear_peers()
+        self.cleared.append(removed)
+        return removed
+
+
+def _recorder(target: list):
+    def record(*args, **kwargs):
+        target.append((args[1], args[2]))
+
+    return record
+
+
+def _flush_deletes(app) -> None:
+    app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+
+def _wait_for_pairing_dialog(app, window, timeout: float = 2.0) -> PairingDialog:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        for dialog in window.findChildren(PairingDialog):
+            if dialog.isVisible():
+                return dialog
+        time.sleep(0.01)
+    raise AssertionError("pairing dialog did not appear")
+
+
+def _pump_until(app, predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+# ---------------------------------------------------------------------------
+# Theme
+# ---------------------------------------------------------------------------
+
+
+def test_theme_tokens_and_stylesheets(app):
+    assert theme.is_dark()
+    assert theme.color("accent") == theme.DARK["accent"]
+    assert theme.color("ok") == theme.DARK["success"]
+    assert theme.color("good") == theme.DARK["success"]
+    assert theme.color("warn") == theme.DARK["warning"]
+    assert theme.color("bad") == theme.DARK["danger"]
+    assert theme.color("#123456") == "#123456"
+    assert theme.tone_colors("bad") == (
+        theme.DARK["danger"],
+        theme.DARK["danger_soft"],
+        theme.DARK["danger_border"],
+    )
+    assert theme.DARK["bg"] in theme.stylesheet(True)
+    assert theme.LIGHT["bg"] in theme.stylesheet(False)
+
+    try:
+        theme.apply_theme(app, False)
+        assert not theme.is_dark()
+        assert theme.color("accent") == theme.LIGHT["accent"]
+        assert app.styleSheet() == theme.stylesheet(False)
+        theme.ensure_theme(True)
+        assert not theme.is_dark()
+        theme.apply_theme(app, True)
+        assert theme.is_dark()
+    finally:
+        theme.apply_theme(app, True)
+
+
+def test_main_window_syncs_theme_with_config(app, make_window):
+    config = AppConfig()
+    config.ui.dark_theme = False
+    runtime, window = make_window(config)
+    try:
+        assert not theme.is_dark()
+        assert app.styleSheet() == theme.stylesheet(False)
+        runtime.config.ui.dark_theme = True
+        window._sync_theme_after_apply()
+        assert theme.is_dark()
+        assert app.styleSheet() == theme.stylesheet(True)
+        runtime.config.ui.dark_theme = False
+        window._sync_theme_after_apply()
+        assert not theme.is_dark()
+    finally:
+        theme.apply_theme(app, True)
+
+
+# ---------------------------------------------------------------------------
+# Settings dialog
+# ---------------------------------------------------------------------------
+
+
+def test_settings_sections_navigation_reset_and_footer(app):
+    dialog = _dialog(app)
+    try:
+        expected_titles = [
+            "Camera",
+            "Boards",
+            "Tracking",
+            "Phone",
+            "Lens & display",
+            "Gamepad",
+            "Driver",
+            "OpenXR",
+            "Interface",
+        ]
+        assert dialog.section_keys == [key for key, _ in SECTION_DEFINITIONS]
+        assert dialog.section_titles == expected_titles
+        assert dialog.nav_list.count() == len(SECTION_DEFINITIONS)
+        assert dialog.current_section == "camera"
+        assert dialog._stack.currentIndex() == 0
+        for scroll in dialog._page_scrolls.values():
+            assert isinstance(scroll, QScrollArea)
+        assert dialog.reset_button.text() == "Reset to defaults"
+        assert dialog.reset_button.isEnabled()
+        assert dialog.cancel_button.text() == "Cancel"
+        assert dialog.apply_button.text() == "Apply settings"
+
+        assert dialog.select_section("OpenXR") is True
+        assert dialog.current_section == "openxr"
+        assert dialog.nav_list.currentRow() == dialog.section_keys.index("openxr")
+        assert dialog._stack.currentIndex() == dialog.section_keys.index("openxr")
+        assert dialog.select_section("Lens & display") is True
+        assert dialog.current_section == "display"
+        assert dialog.select_section("missing") is False
+        assert dialog.current_section == "display"
+
+        # Change values across sections, then reset while keeping the section.
+        dialog.select_section("openxr")
+        dialog.field("camera.source").setCurrentText("synthetic")
+        dialog.camera_fps.setValue(90)
+        dialog.field("camera.auto_marker_control").setChecked(False)
+        dialog.field("camera.exposure").setValue(250.0)
+        dialog.field("tracking.markers_enabled").setChecked(False)
+        dialog.field("tracking.mediapipe_delegate").setCurrentText("cpu")
+        dialog.smoothing_preset.setCurrentText("Stable")
+        dialog.field("phone.codec").setCurrentText("h264")
+        dialog.field("openxr.send_rate_hz").setValue(120)
+        dialog.field("tracking.boards.hmd.width_m").setValue(222.0)
+
+        dialog.reset_button.click()
+        app.processEvents()
+
+        defaults = AppConfig()
+        cfg = dialog.result_config()
+        assert cfg == defaults
+        assert dialog.field("camera.source").currentText() == defaults.camera.source
+        assert dialog.camera_fps.value() == defaults.camera.fps
+        assert (
+            dialog.field("camera.auto_marker_control").isChecked()
+            == defaults.camera.auto_marker_control
+        )
+        assert (
+            dialog.field("tracking.mediapipe_delegate").currentText()
+            == defaults.tracking.mediapipe_delegate
+        )
+        assert dialog.smoothing_preset.currentText() == "Balanced"
+        assert dialog.field("phone.codec").currentText() == defaults.phone.codec
+        assert (
+            dialog.field("openxr.send_rate_hz").value() == defaults.openxr.send_rate_hz
+        )
+        assert dialog.field("tracking.boards.hmd.width_m").value() == pytest.approx(
+            defaults.tracking.boards.hmd.width_m * 1000.0
+        )
+        assert dialog.current_section == "openxr"
+    finally:
+        dialog.close()
+
+    titled = _dialog(app, initial_section="Phone")
+    try:
+        assert titled.current_section == "phone"
+    finally:
+        titled.close()
+
+    keyed = _dialog(app, initial_section="interface")
+    try:
+        assert keyed.current_section == "interface"
+    finally:
+        keyed.close()
+
+    unknown = _dialog(app, initial_section="no such section")
+    try:
+        assert unknown.current_section == "camera"
+    finally:
+        unknown.close()
+
+    cancelled = _dialog(app)
+    try:
+        cancelled.cancel_button.click()
+        app.processEvents()
+        assert cancelled.result() == QDialog.DialogCode.Rejected
+    finally:
+        cancelled.close()
+
+    accepted = _dialog(app)
+    try:
+        accepted.apply_button.click()
+        app.processEvents()
+        assert accepted.result() == QDialog.DialogCode.Accepted
+    finally:
+        accepted.close()
+
+
+def test_settings_apply_validates_before_closing(app, monkeypatch):
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args)
+    )
+    dialog = _dialog(app)
+    try:
+        dialog.field("camera.position").setText("1, 2")
+        dialog.apply_button.click()
+        app.processEvents()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert warnings
+        assert "expected 3 comma-separated numbers" in warnings[-1][2]
+        assert dialog.isVisible()
+
+        dialog.field("camera.position").setText("0, 1.5, -1.5")
+        dialog.apply_button.click()
+        app.processEvents()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert len(warnings) == 1
+    finally:
+        dialog.close()
+
+
+def test_settings_every_binding_round_trips_and_units(app):
+    base = AppConfig()
+    dialog = _dialog(app, base)
+    try:
+        for path, binding in dialog._bindings.items():
+            widget = binding.widget
+            kind = binding.kind
+            if kind == "bool":
+                widget.setChecked(not widget.isChecked())
+            elif kind == "int":
+                value = widget.value()
+                widget.setValue(
+                    value + 1 if value < widget.maximum() else value - 1
+                )
+            elif kind == "float":
+                step = 10 ** (-widget.decimals())
+                value = widget.value()
+                if value + step <= widget.maximum():
+                    widget.setValue(value + step)
+                elif value - step >= widget.minimum():
+                    widget.setValue(value - step)
+                else:
+                    widget.setValue((widget.minimum() + widget.maximum()) / 2.0)
+            elif kind == "choice":
+                assert widget.count() > 1, path
+                widget.setCurrentIndex(
+                    0 if widget.currentIndex() == widget.count() - 1 else widget.currentIndex() + 1
+                )
+            elif kind == "text":
+                widget.setText(f"changed-{path}")
+            elif kind == "vector":
+                values = [float(part.strip()) for part in widget.text().split(",")]
+                values[0] += 0.5
+                widget.setText(", ".join(f"{value:g}" for value in values))
+            elif kind == "list_text":
+                widget.setText("waist, chest")
+            else:  # pragma: no cover - defensive
+                raise AssertionError(f"unexpected binding kind {kind}")
+
+        cfg = dialog.result_config()
+        for path in dialog._bindings:
+            before = _get_path(base, path)
+            after = _get_path(cfg, path)
+            if isinstance(before, float):
+                assert not math.isclose(
+                    before, after, rel_tol=0.0, abs_tol=1e-9
+                ), path
+            elif isinstance(before, list):
+                assert before != after, path
+            else:
+                assert before != after, path
+        assert cfg.tracking.tracker_roles == ["waist", "chest"]
+
+        # Millimetre widgets convert to/from metres in the config.
+        dialog.field("tracking.boards.hmd.width_m").setValue(222.0)
+        dialog.field("openxr.ipd_m").setValue(66.0)
+        cfg = dialog.result_config()
+        assert cfg.tracking.boards.hmd.width_m == pytest.approx(0.222)
+        assert cfg.openxr.ipd_m == pytest.approx(0.066)
+
+        # Bad vector input is rejected with the visible field label.
+        dialog.field("camera.position").setText("1, 2")
+        with pytest.raises(ValueError, match="expected 3 comma-separated numbers"):
+            dialog.result_config()
+    finally:
+        dialog.close()
+
+
+def test_settings_camera_mode_probe_and_custom(app, monkeypatch):
+    probed = [
+        CameraMode(1920, 1080, 60),
+        CameraMode(1280, 720, 120),
+    ]
+    calls: list[dict] = []
+
+    def fake_probe(**kwargs):
+        calls.append(kwargs)
+        return list(probed)
+
+    monkeypatch.setattr(settings_dialog_module, "probe_camera_modes", fake_probe)
+    config = AppConfig()
+    config.camera.source = "webcam"
+    config.camera.width = 1920
+    config.camera.height = 1080
+    config.camera.fps = 120
+    dialog = SettingsDialog(config)
+    dialog.show()
+    app.processEvents()
+    try:
+        labels = [
+            dialog.camera_mode.itemText(index)
+            for index in range(dialog.camera_mode.count())
+        ]
+        assert labels == [
+            "1920 × 1080 @ 60 fps",
+            "1280 × 720 @ 120 fps",
+            CUSTOM_CAMERA_MODE_LABEL,
+        ]
+        assert dialog.camera_mode.currentText() == CUSTOM_CAMERA_MODE_LABEL
+        assert (
+            dialog.camera_width.value(),
+            dialog.camera_height.value(),
+            dialog.camera_fps.value(),
+        ) == (1920, 1080, 120)
+        assert not dialog._camera_custom_row.isHidden()
+        assert calls
+
+        dialog.camera_mode.setCurrentIndex(1)
+        assert (
+            dialog.camera_width.value(),
+            dialog.camera_height.value(),
+            dialog.camera_fps.value(),
+        ) == (1280, 720, 120)
+        assert dialog._camera_custom_row.isHidden()
+        cfg = dialog.result_config()
+        assert (cfg.camera.width, cfg.camera.height, cfg.camera.fps) == (
+            1280,
+            720,
+            120,
+        )
+
+        dialog.camera_mode.setCurrentText(CUSTOM_CAMERA_MODE_LABEL)
+        assert not dialog._camera_custom_row.isHidden()
+        dialog.camera_width.setValue(1600)
+        dialog.camera_height.setValue(900)
+        dialog.camera_fps.setValue(75)
+        assert dialog.camera_mode.currentText() == CUSTOM_CAMERA_MODE_LABEL
+        cfg = dialog.result_config()
+        assert (cfg.camera.width, cfg.camera.height, cfg.camera.fps) == (
+            1600,
+            900,
+            75,
+        )
+
+        dialog.field("camera.index").setValue(3)
+        assert calls[-1]["index"] == 3
+        dialog.field("camera.source").setCurrentText("synthetic")
+        assert calls[-1]["source"] == "synthetic"
+    finally:
+        dialog.close()
+
+
+def test_settings_presets_and_advanced_disclosure(app):
+    dialog = _dialog(app)
+    try:
+        basic = {"camera", "tracking", "phone"}
+        assert dialog.current_section == "camera"
+        for row, key in enumerate(dialog.section_keys):
+            assert dialog.nav_list.isRowHidden(row) is (key not in basic)
+        assert dialog._advanced_sections
+        assert all(section.isHidden() for section in dialog._advanced_sections)
+        assert not dialog.field("openxr.remote_port").isVisibleTo(dialog)
+
+        # Opening an advanced section from a setup action reveals advanced
+        # options automatically.
+        assert dialog.select_section("OpenXR") is True
+        assert dialog.current_section == "openxr"
+        assert dialog.show_advanced.isChecked()
+        for row, key in enumerate(dialog.section_keys):
+            assert not dialog.nav_list.isRowHidden(row)
+
+        dialog.smoothing_preset.setCurrentText("Stable")
+        assert dialog.track_smoothing.value() == pytest.approx(1.0)
+        assert dialog.track_beta.value() == pytest.approx(0.15)
+        assert dialog.track_orientation.value() == pytest.approx(2.0)
+        dialog.track_smoothing.setValue(1.7)
+        assert dialog.smoothing_preset.currentText() == "Custom"
+        dialog.smoothing_preset.setCurrentText("Responsive")
+        assert dialog.track_smoothing.value() == pytest.approx(4.0)
+        assert dialog.track_beta.value() == pytest.approx(0.4)
+        assert dialog.track_orientation.value() == pytest.approx(7.0)
+
+        assert dialog.board_preset.currentText() == "Balanced"
+        dialog.board_preset.setCurrentText("Comfort")
+        assert dialog.track_marker_process.value() == pytest.approx(0.5)
+        assert dialog.track_marker_angular.value() == pytest.approx(1.0)
+        assert dialog.track_marker_output.value() == pytest.approx(6.0)
+        dialog.track_marker_process.setValue(1.25)
+        assert dialog.board_preset.currentText() == "Custom"
+        dialog.board_preset.setCurrentText("Responsive")
+        assert dialog.board_preset.currentText() == "Responsive"
+        assert dialog.track_marker_process.value() == pytest.approx(2.0)
+        assert dialog.track_marker_angular.value() == pytest.approx(4.0)
+        assert dialog.track_marker_output.value() == pytest.approx(0.0)
+
+        assert all(not section.isHidden() for section in dialog._advanced_sections)
+        assert dialog.field("openxr.remote_port").isVisibleTo(dialog)
+        dialog.field("openxr.remote_port").setValue(4777)
+
+        dialog.show_advanced.setChecked(False)
+        app.processEvents()
+        assert all(section.isHidden() for section in dialog._advanced_sections)
+        assert dialog.current_section in basic
+        assert not dialog.field("openxr.remote_port").isVisibleTo(dialog)
+        assert dialog.result_config().openxr.remote_port == 4777
+    finally:
+        dialog.close()
+
+
+def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
+    fake_runtime = _ForgetRuntime(0)
+    dialog = _dialog(app, runtime=fake_runtime)
+    try:
+        assert dialog.field("phone.discovery_enabled").isChecked() is True
+        assert dialog.field("phone.usb_bridge").isChecked() is True
+        assert dialog.field("phone.discovery_port").value() == 39103
+        assert not dialog.forget_phones_button.isEnabled()
+        assert "0" in dialog.forget_phones_button.text()
+        assert (
+            dialog.phone_token_field.echoMode()
+            == dialog.phone_token_field.EchoMode.Password
+        )
+        dialog.token_show_toggle.setChecked(True)
+        assert (
+            dialog.phone_token_field.echoMode()
+            == dialog.phone_token_field.EchoMode.Normal
+        )
+        dialog.token_show_toggle.setChecked(False)
+        assert (
+            dialog.phone_token_field.echoMode()
+            == dialog.phone_token_field.EchoMode.Password
+        )
+
+        dialog.field("phone.video_enabled").setChecked(False)
+        dialog.field("phone.stream_on_launch").setChecked(True)
+        dialog.field("phone.camera_enabled").setChecked(False)
+        dialog.field("phone.discovery_enabled").setChecked(False)
+        dialog.field("phone.usb_bridge").setChecked(False)
+        dialog.field("phone.discovery_port").setValue(39112)
+        dialog.field("phone.imu_port").setValue(39201)
+        dialog.field("phone.video_port").setValue(8865)
+        dialog.field("phone.camera_port").setValue(8866)
+        dialog.phone_token_field.setText("legacy-token")
+        cfg = dialog.result_config()
+        assert cfg.phone.video_enabled is False
+        assert cfg.phone.stream_on_launch is True
+        assert cfg.phone.camera_enabled is False
+        assert cfg.phone.discovery_enabled is False
+        assert cfg.phone.usb_bridge is False
+        assert cfg.phone.discovery_port == 39112
+        assert cfg.phone.imu_port == 39201
+        assert cfg.phone.video_port == 8865
+        assert cfg.phone.camera_port == 8866
+        assert cfg.phone.token == "legacy-token"
+    finally:
+        dialog.close()
+
+    no_runtime = _dialog(app)
+    try:
+        assert not no_runtime.forget_phones_button.isEnabled()
+        assert "Available while the desktop runtime is running." in (
+            no_runtime.forget_phones_button.toolTip()
+        )
+    finally:
+        no_runtime.close()
+
+    fake_runtime = _ForgetRuntime(2)
+    dialog = _dialog(app, runtime=fake_runtime)
+    info: list = []
+    questions: list[int] = []
+    answer = {"value": QMessageBox.StandardButton.No}
+    monkeypatch.setattr(QMessageBox, "information", _recorder(info))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (questions.append(1), answer["value"])[1],
+    )
+    try:
+        assert dialog.forget_phones_button.isEnabled()
+        assert "(2)" in dialog.forget_phones_button.text()
+        dialog.forget_phones_button.click()
+        app.processEvents()
+        assert fake_runtime.cleared == []
+        assert fake_runtime.pairing_store.count() == 2
+        assert dialog.forget_phones_button.isEnabled()
+
+        answer["value"] = QMessageBox.StandardButton.Yes
+        dialog.forget_phones_button.click()
+        app.processEvents()
+        assert fake_runtime.cleared == [2]
+        assert fake_runtime.pairing_store.count() == 0
+        assert "(0)" in dialog.forget_phones_button.text()
+        assert not dialog.forget_phones_button.isEnabled()
+        assert info and info[-1][0] == "Paired phones"
+        assert "Forgot 2 paired phone(s)." in info[-1][1]
+    finally:
+        dialog.close()
+
+
+# ---------------------------------------------------------------------------
+# Main window shell, navigation and setup checklist
+# ---------------------------------------------------------------------------
+
+
+def _status(**overrides) -> RuntimeStatus:
+    status = RuntimeStatus()
+    for key, value in overrides.items():
+        setattr(status, key, value)
+    return status
+
+
+def test_main_window_shell_navigation_and_menus(app, make_window):
+    runtime, window = make_window()
+    assert window.windowTitle() == "OpenVR Cardboard"
+    assert window.nav_buttons and set(window.nav_buttons) == {"overview", "phone"}
+    assert window.nav_buttons["overview"].text() == "Setup"
+    assert window.nav_buttons["phone"].text() == "Phone"
+    assert window.current_page == "overview"
+    assert window.nav_buttons["overview"].isChecked()
+    assert not window.nav_buttons["phone"].isChecked()
+    assert window.settings_button.text() == "Settings"
+    assert window.more_button.text() == "More"
+    assert window.integration_action.text() == "SteamVR & OpenXR integration…"
+    assert window.driver_badge is window.driver_pill
+    assert window.notes is window.diagnostics_page.notes
+    assert window.status_labels is window.diagnostics_page.status_labels
+    assert window.preview_widget is window.home_page.preview_widget
+    assert window.setup_summary is window.home_page.setup_summary
+    assert window.setup_fix_button is window.home_page.setup_fix_button
+    assert window._setup_rows is window.home_page.setup_rows
+
+    for key in ("phone", "diagnostics", "tools", "overview"):
+        assert window.select_page(key) is True
+        app.processEvents()
+        assert window.current_page == key
+        assert window.pages.currentWidget() is window._page_widgets[key]
+        if key in window.nav_buttons:
+            assert window.nav_buttons[key].isChecked()
+    assert window.select_page("nope") is False
+    assert window.current_page == "overview"
+
+    menu_texts = [
+        action.text()
+        for action in window.more_menu.actions()
+        if not action.isSeparator()
+    ]
+    assert menu_texts == [
+        "SteamVR & OpenXR integration…",
+        "Diagnostics",
+        "Tools",
+        "Save configuration",
+        "About OpenVR Cardboard",
+        "Quit",
+    ]
+    actions = {
+        action.text(): action
+        for action in window.more_menu.actions()
+        if not action.isSeparator()
+    }
+    actions["Diagnostics"].trigger()
+    assert window.current_page == "diagnostics"
+    actions["Tools"].trigger()
+    assert window.current_page == "tools"
+    window.nav_buttons["phone"].click()
+    assert window.current_page == "phone"
+
+    # The top bar reflects tracking state and busy gating.
+    window._set_top_buttons_enabled(False)
+    assert not window.tracking_button.isEnabled()
+    window._set_top_buttons_enabled(True)
+    assert window.tracking_button.isEnabled()
+    assert window.tracking_button.text() == "Start tracking"
+    runtime.tracking._running = True
+    window._set_top_buttons_enabled(True)
+    assert window.tracking_button.text() == "Stop tracking"
+    assert window.home_page.recenter_button.isEnabled()
+
+
+def test_home_page_preview_downscales_to_configured_width(app):
+    image = np.zeros((120, 160, 3), dtype=np.uint8)
+    scaled = _numpy_to_qimage(image, max_width=80)
+    assert scaled is not None
+    assert (scaled.width(), scaled.height()) == (80, 60)
+    unscaled = _numpy_to_qimage(image, max_width=200)
+    assert unscaled is not None
+    assert (unscaled.width(), unscaled.height()) == (160, 120)
+    gray = np.zeros((30, 40), dtype=np.uint8)
+    gray_scaled = _numpy_to_qimage(gray, max_width=20)
+    assert gray_scaled is not None
+    assert (gray_scaled.width(), gray_scaled.height()) == (20, 15)
+
+
+def test_main_window_preview_timer_follows_preview_config(
+    app, make_window, monkeypatch
+):
+    config = AppConfig()
+    config.ui.preview_fps = 10
+    config.ui.preview_width = 240
+    runtime, window = make_window(config=config)
+    try:
+        assert window._preview_timer.isActive()
+        assert window._preview_timer.interval() == 100
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        monkeypatch.setattr(runtime.state, "preview", lambda: (image, 0.0, 3))
+        calls: list[tuple] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append((image_arg.shape, sequence, kwargs.get("max_width")))
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        window.select_page("phone")
+        window._refresh_preview()
+        assert calls == []
+        window.select_page("overview")
+        assert calls
+        assert calls[-1] == ((4, 6, 3), 3, 240)
+    finally:
+        window.close()
+
+
+def test_main_window_renders_setup_report_and_dispatches_actions(
+    app, make_window, monkeypatch
+):
+    items = (
+        SetupItem(
+            id="camera",
+            title="Camera",
+            state="bad",
+            summary="No camera detected",
+            guidance="Check the cable or pick another device.",
+            action="settings_camera",
+            action_label="Camera settings…",
+        ),
+        SetupItem(
+            id="calibration",
+            title="Camera calibration",
+            state="ok",
+            summary="Using camera_calibration.json",
+            action="calibrate_camera",
+            action_label="Recalibrate…",
+        ),
+        SetupItem(
+            id="integration",
+            title="SteamVR integration",
+            state="ok",
+            summary="Driver installed",
+        ),
+    )
+    report = SetupReport(items=items, next_item=items[0])
+    runtime, window = make_window(setup_report=report)
+    assert window._setup_report is report
+    assert window._next_action == "settings_camera"
+    assert window.setup_summary.text() == report.summary
+    assert window.setup_summary.tone() == "warn"
+    assert window.setup_progress.maximum() == 3
+    assert window.setup_progress.value() == 2
+    assert "CAMERA" in window.setup_next_title.text()
+    assert window.setup_next.text() == "Check the cable or pick another device."
+    assert window.setup_fix_button.text() == "Camera settings…"
+    assert window.setup_fix_button.isVisibleTo(window)
+    assert window.setup_fix_button.isEnabled()
+    assert set(window._setup_rows) == {"camera", "calibration", "integration"}
+    camera_row = window._setup_rows["camera"]
+    assert camera_row.title_label.text() == "Camera"
+    assert camera_row.summary_label.text() == "No camera detected"
+    assert camera_row.button.text() == "Camera settings…"
+    assert camera_row.button.isEnabled()
+    assert window._setup_rows["integration"].button.isHidden()
+    # Only items needing attention are shown by default; the rest stay one
+    # click away.
+    assert not camera_row.isHidden()
+    assert window._setup_rows["calibration"].isHidden()
+    assert window.home_page.setup_all_button.isVisibleTo(window)
+    assert "3" in window.home_page.setup_all_button.text()
+    window.home_page.setup_all_button.click()
+    app.processEvents()
+    assert not window._setup_rows["calibration"].isHidden()
+    assert "only issues" in window.home_page.setup_all_button.text().lower()
+    window.home_page.setup_all_button.click()
+    app.processEvents()
+    assert window._setup_rows["calibration"].isHidden()
+
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        window, "_open_settings", lambda section=None: calls.append(("settings", section))
+    )
+    monkeypatch.setattr(
+        window, "_calibrate_camera", lambda: calls.append(("calibrate_camera", None))
+    )
+    window.setup_fix_button.click()
+    assert calls[-1] == ("settings", "camera")
+    camera_row.button.click()
+    assert calls[-1] == ("settings", "camera")
+    window._setup_rows["calibration"].button.click()
+    assert calls[-1] == ("calibrate_camera", None)
+
+    # Every action id maps to the intended handler.
+    handlers = {
+        "calibrate_camera": "_calibrate_camera",
+        "calibrate_phone_camera": "_calibrate_phone_camera",
+        "generate_markers": "_generate_marker_boards",
+        "generate_calibration_board": "_generate_calibration_board",
+        "start_tracking": "_start_clicked",
+        "toggle_video": "_toggle_video",
+        "start_video": "_start_video",
+        "open_integration": "_open_integration",
+        "phone_help": "_show_phone_pairing_guide",
+        "forget_phones": "_forget_paired_phones",
+    }
+    for action, method_name in handlers.items():
+        monkeypatch.setattr(
+            window,
+            method_name,
+            lambda _action=action, _name=method_name: calls.append((_name, None)),
+        )
+    calls.clear()
+    for action, section in SETTINGS_SECTION_FOR_ACTION.items():
+        window._run_setup_action(action)
+        assert calls[-1] == ("settings", section)
+    for action, method_name in handlers.items():
+        window._run_setup_action(action)
+        assert calls[-1] == (method_name, None)
+    # Unknown actions are ignored safely.
+    window._run_setup_action("something-new")
+    assert calls[-1] == (method_name, None)
+
+    # Busy gating disables the checklist and the main action.
+    window.home_page.set_busy(True)
+    assert not window.setup_fix_button.isEnabled()
+    assert not camera_row.button.isEnabled()
+    window.home_page.set_busy(False)
+    assert camera_row.button.isEnabled()
+
+
+def test_main_window_setup_error_and_all_ready_state(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    window.home_page.set_setup_report(SetupReport(items=(), next_item=None))
+    assert window.setup_next_title.text() == "ALL SET"
+    assert window.setup_fix_button.isHidden()
+    assert not window.setup_fix_button.isEnabled()
+
+    def broken_report(*args, **kwargs):
+        raise RuntimeError("setup exploded")
+
+    monkeypatch.setattr(runtime, "setup_report", broken_report)
+    window._refresh_setup()
+    assert window._setup_report is None
+    assert window._next_action == ""
+    assert window.setup_summary.text() == "Setup check failed"
+    assert window.setup_summary.tone() == "bad"
+    assert window.setup_next_title.text() == "SETUP CHECK FAILED"
+    assert "RuntimeError: setup exploded" in window.setup_next.text()
+    assert window.setup_fix_button.isHidden()
+    assert not window.setup_fix_button.isEnabled()
+
+
+# ---------------------------------------------------------------------------
+# Live status, pages and diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_main_window_refresh_updates_pages_and_status_pills(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    runtime.pairing_store.add_peer("phone-1", "Test Phone", "token-1")
+    runtime.video = SimpleNamespace(
+        running=True,
+        stop=lambda: None,
+        stats=lambda: SimpleNamespace(
+            clients=1, fps=59.5, frames=120, last_error=""
+        ),
+    )
+    now = time.monotonic()
+    status = _status(
+        driver_connected=True,
+        driver_packets=42,
+        driver_status={"device_count": 3, "uptime_ms": 100, "state_packets": 42},
+        marker_count=2,
+        hands_visible=True,
+        body_visible=False,
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=now,
+        phone_rate_hz=72.0,
+        phone_accurate=True,
+        gamepads=["left: Pad", "right: Pad"],
+        video_clients=1,
+        video_fps=59.5,
+        video_frames=120,
+        notes=["runtime ready", "camera opened"],
+        openxr={
+            "enabled": True,
+            "service": {"running": True, "managed": True, "pid": 4321},
+            "remote": {"connected": True, "packets": 12},
+            "capture": {"connected": False, "running": True},
+        },
+    )
+    tracking = {
+        "running": True,
+        "camera": {
+            "opened": True,
+            "source": "webcam",
+            "width": 1920,
+            "height": 1080,
+            "fps": 60.0,
+            "frame_ms": 4.2,
+            "fourcc": "MJPG",
+            "mode_ok": True,
+        },
+        "markers": True,
+        "hands": True,
+        "body": True,
+        "marker_status": {
+            "backend": "opencv-cpu",
+            "dictionary": "DICT_3X3_15",
+            "detection_ms": 3.0,
+            "boards": [
+                {"name": "hmd", "state": "TRACKING"},
+                {"name": "left", "state": "TRACKING"},
+            ],
+        },
+        "hand_status": {"delegate": "gpu", "inference_ms": 5.0},
+        "body_status": {"model": "full", "delegate": "gpu"},
+        "phone_camera": {
+            "enabled": True,
+            "running": True,
+            "connected": True,
+            "camera_name": "Rear camera",
+            "camera_key": "phone-rear",
+            "address": "192.168.1.9",
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+            "frames": 9,
+        },
+    }
+    monkeypatch.setattr(runtime, "status", lambda: status)
+    monkeypatch.setattr(runtime, "tracking_status", lambda: tracking)
+    monkeypatch.setattr(runtime.state, "preview", lambda: (None, 0.0, 0))
+    window._refresh()
+
+    assert window.driver_pill.text() == "SteamVR connected"
+    assert window.driver_pill.tone() == "ok"
+    assert window.tracking_pill.text() == "Tracking · 60 fps"
+    assert window.tracking_pill.tone() == "ok"
+    home = window.home_page
+    assert home.preview_widget.has_frame() is False
+
+    phone = window.phone_page
+    assert phone.link_pill.text() == "Connected"
+    assert "72 Hz" in phone.link_detail.text()
+    assert phone.camera_pill.text() == "Connected"
+    assert "Rear camera" in phone.camera_detail.text()
+    assert "1 phone(s) are paired" in phone.paired_detail.text()
+    assert phone.forget_button.isEnabled()
+    assert "(1)" in phone.forget_button.text()
+    assert "Streaming to 1 phone" in phone.video_status_label.text()
+
+    diagnostics = window.diagnostics_page
+    assert diagnostics.rows["camera"].value_label.text().startswith("webcam")
+    assert diagnostics.camera_stat.value.text() == "60 fps"
+    assert "2/2 boards visible" in diagnostics.rows["markers"].value_label.text()
+    assert diagnostics.rows["hands"].value_label.text().startswith("visible")
+    assert diagnostics.rows["body"].value_label.text().startswith("not visible")
+    assert "192.168.1.9" in diagnostics.rows["phone"].value_label.text()
+    assert "left: Pad" in diagnostics.rows["gamepads"].value_label.text()
+    assert "1 client" in diagnostics.rows["video"].value_label.text()
+    assert "connected" in diagnostics.rows["driver"].value_label.text()
+    assert "Rear camera" in diagnostics.rows["phone_camera"].value_label.text()
+    assert "service managed" in diagnostics.rows["openxr"].value_label.text()
+    assert diagnostics.openxr_stat.value.text() == "Running"
+    assert diagnostics.log_view.toPlainText() == "runtime ready\ncamera opened"
+    assert "Paired phones" in window.tools_page.paired_detail.text() or (
+        "1 phone" in window.tools_page.paired_detail.text()
+    )
+    assert window.tools_page.forget_button.isEnabled()
+    assert "1" in window.tools_page.forget_button.text()
+    assert "9 × 6" in window.tools_page.board_detail.text()
+    assert "Rear camera" in window.tools_page.phone_calibration_detail.text()
+
+
+def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
+    runtime, window = make_window()
+    stale = time.monotonic() - 10.0
+    status = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=stale,
+        phone_rate_hz=72.0,
+        phone_accurate=True,
+    )
+    tracking = {"running": False, "camera": {}, "phone_camera": {}}
+    window.home_page.update_status(status, tracking, runtime)
+    window.phone_page.update_status(status, tracking, runtime)
+    window.diagnostics_page.update_status(status, tracking, runtime)
+
+    assert window.phone_page.link_pill.text() == "Not connected"
+    phone_row = window.diagnostics_page.rows["phone"].value_label.text()
+    assert "not connected" in phone_row
+    assert "last seen" in phone_row
+    assert "accurate" not in phone_row
+
+    # A disabled phone-camera listener must replace any stale detail text.
+    runtime.config.phone.camera_enabled = True
+    connected = {
+        "running": True,
+        "phone_camera": {
+            "enabled": True,
+            "running": True,
+            "connected": True,
+            "camera_name": "Rear camera",
+        },
+    }
+    window.phone_page.update_status(status, connected, runtime)
+    assert "Rear camera is connected" in window.phone_page.camera_detail.text()
+    disabled = {
+        "running": True,
+        "phone_camera": {
+            "enabled": False,
+            "running": False,
+            "connected": False,
+        },
+    }
+    window.phone_page.update_status(status, disabled, runtime)
+    detail = window.phone_page.camera_detail.text()
+    assert "Rear camera" not in detail
+    assert "turned off" in detail
+
+    # Busy gating disables page actions and survives periodic status refreshes.
+    window.home_page.set_busy(True)
+    window.phone_page.set_busy(True)
+    assert not window.home_page.recenter_button.isEnabled()
+    assert not window.home_page.camera_settings_button.isEnabled()
+    assert not window.home_page.setup_all_button.isEnabled()
+    assert not window.phone_page.recenter_button.isEnabled()
+    window.home_page.update_status(status, tracking, runtime)
+    window.phone_page.update_status(status, tracking, runtime)
+    assert not window.home_page.recenter_button.isEnabled()
+    assert not window.phone_page.recenter_button.isEnabled()
+    window.home_page.set_busy(False)
+    window.phone_page.set_busy(False)
+    assert window.home_page.recenter_button.isEnabled()
+    assert window.home_page.camera_settings_button.isEnabled()
+    assert window.home_page.setup_all_button.isEnabled()
+    assert window.phone_page.recenter_button.isEnabled()
+
+
+def test_diagnostics_surface_gamepad_and_openxr_component_errors(app, make_window):
+    runtime, window = make_window()
+    status = _status(
+        gamepads=[],
+        openxr={
+            "enabled": True,
+            "service": {"running": True, "managed": True, "pid": 42},
+            "remote": {"connected": True, "packets": 5},
+            "capture": {
+                "connected": False,
+                "running": True,
+                "last_error": "ConnectionError: capture connection closed",
+            },
+        },
+    )
+    tracking = {
+        "running": False,
+        "camera": {},
+        "phone_camera": {},
+        "gamepads": {
+            "running": False,
+            "error": "gamepad support needs the 'pygame' package",
+        },
+    }
+    page = window.diagnostics_page
+    page.update_status(status, tracking, runtime)
+    gamepads_row = page.rows["gamepads"]
+    assert "pygame" in gamepads_row.value_label.text()
+    assert theme.color("bad") in gamepads_row.dot.styleSheet()
+    openxr_row = page.rows["openxr"]
+    assert "capture connection closed" in openxr_row.value_label.text()
+    assert theme.color("bad") in openxr_row.dot.styleSheet()
+    assert page.openxr_stat.value.text() == "Running"
+
+
+def test_diagnostics_log_and_clipboard_copy(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    page = window.diagnostics_page
+    page.set_notes(["first note", "second note"])
+    assert page.log_view.toPlainText() == "first note\nsecond note"
+    page.set_notes(["first note", "second note"])
+    assert page.log_view.toPlainText() == "first note\nsecond note"
+    page.append_log("")
+    assert page.log_view.toPlainText() == "first note\nsecond note"
+    page.append_log("extra event")
+    assert page.log_view.toPlainText().endswith("extra event")
+    assert window.notes.toPlainText() == page.log_view.toPlainText()
+    # Periodic status refreshes replace runtime notes without wiping events
+    # appended by completed actions.
+    page.set_notes(["first note", "third note"])
+    assert page.log_view.toPlainText() == (
+        "first note\nthird note\nextra event"
+    )
+    page.set_notes([])
+    assert page.log_view.toPlainText() == "extra event"
+
+    snapshot = {"status": {"driver_connected": True}, "setup": {"summary": "ok"}}
+    monkeypatch.setattr(runtime, "diagnostics", lambda: snapshot)
+    page.copy_button.click()
+    app.processEvents()
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None
+    copied = clipboard.text()
+    assert '"driver_connected": true' in copied
+    assert "Diagnostics copied to clipboard" in window.statusBar().currentMessage()
+
+    monkeypatch.setattr(
+        runtime,
+        "diagnostics",
+        lambda: (_ for _ in ()).throw(RuntimeError("no snapshot")),
+    )
+    page.copy_button.click()
+    app.processEvents()
+    assert "Could not collect diagnostics: RuntimeError: no snapshot" in clipboard.text()
+
+
+def test_page_signals_and_busy_states(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        window, "_open_settings", lambda section=None: calls.append(("settings", section))
+    )
+    monkeypatch.setattr(
+        window, "_calibrate_camera", lambda: calls.append(("calibrate_camera", None))
+    )
+    monkeypatch.setattr(
+        window,
+        "_calibrate_phone_camera",
+        lambda: calls.append(("calibrate_phone_camera", None)),
+    )
+    monkeypatch.setattr(
+        window, "_show_phone_pairing_guide", lambda: calls.append(("guide", None))
+    )
+    monkeypatch.setattr(
+        window,
+        "_generate_marker_boards",
+        lambda: calls.append(("markers", None)),
+    )
+    monkeypatch.setattr(
+        window,
+        "_generate_calibration_board",
+        lambda: calls.append(("board", None)),
+    )
+    monkeypatch.setattr(
+        window, "_forget_paired_phones", lambda: calls.append(("forget", None))
+    )
+    monkeypatch.setattr(
+        window, "_open_integration", lambda: calls.append(("integration", None))
+    )
+    monkeypatch.setattr(
+        window,
+        "_recenter_clicked",
+        lambda: calls.append(("recenter", None)),
+    )
+
+    window.home_page.camera_settings_button.click()
+    window.home_page.recenter_button.click()
+    assert calls[-2:] == [
+        ("settings", "camera"),
+        ("recenter", None),
+    ]
+
+    window.phone_page.settings_button.click()
+    window.phone_page.guide_button.click()
+    window.phone_page.calibrate_button.click()
+    window.phone_page.recenter_button.click()
+    assert calls[-4:] == [
+        ("settings", "phone"),
+        ("guide", None),
+        ("calibrate_phone_camera", None),
+        ("recenter", None),
+    ]
+
+    window.tools_page.calibrate_camera_button.click()
+    window.tools_page.calibrate_phone_button.click()
+    window.tools_page.guide_button.click()
+    window.tools_page.markers_button.click()
+    window.tools_page.board_button.click()
+    window.tools_page.integration_button.click()
+    assert calls[-6:] == [
+        ("calibrate_camera", None),
+        ("calibrate_phone_camera", None),
+        ("guide", None),
+        ("markers", None),
+        ("board", None),
+        ("integration", None),
+    ]
+
+    # Busy state disables action buttons across pages.
+    window.home_page.set_busy(True)
+    window.phone_page.set_busy(True)
+    window.tools_page.set_busy(True)
+    window.diagnostics_page.set_busy(True)
+    assert not window.phone_page.video_button.isEnabled()
+    assert not window.phone_page.settings_button.isEnabled()
+    assert not window.phone_page.guide_button.isEnabled()
+    assert not window.tools_page.markers_button.isEnabled()
+    assert not window.tools_page.integration_button.isEnabled()
+    assert not window.diagnostics_page.video_button.isEnabled()
+    assert not window.diagnostics_page.copy_button.isEnabled()
+    assert not window.phone_page.forget_button.isEnabled()
+    assert not window.tools_page.forget_button.isEnabled()
+    window.phone_page.set_busy(False)
+    window.tools_page.set_busy(False)
+    window.diagnostics_page.set_busy(False)
+    assert window.phone_page.video_button.isEnabled()
+    assert window.phone_page.settings_button.isEnabled()
+    assert window.phone_page.guide_button.isEnabled()
+    assert window.tools_page.markers_button.isEnabled()
+    assert window.diagnostics_page.video_button.isEnabled()
+    assert window.diagnostics_page.copy_button.isEnabled()
+
+
+# ---------------------------------------------------------------------------
+# Pairing approval flow
+# ---------------------------------------------------------------------------
+
+
+def _pair_request(**overrides) -> PairRequest:
+    values = {
+        "phone_id": "phone-1",
+        "phone_name": "Test Phone",
+        "code": "123456",
+        "address": "192.168.1.50:5555",
+    }
+    values.update(overrides)
+    return PairRequest(**values)
+
+
+def test_pairing_dialog_approves_request_from_worker(app, make_window):
+    _runtime, window = make_window()
+    request = _pair_request()
+    results: list[bool] = []
+
+    worker = threading.Thread(
+        target=lambda: results.append(window._approve_pair_request(request))
+    )
+    worker.start()
+    dialog = _wait_for_pairing_dialog(app, window)
+    assert dialog.windowTitle() == "Pair with phone"
+    assert dialog.name_label.text() == "Test Phone"
+    assert dialog.address_label.text() == "192.168.1.50:5555"
+    assert dialog.code_label.text() == "123 456"
+    assert dialog.cancel_button.text() == "Cancel"
+    assert dialog.pair_button.text() == "Pair"
+    assert dialog.accepted_by_user is False
+    # A second request while one is pending is refused without blocking.
+    assert window._approve_pair_request(_pair_request(phone_id="other")) is False
+
+    dialog.pair_button.click()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert results == [True]
+    assert dialog.accepted_by_user is True
+    _flush_deletes(app)
+    assert window._pairing_holder is None
+
+
+def test_pairing_dialog_denies_and_close_denies_pending(app, make_window):
+    _runtime, window = make_window()
+    denied: list[bool] = []
+    worker = threading.Thread(
+        target=lambda: denied.append(window._approve_pair_request(_pair_request()))
+    )
+    worker.start()
+    dialog = _wait_for_pairing_dialog(app, window)
+    dialog.cancel_button.click()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert denied == [False]
+    assert dialog.accepted_by_user is False
+    _flush_deletes(app)
+    assert window._pairing_holder is None
+
+    closed: list[bool] = []
+    worker = threading.Thread(
+        target=lambda: closed.append(window._approve_pair_request(_pair_request()))
+    )
+    worker.start()
+    dialog = _wait_for_pairing_dialog(app, window)
+    begin = time.monotonic()
+    window.close()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert time.monotonic() - begin < 1.5
+    assert closed == [False]
+    assert dialog.accepted_by_user is False
+    assert window._closing is True
+    assert window._pairing_holder is None
+
+
+# ---------------------------------------------------------------------------
+# Async actions and settings apply
+# ---------------------------------------------------------------------------
+
+
+def test_main_window_start_does_not_block_the_event_loop(
+    app, tmp_path, monkeypatch
+):
+    runtime = _make_runtime(tmp_path)
     started = threading.Event()
 
     def slow_start(start_tracking=None):
@@ -298,30 +1423,1419 @@ def test_main_window_start_does_not_block_the_event_loop(app, monkeypatch):
         return []
 
     monkeypatch.setattr(runtime, "start", slow_start)
+    monkeypatch.setattr(runtime, "setup_report", lambda *a, **k: SetupReport((), None))
     window = MainWindow(runtime, start_tracking=True)
     window.show()
     try:
         begin = time.monotonic()
-        until = begin + 0.2
+        until = begin + 0.15
         while time.monotonic() < until:
             app.processEvents()
             time.sleep(0.01)
-        # The window must stay responsive while the 400 ms startup runs.
-        assert time.monotonic() - begin < 0.35
+        assert time.monotonic() - begin < 0.3
         assert window._busy
         assert not started.is_set()
+        assert not window.tracking_button.isEnabled()
+        assert not window.home_page.recenter_button.isEnabled()
+        assert not window.tools_page.integration_button.isEnabled()
+        assert not window.phone_page.video_button.isEnabled()
 
-        deadline = time.monotonic() + 3.0
-        while not started.is_set() and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert started.is_set()
-        deadline = time.monotonic() + 3.0
-        while window._busy and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert not window._busy
+        assert _pump_until(app, started.is_set)
+        assert _pump_until(app, lambda: not window._busy)
+        assert window.tracking_button.isEnabled()
+        assert window.home_page.recenter_button.isEnabled()
+        assert window.tools_page.integration_button.isEnabled()
     finally:
         window.close()
         app.processEvents()
         runtime.stop()
+
+
+def test_main_window_settings_apply_does_not_block_and_cancels(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    applied = threading.Event()
+    constructor_args: list[tuple] = []
+    mode = {"result": QDialog.DialogCode.Accepted}
+
+    def slow_apply(config):
+        time.sleep(0.35)
+        applied.set()
+        return ["calibration loaded"]
+
+    class FakeDialog:
+        def __init__(self, *args, **kwargs):
+            constructor_args.append((args, kwargs))
+
+        def exec(self):
+            return mode["result"]
+
+        def result_config(self):
+            return copy.deepcopy(AppConfig())
+
+    monkeypatch.setattr(main_window_module, "SettingsDialog", FakeDialog)
+    monkeypatch.setattr(runtime, "apply_config", slow_apply)
+    monkeypatch.setattr(runtime, "save", lambda: Path("config.json"))
+
+    mode["result"] = QDialog.DialogCode.Rejected
+    window._open_settings("phone")
+    app.processEvents()
+    assert not window._busy
+    assert not applied.is_set()
+    args, kwargs = constructor_args[-1]
+    assert args[0] == runtime.config
+    assert kwargs["initial_section"] == "phone"
+    assert kwargs["runtime"] is runtime
+    assert kwargs["base_dir"] == runtime.base_dir
+
+    mode["result"] = QDialog.DialogCode.Accepted
+    begin = time.monotonic()
+    window._open_settings()
+    assert time.monotonic() - begin < 0.25
+    assert window._busy
+    assert not applied.is_set()
+    assert not window.tracking_button.isEnabled()
+    assert _pump_until(app, applied.is_set)
+    assert _pump_until(app, lambda: not window._busy)
+    assert "calibration loaded" in window.diagnostics_page.log_view.toPlainText()
+    assert window.statusBar().currentMessage() == "Settings applied"
+    assert window.tracking_button.isEnabled()
+
+
+def test_main_window_async_errors_are_reported(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    monkeypatch.setattr(
+        runtime,
+        "toggle_video",
+        lambda: (_ for _ in ()).throw(RuntimeError("video broken")),
+    )
+    window._toggle_video()
+    assert window._busy
+    assert _pump_until(app, lambda: not window._busy)
+    assert "RuntimeError: video broken" in window.statusBar().currentMessage()
+    assert window.tracking_button.isEnabled()
+
+
+# ---------------------------------------------------------------------------
+# Tools page printable generation
+# ---------------------------------------------------------------------------
+
+
+def test_main_window_generates_printable_boards_and_calibration_board(
+    app, make_window, tmp_path, monkeypatch
+):
+    runtime, window = make_window()
+    marker_dir = tmp_path / "markers"
+    board_dir = tmp_path / "board"
+    marker_dir.mkdir()
+    board_dir.mkdir()
+    choices = [str(marker_dir), str(board_dir)]
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: choices.pop(0) if choices else ""),
+    )
+    info: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: info.append(args)
+    )
+
+    window._generate_marker_boards()
+    assert window._busy
+    assert _pump_until(app, lambda: not window._busy)
+    assert (marker_dir / "boards.html").is_file()
+    assert (marker_dir / "boards.pdf").is_file()
+    assert (marker_dir / "README.txt").is_file()
+    assert "boards.html" in (marker_dir / "README.txt").read_text()
+    assert info[-1][1] == "Marker boards"
+    assert "Wrote" in info[-1][2]
+    assert "Marker boards written" in window.statusBar().currentMessage()
+
+    window._generate_calibration_board()
+    assert (board_dir / "calibration-board.html").is_file()
+    validate_config(runtime.config)
+    html = (board_dir / "calibration-board.html").read_text()
+    assert "9 × 6 inner corners" in html
+    assert "25.0 mm squares" in html
+    assert info[-1][1] == "Calibration board"
+    assert "Calibration board written" in window.statusBar().currentMessage()
+
+    # Cancelling the folder picker does nothing.
+    count = len(info)
+    window._generate_marker_boards()
+    window._generate_calibration_board()
+    assert len(info) == count
+
+    # Errors are surfaced instead of crashing the action.
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: errors.append(args)
+    )
+    monkeypatch.setattr(
+        printables,
+        "generate_calibration_board",
+        lambda *a, **k: (_ for _ in ()).throw(printables.PrintableError("disk full")),
+    )
+    choices.append(str(board_dir))
+    window._generate_calibration_board()
+    assert errors and errors[-1][1] == "Calibration board"
+    assert "disk full" in errors[-1][2]
+
+    monkeypatch.setattr(
+        printables,
+        "generate_boards",
+        lambda *a, **k: (_ for _ in ()).throw(printables.PrintableError("no space")),
+    )
+    choices.append(str(marker_dir))
+    window._generate_marker_boards()
+    assert _pump_until(app, lambda: not window._busy)
+    assert errors and errors[-1][1] == "Marker boards"
+    assert "no space" in errors[-1][2]
+
+
+# ---------------------------------------------------------------------------
+# SteamVR / OpenXR integration manager
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def integration_env(tmp_path, monkeypatch):
+    xdg = tmp_path / "xdg"
+    app_dir = tmp_path / "appconfig"
+    xdg.mkdir()
+    app_dir.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("OPENVRCARDBOARD_CONFIG_DIR", str(app_dir))
+
+    steamvr = tmp_path / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin").mkdir()
+
+    driver_source = tmp_path / "bundle_driver"
+    binary = (
+        driver_source
+        / "bin"
+        / integration.platform_dir()
+        / integration.library_name()
+    )
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"fake-driver-binary")
+    (driver_source / "driver.vrdrivermanifest").write_text(
+        '{"name": "openvrcardboard"}\n', encoding="utf-8"
+    )
+
+    openxr_prefix = tmp_path / "bundle_openxr"
+    (openxr_prefix / "lib").mkdir(parents=True)
+    (openxr_prefix / "lib" / "libopenxr_monado.so").write_bytes(b"runtime")
+    (openxr_prefix / "lib" / "libmonado.so.25").write_bytes(b"monado")
+
+    def fake_find_steamvr(explicit=None):
+        if explicit is None:
+            return steamvr
+        candidate = Path(explicit).expanduser()
+        if (candidate / "drivers").is_dir() and (candidate / "bin").is_dir():
+            return candidate
+        return None
+
+    monkeypatch.setattr(integration, "find_steamvr", fake_find_steamvr)
+    monkeypatch.setattr(
+        integration, "bundled_paths", lambda: (driver_source, openxr_prefix)
+    )
+    return SimpleNamespace(
+        base_dir=app_dir,
+        state_path=app_dir / "integration.json",
+        steamvr=steamvr,
+        driver_source=driver_source,
+        openxr_prefix=openxr_prefix,
+        active_runtime=xdg / "openxr" / "1" / "active_runtime.json",
+        xdg=xdg,
+    )
+
+
+def test_integration_dialog_installs_and_uninstalls(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    config = AppConfig()
+    dialog = IntegrationDialog(config, env.base_dir, platform="linux")
+    dialog.show()
+    app.processEvents()
+    try:
+        assert dialog.state_path == env.state_path
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.summary_pill.tone() == "muted"
+        assert f"Found at {env.steamvr}" in dialog.steamvr_status.text()
+        assert dialog.driver_status.text() == "Not installed"
+        assert dialog.openxr_status.text() == "Not registered"
+        assert not dialog.openxr_hint.isHidden()
+        assert "available but not registered" in dialog.openxr_hint.text()
+        assert not dialog.openxr_button.isHidden()
+        assert dialog.openxr_button.text() == "Register OpenXR runtime"
+        assert "bundled driver available" in dialog.bundled_status.text()
+        assert "bundled OpenXR runtime available" in dialog.bundled_status.text()
+        assert dialog.install_button.isEnabled()
+        assert not dialog.uninstall_button.isEnabled()
+        assert dialog.connectivity_status.text() == "Checking…"
+        assert dialog._busy is False
+        assert dialog._last_state is not None and not dialog._last_state.installed
+
+        connected_status = _status(
+            driver_connected=True, driver_status={"device_count": 2}
+        )
+        dialog.attach_runtime(SimpleNamespace(status=lambda: connected_status))
+        assert "SteamVR driver connected" in dialog.connectivity_status.text()
+        assert "2 tracked device(s)" in dialog.connectivity_status.text()
+        assert "OpenXR is disabled" not in dialog.connectivity_status.text()
+
+        warning_calls: list[tuple] = []
+        monkeypatch.setattr(
+            QMessageBox, "warning", lambda *args, **kwargs: warning_calls.append(args)
+        )
+        dialog.steamvr_path.setText(str(env.base_dir / "missing-steamvr"))
+        dialog.refresh_button.click()
+        assert "Not detected" in dialog.steamvr_status.text()
+        dialog.install_button.click()
+        assert warning_calls and "was not found" in warning_calls[-1][2]
+        assert not dialog._busy
+        dialog.steamvr_path.clear()
+        dialog.refresh_button.click()
+        assert f"Found at {env.steamvr}" in dialog.steamvr_status.text()
+
+        questions: list[int] = []
+        answer = {"value": QMessageBox.StandardButton.Yes}
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: (questions.append(1), answer["value"])[1],
+        )
+        critical: list[tuple] = []
+        monkeypatch.setattr(
+            QMessageBox, "critical", lambda *args, **kwargs: critical.append(args)
+        )
+
+        dialog.install_button.click()
+        assert dialog._busy
+        assert not dialog.install_button.isEnabled()
+        assert not dialog.uninstall_button.isEnabled()
+        assert not dialog.refresh_button.isEnabled()
+        assert not dialog.close_button.isEnabled()
+        dialog.close()
+        assert dialog.isVisible()
+        assert dialog._busy
+        assert "Wait for the current integration operation" in dialog.result_label.text()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert dialog.close_button.isEnabled()
+        assert not critical
+        state = integration.status(env.state_path)
+        assert state.installed
+        assert Path(state.driver, "driver.vrdrivermanifest").is_file()
+        assert env.active_runtime.is_file()
+        assert dialog.summary_pill.text() == "Installed"
+        assert dialog.summary_pill.tone() == "ok"
+        assert dialog.driver_status.text().startswith("Installed at")
+        assert dialog.openxr_status.text().startswith("Registered at")
+        assert dialog.openxr_hint.isHidden()
+        assert dialog.openxr_button.isHidden()
+        assert dialog.install_button.isEnabled()
+        assert dialog.uninstall_button.isEnabled()
+        assert "Integration installed" in dialog.result_label.text()
+        assert "Integration installed" in dialog.result_label.text()
+
+        # Declining removal keeps everything installed.
+        answer["value"] = QMessageBox.StandardButton.No
+        dialog.uninstall_button.click()
+        app.processEvents()
+        assert not dialog._busy
+        assert env.state_path.exists()
+        assert dialog.summary_pill.text() == "Installed"
+
+        answer["value"] = QMessageBox.StandardButton.Yes
+        dialog.uninstall_button.click()
+        assert dialog._busy
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not env.state_path.exists()
+        assert not (env.steamvr / "drivers" / "openvrcardboard").exists()
+        assert not env.active_runtime.exists()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.driver_status.text() == "Not installed"
+        assert dialog.openxr_status.text() == "Not registered"
+        assert not dialog.uninstall_button.isEnabled()
+        assert "removed" in dialog.result_label.text().lower()
+        assert questions
+    finally:
+        dialog.close()
+
+
+
+def test_integration_dialog_missing_bundle_and_failure(
+    app, integration_env, tmp_path, monkeypatch
+):
+    env = integration_env
+    monkeypatch.setattr(integration, "bundled_paths", lambda: (None, None))
+    bundled_missing = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    try:
+        assert "no bundled driver found" in bundled_missing.bundled_status.text()
+        assert "no bundled OpenXR runtime found" in bundled_missing.bundled_status.text()
+        assert "missing" in bundled_missing.openxr_status.text()
+        assert not bundled_missing.openxr_hint.isHidden()
+        assert "scripts/build-openxr.sh" in bundled_missing.openxr_hint.text()
+        assert not bundled_missing.openxr_button.isHidden()
+        assert bundled_missing.openxr_button.text() == "Copy build command"
+        bundled_missing.openxr_button.click()
+        assert "Copied build command" in bundled_missing.result_label.text()
+        assert "build-openxr.sh" in QApplication.clipboard().text()
+        assert not bundled_missing.install_button.isEnabled()
+        assert not bundled_missing.uninstall_button.isEnabled()
+    finally:
+        bundled_missing.close()
+
+    # Restore bundled paths and create a conflicting foreign driver folder.
+    monkeypatch.setattr(
+        integration,
+        "bundled_paths",
+        lambda: (env.driver_source, env.openxr_prefix),
+    )
+    foreign = env.steamvr / "drivers" / "openvrcardboard"
+    foreign.mkdir()
+    (foreign / "important.txt").write_text("keep me", encoding="utf-8")
+
+    critical: list[tuple] = []
+    warning: list[tuple] = []
+    questions: list[tuple] = []
+    answer = {"value": QMessageBox.StandardButton.Yes}
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: critical.append(args)
+    )
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args, **kwargs: warning.append(args)
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (questions.append(args), answer["value"])[1],
+    )
+
+    config = AppConfig()
+    config.openxr.enabled = False
+    dialog = IntegrationDialog(config, env.base_dir, platform="linux")
+    dialog.show()
+    app.processEvents()
+    try:
+        assert not warning and not critical
+        dialog.install_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert critical
+        assert "Could not complete" in dialog.result_label.text()
+        assert (foreign / "important.txt").read_text(encoding="utf-8") == "keep me"
+        assert "Not installed" in dialog.summary_pill.text()
+
+        # Forcing replacement asks for confirmation and then installs.
+        dialog.force_checkbox.setChecked(True)
+        dialog.install_button.click()
+        assert questions and "Force mode" in questions[-1][2]
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert dialog.summary_pill.text() == "Installed"
+        assert not (foreign / "important.txt").exists()
+        assert dialog._last_state is not None
+        assert dialog._last_state.driver_backup
+
+        status = _status(driver_connected=True)
+        dialog.attach_runtime(SimpleNamespace(status=lambda: status))
+        assert "OpenXR is disabled" in dialog.connectivity_status.text()
+    finally:
+        dialog.close()
+
+
+def test_integration_dialog_registers_openxr_without_steamvr(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    # Registration must work even when SteamVR is absent; the project's
+    # entrypoint documents OpenXR as a standalone integration step.
+    monkeypatch.setattr(integration, "find_steamvr", lambda *args, **kwargs: None)
+    dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    dialog.show()
+    app.processEvents()
+    try:
+        assert "Not detected" in dialog.steamvr_status.text()
+        assert dialog.openxr_status.text() == "Not registered"
+        assert dialog.openxr_button.text() == "Register OpenXR runtime"
+        dialog.openxr_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        state = integration.status(env.state_path)
+        assert state.openxr_active_runtime
+        assert env.active_runtime.is_file()
+        assert not state.driver
+        assert dialog.openxr_status.text().startswith("Registered at")
+        assert dialog.openxr_button.isHidden()
+    finally:
+        dialog.close()
+
+
+def test_integration_dialog_treats_directory_runtime_as_missing_and_blocks_accept_when_busy(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    active_directory = env.xdg / "openxr" / "1" / "active_runtime.json"
+    active_directory.mkdir(parents=True)
+    integration.InstallState(openxr_active_runtime=str(active_directory)).save(
+        env.state_path
+    )
+    dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    dialog.show()
+    app.processEvents()
+    try:
+        assert "file is missing" in dialog.openxr_status.text()
+        assert dialog.summary_pill.text() == "Installed"
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_install(**kwargs):
+            started.set()
+            release.wait(2.0)
+            return integration.InstallState()
+
+        monkeypatch.setattr(integration, "install", slow_install)
+        dialog.install_button.click()
+        assert started.wait(1.0)
+        assert dialog._busy
+        dialog.accept()
+        assert dialog.isVisible()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert "Wait for the current integration operation" in dialog.result_label.text()
+        release.set()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+    finally:
+        release.set()
+        dialog.close()
+
+
+def test_integration_dialog_worker_emit_after_destroy_is_safe(
+    app, integration_env
+):
+    dialog = IntegrationDialog(
+        AppConfig(), integration_env.base_dir, platform="linux"
+    )
+    emit = dialog._emit_operation
+    dialog.deleteLater()
+    _flush_deletes(app)
+    # A worker finishing after the dialog was destroyed must not raise.
+    emit(None, "", "late failure")
+
+
+# ---------------------------------------------------------------------------
+# Calibration wizard and phone camera calibration
+# ---------------------------------------------------------------------------
+
+
+class _FakeCalibrationSource:
+    def __init__(self, frame=None, error: str = ""):
+        self.frame = frame
+        self.error = error
+        self.started = 0
+        self.stopped = 0
+
+    def start(self) -> None:
+        self.started += 1
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def latest_copy(self):
+        return self.frame
+
+    def stats(self):
+        return SimpleNamespace(last_error=self.error)
+
+
+def _wait_for_ui(app, predicate, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting for UI work"
+        app.processEvents()
+        time.sleep(0.005)
+
+
+def _corners(offset: float = 0.0) -> np.ndarray:
+    points = np.zeros((54, 1, 2), dtype=np.float32)
+    points[:, 0, 0] = np.linspace(20.0, 300.0, 54) + offset
+    points[:, 0, 1] = np.linspace(10.0, 200.0, 54)
+    return points
+
+
+def test_calibration_dialog_rejects_synthetic_camera():
+    with pytest.raises(RuntimeError, match="synthetic"):
+        CalibrationDialog(CameraConfig(source="synthetic"))
+
+
+def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
+    config = CameraConfig(
+        source="webcam",
+        width=640,
+        height=480,
+        calibration_board_cols=9,
+        calibration_board_rows=6,
+        calibration_square_mm=25.0,
+        calibration_min_views=4,
+    )
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        source=source,
+        waiting_message="Waiting for the phone camera stream…",
+    )
+    dialog.show()
+    app.processEvents()
+    try:
+        assert source.started == 1
+        assert dialog.windowTitle() == "Camera calibration"
+        assert dialog.board_cols.value() == 9
+        assert dialog.board_rows.value() == 6
+        assert dialog.square_mm.value() == pytest.approx(25.0)
+        assert dialog.min_views.value() == 4
+        assert dialog.views_label.text() == "0"
+        assert dialog.progress.maximum() == 4
+        assert dialog.progress.value() == 0
+        assert not dialog.finish_button.isEnabled()
+        assert dialog.quality_pill.text() == "Need 3+"
+        assert "Waiting for the phone camera stream" in dialog.status.text()
+        assert dialog.auto_capture.isChecked() is True
+
+        corners = _corners()
+        for index in range(3):
+            dialog._add_view(corners + index)
+        assert dialog.views_label.text() == "3"
+        assert dialog.progress.value() == 3
+        assert dialog.quality_pill.text() == "Collecting"
+        assert dialog.finish_button.isEnabled()
+        assert "1 more for a solid calibration" in dialog.status.text()
+        dialog._add_view(corners + 3)
+        assert dialog.quality_pill.text() == "Ready"
+        assert dialog.progress.value() == 4
+        assert "ready to calibrate" in dialog.status.text()
+
+        dialog.reset_button.click()
+        assert dialog.views == []
+        assert dialog.views_label.text() == "0"
+        assert dialog.progress.value() == 0
+        assert dialog.quality_pill.text() == "Need 3+"
+        assert not dialog.finish_button.isEnabled()
+
+        # Automatic capture needs three stable frames after the first sample.
+        dialog._last_capture_time = 0.0
+        for _ in range(3):
+            dialog._consider_capture(corners)
+            assert dialog.views == []
+        dialog._consider_capture(corners)
+        assert len(dialog.views) == 1
+        assert dialog.views_label.text() == "1"
+
+        # Manual mode never captures on its own.
+        dialog.reset_button.click()
+        dialog.auto_capture.setChecked(False)
+        dialog._last_capture_time = 0.0
+        for _ in range(5):
+            dialog._consider_capture(corners)
+        assert dialog.views == []
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_tick_preview_error_and_board_detection(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource(error="camera disconnected")
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog.show()
+    app.processEvents()
+    # Drive the frame loop explicitly so queued worker signals are consumed
+    # deterministically instead of racing the 80 ms timer.
+    dialog._timer.stop()
+    try:
+        dialog._tick()
+        assert dialog.status.text() == "camera disconnected"
+        assert dialog.status_pill.text() == "Camera error"
+        assert dialog.status_pill.tone() == "bad"
+
+        frame = SimpleNamespace(
+            image=np.zeros((120, 160, 3), dtype=np.uint8),
+            width=160,
+            height=120,
+            timestamp=0.0,
+            sequence=1,
+            source="phone",
+        )
+        source.frame = frame
+        source.error = ""
+        monkeypatch.setattr(
+            calibration_dialog_module,
+            "detect_chessboard",
+            lambda gray, cols, rows: _corners(),
+        )
+        for _ in range(4):
+            dialog._tick()
+            _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert dialog.status_pill.text() == "Board detected"
+        assert dialog.status_pill.tone() == "ok"
+        assert len(dialog.views) == 1
+        assert dialog.views_label.text() == "1"
+        assert dialog.preview.has_frame() is True
+
+        monkeypatch.setattr(
+            calibration_dialog_module,
+            "detect_chessboard",
+            lambda gray, cols, rows: None,
+        )
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert dialog.status_pill.text() == "Searching"
+        assert dialog.status_pill.tone() == "warn"
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_offloads_detection_and_solving(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource(
+        frame=SimpleNamespace(
+            image=np.zeros((120, 160, 3), dtype=np.uint8),
+            width=160,
+            height=120,
+            timestamp=0.0,
+            sequence=1,
+            source="phone",
+        )
+    )
+    store = CameraCalibrationStore(tmp_path / "phone_calibrations.json")
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        source=source,
+        store=store,
+        camera_key="phone-rear-0",
+        camera_name="Rear camera",
+    )
+    dialog._timer.stop()
+    main_ident = threading.get_ident()
+    detect_threads: list[int] = []
+
+    def fake_detect(gray, cols, rows):
+        detect_threads.append(threading.get_ident())
+        return _corners()
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "detect_chessboard", fake_detect
+    )
+    release = threading.Event()
+    solve_threads: list[int] = []
+
+    def fake_calibrate(*args):
+        solve_threads.append(threading.get_ident())
+        assert release.wait(2.0)
+        return (
+            CameraModel(160, 120, 130.0, 130.0, 80.0, 60.0),
+            0.4,
+            np.array([0.4, 0.4, 0.4]),
+        )
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "calibrate_camera_views", fake_calibrate
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    try:
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert detect_threads and detect_threads[0] != main_ident
+        assert dialog.preview.has_frame() is True
+
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        # Solving runs in the background: the click returns immediately while
+        # the worker is still blocked.
+        dialog.finish_button.click()
+        assert dialog._busy_solving is True
+        assert not dialog.finish_button.isEnabled()
+        assert "Solving camera intrinsics" in dialog.status.text()
+        assert not solve_threads or solve_threads[0] != main_ident
+        release.set()
+        _wait_for_ui(
+            app, lambda: dialog.result() == QDialog.DialogCode.Accepted
+        )
+        assert solve_threads and solve_threads[0] != main_ident
+    finally:
+        release.set()
+        dialog.close()
+
+
+def test_calibration_dialog_reports_solver_failure_without_blocking(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: errors.append(args)
+    )
+
+    def failing_calibrate(*args):
+        raise ValueError("not enough varied views")
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "calibrate_camera_views", failing_calibrate
+    )
+    try:
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        _wait_for_ui(app, lambda: not dialog._busy_solving)
+        assert errors and "not enough varied views" in errors[-1][2]
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog.finish_button.isEnabled()
+        assert dialog.capture_button.isEnabled()
+        assert dialog.reset_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_saves_to_store_and_accepts(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=640,
+        height=480,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource()
+    store = CameraCalibrationStore(tmp_path / "phone_calibrations.json")
+    calls: list[tuple] = []
+
+    def fake_calibrate(views, image_size, cols, rows, square_mm):
+        calls.append((len(views), image_size, cols, rows, square_mm))
+        model = CameraModel(640, 480, 520.0, 520.0, 320.0, 240.0)
+        return model, 0.42, np.array([0.40, 0.42, 0.44])
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "calibrate_camera_views", fake_calibrate
+    )
+    info: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: info.append(args)
+    )
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        source=source,
+        store=store,
+        camera_key="phone-rear-0",
+        camera_name="Rear camera",
+    )
+    try:
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        _wait_for_ui(
+            app, lambda: dialog.result() == QDialog.DialogCode.Accepted
+        )
+        assert calls == [(3, (640, 480), config.calibration_board_cols, config.calibration_board_rows, config.calibration_square_mm)]
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert dialog.rms_error == pytest.approx(0.42)
+        assert dialog.calibration_key == "phone-rear-0"
+        assert dialog.calibration_file == store.path
+        assert store.count() == 1
+        assert store.get("phone-rear-0", 640, 480) is not None
+        assert info and info[-1][1] == "Camera calibration"
+        assert "Rear camera" in info[-1][2]
+        assert "0.42 px" in info[-1][2]
+        assert "excellent" in info[-1][2]
+        # The injected source is owned by the caller and must not be stopped.
+        assert source.stopped == 0
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_saves_to_file_and_warns_on_few_views(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=640,
+        height=480,
+        calibration_min_views=5,
+    )
+    source = _FakeCalibrationSource()
+    output = tmp_path / "camera_calibration.json"
+    model = CameraModel(640, 480, 510.0, 510.0, 321.0, 239.0)
+
+    monkeypatch.setattr(
+        calibration_dialog_module,
+        "calibrate_camera_views",
+        lambda *args: (model, 0.65, np.array([0.6, 0.65, 0.7])),
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: (str(output), "JSON (*.json)")),
+    )
+    info: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: info.append(args)
+    )
+    questions: list[tuple] = []
+    answer = {"value": QMessageBox.StandardButton.No}
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (questions.append(args), answer["value"])[1],
+    )
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        output=str(output),
+        source=source,
+    )
+    try:
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        assert questions and "Only 3 views" in questions[-1][2]
+        assert dialog.calibration_file is None
+        assert not output.exists()
+
+        answer["value"] = QMessageBox.StandardButton.Yes
+        dialog.finish_button.click()
+        _wait_for_ui(
+            app, lambda: dialog.result() == QDialog.DialogCode.Accepted
+        )
+        assert output.is_file()
+        assert dialog.calibration_file == output
+        assert dialog.rms_error == pytest.approx(0.65)
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert info and "Calibration saved" in info[-1][2]
+        assert "0.65 px" in info[-1][2]
+        assert CameraModel.load(output, 640, 480).fx == pytest.approx(510.0)
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_resumes_capture_after_cancelled_save(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=640,
+        height=480,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource()
+    model = CameraModel(640, 480, 510.0, 510.0, 321.0, 239.0)
+    monkeypatch.setattr(
+        calibration_dialog_module,
+        "calibrate_camera_views",
+        lambda *args: (model, 0.65, np.array([0.6, 0.65, 0.7])),
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: ("", "JSON (*.json)")),
+    )
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        source=source,
+    )
+    try:
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        _wait_for_ui(app, lambda: not dialog._busy_solving)
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog._timer.isActive()
+        assert dialog.finish_button.isEnabled()
+        assert dialog.capture_button.isEnabled()
+        assert dialog.reset_button.isEnabled()
+        assert "3 views captured" in dialog.status.text()
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_discards_stale_detection_after_solver_failure(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource(
+        frame=SimpleNamespace(
+            image=np.zeros((120, 160, 3), dtype=np.uint8),
+            width=160,
+            height=120,
+            timestamp=0.0,
+            sequence=1,
+            source="phone",
+        )
+    )
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+    detect_calls: list[int] = []
+
+    def detect(gray, cols, rows):
+        call = len(detect_calls)
+        detect_calls.append(call)
+        if call == 0:
+            first_started.set()
+            assert release_first.wait(2.0)
+            return _corners(0.0)
+        second_started.set()
+        assert release_second.wait(2.0)
+        return _corners(10.0)
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detect)
+    monkeypatch.setattr(
+        calibration_dialog_module,
+        "calibrate_camera_views",
+        lambda *args: (_ for _ in ()).throw(ValueError("not enough varied views")),
+    )
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: errors.append(args)
+    )
+    try:
+        dialog._tick()
+        assert first_started.wait(2.0)
+        old_future = dialog._detect_future
+        assert old_future is not None and not old_future.done()
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        assert dialog._busy_solving is True
+        assert dialog._detect_future is None
+        release_first.set()
+        _wait_for_ui(app, lambda: not dialog._busy_solving)
+        dialog._timer.stop()
+        assert errors and "not enough varied views" in errors[-1][2]
+        assert old_future.done()
+        app.processEvents()
+        assert dialog._detect_future is None
+        assert dialog._last_corners is None
+        assert dialog.preview.has_frame() is False
+
+        dialog._tick()
+        assert second_started.wait(2.0)
+        # While the fresh detection is still in flight, the stale result must
+        # not have been rendered or fed into auto-capture.
+        assert dialog._last_corners is None
+        assert dialog.preview.has_frame() is False
+        new_future = dialog._detect_future
+        assert new_future is not None and new_future is not old_future
+        release_second.set()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert dialog._last_corners is not None
+        assert dialog.preview.has_frame() is True
+    finally:
+        release_first.set()
+        release_second.set()
+        dialog.close()
+
+
+class _FakeCalibrationTimer:
+    def __init__(self, parent=None):
+        self.active = False
+        self.started: list[int] = []
+        self.stopped = 0
+
+        class _Timeout:
+            def connect(self, callback):
+                self.callback = callback
+
+        self.timeout = _Timeout()
+        type(self).instances.append(self)
+
+    instances: list["_FakeCalibrationTimer"] = []
+
+    def start(self, interval: int) -> None:
+        self.active = True
+        self.started.append(interval)
+
+    def stop(self) -> None:
+        self.active = False
+        self.stopped += 1
+
+
+class _FakeCalibrationExecutor:
+    def __init__(self):
+        self.shutdown_calls: list[tuple] = []
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        self.shutdown_calls.append((wait, cancel_futures))
+
+
+def test_calibration_dialog_constructor_cleans_up_on_capture_start_failure(
+    app, tmp_path, monkeypatch
+):
+    _FakeCalibrationTimer.instances.clear()
+    executors: list[_FakeCalibrationExecutor] = []
+
+    def make_executor(**kwargs):
+        executor = _FakeCalibrationExecutor()
+        executors.append(executor)
+        return executor
+
+    class FailingCapture:
+        instances: list["FailingCapture"] = []
+
+        def __init__(self, config):
+            self.starts = 0
+            self.stops = 0
+            type(self).instances.append(self)
+
+        def start(self) -> None:
+            self.starts += 1
+            raise RuntimeError("camera unavailable")
+
+        def stop(self) -> None:
+            self.stops += 1
+
+    monkeypatch.setattr(calibration_dialog_module, "QTimer", _FakeCalibrationTimer)
+    monkeypatch.setattr(
+        calibration_dialog_module, "ThreadPoolExecutor", make_executor
+    )
+    monkeypatch.setattr(calibration_dialog_module, "CameraCapture", FailingCapture)
+    with pytest.raises(RuntimeError, match="camera unavailable"):
+        CalibrationDialog(CameraConfig(source="webcam"), base_dir=tmp_path)
+    assert len(executors) == 1
+    assert executors[0].shutdown_calls == [(False, True)]
+    assert len(_FakeCalibrationTimer.instances) == 1
+    assert _FakeCalibrationTimer.instances[0].active is False
+    assert _FakeCalibrationTimer.instances[0].stopped >= 1
+    assert len(FailingCapture.instances) == 1
+    assert FailingCapture.instances[0].starts == 1
+    assert FailingCapture.instances[0].stops == 1
+
+
+def test_calibration_dialog_checks_cv2_before_starting_resources(
+    app, tmp_path, monkeypatch
+):
+    import builtins
+
+    source = _FakeCalibrationSource()
+    real_import = builtins.__import__
+
+    def fail_cv2_import(name, *args, **kwargs):
+        if name == "cv2":
+            raise ImportError("No module named 'cv2'")
+        return real_import(name, *args, **kwargs)
+
+    created: list[dict] = []
+
+    def make_executor(**kwargs):
+        created.append(kwargs)
+        raise AssertionError("executor should not be created before cv2 check")
+
+    monkeypatch.setattr(builtins, "__import__", fail_cv2_import)
+    monkeypatch.setattr(
+        calibration_dialog_module, "ThreadPoolExecutor", make_executor
+    )
+    with pytest.raises(RuntimeError, match="opencv-python"):
+        CalibrationDialog(
+            CameraConfig(source="webcam"), base_dir=tmp_path, source=source
+        )
+    assert source.started == 0
+    assert created == []
+
+
+class _FakePhoneReceiver:
+    def __init__(self):
+        self.running = True
+        self.connected = True
+        self.camera_key = "phone-rear-0"
+        self.camera_name = "Rear camera"
+        self.fresh = True
+        self.sentinel_frame = object()
+        self.sentinel_stats = object()
+
+    def active(self, timeout=None):
+        return self.fresh
+
+    def latest_copy(self):
+        return self.sentinel_frame
+
+    def stats(self):
+        return self.sentinel_stats
+
+    def status(self):
+        return {"info": {}}
+
+
+class _FakePhoneCalibrationRuntime:
+    def __init__(self, receiver, store, base_dir, camera_enabled=True):
+        self.config = AppConfig()
+        self.config.phone.camera_enabled = camera_enabled
+        self.phone_camera = receiver
+        self.phone_calibrations = store
+        self.base_dir = base_dir
+        self.tracking = SimpleNamespace(running=True)
+        self.stops: list[int] = []
+        self.starts: list[int] = []
+
+    def stop_tracking(self) -> None:
+        self.stops.append(1)
+        self.tracking.running = False
+
+    def start_tracking(self) -> None:
+        self.starts.append(1)
+        self.tracking.running = True
+
+
+def test_phone_camera_calibration_source_is_passive_adapter():
+    receiver = _FakePhoneReceiver()
+    source = PhoneCameraCalibrationSource(receiver)
+    assert source.start() is None
+    assert source.stop() is None
+    assert source.latest_copy() is receiver.sentinel_frame
+    assert source.stats() is receiver.sentinel_stats
+    assert receiver.running is True
+
+
+def test_calibrate_phone_camera_guards_and_runs_dialog(
+    app, tmp_path, monkeypatch
+):
+    store = CameraCalibrationStore(tmp_path / "phone_calibrations.json")
+    receiver = _FakePhoneReceiver()
+    runtime = _FakePhoneCalibrationRuntime(receiver, store, tmp_path)
+    messages: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: messages.append(args)
+    )
+
+    no_support = _FakePhoneCalibrationRuntime(None, None, tmp_path)
+    assert calibrate_phone_camera(no_support) is None
+    assert "not available" in messages[-1][2]
+
+    runtime.config.phone.camera_enabled = False
+    assert calibrate_phone_camera(runtime) is None
+    assert "Enable the phone camera" in messages[-1][2]
+    runtime.config.phone.camera_enabled = True
+
+    receiver.running = False
+    assert calibrate_phone_camera(runtime) is None
+    assert "not running" in messages[-1][2]
+    receiver.running = True
+
+    receiver.connected = False
+    assert calibrate_phone_camera(runtime) is None
+    assert "Connect the Android app" in messages[-1][2]
+    receiver.connected = True
+
+    receiver.camera_key = ""
+    assert calibrate_phone_camera(runtime) is None
+    assert "did not report its camera ID" in messages[-1][2]
+    receiver.camera_key = "phone-rear-0"
+
+    receiver.fresh = False
+    assert calibrate_phone_camera(runtime) is None
+    assert "not sending frames yet" in messages[-1][2]
+    receiver.fresh = True
+    assert runtime.stops == []
+
+    created: list[tuple] = []
+    mode = {"result": QDialog.DialogCode.Accepted}
+
+    class FakeCalibrationDialog:
+        def __init__(self, config, **kwargs):
+            created.append((config, kwargs))
+            self.rms_error = 0.75
+
+        def exec(self):
+            return mode["result"]
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "CalibrationDialog", FakeCalibrationDialog
+    )
+    result = calibrate_phone_camera(runtime)
+    assert result == pytest.approx(0.75)
+    assert runtime.stops == [1]
+    assert runtime.starts == [1]
+    config, kwargs = created[-1]
+    assert config is runtime.config.camera
+    assert isinstance(kwargs["source"], PhoneCameraCalibrationSource)
+    assert kwargs["source"].receiver is receiver
+    assert kwargs["store"] is store
+    assert kwargs["camera_key"] == "phone-rear-0"
+    assert kwargs["camera_name"] == "Rear camera"
+    assert kwargs["base_dir"] == tmp_path
+    assert "Waiting for the phone camera" in kwargs["waiting_message"]
+
+    # Cancelling the wizard returns None and restores tracking if it was running.
+    mode["result"] = QDialog.DialogCode.Rejected
+    runtime.tracking.running = True
+    assert calibrate_phone_camera(runtime) is None
+    assert runtime.stops == [1, 1]
+    assert runtime.starts == [1, 1]
+
+    # When tracking was already stopped, it stays stopped.
+    runtime.tracking.running = False
+    assert calibrate_phone_camera(runtime) is None
+    assert runtime.stops == [1, 1]
+    assert runtime.starts == [1, 1]
+
+    # The UI can leave restarting tracking to its async action worker.
+    runtime.tracking.running = True
+    mode["result"] = QDialog.DialogCode.Accepted
+    assert calibrate_phone_camera(runtime, restart_tracking=False) == pytest.approx(
+        0.75
+    )
+    assert runtime.stops == [1, 1, 1]
+    assert runtime.starts == [1, 1]
+    assert runtime.tracking.running is False
+
+
+def test_main_window_phone_calibration_restarts_tracking_async(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    runtime.tracking._running = True
+    events: list[str] = []
+
+    def fake_calibrate(target, parent=None, *, restart_tracking=True):
+        assert target is runtime
+        assert restart_tracking is False
+        events.append("calibrated")
+        runtime.tracking._running = False
+        return 0.5
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "calibrate_phone_camera", fake_calibrate
+    )
+    started = threading.Event()
+
+    def slow_start_tracking():
+        time.sleep(0.15)
+        runtime.tracking._running = True
+        events.append("restarted")
+        started.set()
+        return []
+
+    monkeypatch.setattr(runtime, "start_tracking", slow_start_tracking)
+    window._calibrate_phone_camera()
+    assert events == ["calibrated"]
+    assert window._busy
+    assert "Phone camera calibration saved" in (
+        window.diagnostics_page.log_view.toPlainText()
+    )
+    assert _pump_until(app, started.is_set)
+    assert _pump_until(app, lambda: not window._busy)
+    assert events == ["calibrated", "restarted"]
+    assert window.tracking_button.isEnabled() is True
+    assert window.tracking_button.text() == "Stop tracking"
+
+
+def test_main_window_busy_gates_navigation_menus_and_actions(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+
+    class UnexpectedCall(AssertionError):
+        pass
+
+    monkeypatch.setattr(
+        main_window_module,
+        "SettingsDialog",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            UnexpectedCall("settings dialog opened while busy")
+        ),
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                UnexpectedCall("file dialog opened while busy")
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                UnexpectedCall("message box opened while busy")
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "recenter",
+        lambda: (_ for _ in ()).throw(
+            UnexpectedCall("recentered while busy")
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "save",
+        lambda: (_ for _ in ()).throw(
+            UnexpectedCall("saved while busy")
+        ),
+    )
+
+    window._set_busy(True)
+    assert window._busy
+    assert not window.settings_button.isEnabled()
+    assert not window.more_button.isEnabled()
+    assert not window.integration_action.isEnabled()
+    assert window._quit_action.isEnabled()
+    for button in window.nav_buttons.values():
+        assert not button.isEnabled()
+    for action in window._menu_actions:
+        assert not action.isEnabled()
+    assert window.diagnostics_page.copy_button.isEnabled() is False
+
+    for method in (
+        window._recenter_clicked,
+        window._calibrate_camera,
+        window._calibrate_phone_camera,
+        window._generate_marker_boards,
+        window._generate_calibration_board,
+        window._show_phone_pairing_guide,
+        window._forget_paired_phones,
+        window._save_config,
+        window._open_settings,
+        window._open_integration,
+    ):
+        method()
+    assert "An operation is already running" in window.statusBar().currentMessage()
+
+    window._set_busy(False)
+    assert window.settings_button.isEnabled()
+    assert window.more_button.isEnabled()
+    assert window.integration_action.isEnabled()
+    for button in window.nav_buttons.values():
+        assert button.isEnabled()
+    for action in window._menu_actions:
+        assert action.isEnabled()
+    assert window.diagnostics_page.copy_button.isEnabled()

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -108,16 +109,28 @@ class InstallState:
 
     @property
     def installed(self) -> bool:
-        return bool(self.driver or self.openxr_active_runtime)
+        return bool(
+            self.driver
+            or self.openxr_manifest
+            or self.openxr_active_runtime
+            or self.monado_config
+        )
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(
-            json.dumps(asdict(self), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
+        try:
+            temporary.write_text(
+                json.dumps(asdict(self), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(path)
+        except BaseException:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: Path) -> "InstallState":
@@ -246,38 +259,58 @@ def _install_driver(
     destination = drivers_dir / DRIVER_NAME
     drivers_dir.mkdir(parents=True, exist_ok=True)
     backup = state.driver_backup
-
-    if destination.exists():
-        if not _is_our_driver(destination) and not force:
-            raise IntegrationError(
-                f"{destination} exists but does not look like a driver; "
-                "use --force to replace it"
-            )
-        if not backup:
-            backup_root.mkdir(parents=True, exist_ok=True)
-            candidate = backup_root / f"driver-{_timestamp()}"
-            counter = 1
-            while candidate.exists():
-                candidate = backup_root / f"driver-{_timestamp()}-{counter}"
-                counter += 1
-            shutil.move(str(destination), str(candidate))
-            backup = str(candidate)
-        else:
-            # The original driver is already safe in the backup. This is our
-            # previous installation, so replace it in place.
-            shutil.rmtree(destination)
+    if destination.exists() and not _is_our_driver(destination) and not force:
+        raise IntegrationError(
+            f"{destination} exists but does not look like a driver; "
+            "use --force to replace it"
+        )
 
     staging = drivers_dir / f".{DRIVER_NAME}-staging-{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging)
     try:
         shutil.copytree(source, staging)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    moved_original = False
+    previous: Optional[Path] = None
+    try:
+        if destination.exists():
+            if not backup:
+                backup_root.mkdir(parents=True, exist_ok=True)
+                candidate = backup_root / f"driver-{_timestamp()}"
+                counter = 1
+                while candidate.exists():
+                    candidate = backup_root / f"driver-{_timestamp()}-{counter}"
+                    counter += 1
+                shutil.move(str(destination), str(candidate))
+                backup = str(candidate)
+                moved_original = True
+            else:
+                # The original driver is already safe in the backup. Move our
+                # previous installation aside so a failed swap can be undone
+                # without losing the original backup.
+                previous = drivers_dir / f".{DRIVER_NAME}-previous-{os.getpid()}"
+                if previous.exists():
+                    shutil.rmtree(previous)
+                destination.rename(previous)
         staging.rename(destination)
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
-        if backup and Path(backup).exists() and not destination.exists():
-            shutil.move(backup, destination)
+        if not destination.exists():
+            if moved_original and backup and Path(backup).exists():
+                shutil.move(backup, destination)
+                try:
+                    backup_root.rmdir()
+                except OSError:
+                    pass
+            elif previous is not None and previous.exists():
+                previous.rename(destination)
         raise
+    if previous is not None:
+        shutil.rmtree(previous, ignore_errors=True)
     return destination, backup
 
 
@@ -397,10 +430,15 @@ def _install_openxr(
     view_width: int,
     view_height: int,
     remote_port: int,
+    state_file: Path,
+    manifest_text: Optional[str] = None,
 ) -> tuple[str, str, str, str, str]:
-    manifest_text = _runtime_manifest(prefix)
+    if manifest_text is None:
+        manifest_text = _runtime_manifest(prefix)
     manifest_path = default_config_dir() / "openxr" / OPENXR_MANIFEST_NAME
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    state.openxr_manifest = str(manifest_path)
+    state.save(state_file)
     manifest_path.write_text(manifest_text, encoding="utf-8")
 
     active = config_home / "openxr" / "1" / "active_runtime.json"
@@ -411,6 +449,9 @@ def _install_openxr(
             active_backup = _backup_file(
                 active, backup_root, "openxr-active-runtime"
             )
+    state.openxr_active_runtime = str(active)
+    state.openxr_active_backup = active_backup
+    state.save(state_file)
     active.write_text(manifest_text, encoding="utf-8")
 
     monado = config_home / "monado" / "config_v0.json"
@@ -431,6 +472,9 @@ def _install_openxr(
     if monado.is_file() and not _same_file_content(monado, monado_text):
         if not monado_backup:
             monado_backup = _backup_file(monado, backup_root, "monado-config")
+    state.monado_config = str(monado)
+    state.monado_config_backup = monado_backup
+    state.save(state_file)
     monado.write_text(monado_text, encoding="utf-8")
     return (
         str(manifest_path),
@@ -489,32 +533,53 @@ def install(
     state = InstallState.load(state_file)
     backup_root = state_file.parent / "backups"
 
+    driver_source_path: Optional[Path] = None
     steamvr_root: Optional[Path] = None
     if install_driver:
         if driver_source is None:
             raise IntegrationError("a driver source folder is required")
+        driver_source_path = Path(driver_source)
+        validate_driver_source(driver_source_path)
         steamvr_root = find_steamvr(steamvr)
         if steamvr_root is None:
             raise IntegrationError(
                 "could not find SteamVR; pass --steamvr PATH or --no-driver"
             )
-        destination, backup = _install_driver(
-            Path(driver_source),
-            steamvr_root,
-            state,
-            steamvr_root / BACKUP_DIRNAME,
-            force,
-        )
-        state.steamvr = str(steamvr_root)
-        state.driver = str(destination)
-        state.driver_backup = backup
+        destination = steamvr_root / "drivers" / DRIVER_NAME
+        if destination.exists() and not _is_our_driver(destination) and not force:
+            raise IntegrationError(
+                f"{destination} exists but does not look like a driver; "
+                "use --force to replace it"
+            )
 
+    prefix: Optional[Path] = None
+    manifest_text: Optional[str] = None
+    xdg_config_home: Optional[Path] = None
     if register_openxr:
         if openxr_prefix is None:
             raise IntegrationError("an OpenXR runtime prefix is required")
         prefix = Path(openxr_prefix)
         if not prefix.is_dir():
             raise IntegrationError(f"OpenXR runtime folder does not exist: {prefix}")
+        manifest_text = _runtime_manifest(prefix)
+        xdg_config_home = (
+            Path(config_home).expanduser() if config_home else default_xdg_config_home()
+        )
+
+    if driver_source_path is not None and steamvr_root is not None:
+        destination_path, backup = _install_driver(
+            driver_source_path,
+            steamvr_root,
+            state,
+            steamvr_root / BACKUP_DIRNAME,
+            force,
+        )
+        state.steamvr = str(steamvr_root)
+        state.driver = str(destination_path)
+        state.driver_backup = backup
+        state.save(state_file)
+
+    if prefix is not None and xdg_config_home is not None:
         (
             state.openxr_manifest,
             state.openxr_active_runtime,
@@ -523,12 +588,14 @@ def install(
             state.monado_config_backup,
         ) = _install_openxr(
             prefix,
-            Path(config_home).expanduser() if config_home else default_xdg_config_home(),
+            xdg_config_home,
             state,
             backup_root,
             view_width,
             view_height,
             remote_port,
+            state_file,
+            manifest_text=manifest_text,
         )
 
     state.installed_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -565,6 +632,22 @@ def status(state_path: Optional[Path] = None) -> InstallState:
     return InstallState.load(path)
 
 
+def openxr_build_command() -> str:
+    """Return a ready-to-paste command that builds the bundled OpenXR runtime.
+
+    Only source checkouts contain ``scripts/build-openxr.sh``; frozen portable
+    builds either already bundle the runtime or need to be reinstalled from a
+    complete package.
+    """
+    if getattr(sys, "frozen", False):
+        return ""
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts" / "build-openxr.sh"
+    if not script.is_file():
+        return ""
+    return f"cd {shlex.quote(str(root))} && scripts/build-openxr.sh"
+
+
 def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:
     """Return ``(driver_source, openxr_prefix)`` from a portable build."""
     if getattr(sys, "frozen", False):
@@ -579,8 +662,14 @@ def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:
         root / "openxr",
         root / "out" / "openxr",
     ]
+    binary_rel = Path("bin") / platform_dir() / library_name()
     driver = next(
-        (path for path in driver_candidates if (path / "driver.vrdrivermanifest").is_file()),
+        (
+            path
+            for path in driver_candidates
+            if (path / "driver.vrdrivermanifest").is_file()
+            and (path / binary_rel).is_file()
+        ),
         None,
     )
     openxr = next(

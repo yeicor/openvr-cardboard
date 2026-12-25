@@ -1,11 +1,11 @@
 OpenVR Cardboard marker boards
 Dictionary: DICT_3X3_15
 
-Print boards.pdf (preferred, vector) or boards.html at 100% / actual
-size on white paper (A4 portrait). Disable 'fit to page',
-'shrink to fit' and borderless scaling. Measure the printed 100 mm
-ruler with a real ruler before cutting. Cut along the dashed line
-and keep the white border outside the board.
+Print boards.pdf (preferred vector, A4 portrait) or boards.html
+(A4/Letter landscape) at 100% / actual size on white paper. Disable
+'fit to page', 'shrink to fit' and borderless scaling. Measure the
+printed 100 mm ruler with a real ruler before cutting. Cut along the
+dashed line and keep the white border outside the board.
 
 HMD: 200 x 112 mm, IDs 0, 1, 2, 3, 4
   ID   0     80 mm  centre (+0, +0) mm  central

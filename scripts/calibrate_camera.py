@@ -86,6 +86,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cols < 2 or args.rows < 2:
         raise SystemExit("--cols and --rows must be at least 2")
+    if args.width <= 0 or args.height <= 0:
+        raise SystemExit("--width and --height must be positive")
+    if args.fps <= 0:
+        raise SystemExit("--fps must be positive")
     if args.square_mm <= 0:
         raise SystemExit("--square-mm must be positive")
     if args.samples < 8:
@@ -152,10 +156,21 @@ def main(argv: list[str] | None = None) -> int:
             "(15–20 well-spread views are better)"
         )
 
-    rms, matrix, distortion, _, _ = cv2.calibrateCamera(
-        object_points, image_points, frame_size, None, None
+    try:
+        rms, matrix, distortion, _, _ = cv2.calibrateCamera(
+            object_points, image_points, frame_size, None, None
+        )
+    except cv2.error as exc:
+        raise SystemExit(
+            f"camera calibration failed: {exc}; capture more varied views"
+        ) from exc
+    path = write_calibration(
+        Path(args.output).expanduser(),
+        frame_size[0],
+        frame_size[1],
+        matrix,
+        distortion,
     )
-    path = write_calibration(Path(args.output).expanduser(), frame_size[0], frame_size[1], matrix, distortion)
     print(f"wrote {path}")
     print(f"reprojection RMS error: {rms:.3f} px")
     if rms > 1.0:

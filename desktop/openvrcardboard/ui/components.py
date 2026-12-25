@@ -1,0 +1,485 @@
+"""Reusable styled widgets shared by the desktop UI."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import theme
+
+TONE_ALIASES = {
+    "good": "ok",
+    "success": "ok",
+    "warning": "warn",
+    "error": "bad",
+    "danger": "bad",
+    "accent": "accent",
+    "info": "info",
+    "muted": "muted",
+    "ok": "ok",
+    "warn": "warn",
+    "bad": "bad",
+}
+
+SETUP_TONES = {
+    "ok": "ok",
+    "warn": "warn",
+    "bad": "bad",
+    "info": "muted",
+}
+
+
+def repolish(widget: QWidget) -> None:
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+    widget.update()
+
+
+class StatusPill(QLabel):
+    """Small rounded status chip with semantic colouring."""
+
+    def __init__(self, text: str = "", tone: str = "muted", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setObjectName("statusPill")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._tone = "muted"
+        self.set_status(text, tone)
+
+    def set_status(self, text: str, tone: str = "muted") -> None:
+        self.setText(text)
+        self.set_tone(tone)
+
+    def set_tone(self, tone: str) -> None:
+        self._tone = TONE_ALIASES.get(tone, "muted")
+        self.setProperty("tone", self._tone)
+        repolish(self)
+
+    def tone(self) -> str:
+        return self._tone
+
+
+class ToggleSwitch(QCheckBox):
+    """Compact painted on/off switch (keeps QCheckBox's checkable API)."""
+
+    WIDTH = 42
+    HEIGHT = 24
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.toggled.connect(lambda _checked: self.update())
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return QSize(self.WIDTH, self.HEIGHT)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return QSize(self.WIDTH, self.HEIGHT)
+
+    def hitButton(self, pos) -> bool:  # noqa: N802 - Qt override
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        del event
+        palette = theme.current()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not self.isEnabled():
+            painter.setOpacity(0.45)
+        checked = self.isChecked()
+        track = QRectF(1.0, 3.0, self.WIDTH - 2.0, self.HEIGHT - 6.0)
+        if checked:
+            track_color = QColor(theme.color("accent"))
+        else:
+            track_color = QColor(palette["border_strong"])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(track, track.height() / 2.0, track.height() / 2.0)
+        knob_d = 16.0
+        knob_x = (self.WIDTH - 2.0 - knob_d - 2.0) if checked else 4.0
+        knob = QRectF(knob_x, (self.HEIGHT - knob_d) / 2.0, knob_d, knob_d)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(knob)
+        if self.hasFocus():
+            pen = QPen(QColor(theme.color("accent")))
+            pen.setWidthF(1.5)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(
+                QRectF(0.75, 0.75, self.WIDTH - 1.5, self.HEIGHT - 1.5),
+                self.HEIGHT / 2.0,
+                self.HEIGHT / 2.0,
+            )
+        painter.end()
+
+
+class BrandMark(QWidget):
+    """Painted application mark for the sidebar."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(34, 34)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, 33.0, 33.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 9.0, 9.0)
+        painter.fillPath(path, QColor(theme.color("accent")))
+        pen = QPen(QColor("#ffffff"))
+        pen.setWidthF(2.2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Two lenses joined by a bridge — a small headset silhouette.
+        painter.drawRoundedRect(QRectF(8.2, 11.0, 7.6, 11.0), 3.2, 3.2)
+        painter.drawRoundedRect(QRectF(18.2, 11.0, 7.6, 11.0), 3.2, 3.2)
+        painter.drawLine(QPointF(15.8, 16.5), QPointF(18.2, 16.5))
+        painter.end()
+
+
+class Card(QFrame):
+    """Rounded surface panel with a vertical content layout."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        margins: tuple[int, int, int, int] = (18, 16, 18, 16),
+        spacing: int = 10,
+    ):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(*margins)
+        self.body.setSpacing(spacing)
+
+    def add_widget(self, widget: QWidget, stretch: int = 0) -> QWidget:
+        self.body.addWidget(widget, stretch)
+        return widget
+
+    def add_layout(self, layout, stretch: int = 0):
+        self.body.addLayout(layout, stretch)
+        return layout
+
+
+class SectionCard(Card):
+    """Card with a consistent title/subtitle header."""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str = "",
+        parent: Optional[QWidget] = None,
+        *,
+        margins: tuple[int, int, int, int] = (18, 16, 18, 16),
+        spacing: int = 10,
+    ):
+        super().__init__(parent, margins=margins, spacing=spacing)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(10)
+        titles = QVBoxLayout()
+        titles.setContentsMargins(0, 0, 0, 0)
+        titles.setSpacing(2)
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("cardTitle")
+        titles.addWidget(self.title_label)
+        self.subtitle_label = QLabel(subtitle)
+        self.subtitle_label.setObjectName("cardSubtitle")
+        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setVisible(bool(subtitle))
+        titles.addWidget(self.subtitle_label)
+        header.addLayout(titles, 1)
+        self.header_extra = QHBoxLayout()
+        self.header_extra.setContentsMargins(0, 0, 0, 0)
+        self.header_extra.setSpacing(8)
+        header.addLayout(self.header_extra)
+        self.body.addLayout(header)
+
+
+class StatCard(QFrame):
+    """Glanceable metric tile used on the overview page."""
+
+    def __init__(self, label: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("statCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self.label = QLabel(label.upper())
+        self.label.setObjectName("statLabel")
+        self.dot = QLabel()
+        self.dot.setFixedSize(8, 8)
+        top.addWidget(self.label)
+        top.addStretch(1)
+        top.addWidget(self.dot)
+        layout.addLayout(top)
+        self.value = QLabel("—")
+        self.value.setObjectName("statValue")
+        self.value.setWordWrap(False)
+        layout.addWidget(self.value)
+        self.detail = QLabel("")
+        self.detail.setObjectName("statDetail")
+        self.detail.setWordWrap(True)
+        self.detail.setMinimumHeight(28)
+        layout.addWidget(self.detail)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.set_value("—", "", "muted")
+
+    def set_value(self, value: str, detail: str = "", tone: str = "muted") -> None:
+        self.value.setText(value)
+        self.detail.setText(detail)
+        color = theme.color(tone)
+        self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+
+
+class PreviewWidget(QFrame):
+    """Camera viewport with placeholder, live badge and frame info chip."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("previewFrame")
+        self.setMinimumSize(360, 202)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(0)
+        self._image = QLabel(self)
+        self._image.setObjectName("previewLabel")
+        self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._image.setMinimumSize(200, 112)
+        self._image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._image.installEventFilter(self)
+        layout.addWidget(self._image, 1)
+
+        self._badge = QLabel(self._image)
+        self._badge.setObjectName("previewBadge")
+        self._badge.setProperty("tone", "muted")
+        self._badge.hide()
+        self._info = QLabel(self._image)
+        self._info.setObjectName("previewBadge")
+        self._info.setProperty("tone", "muted")
+        self._info.hide()
+        self._placeholder_title = QLabel(self._image)
+        self._placeholder_title.setObjectName("previewTitle")
+        self._placeholder_title.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        self._placeholder_subtitle = QLabel(self._image)
+        self._placeholder_subtitle.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self._placeholder_subtitle.setWordWrap(True)
+        self._placeholder_subtitle.setObjectName("previewSubtitle")
+        self._source_pixmap: Optional[QPixmap] = None
+
+    # -- API -----------------------------------------------------------
+    def set_frame(self, image: QImage) -> None:
+        self._source_pixmap = QPixmap.fromImage(image)
+        self._placeholder_title.hide()
+        self._placeholder_subtitle.hide()
+        self._rescale()
+
+    def clear_frame(self) -> None:
+        self._source_pixmap = None
+        self._image.clear()
+
+    def set_placeholder(self, title: str, subtitle: str = "") -> None:
+        self._placeholder_title.setText(title)
+        self._placeholder_subtitle.setText(subtitle)
+        if self._source_pixmap is None:
+            self._placeholder_title.show()
+            self._placeholder_subtitle.setVisible(bool(subtitle))
+            self._layout_overlays()
+
+    def set_badge(self, text: str, tone: str = "muted") -> None:
+        self._badge.setText(text)
+        self._badge.setProperty("tone", TONE_ALIASES.get(tone, "muted"))
+        repolish(self._badge)
+        self._badge.setVisible(bool(text))
+        self._layout_overlays()
+
+    def set_info(self, text: str) -> None:
+        self._info.setText(text)
+        self._info.setVisible(bool(text))
+        self._layout_overlays()
+
+    def has_frame(self) -> bool:
+        return self._source_pixmap is not None
+
+    # -- Layout --------------------------------------------------------
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        if watched is self._image and event.type() == QEvent.Type.Resize:
+            self._rescale()
+            self._layout_overlays()
+        return super().eventFilter(watched, event)
+
+    def _rescale(self) -> None:
+        pixmap = self._source_pixmap
+        if pixmap is None or pixmap.isNull():
+            return
+        size = self._image.size()
+        if size.width() <= 1 or size.height() <= 1:
+            return
+        scaled = pixmap.scaled(
+            size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._image.setPixmap(scaled)
+
+    def _layout_overlays(self) -> None:
+        width = self._image.width()
+        height = self._image.height()
+        margin = 12
+        if self._badge.isVisible():
+            self._badge.adjustSize()
+            self._badge.move(margin, margin)
+            self._badge.raise_()
+        if self._info.isVisible():
+            self._info.adjustSize()
+            self._info.move(max(margin, width - self._info.width() - margin), margin)
+            self._info.raise_()
+        if not self._placeholder_title.isHidden() or not self._placeholder_subtitle.isHidden():
+            usable = max(80, width - 64)
+            title_h = 26
+            subtitle_h = 44
+            total = title_h + (subtitle_h if not self._placeholder_subtitle.isHidden() else 0) + 4
+            top = max(20, (height - total) // 2)
+            self._placeholder_title.setGeometry((width - usable) // 2, top, usable, title_h)
+            self._placeholder_subtitle.setGeometry(
+                (width - usable) // 2, top + title_h + 4, usable, subtitle_h
+            )
+            self._placeholder_title.raise_()
+            self._placeholder_subtitle.raise_()
+
+
+class AlertBanner(QFrame):
+    """Inline dismissible notification bar."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("alertBanner")
+        self.setProperty("tone", "info")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 8, 8)
+        layout.setSpacing(8)
+        self._dot = QLabel()
+        self._dot.setFixedSize(8, 8)
+        layout.addWidget(self._dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.label = QLabel("")
+        self.label.setWordWrap(True)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.label, 1)
+        self.close_button = QPushButton("×")
+        self.close_button.setProperty("variant", "ghost")
+        self.close_button.setProperty("compact", "true")
+        self.close_button.setFixedSize(24, 24)
+        self.close_button.setToolTip("Dismiss")
+        self.close_button.clicked.connect(self.hide)
+        layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self.hide()
+
+    def text(self) -> str:
+        return self.label.text()
+
+    def show_message(self, text: str, tone: str = "info", timeout_ms: int = 0) -> None:
+        tone = TONE_ALIASES.get(tone, "info")
+        self.setProperty("tone", tone)
+        repolish(self)
+        self.label.setText(text)
+        self._dot.setStyleSheet(
+            f"background: {theme.color(tone)}; border-radius: 4px;"
+        )
+        self.show()
+        self._hide_timer.stop()
+        if timeout_ms > 0:
+            self._hide_timer.start(int(timeout_ms))
+
+
+class ChecklistRow(QFrame):
+    """One setup/health checklist item with an optional one-click action."""
+
+    action_clicked = Signal(str)
+
+    def __init__(self, item_id: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.item_id = item_id
+        self._action = ""
+        self.setObjectName("setupRow")
+        self.setProperty("setup_id", item_id)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(10)
+        self.dot = QLabel("●")
+        self.dot.setFixedWidth(12)
+        self.dot.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignTop)
+        text_column = QVBoxLayout()
+        text_column.setContentsMargins(0, 0, 0, 0)
+        text_column.setSpacing(2)
+        self.title_label = QLabel("")
+        self.title_label.setStyleSheet("font-weight: 600;")
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("mutedLabel")
+        self.summary_label.setWordWrap(True)
+        text_column.addWidget(self.title_label)
+        text_column.addWidget(self.summary_label)
+        layout.addLayout(text_column, 1)
+        self.button = QPushButton("Open")
+        self.button.setProperty("variant", "ghost")
+        self.button.setProperty("compact", "true")
+        self.button.clicked.connect(self._clicked)
+        layout.addWidget(self.button, 0, Qt.AlignmentFlag.AlignTop)
+
+    def _clicked(self) -> None:
+        if self._action:
+            self.action_clicked.emit(self._action)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.button.setEnabled(bool(enabled) and bool(self._action))
+
+    def update_item(self, item) -> None:
+        tone = SETUP_TONES.get(getattr(item, "state", "info"), "muted")
+        self.dot.setStyleSheet(f"color: {theme.color(tone)}; font-size: 13px;")
+        self.title_label.setText(item.title)
+        self.summary_label.setText(item.summary)
+        self.setToolTip(item.guidance or item.summary)
+        self._action = item.action or ""
+        self.button.setText(item.action_label or "Open")
+        self.button.setVisible(bool(self._action))
+        self.button.setEnabled(bool(self._action))
+
+
+__all__ = [
+    "AlertBanner",
+    "BrandMark",
+    "Card",
+    "ChecklistRow",
+    "PreviewWidget",
+    "SectionCard",
+    "StatCard",
+    "StatusPill",
+    "ToggleSwitch",
+    "repolish",
+]

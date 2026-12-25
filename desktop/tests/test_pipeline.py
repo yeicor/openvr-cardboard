@@ -1,7 +1,34 @@
-import numpy as np
+import threading
+import time
 
-from openvrcardboard.pipeline import _resize_for_inference
+import numpy as np
+import pytest
+
+from openvrcardboard.boards import boards_from_config
+from openvrcardboard.calibration import CameraModel
+from openvrcardboard.camera import CameraFrame, CameraStats
+from openvrcardboard.config import AppConfig
+from openvrcardboard.driver_link import DriverLinkStats
+from openvrcardboard.fusion import ComposedFrame, PhonePoseEstimator, PoseComposer
+from openvrcardboard.markers import (
+    DRIVER_AXIS_COLOR,
+    RAW_AXIS_COLOR,
+    MarkerDetection,
+)
+from openvrcardboard.mathutil import OPTICAL_TO_VIEW, rotate
+from openvrcardboard.overlay import OverlayStyle, put_text, text_size
+from openvrcardboard.pipeline import (
+    FusionWorker,
+    TrackingWorker,
+    _InferenceWorker,
+    _PreviewJob,
+    _resize_for_inference,
+    gpu_artifact_rates,
+)
 from openvrcardboard.pose_tracking import body_joint_names
+from openvrcardboard.state import SharedState
+from openvrcardboard.synthetic import SyntheticScene
+from openvrcardboard.types import Pose
 
 
 def test_inference_downscale_preserves_aspect():
@@ -32,3 +59,798 @@ def test_body_roles_distinguish_none_and_empty():
     assert body_joint_names(["waist", "chest"]) == {"hips", "chest"}
     assert body_joint_names(["left_foot"]) == {"left_foot"}
     assert body_joint_names(["custom_joint"]) == {"custom_joint"}
+
+
+def test_gpu_artifact_rates_track_preview_and_mediapipe_budget():
+    config = AppConfig()
+    config.ui.preview_fps = 30
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    assert gpu_artifact_rates(config) == (30.0, -1.0)
+
+    config.tracking.body_enabled = True
+    config.tracking.mediapipe_max_fps = 24
+    assert gpu_artifact_rates(config) == (30.0, 24.0)
+
+    config.ui.preview_fps = 0
+    assert gpu_artifact_rates(config) == (-1.0, 24.0)
+
+
+def test_inference_worker_accepts_gpu_rgb_without_bgr():
+    config = AppConfig()
+    config.tracking.inference_width = 8
+    config.tracking.inference_height = 6
+    state = SharedState()
+    calls = []
+
+    class FakeHands:
+        model = None
+
+        def process(self, image, timestamp, rgb=None):
+            calls.append((image, timestamp, rgb))
+            return {}
+
+    rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+    worker = _InferenceWorker(state, config, FakeHands(), None)
+    worker.start()
+    try:
+        worker.submit(None, 12.5, inference_rgb=rgb, frame_size=(16, 12))
+        deadline = time.monotonic() + 2.0
+        result = None
+        while time.monotonic() < deadline:
+            result = worker.latest()
+            if result is not None:
+                break
+            time.sleep(0.01)
+        assert result is not None
+        assert calls == [(None, 12.5, rgb)]
+        assert result[0] == 12.5
+    finally:
+        worker.stop()
+
+
+def test_inference_worker_passes_explicit_model_without_mutating_tracker():
+    config = AppConfig()
+    config.tracking.inference_width = 8
+    config.tracking.inference_height = 6
+    state = SharedState()
+    initial = CameraModel.estimate(1920, 1080, 60.0)
+    frame_model = CameraModel.estimate(1280, 720, 70.0)
+    calls = []
+
+    class FakeHands:
+        model = initial
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            calls.append(("hands", image, timestamp, rgb, self.model, model))
+            return {}
+
+    class FakeBody:
+        model = initial
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            calls.append(("body", image, timestamp, rgb, self.model, model))
+            return None
+
+    rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+    hands = FakeHands()
+    body = FakeBody()
+    worker = _InferenceWorker(state, config, hands, body)
+    worker.start()
+    try:
+        worker.submit(
+            None,
+            3.5,
+            model=frame_model,
+            inference_rgb=rgb,
+            frame_size=(16, 12),
+        )
+        deadline = time.monotonic() + 2.0
+        result = None
+        while time.monotonic() < deadline:
+            result = worker.latest()
+            if result is not None:
+                break
+            time.sleep(0.01)
+        assert result is not None
+        assert result[0] == 3.5
+        assert result[3] is frame_model
+        assert hands.model is initial
+        assert body.model is initial
+        assert calls == [
+            ("hands", None, 3.5, rgb, initial, frame_model),
+            ("body", None, 3.5, rgb, initial, frame_model),
+        ]
+    finally:
+        worker.stop()
+
+
+def test_inference_worker_survives_invalid_frame_size():
+    config = AppConfig()
+    config.tracking.inference_width = 8
+    config.tracking.inference_height = 6
+    state = SharedState()
+    calls = []
+
+    class FakeHands:
+        model = None
+
+        def process(self, image, timestamp, rgb=None):
+            calls.append(timestamp)
+            return {}
+
+    rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+    worker = _InferenceWorker(state, config, FakeHands(), None)
+    worker.start()
+    try:
+        worker.submit(None, 1.0, inference_rgb=rgb, frame_size=("bad", None))  # type: ignore[arg-type]
+        time.sleep(0.05)
+        assert calls == []
+        worker.submit(None, 2.0, inference_rgb=rgb, frame_size=(16, 12))
+        deadline = time.monotonic() + 2.0
+        result = None
+        while time.monotonic() < deadline:
+            result = worker.latest()
+            if result is not None and result[0] == 2.0:
+                break
+            time.sleep(0.01)
+        assert result is not None and result[0] == 2.0
+        assert calls == [2.0]
+    finally:
+        worker.stop()
+
+
+class _SingleFrameCamera:
+    def __init__(self, frame):
+        self.frame = frame
+        self.running = False
+        self.config = type("Config", (), {"source": "webcam"})()
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def latest(self):
+        return self.frame if self.running else None
+
+    def stats(self):
+        return CameraStats(
+            running=self.running,
+            opened=self.running,
+            width=self.frame.width,
+            height=self.frame.height,
+            source="webcam",
+        )
+
+    def report_marker_detection(self, detected, visible):
+        return None
+
+
+def test_inference_worker_stop_timeout_and_restart_cleanup():
+    config = AppConfig()
+    state = SharedState()
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingHands:
+        model = None
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            started.set()
+            release.wait(2.0)
+            return {}
+
+    hands = BlockingHands()
+    worker = _InferenceWorker(state, config, hands, None)
+    worker.start()
+    worker.submit(np.zeros((4, 4, 3), dtype=np.uint8), 1.0)
+    assert started.wait(1.0)
+    try:
+        assert worker.stop(timeout=0.01) is False
+        assert worker.alive
+        release.set()
+        assert worker.stop(timeout=2.0) is True
+        assert not worker.alive
+        assert worker.latest() is not None
+        worker.start()
+        try:
+            # Restarting must not expose results from the previous run.
+            assert worker.latest() is None
+            worker.submit(np.zeros((4, 4, 3), dtype=np.uint8), 2.0)
+            deadline = time.monotonic() + 2.0
+            result = None
+            while time.monotonic() < deadline:
+                result = worker.latest()
+                if result is not None and result[0] == 2.0:
+                    break
+                time.sleep(0.01)
+            assert result is not None and result[0] == 2.0
+        finally:
+            worker.stop(timeout=2.0)
+    finally:
+        release.set()
+        worker.stop(timeout=2.0)
+
+
+def test_tracking_worker_start_failure_cleans_partial_resources():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+
+    class FailingCamera(_SingleFrameCamera):
+        def start(self):
+            super().start()
+            raise RuntimeError("simulated camera failure")
+
+    camera = FailingCamera(frame)
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=camera,
+    )
+    with pytest.raises(RuntimeError):
+        worker.start()
+    assert not camera.running
+    assert not worker.running
+    assert worker.inference is None
+    assert worker._thread is None
+    assert worker._feed_thread is None
+    assert worker._preview_thread is None
+    # A failed start can be retried cleanly after cleanup.
+    camera.start = lambda: setattr(camera, "running", True)
+    worker.start()
+    try:
+        assert worker.running
+    finally:
+        worker.stop()
+
+
+def test_tracking_worker_stop_defers_tracker_close_when_inference_lingers():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+
+    class Tracker:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Inference:
+        def __init__(self, stopped):
+            self.stopped = stopped
+
+        def stop(self):
+            return self.stopped
+
+    deferred = Tracker()
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.hands = deferred
+    worker.inference = Inference(False)
+    worker.stop()
+    assert not deferred.closed
+    assert worker.hands is None
+
+    closed = Tracker()
+    worker.hands = closed
+    worker.inference = Inference(True)
+    worker.stop()
+    assert closed.closed
+    assert worker.hands is None
+
+
+def test_tracking_preview_mirrors_only_the_annotated_preview():
+    image = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.camera.mirror_preview = True
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    worker = TrackingWorker(
+        state,
+        config,
+        CameraModel.estimate(1920, 1080, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.start()
+    try:
+        preview = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            preview, _, sequence = state.preview()
+            if preview is not None and sequence > 0:
+                break
+            time.sleep(0.01)
+        assert preview is not None
+        assert np.array_equal(preview, image[:, ::-1])
+        # The tracking frame itself remains in its physical orientation.
+        assert np.array_equal(frame.image, image)
+    finally:
+        worker.stop()
+
+
+def test_tracking_worker_reports_visible_marker_counts_per_board():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = True
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    boards = boards_from_config(config.tracking)
+    board_name, board = next(iter(boards.items()))
+    detection = MarkerDetection(
+        marker_id=board.primary_id,
+        position=np.zeros(3, dtype=np.float64),
+        rotation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        optical_position=np.zeros(3, dtype=np.float64),
+        optical_rotation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        reprojection_error=0.0,
+        distance=1.0,
+        valid=True,
+        board=board_name,
+        marker_ids=(board.primary_id,),
+        marker_count=1,
+    )
+    reported: list[tuple[int, int]] = []
+
+    class FakeMarkers:
+        def _prepare_detection(self, *args, **kwargs):
+            return "prepared"
+
+        def _finish_detection(self, prepared):
+            assert prepared == "prepared"
+            # Detections are keyed by primary marker ID, while the visible
+            # board count must be looked up through the board name.
+            return {board.primary_id: detection}
+
+        def close(self):
+            pass
+
+    class RecordingCamera(_SingleFrameCamera):
+        def report_marker_detection(self, detected, visible):
+            reported.append((int(detected), int(visible)))
+
+    state = SharedState()
+    worker = TrackingWorker(
+        state,
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=RecordingCamera(frame),
+    )
+    worker.markers = FakeMarkers()
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not reported:
+            time.sleep(0.01)
+        assert reported
+        assert reported[0] == (1, len(board.markers))
+        assert state.status().marker_count == 1
+    finally:
+        worker.stop()
+
+
+def test_tracking_worker_passes_frame_model_without_mutating_tracker():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    sentinel = CameraModel.estimate(1920, 1080, 60.0)
+    calls = []
+
+    class FakeHands:
+        model = sentinel
+
+        def process(self, frame_bgr, timestamp, rgb=None, model=None):
+            calls.append((self.model, model, frame_bgr))
+            return {}
+
+        def close(self):
+            pass
+
+    state = SharedState()
+    worker = TrackingWorker(
+        state,
+        config,
+        sentinel,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.hands = FakeHands()
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.01)
+        assert calls
+        tracker_model, frame_model, frame_bgr = calls[0]
+        assert tracker_model is sentinel
+        assert worker.hands.model is sentinel
+        assert frame_model is not None
+        assert (frame_model.width, frame_model.height) == (6, 4)
+        assert frame_bgr is image
+    finally:
+        worker.stop()
+
+
+def test_tracking_worker_start_clears_init_errors_and_model_cache():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    model = CameraModel.estimate(6, 4, 60.0)
+    worker = TrackingWorker(
+        state,
+        config,
+        model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker._init_errors.append("stale error from previous run")
+    worker._frame_models[("stale", 1, 1)] = model
+    worker.start()
+    try:
+        assert worker._init_errors == []
+        assert "stale" not in worker._frame_models
+        assert all(
+            "stale error" not in note for note in state.status().notes
+        )
+    finally:
+        worker.stop()
+
+
+def test_tracking_preview_passes_inference_model_to_hand_and_body_overlays():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame_model = CameraModel.estimate(1280, 720, 65.0)
+    inference_model = CameraModel.estimate(1920, 1080, 60.0)
+    calls = []
+
+    class FakeHands:
+        model = CameraModel.estimate(640, 480, 60.0)
+
+        def draw(self, frame_bgr, observations, cv2_module=None, model=None):
+            calls.append(("hands", model))
+            return frame_bgr
+
+    class FakeBody:
+        model = CameraModel.estimate(640, 480, 60.0)
+
+        def draw(self, frame_bgr, observation, cv2_module=None, model=None):
+            calls.append(("body", model))
+            return frame_bgr
+
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        frame_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(
+            CameraFrame(
+                image=image,
+                timestamp=1.0,
+                sequence=1,
+                width=6,
+                height=4,
+                source="webcam",
+            )
+        ),
+    )
+    worker.hands = FakeHands()
+    worker.body = FakeBody()
+    job = _PreviewJob(
+        image=image,
+        timestamp=1.0,
+        model=frame_model,
+        detections={},
+        hands={"right": object()},
+        body=object(),
+        inference_model=inference_model,
+    )
+    worker._render_preview(job)
+    assert calls == [
+        ("hands", inference_model),
+        ("body", inference_model),
+    ]
+    assert worker.hands.model.width == 640
+    assert worker.body.model.width == 640
+
+
+class _StubDriver:
+    def __init__(self, prediction_ms=35.0):
+        self.prediction_ms = prediction_ms
+        self.frames = []
+        self.stats_calls = 0
+
+    def update_frame(self, frame, stamp=None):
+        self.frames.append((frame, stamp))
+
+    def stats(self, now=None):
+        self.stats_calls += 1
+        return DriverLinkStats(
+            connected=True,
+            send_packets=self.stats_calls,
+            prediction_ms=self.prediction_ms,
+        )
+
+
+class _NoPredictionDriver:
+    def __init__(self):
+        self.frames = []
+
+    def update_frame(self, frame, stamp=None):
+        self.frames.append((frame, stamp))
+
+    def stats(self, now=None):
+        return DriverLinkStats(connected=False, send_packets=0)
+
+
+def test_fusion_worker_publishes_the_driver_frame_and_prediction_horizon():
+    config = AppConfig()
+    config.tracking.pose_prediction_ms = 35.0
+    state = SharedState()
+    driver = _StubDriver(prediction_ms=42.5)
+    composer = PoseComposer(config.tracking)
+    estimator = PhonePoseEstimator(neutral_position=config.tracking.manual_hmd_position)
+    worker = FusionWorker(state, config, composer, estimator, driver, rate_hz=250)
+    assert state.driver_frame() is None
+
+    frame = worker.step(now=10.0)
+    published = state.driver_frame()
+    assert published is not None
+    published_frame, publish_time, prediction_ms = published
+    assert published_frame is frame
+    assert publish_time == 10.0
+    assert prediction_ms == 42.5
+    assert driver.frames and driver.frames[0][0] is frame
+    status = state.status()
+    assert status.driver_connected
+    assert status.driver_packets == 1
+
+    # stop() is safe even when the thread was never started and clears the
+    # preview publication so no stale pose survives shutdown.
+    worker.stop()
+    assert state.driver_frame() is None
+
+
+def test_fusion_worker_falls_back_to_config_prediction_horizon():
+    config = AppConfig()
+    config.tracking.pose_prediction_ms = 27.5
+    state = SharedState()
+    driver = _NoPredictionDriver()
+    composer = PoseComposer(config.tracking)
+    estimator = PhonePoseEstimator(neutral_position=config.tracking.manual_hmd_position)
+    worker = FusionWorker(state, config, composer, estimator, driver, rate_hz=250)
+    worker.step(now=5.0)
+    published = state.driver_frame()
+    assert published is not None
+    _, _, prediction_ms = published
+    assert prediction_ms == 27.5
+    worker.stop()
+
+
+def test_tracking_preview_draws_driver_pose_without_detections_and_mirrors_it():
+    config = AppConfig()
+    boards = boards_from_config(config.tracking)
+    scene = SyntheticScene(1280, 720, boards=boards)
+    scene.camera_position = np.array([0.0, 1.20, -2.00], dtype=np.float64)
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=1280,
+        height=720,
+        source="webcam",
+    )
+    config.tracking.markers_enabled = True
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    config.camera.mirror_preview = True
+    config.ui.preview_fps = 30
+    state = SharedState()
+
+    # A phone-sourced HMD pose off to the right of the camera axis.  With no
+    # marker detections, only the driver overlay can show where the driver
+    # thinks the device is.
+    optical_point = np.array([0.45, 0.15, 1.20], dtype=np.float64)
+    world_point = scene.camera_position + rotate(
+        scene.camera_rotation, rotate(OPTICAL_TO_VIEW, optical_point)
+    )
+    driver_pose = Pose(
+        position=world_point.copy(),
+        rotation=np.array([0.0, 1.0, 0.0, 0.0]),
+        timestamp=0.0,
+        valid=True,
+        source="phone",
+    )
+    driver_frame = ComposedFrame(hmd=driver_pose, sources={"hmd": "phone"})
+    state.set_driver_frame(driver_frame, time.monotonic(), prediction_ms=35.0)
+
+    worker = TrackingWorker(
+        state,
+        config,
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.start()
+    try:
+        preview = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            preview, _, sequence = state.preview()
+            if preview is not None and sequence > 0:
+                break
+            time.sleep(0.01)
+        assert preview is not None
+        assert worker.markers is not None
+        assert all(
+            board["state"] == "LOST"
+            for board in worker.markers.status()["boards"]
+        )
+        assert worker.preview_stats()["count"] >= 1
+
+        projected = scene._project(world_point)
+        assert projected is not None
+        u, v = projected[0]
+        assert 100.0 < u < 1180.0
+        # The preview is mirrored after annotation: cyan driver axes appear at
+        # the horizontally flipped projection, not at the unmirrored one.
+        mirrored_u = 1280 - 1 - int(round(u))
+        cv = int(round(v))
+        cyan = np.array(DRIVER_AXIS_COLOR, dtype=np.uint8)
+        amber = np.array(RAW_AXIS_COLOR, dtype=np.uint8)
+
+        def has_color(cx, cy, color):
+            radius = 30
+            patch = preview[
+                max(0, cy - radius) : cy + radius + 1,
+                max(0, cx - radius) : cx + radius + 1,
+            ]
+            return bool(np.any(np.all(patch == color, axis=2)))
+
+        assert has_color(mirrored_u, cv, cyan)
+        assert not has_color(int(round(u)), cv, cyan)
+        assert not has_color(mirrored_u, cv, amber)
+
+        # The driver label is mirrored in position but not horizontally
+        # flipped (its glyphs still read left-to-right). Render the expected
+        # upright text directly with OpenCV at the mirrored box and compare
+        # it with the old whole-frame mirror, which reversed the glyphs.
+        import cv2
+
+        style = OverlayStyle.for_frame(preview)
+        label = "DRIVER HMD phone +35ms"
+        font_scale = style.font(0.70)
+        thickness = max(2, style.px(2))
+        scratch = np.zeros_like(preview)
+        origin_x, origin_y = put_text(
+            cv2,
+            scratch,
+            label,
+            (
+                int(round(u)) + style.px(8),
+                int(round(v)) - style.px(6),
+            ),
+            DRIVER_AXIS_COLOR,
+            font_scale=font_scale,
+            thickness=thickness,
+            style=style,
+        )
+        text_width, _height, _baseline = text_size(
+            cv2, label, font_scale, thickness
+        )
+        expected = np.zeros_like(preview)
+        cv2.putText(
+            expected,
+            label,
+            (
+                int(round(preview.shape[1] - 1 - origin_x - text_width)),
+                origin_y,
+            ),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            DRIVER_AXIS_COLOR,
+            thickness,
+            cv2.LINE_AA,
+        )
+        ys, xs = np.where(np.any(expected != 0, axis=2))
+        assert ys.size > 0
+        top, bottom = int(ys.min()), int(ys.max()) + 1
+        left, right = int(xs.min()), int(xs.max()) + 1
+        wrong = np.zeros_like(expected)
+        wrong[top:bottom, left:right] = cv2.flip(
+            expected[top:bottom, left:right], 1
+        )
+
+        def match(template):
+            mask = np.any(template != 0, axis=2)
+            return float(
+                np.mean(
+                    np.all(preview[mask] == template[mask], axis=1)
+                )
+            )
+
+        assert match(expected) > 0.85
+        assert match(wrong) < 0.5
+    finally:
+        worker.stop()

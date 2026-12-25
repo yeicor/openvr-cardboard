@@ -54,15 +54,9 @@ def test_phone_camera_defaults_and_port_collision():
     assert config.phone.camera_enabled is True
     assert config.phone.camera_port == 8766
     assert config.phone.camera_bitrate_mbps == pytest.approx(40.0)
-    assert (
-        config.phone.camera_width,
-        config.phone.camera_height,
-        config.phone.camera_fps,
-    ) == (
-        DEFAULT_CAMERA_MODE.width,
-        DEFAULT_CAMERA_MODE.height,
-        DEFAULT_CAMERA_MODE.fps,
-    )
+    assert not hasattr(config.phone, "camera_width")
+    assert not hasattr(config.phone, "camera_height")
+    assert not hasattr(config.phone, "camera_fps")
     assert config.phone.camera_timeout_s == pytest.approx(0.5)
     assert validate_config(config) == []
 
@@ -76,17 +70,31 @@ def test_phone_camera_settings_are_clamped():
     config = AppConfig()
     config.phone.camera_port = 0
     config.phone.camera_bitrate_mbps = 500.0
-    config.phone.camera_width = 1
-    config.phone.camera_height = 99999
-    config.phone.camera_fps = 0
     config.phone.camera_timeout_s = 0.0
     validate_config(config)
     assert config.phone.camera_port == 1
     assert config.phone.camera_bitrate_mbps == pytest.approx(200.0)
-    assert config.phone.camera_width == 160
-    assert config.phone.camera_height == 4320
-    assert config.phone.camera_fps == 1
     assert config.phone.camera_timeout_s == pytest.approx(0.1)
+
+
+def test_legacy_phone_camera_target_keys_are_ignored(tmp_path):
+    path = tmp_path / "config.json"
+    save_config(AppConfig(), path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["phone"].update(
+        {
+            "camera_width": 1280,
+            "camera_height": 720,
+            "camera_fps": 60,
+        }
+    )
+    path.write_text(json.dumps(data), encoding="utf-8")
+    config, warnings = load_config(path)
+    assert warnings == []
+    assert config.phone.camera_port == 8766
+    assert not hasattr(config.phone, "camera_width")
+    assert not hasattr(config.phone, "camera_height")
+    assert not hasattr(config.phone, "camera_fps")
 
 
 def test_comfort_filter_settings_are_clamped():
@@ -203,19 +211,128 @@ def test_unknown_dictionary_falls_back_to_default():
     assert any("unknown ArUco dictionary" in warning for warning in warnings)
 
 
-def test_old_config_version_is_discarded(tmp_path):
+def test_old_config_version_is_migrated_and_keeps_compatible_values(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
             {
                 "config_version": CONFIG_VERSION - 1,
-                "camera": {"marker_size_m": 0.5},
-                "tracking": {"left_marker_id": 1},
+                "camera": {
+                    "marker_size_m": 0.5,
+                    "width": 1280,
+                    "index": "2",
+                },
+                "tracking": {
+                    "left_marker_id": 1,
+                    "hands_enabled": True,
+                },
+                "ui": {"preview_fps": 60},
             }
         ),
         encoding="utf-8",
     )
     config, warnings = load_config(path)
+    assert config.config_version == CONFIG_VERSION
     assert config.camera.dictionary == "DICT_3X3_15"
+    assert config.camera.width == 1280
+    assert config.camera.index == 2
     assert config.tracking.left_marker_id == 5
-    assert any("ignoring configuration version" in warning for warning in warnings)
+    assert config.tracking.hands_enabled is True
+    assert config.ui.preview_fps == 60
+    assert not hasattr(config.camera, "marker_size_m")
+    assert any("migrating configuration from version" in warning for warning in warnings)
+
+
+def test_newer_config_version_starts_fresh(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION + 1,
+                "camera": {"width": 1280},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config, warnings = load_config(path)
+    assert config.camera.width == AppConfig().camera.width
+    assert any("is newer than supported version" in warning for warning in warnings)
+
+
+def test_malformed_config_values_are_ignored_without_crashing(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "camera": {
+                    "width": "wide",
+                    "position": [1.0, "bad", 3.0],
+                    "mirror_preview": "yes",
+                    "fourcc": 7,
+                },
+                "tracking": {
+                    "tracker_roles": "waist",
+                    "marker_offsets": {"hmd": "not-a-vector", "left": [1, 2, 3]},
+                    "hands_enabled": 1,
+                },
+                "phone": {
+                    "capture_region": "full",
+                    "device": "ignored?",
+                },
+                "ui": "not-an-object",
+            }
+        ),
+        encoding="utf-8",
+    )
+    config, warnings = load_config(path)
+    defaults = AppConfig()
+    assert config.camera.width == defaults.camera.width
+    assert config.camera.position == defaults.camera.position
+    assert config.camera.mirror_preview is defaults.camera.mirror_preview
+    assert config.camera.fourcc == defaults.camera.fourcc
+    assert config.tracking.tracker_roles[:6] == defaults.tracking.tracker_roles
+    assert len(config.tracking.tracker_roles) == 16
+    assert config.tracking.marker_offsets["left"] == pytest.approx([1.0, 2.0, 3.0])
+    assert "hmd" not in config.tracking.marker_offsets
+    assert config.tracking.hands_enabled is True
+    assert config.phone.capture_region == []
+    assert config.ui.preview_fps == defaults.ui.preview_fps
+    assert any("camera.width" in warning for warning in warnings)
+    assert any("ui" in warning for warning in warnings)
+    # A malformed file must still produce a config that can be re-saved.
+    save_config(config, tmp_path / "clean.json")
+
+
+def test_phone_discovery_defaults_avoid_other_service_ports():
+    config = AppConfig()
+    assert config.phone.discovery_enabled is True
+    assert config.phone.discovery_port == 39103
+    assert config.phone.usb_bridge is True
+    assert config.phone.discovery_port != config.openxr.capture_port
+    assert validate_config(config) == []
+
+
+def test_phone_discovery_port_collisions_disable_discovery():
+    config = AppConfig()
+    config.phone.discovery_port = config.phone.imu_port
+    warnings = validate_config(config)
+    assert config.phone.discovery_enabled is False
+    assert any("phone.discovery_port must differ from phone.imu_port" in w for w in warnings)
+
+    config = AppConfig()
+    config.openxr.enabled = True
+    config.phone.discovery_port = config.openxr.capture_port
+    warnings = validate_config(config)
+    assert config.phone.discovery_enabled is False
+    assert any("openxr.capture_port" in warning for warning in warnings)
+
+
+def test_validate_config_preserves_auto_gamepad_profile():
+    config = AppConfig()
+    config.driver.controller_profile = "knuckles"
+    assert config.gamepad.controller_profile == "auto"
+    warnings = validate_config(config)
+    assert warnings == []
+    assert config.gamepad.controller_profile == "auto"
+    assert config.driver.controller_profile == "knuckles"

@@ -51,3 +51,30 @@ def test_appimage_has_a_top_level_png_icon(tmp_path, monkeypatch):
     assert any(path.endswith("/openvrcardboard.png") for path in files)
     assert any(path.endswith("/openvrcardboard.desktop") for path in files)
     assert any(path.endswith("/AppRun") for path in files)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="portable launchers are Linux-only"
+)
+def test_prepare_folder_openxr_launcher_sets_matching_icd(tmp_path):
+    package = _package_module()
+    folder = tmp_path / "openvrcardboard"
+    folder.mkdir()
+    executable = folder / "openvrcardboard"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    executable.chmod(0o755)
+    openxr = tmp_path / "openxr"
+    (openxr / "lib").mkdir(parents=True)
+    (openxr / "lib" / "libopenxr_monado.so").write_bytes(b"runtime")
+    manifest_dir = openxr / "share" / "openxr" / "1"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "openxr_monado.json").write_text("{}", encoding="utf-8")
+
+    package.prepare_folder(folder, "openvrcardboard", None, openxr)
+
+    openxr_text = (folder / "openvrcardboard-openxr").read_text(
+        encoding="utf-8"
+    )
+    assert "--print-vulkan-icd" in openxr_text
+    assert "VK_DRIVER_FILES" in openxr_text
+    assert "VK_ICD_FILENAMES" in openxr_text

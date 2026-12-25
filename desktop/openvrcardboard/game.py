@@ -115,7 +115,7 @@ class StereoGameSource:
         self._background = self._make_background()
         self._stars = self._make_stars()
         self._rings = self._make_rings()
-        self._reference = None
+        self._reference: Optional[np.ndarray] = None
         self._yaw = 0.0
         self._pitch = 0.0
         self._steer = np.zeros(2, dtype=np.float64)

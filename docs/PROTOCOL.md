@@ -17,22 +17,34 @@ and accelerations metres/second².
 | Port | Direction | Purpose |
 | --- | --- | --- |
 | 39100 | desktop → driver, driver → desktop | tracked-device state, haptics, driver status |
-| 39101 | phone → desktop, desktop → phone | phone IMU, clock synchronisation |
+| 39101 | phone → desktop, desktop → phone | phone IMU and clock synchronisation (UDP; TCP on USB) |
+| 39102 | OpenXR app → desktop | captured eye textures, grabs and haptics |
+| 39103 | phone ↔ desktop | automatic discovery, authentication and pairing (UDP and TCP) |
 | 8765 | phone ← desktop (TCP/WebSocket) | stereo video frames and control messages |
 | 8766 | phone → desktop (TCP/WebSocket) | phone camera frames and control messages |
 | 4242 | desktop → Monado remote driver | OpenXR device poses |
-| 39102 | OpenXR app → desktop | captured eye textures, grabs and haptics |
 
 The driver binds `39100` on loopback only. The desktop app sends state to
 `127.0.0.1:39100`; the driver answers haptics to the source address of the most
 recent state packet. The phone IMU receiver binds `39101` on all interfaces so
-a phone on the same LAN can reach it. The OpenXR links are loopback-only: the
-desktop sends poses to Monado's `remote` driver and the capture shim sends
-per-eye images back to the desktop app.
+a phone on the same LAN can reach it, and also listens on TCP `39101` for
+length-prefixed IMU packets when a phone reaches the desktop through an `adb
+reverse` USB tunnel. The discovery responder binds UDP and TCP on the same
+port `39103`; the desktop's USB bridge (`adb reverse`) maps the phone's
+loopback ports `39103`, `39101`, `8765` and `8766` back to the desktop's
+services, which is how USB discovery works without UDP. OpenXR capture keeps
+its own port `39102`. The
+OpenXR links are loopback-only: the desktop sends poses to Monado's `remote`
+driver and the capture shim sends per-eye images back to the desktop app.
 
-Ports are configurable in the desktop app and in the driver's
-`default.vrsettings` (`openvrcardboard/udp_port`). The Android app has its own UDP
-port setting and must match the desktop app.
+Ports are configurable in the desktop app (`phone.discovery_port`,
+`phone.imu_port`, `phone.video_port`, `phone.camera_port`,
+`openxr.capture_port`) and in the driver's `default.vrsettings`
+(`openvrcardboard/udp_port`). The Android app uses the default discovery port
+`39103` and has its own port fields in manual mode; those must match the
+desktop app. Configuration validation warns and disables discovery when
+`phone.discovery_port` collides with `phone.imu_port`, `phone.video_port` or
+`phone.camera_port`, or with `openxr.capture_port` while OpenXR is enabled.
 
 ## 2. UDP header
 
@@ -207,10 +219,26 @@ uint8  reserved[3]            3
 
 Total: 64 bytes, or 80 bytes with a pairing token.
 
-When `phone.token` is set, the phone appends a 16-byte authenticator after
-the reserved bytes: the first 16 bytes of `SHA-256(token UTF-8)`. The desktop
-rejects IMU packets whose authenticator is missing or wrong. Without a token
-no authenticator is sent and the desktop accepts the 64-byte form.
+When the phone has a token (a paired bearer token or a manually configured
+legacy `phone.token`) it appends a 16-byte authenticator after the reserved
+bytes: the first 16 bytes of `SHA-256(token UTF-8)`. The desktop keeps a
+`TokenRegistry` containing the legacy `phone.token` (if set) plus every token
+issued through pairing, and accepts a packet when any registered token
+matches. When the registry is empty no authenticator is sent and the desktop
+accepts the 64-byte form; once any token is registered, IMU packets whose
+authenticator is missing or wrong are rejected.
+
+### 6.1 TCP transport over USB
+
+`adb reverse` only forwards TCP, so the desktop also listens on TCP `39101`
+and the USB bridge maps the phone's loopback port `39101` to it. The phone selects TCP
+instead of UDP when discovery reports the USB transport or when the host is a
+loopback address (`127.0.0.1`, `localhost`, `::1`) in manual mode. Each packet
+on the TCP stream is framed as a 4-byte **big-endian** unsigned length
+followed by the exact UDP-format packet bytes (whose own header stays
+little-endian). `TIME_PONG` replies use the same framing in the reverse
+direction. Maximum accepted frame size is 4096 bytes; a malformed length
+closes that client connection. Authentication is identical to UDP.
 
 The quaternion describes the orientation of the phone in the Android world
 frame. The desktop app removes the orientation captured at the last recenter
@@ -237,11 +265,13 @@ display, not a fixed value. See `docs/ARCHITECTURE.md` for the recenter math.
 ```
 header              12
 double client_time   8    phone elapsedRealtimeNanos / 1e9
-auth[16]            16    only when phone.token is set
+auth[16]            16    only when a pairing token is set
 ```
 
-The authenticator is the same `SHA-256(token)` prefix as for IMU packets. The
-desktop drops unauthenticated pings without replying when `phone.token` is set.
+The authenticator is the same `SHA-256(token)` prefix as for IMU packets and
+is checked against the same `TokenRegistry`. The desktop drops unauthenticated
+pings without replying when a token is required; over TCP the ping and pong
+packets are wrapped in the 4-byte length frames described in section 6.1.
 
 ### TIME_PONG (`0x22`), desktop → phone
 
@@ -267,6 +297,8 @@ The desktop app hosts a WebSocket server (default `ws://0.0.0.0:8765/video`).
 Only binary frames carry video. Text frames carry JSON control messages.
 
 - The phone connects to `/video`, optionally with `?token=<pairing token>`.
+  The desktop accepts the legacy `phone.token` or any paired phone token from
+  its `TokenRegistry`; when the registry is empty no token is required.
 - The desktop immediately sends a `welcome` message describing the stream.
 - Depending on `phone.codec`, the desktop sends JPEG frames, or H.264/HEVC/AV1
   access units encoded by NVIDIA NVENC. H.264 can instead run on the CPU
@@ -357,14 +389,17 @@ Unknown JSON fields and message types must be ignored for forward compatibility.
 
 The desktop app hosts a second WebSocket server (default
 `ws://0.0.0.0:8766/camera`) for the Android app's **Camera** mode. The phone
-captures its rear camera, encodes H.264 with MediaCodec and uploads Annex-B
-access units. The desktop decodes them with its bundled ffmpeg and exposes the
-newest frame to the tracking loop. Only one phone is accepted at a time; a new
-authenticated connection replaces the old one.
+captures its selected rear or front camera, encodes H.264 with MediaCodec and
+uploads Annex-B access units. The desktop decodes them with the optional
+CUDA/NVDEC + fused-kernel backend when available, otherwise with its bundled
+ffmpeg decoder, and exposes decoded frames (including precomputed gray,
+detection and inference planes) to the tracking loop. Only one phone is accepted
+at a time; a new authenticated connection replaces the old one.
 
 - The phone connects to `/camera` (the desktop also accepts `/webcam` and `/`),
-  optionally with `?token=<pairing token>`. The token is `phone.token`, the
-  same secret used for IMU and video.
+  optionally with `?token=<pairing token>`. The token is checked against the
+  same `TokenRegistry` used for IMU and video (the legacy `phone.token` plus
+  all paired phone tokens), and is unnecessary when the registry is empty.
 - The desktop immediately sends `camera_welcome` with the preferred stream
   parameters and the configured bitrate.
 - The phone replies with `camera_hello`, then starts sending binary frames.
@@ -374,14 +409,17 @@ authenticated connection replaces the old one.
 `camera_welcome` (desktop → phone):
 
 ```json
-{"type":"camera_welcome","protocol":1,"session":"a4f2","codec":"h264","bitrate_mbps":40.0,"prefer_width":1920,"prefer_height":1080,"prefer_fps":120}
+{"type":"camera_welcome","protocol":1,"session":"a4f2","codec":"h264","bitrate_mbps":40.0}
 ```
 
-`prefer_width`, `prefer_height` and `prefer_fps` are the configurable
-`phone.camera_*` target. The phone tries that exact mode first and then the
-shared ladder (720p120, 1080p90, 720p90, 1080p60, 720p60, 1080p30, 720p30),
-without exceeding the requested resolution or frame rate. If none of those
-modes can be opened it keeps the best available mode.
+The phone chooses its camera (rear or front), resolution and frame rate
+locally from the modes that selected camera and an H.264 encoder support. The
+selected target is tried first, followed by the shared ladder (1080p240,
+720p240, 1080p120, 720p120, 1080p90, 720p90, 1080p60, 720p60, 1080p30, 720p30) without
+exceeding the selected resolution or frame rate; if none of those modes can
+be opened it keeps the best available mode. Older desktops may include legacy
+`prefer_width`, `prefer_height` and `prefer_fps` fields in `camera_welcome`;
+current phones ignore them. Unknown fields must be ignored.
 
 `camera_hello` (phone → desktop):
 
@@ -392,8 +430,10 @@ modes can be opened it keeps the best available mode.
 `bitrate_mbps` on the phone is advisory. `device` and `camera_id` identify the
 Camera2 device and lens; together they form the stable calibration key
 `phone:<device>:<camera_id>`. `camera_name` is a human-readable label used in
-the calibration dialog. Older apps that omit `camera_id` keep using the FOV
-estimate and cannot be calibrated per camera. `hfov_deg` is optional; when
+the calibration dialog (rear and front lenses report distinct names and ids,
+for example `… rear camera` and `… front camera`). Older apps that omit
+`camera_id` keep using the FOV estimate and cannot be calibrated per camera.
+`hfov_deg` is optional; when
 present and between 10° and 150° the desktop uses it to build the pinhole
 camera model for marker and body tracking at the streamed resolution instead
 of assuming the local webcam's calibration. A stored calibration for the
@@ -434,13 +474,176 @@ is a short tracking gap while the local camera reopens; switching back to the
 phone releases the local camera again. The router's statistics expose the
 active source, phone connection state and dropped frame counts.
 
+The desktop decodes the H.264 upload with the CUDA/NVDEC extension when
+available (one fused preprocessing kernel into pinned zero-copy buffers) or
+with ffmpeg in low-delay mode as the fallback. Both keep a small bounded FIFO
+of decoded frames with sequence numbers. The tracking worker wakes on the next
+sequence instead of polling the newest frame, so a network or MediaCodec burst
+at 240 FPS is consumed in order without being conflated; if tracking falls far
+behind, the oldest pending frames are discarded to keep latency bounded.
+Marker corner preparation and PnP/EKF solving run as two pipelined stages, and
+annotated/mirrored preview rendering runs on a separate worker so it cannot
+stall tracking. The CUDA path requests BGR only at `ui.preview_fps` and the
+MediaPipe RGB plane only at `tracking.mediapipe_max_fps` while hands/body
+tracking is enabled; gray, detection gray and brightness stay full-rate.
+
 Phone intrinsics are resolved in this order: a stored calibration for the
 reported `phone:<device>:<camera_id>` key (scaled to the streamed resolution),
 then the reported `hfov_deg`, then the local camera model. Stored calibrations
 live in `camera.phone_calibration_file` (default `phone_calibrations.json`) and
 are written by **Tools → Calibrate phone camera…**.
 
-## 10. Configuration files
+## 10. Discovery and pairing
+
+Discovery and pairing share port `39103`: UDP for LAN broadcast discovery and
+TCP for discovery, token authentication and first-time pairing. All TCP
+control messages are UTF-8 JSON objects terminated by a newline (`\n`), with a
+16 KiB limit per line. Unknown message types receive an `error` reply.
+
+### 10.1 Finding a desktop
+
+LAN discovery (phone → desktop broadcast, UDP):
+
+```json
+{"type":"ovrc_discover","protocol":2,"phone_id":"<phone-id>"}
+```
+
+A responding desktop sends a `desktop_info` datagram back to the source:
+
+```json
+{"type":"desktop_info","protocol":2,"desktop_id":"<32-hex>","desktop_name":"Hostname","control_port":39103,"imu_port":39101,"video_port":8765,"camera_port":8766,"paired":false}
+```
+
+`paired` reports whether `phone_id` is already in the desktop's
+`PairingStore`. Desktop and phone ids are persistent random identifiers
+(desktop: 16 random bytes as hex, stored with its trusted peers; phone: a UUID
+stored in SharedPreferences).
+
+USB discovery uses the loopback path instead: the phone connects to
+`127.0.0.1:39103` and sends the same probe as a JSON line with `type` set to
+`discover`:
+
+```json
+{"type":"discover","phone_id":"<phone-id>"}
+```
+
+The reply is the same `desktop_info` object. The desktop's optional USB bridge
+runs `adb reverse tcp:<port> tcp:<port>` for the discovery port, IMU port,
+video port and (when phone camera mode is enabled) camera port on every
+connected ADB device, re-applying missing mappings and removing them on
+shutdown. ADB reverse supports TCP only, which is why the IMU transport also
+has a TCP mode (section 6.1). The phone tries the USB probe first and otherwise
+broadcasts the UDP probe on every non-loopback interface's broadcast address
+and `255.255.255.255` until a reply arrives or its discovery timeout expires.
+If a desktop is found over both paths, USB is preferred.
+
+### 10.2 Token authentication
+
+After discovery the phone sends its stored bearer token for that `desktop_id`
+over TCP:
+
+```json
+{"type":"auth","phone_id":"<phone-id>","desktop_id":"<desktop-id>","nonce":"<hex>","proof":"<hex>"}
+```
+
+`nonce` is a random hex challenge. `proof` is the hex HMAC-SHA256 of
+`ovrc-auth|<phone_id>|<desktop_id>|<nonce>` keyed with the token's UTF-8 bytes
+(the same token used in WebSocket query strings and the IMU authenticator).
+On success the desktop answers with `desktop_info` plus `"type":"auth_ok"`. If
+the phone is unknown, the token is wrong, or the request is malformed, the
+desktop answers:
+
+```json
+{"type":"pair_required","protocol":2,"desktop_id":"<desktop-id>","desktop_name":"Hostname","control_port":39103}
+```
+
+and the phone starts pairing. Failed authentication never reveals whether a
+particular `phone_id` is known.
+
+### 10.3 First-time pairing
+
+The phone generates a fresh random six-digit code (leading zeroes preserved)
+and a 16-byte random nonce, then asks the user to approve the desktop while
+the desktop asks its user to compare the same grouped code:
+
+```json
+{"type":"pair_request","protocol":2,"phone_id":"<phone-id>","phone_name":"Phone model","desktop_id":"<desktop-id>","nonce":"<32-hex>","code":"123456"}
+```
+
+The desktop shows `phone_name` and the source address in a confirmation dialog
+with the code split as `123 456`. Pairing is rejected unless the desktop user
+clicks **Pair**; it returns `{"type":"pair_denied","message":"pairing declined"}`
+when refused. A second request while one is awaiting approval returns
+`pair_busy`. Pair requests are rate-limited per source address.
+
+After approval the desktop generates a random bearer token (32 bytes, 64 hex
+characters) and a second 16-byte nonce `nonce2`. It derives a one-time key with
+PBKDF2-HMAC-SHA256 over the six-digit code using the raw bytes of the phone's
+`nonce` as salt, 120,000 iterations and a 32-byte output. The token's UTF-8
+bytes are XORed with a keystream formed by concatenating
+`HMAC-SHA256(key, "ovrc-token|<nonce2>|<counter>")` for `counter` 0, 1, …;
+the result is sent as hex. The response is:
+
+```json
+{"type":"pair_response","protocol":2,"desktop_id":"<desktop-id>","desktop_name":"Hostname","nonce":"<nonce2-hex>","token":"<cipher-hex>","proof":"<hex>"}
+```
+
+where `proof` is the hex HMAC-SHA256, keyed with the derived key, of
+`ovrc-pair-response|<phone_id>|<desktop_id>|<nonce>|<nonce2>|<cipher_hex>`.
+The phone verifies `proof` in constant time, decrypts the token, checks it is
+1–256 characters, and returns its confirmation:
+
+```json
+{"type":"pair_confirm","proof":"<hex>"}
+```
+
+`proof` is the HMAC-SHA256 under the derived key of
+`ovrc-pair-confirm|<phone_id>|<desktop_id>|<nonce>|<nonce2>`. Only after this
+verification does the desktop persist the peer and add its token to the live
+`TokenRegistry`. It answers:
+
+```json
+{"type":"pair_ok","protocol":2,"desktop_id":"<desktop-id>","desktop_name":"Hostname","control_port":39103,"imu_port":39101,"video_port":8765,"camera_port":8766,"paired":true}
+```
+
+Any invalid request, failed proof or lost connection yields `pair_denied` or
+`error` and leaves the trusted-peer list unchanged. Approval has finite socket
+and dialog timeouts so a silent peer cannot block pairing forever.
+
+### 10.4 Peer storage and live tokens
+
+The desktop keeps its `desktop_id`, `desktop_name` and trusted peers in
+`phone_peers.json` next to `config.json`:
+
+```json
+{
+  "version": 1,
+  "desktop_id": "<32-hex>",
+  "desktop_name": "Hostname",
+  "peers": {
+    "<phone-id>": {"token": "<token>", "name": "Phone model", "paired_at": 1700000000.0}
+  }
+}
+```
+
+The phone stores trusted desktops in SharedPreferences JSON keyed by
+`desktop_id` with their name and token, plus its own `phone_id`. Re-pairing a
+known `phone_id` replaces its token.
+
+The desktop's `TokenRegistry` is the union of the legacy `phone.token` (if
+configured) and every paired peer token. It is shared by the IMU receiver (UDP
+and TCP), the video WebSocket server and the phone-camera WebSocket server, and
+is refreshed immediately when a pairing completes or **Forget paired phones**
+clears the peer store. An empty registry means no authentication is required,
+matching the tokenless legacy protocol.
+
+The six-digit code protects the token while it travels over the LAN, and
+requiring approval on both screens prevents a silently accepted pairing.
+It is not a replacement for TLS: an attacker who records a pairing exchange
+can attempt an offline search over the one million codes, and video/IMU
+streams remain plaintext. Use pairing on trusted networks.
+
+## 11. Configuration files
 
 The desktop app writes `config.json` (see `desktop/openvrcardboard/config.py`). The
 driver reads `openvrcardboard` keys from SteamVR's merged settings. The Android app
@@ -451,7 +654,9 @@ Defaults shared by all components:
 | Setting | Default |
 | --- | --- |
 | driver UDP port | 39100 |
-| phone IMU UDP port | 39101 |
+| phone IMU UDP/TCP port | 39101 |
+| phone discovery UDP/TCP port | 39103 |
+| phone discovery and USB bridge | enabled (`discovery_enabled true`, `usb_bridge true`) |
 | video WebSocket port | 8765 |
 | phone camera WebSocket port | 8766 |
 | phone camera bitrate | 40 Mbps |
@@ -469,3 +674,4 @@ Defaults shared by all components:
 | keyframe interval | 1 s |
 | JPEG quality (fallback) | 65 |
 | Android sensor rate | 120 Hz |
+| pairing proof work factor | PBKDF2-HMAC-SHA256, 120,000 iterations |

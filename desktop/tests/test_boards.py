@@ -9,6 +9,9 @@ from openvrcardboard.boards import (
     PERIPHERAL_X_M,
     PERIPHERAL_Y_M,
     BoardPoseEstimator,
+    BoardSpec,
+    MarkerSpec,
+    board_axis_points,
     board_from_config,
     board_measurement_covariance,
     board_object_pose,
@@ -110,6 +113,30 @@ def test_board_pnp_rejects_one_corrupted_marker():
     assert np.linalg.norm(solved_position - position) < 0.01
 
 
+def test_branch_refinement_uses_every_inlier_marker(monkeypatch):
+    scene, boards = make_scene()
+    board = boards["hmd"]
+    position, rotation = scene.object_poses(0.0)["hmd"]
+    corners = exact_corners(scene, board, position, rotation)
+    estimator = BoardPoseEstimator(max_reprojection_error=2.0)
+    calls = []
+    original = estimator._refine
+
+    def recording_refine(cv2, object_points, image_points, *args, **kwargs):
+        calls.append(len(object_points))
+        return original(cv2, object_points, image_points, *args, **kwargs)
+
+    monkeypatch.setattr(estimator, "_refine", recording_refine)
+    estimate = estimator.estimate(board, corners, scene.model)
+    assert estimate is not None
+    # Branch-selection refinement uses every marker that passed the
+    # per-marker threshold, not just the 60% scoring subset: all 5 markers /
+    # 20 corners.
+    assert calls
+    assert calls[-1] == 20
+    assert estimate.marker_count == 5
+
+
 def test_board_pnp_solves_from_the_central_marker_alone():
     scene, boards = make_scene()
     board = boards["left"]
@@ -165,3 +192,22 @@ def test_board_from_config_uses_every_custom_field():
     assert board.marker_ids == (20, 21, 22, 23, 24)
     assert board.object_position == pytest.approx(tuple(config.boards.left.object_position))
     assert board.object_rotation == pytest.approx(tuple(config.boards.left.object_rotation))
+
+
+def test_board_axis_origin_is_the_middle_marker_centre():
+    board = BoardSpec(
+        "custom",
+        (
+            MarkerSpec(30, 0.08, 0.015, -0.020, "central"),
+            MarkerSpec(31, 0.04, -0.070, 0.026),
+        ),
+    )
+    points = board_axis_points(board, length_m=0.03)
+    assert points[0] == pytest.approx([0.015, -0.020, 0.0])
+    assert points[1] == pytest.approx([0.045, -0.020, 0.0])
+    assert points[2] == pytest.approx([0.015, 0.010, 0.0])
+    assert points[3] == pytest.approx([0.015, -0.020, 0.030])
+    # The default board keeps its middle marker at the board origin.
+    assert board_axis_points(default_boards()["hmd"])[0] == pytest.approx(
+        [0.0, 0.0, 0.0]
+    )

@@ -43,6 +43,9 @@ public:
 	int RecvFrom( void *buffer, std::size_t capacity, UdpEndpoint *from, int timeoutMs, std::string *error );
 	bool SendTo( const void *data, std::size_t size, const UdpEndpoint &to, std::string *error );
 
+	// Small helper degrading to string only for diagnostics.
+	static bool SameEndpoint( const UdpEndpoint &a, const UdpEndpoint &b );
+
 	static std::string EndpointToString( const UdpEndpoint &endpoint );
 
 private:

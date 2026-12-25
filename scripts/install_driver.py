@@ -158,28 +158,56 @@ def validate_source(source: Path) -> None:
         raise SystemExit(f"missing {binary}; build the driver first")
 
 
-def install(source: Path, drivers_dir: Path, force: bool = False) -> Path:
-    destination = drivers_dir / "openvrcardboard"
-    drivers_dir.mkdir(parents=True, exist_ok=True)
-    staging = drivers_dir / f".openvrcardboard-staging-{os.getpid()}"
-    backup_root = drivers_dir.parent / ".openvrcardboard-backups"
+def _unique_backup(root: Path, stem: str) -> Path:
+    """Return a fresh backup folder path without clobbering older backups."""
+    root.mkdir(parents=True, exist_ok=True)
+    base = f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}"
+    candidate = root / base
+    suffix = 1
+    while candidate.exists():
+        candidate = root / f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _install_directory(
+    source: Path,
+    destination: Path,
+    *,
+    force: bool,
+    require_manifest: bool,
+    staging_name: str,
+    backup_root: Path,
+) -> Path | None:
+    """Copy into staging, swap into place, and restore on any failure."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / staging_name
     if staging.exists():
         shutil.rmtree(staging)
-    shutil.copytree(source, staging)
+    try:
+        shutil.copytree(source, staging)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
     backup: Path | None = None
     if destination.exists():
-        if not force and not (destination / "driver.vrdrivermanifest").is_file():
-            shutil.rmtree(staging)
-            raise SystemExit(
-                f"{destination} exists but does not look like a SteamVR driver; "
-                "use --force to replace it"
-            )
-        backup_root.mkdir(parents=True, exist_ok=True)
-        backup = backup_root / f"openvrcardboard-{time.strftime('%Y%m%d-%H%M%S')}"
-        if backup.exists():
-            shutil.rmtree(backup)
-        shutil.move(str(destination), str(backup))
+        if not force:
+            if require_manifest and not (destination / "driver.vrdrivermanifest").is_file():
+                shutil.rmtree(staging, ignore_errors=True)
+                raise SystemExit(
+                    f"{destination} exists but does not look like a SteamVR driver; "
+                    "use --force to replace it"
+                )
+            if not require_manifest:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise SystemExit(f"{destination} exists; use --force to replace it")
+        backup = _unique_backup(backup_root, destination.name)
+        try:
+            shutil.move(str(destination), str(backup))
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     try:
         staging.rename(destination)
@@ -188,6 +216,19 @@ def install(source: Path, drivers_dir: Path, force: bool = False) -> Path:
             shutil.move(str(backup), str(destination))
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    return backup
+
+
+def install(source: Path, drivers_dir: Path, force: bool = False) -> Path:
+    destination = drivers_dir / "openvrcardboard"
+    backup = _install_directory(
+        source,
+        destination,
+        force=force,
+        require_manifest=True,
+        staging_name=f".openvrcardboard-staging-{os.getpid()}",
+        backup_root=drivers_dir.parent / ".openvrcardboard-backups",
+    )
     if backup is not None:
         print(f"backed up the previous driver to {backup}")
     return destination
@@ -229,18 +270,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"would install {ASSEMBLED} -> {destination}")
             return 0
         drivers_dir = destination_parent
-        # install() always appends openvrcardboard; use a temporary name-friendly path.
+        # install() always appends openvrcardboard; handle a custom destination
+        # name with the same stage-first swap and backup restore guarantees.
         if destination.name != "openvrcardboard":
-            staging = destination_parent / f".openvrcardboard-copy-{os.getpid()}"
-            if staging.exists():
-                shutil.rmtree(staging)
-            shutil.copytree(ASSEMBLED, staging)
-            if destination.exists():
-                if not args.force:
-                    shutil.rmtree(staging)
-                    raise SystemExit(f"{destination} exists; use --force to replace it")
-                shutil.rmtree(destination)
-            staging.rename(destination)
+            backup = _install_directory(
+                ASSEMBLED,
+                destination,
+                force=args.force,
+                require_manifest=False,
+                staging_name=f".openvrcardboard-copy-{os.getpid()}",
+                backup_root=destination_parent / ".openvrcardboard-backups",
+            )
+            if backup is not None:
+                print(f"backed up the previous driver to {backup}")
             print(f"installed driver to {destination}")
             return 0
         installed = install(ASSEMBLED, drivers_dir, force=args.force)

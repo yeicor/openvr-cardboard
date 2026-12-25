@@ -151,9 +151,14 @@ void ControllerDevice::ProcessEvent( const vr::VREvent_t &event )
 	const uint8_t id = role_ == vr::TrackedControllerRole_LeftHand
 		? static_cast<uint8_t>( proto::DeviceId::LeftController )
 		: static_cast<uint8_t>( proto::DeviceId::RightController );
-	const float amplitude = std::clamp( event.data.hapticVibration.fAmplitude, 0.0f, 1.0f );
-	const float frequency = event.data.hapticVibration.fFrequency;
-	const float duration = std::max( 0.0f, event.data.hapticVibration.fDurationSeconds );
+	const float rawAmplitude = event.data.hapticVibration.fAmplitude;
+	const float rawFrequency = event.data.hapticVibration.fFrequency;
+	const float rawDuration = event.data.hapticVibration.fDurationSeconds;
+	const float amplitude = std::isfinite( rawAmplitude )
+		? std::clamp( rawAmplitude, 0.0f, 1.0f )
+		: 0.0f;
+	const float frequency = std::isfinite( rawFrequency ) ? std::max( 0.0f, rawFrequency ) : 0.0f;
+	const float duration = std::isfinite( rawDuration ) ? std::max( 0.0f, rawDuration ) : 0.0f;
 	if ( hapticCallback_ && amplitude > 0.0f && duration > 0.0f )
 		hapticCallback_( id, amplitude, frequency, duration );
 }

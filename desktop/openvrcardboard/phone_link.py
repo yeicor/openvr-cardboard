@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 
@@ -37,6 +37,16 @@ from .types import PhoneSample
 LOGGER = logging.getLogger(__name__)
 
 SampleCallback = Callable[[PhoneSample], None]
+
+
+class _ValidatedImu(NamedTuple):
+    sequence: int
+    timestamp: float
+    quaternion: np.ndarray
+    gyroscope: np.ndarray
+    acceleration: np.ndarray
+    accuracy: int
+    screen_rotation: int
 
 
 @dataclass(slots=True)
@@ -67,6 +77,9 @@ class PhoneImuStats:
 class PhoneImuReceiver:
     """UDP server for phone IMU and clock-sync packets."""
 
+    # Bound the per-connection TCP worker threads (used through adb reverse).
+    MAX_TCP_CLIENTS = 8
+
     def __init__(
         self,
         host: str = "0.0.0.0",
@@ -74,16 +87,28 @@ class PhoneImuReceiver:
         on_sample: Optional[SampleCallback] = None,
         token: str = "",
         socket_factory: Callable[..., socket.socket] = socket.socket,
+        token_registry=None,
+        tcp: bool = False,
     ):
         self.host = host
         self.port = int(port)
         self.on_sample = on_sample
         self.token = str(token or "")
         self._auth = auth_tag(self.token)
+        self._token_registry = token_registry
         self._socket_factory = socket_factory
         self._socket = self._open_socket()
+        self._tcp_enabled = bool(tcp)
+        self._tcp_socket: Optional[socket.socket] = None
+        self._tcp_thread: Optional[threading.Thread] = None
+        self._flush_thread: Optional[threading.Thread] = None
+        self._tcp_clients: set[socket.socket] = set()
+        self._tcp_clients_lock = threading.Lock()
+        if self._tcp_enabled:
+            self._tcp_socket = self._open_tcp_socket()
 
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._lock = threading.Lock()
@@ -120,10 +145,37 @@ class PhoneImuReceiver:
 
     def _open_socket(self) -> socket.socket:
         sock = self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM)
-        if os.name != "nt":
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.host, self.port))
-        sock.setblocking(False)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.setblocking(False)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        return sock
+
+    def _open_tcp_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.local_port))
+            sock.listen(8)
+            sock.settimeout(0.2)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            raise
         return sock
 
     # ------------------------------------------------------------------
@@ -137,29 +189,85 @@ class PhoneImuReceiver:
             return 0
 
     @property
+    def tcp_port(self) -> int:
+        sock = self._tcp_socket
+        if sock is None:
+            return 0
+        try:
+            return int(sock.getsockname()[1])
+        except OSError:
+            return 0
+
+    @property
     def running(self) -> bool:
         return self._running
 
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         if self._running:
             return
         if self._socket.fileno() < 0:
             self._socket = self._open_socket()
+            if self._tcp_enabled:
+                self._tcp_socket = self._open_tcp_socket()
         self._running = True
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._receive_loop, name="openvrcardboard-phone-imu", daemon=True
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+            if self._tcp_enabled and self._tcp_socket is not None:
+                self._tcp_thread = threading.Thread(
+                    target=self._tcp_accept_loop,
+                    name="openvrcardboard-phone-imu-tcp",
+                    daemon=True,
+                )
+                self._tcp_thread.start()
+                self._flush_thread = threading.Thread(
+                    target=self._flush_loop,
+                    name="openvrcardboard-phone-imu-flush",
+                    daemon=True,
+                )
+                self._flush_thread.start()
+        except BaseException:
+            self._running = False
+            self._stop.set()
+            raise
         LOGGER.info("phone IMU listening on %s:%d", self.host, self.local_port)
 
     def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
         was_running = self._running
         self._running = False
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            self._thread = None
+        tcp_socket = self._tcp_socket
+        self._tcp_socket = None
+        if tcp_socket is not None:
+            try:
+                tcp_socket.close()
+            except OSError:
+                pass
+        with self._tcp_clients_lock:
+            clients = list(self._tcp_clients)
+            self._tcp_clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except OSError:
+                pass
+        for thread in (self._thread, self._tcp_thread, self._flush_thread):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+        self._thread = None
+        self._tcp_thread = None
+        self._flush_thread = None
         try:
             self._socket.close()
         except OSError:
@@ -208,9 +316,106 @@ class PhoneImuReceiver:
                     break
 
     # ------------------------------------------------------------------
+    # Framed TCP transport (used through adb reverse over USB)
+    # ------------------------------------------------------------------
+    def _tcp_accept_loop(self) -> None:
+        while not self._stop.is_set():
+            sock = self._tcp_socket
+            if sock is None:
+                break
+            try:
+                connection, _address = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._tcp_clients_lock:
+                if len(self._tcp_clients) >= self.MAX_TCP_CLIENTS:
+                    rejected = True
+                else:
+                    rejected = False
+                    self._tcp_clients.add(connection)
+            if rejected:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                LOGGER.debug("rejecting phone IMU TCP client: connection limit reached")
+                continue
+            connection.settimeout(0.5)
+            try:
+                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            threading.Thread(
+                target=self._tcp_client_loop,
+                args=(connection,),
+                name="openvrcardboard-phone-imu-tcp-client",
+                daemon=True,
+            ).start()
+
+    def _tcp_client_loop(self, connection: socket.socket) -> None:
+        try:
+            address = connection.getpeername()
+        except OSError:
+            address = ("127.0.0.1", 0)
+        send_lock = threading.Lock()
+
+        def reply(packet: bytes) -> None:
+            frame = len(packet).to_bytes(4, "big") + packet
+            with send_lock:
+                connection.sendall(frame)
+
+        buffer = bytearray()
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = connection.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                # Parse complete frames from a persistent buffer so a read
+                # timeout in the middle of a frame keeps partial bytes.
+                while len(buffer) >= 4:
+                    length = int.from_bytes(buffer[:4], "big")
+                    if length <= 0 or length > 4096:
+                        return
+                    if len(buffer) < 4 + length:
+                        break
+                    data = bytes(buffer[4 : 4 + length])
+                    del buffer[: 4 + length]
+                    now = time.monotonic()
+                    if not self._limiter.allow(address, now):
+                        continue
+                    self.handle_datagram(data, address, now, reply=reply)
+        except OSError:
+            pass
+        finally:
+            with self._tcp_clients_lock:
+                self._tcp_clients.discard(connection)
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def _flush_loop(self) -> None:
+        while not self._stop.wait(0.01):
+            self.flush()
+
+    # ------------------------------------------------------------------
     # Datagram handling
     # ------------------------------------------------------------------
-    def handle_datagram(self, data: bytes, address, now: Optional[float] = None) -> bool:
+    def handle_datagram(
+        self,
+        data: bytes,
+        address,
+        now: Optional[float] = None,
+        reply: Optional[Callable[[bytes], None]] = None,
+    ) -> bool:
         """Process one datagram. Returns True when a sample was accepted."""
         now = time.monotonic() if now is None else float(now)
         try:
@@ -234,22 +439,71 @@ class PhoneImuReceiver:
             # that waits in the socket queue only overestimates the offset.
             self._note_clock_candidate(now - payload.client_time)
             pong = pack_time_pong(payload.sequence, payload.client_time, now)
-            try:
-                self._socket.sendto(pong, address)
-            except OSError as exc:
-                LOGGER.debug("could not send TIME_PONG to %s: %s", address, exc)
+            if reply is not None:
+                try:
+                    reply(pong)
+                except OSError as exc:
+                    LOGGER.debug("could not send TIME_PONG to %s: %s", address, exc)
+            else:
+                try:
+                    self._socket.sendto(pong, address)
+                except OSError as exc:
+                    LOGGER.debug("could not send TIME_PONG to %s: %s", address, exc)
             return False
 
         if kind != PacketType.IMU:
             LOGGER.debug("ignoring unexpected phone packet type %s", kind)
             return False
 
+        validated = self._validate_imu_payload(payload, address)
+        if validated is None:
+            return False
+
+        emitted: list[PhoneSample] = []
         source = self._source_address(address)
         with self._lock:
-            if source != self._address:
+            source_changed = source != self._address
+            # Validate everything that depends on the source's clock before
+            # replacing the current phone's state.  A malformed or stale packet
+            # from another address must not reset a working stream.
+            base_offset = None if source_changed else self._clock_offset
+            new_offset = base_offset
+            new_candidates: Optional[list[float]] = None
+            candidate: Optional[float] = None
+            if validated.timestamp > 0.0:
+                raw_candidate = now - validated.timestamp
+                if math.isfinite(raw_candidate):
+                    candidate = raw_candidate
+                    if base_offset is None or abs(candidate - base_offset) > 2.0:
+                        # First packet, phone reboot or a different device:
+                        # start a fresh window instead of averaging unrelated
+                        # clocks.
+                        new_offset = candidate
+                        new_candidates = [candidate]
+                    else:
+                        prospective = deque(self._clock_candidates, maxlen=256)
+                        prospective.append(candidate)
+                        new_offset = min(prospective)
+                        new_candidates = list(prospective)
+            if validated.timestamp > 0.0:
+                offset = new_offset if new_offset is not None else 0.0
+                desktop_time = validated.timestamp + offset
+            else:
+                desktop_time = now
+            # A phone that rebooted or restored the wrong clock must not inject
+            # a pose seconds away from the frame that delivered it.
+            if (
+                not math.isfinite(desktop_time)
+                or desktop_time > now + 0.05
+                or now - desktop_time > 0.5
+            ):
+                self._dropped_samples += 1
+                return False
+
+            if source_changed:
                 # A different phone took over. Do not mix its sequence
                 # numbers, clock offset or rate estimate with the previous
-                # device.  Reset before converting this sample's timestamp.
+                # device. Reset before converting this sample's timestamp.
                 self._address = source
                 self._last_sequence = None
                 self._rate_hz = 0.0
@@ -260,13 +514,21 @@ class PhoneImuReceiver:
                 self._last_emitted_timestamp = 0.0
                 if source:
                     LOGGER.info("phone IMU samples from %s", source)
+            if candidate is not None and new_candidates is not None:
+                self._clock_offset = new_offset
+                self._clock_candidates = deque(new_candidates, maxlen=256)
 
-        sample = self._validate_imu(payload, address, now)
-        if sample is None:
-            return False
-
-        emitted: list[PhoneSample] = []
-        with self._lock:
+            sample = PhoneSample(
+                sequence=validated.sequence,
+                timestamp=float(desktop_time),
+                quaternion=validated.quaternion,
+                gyroscope=validated.gyroscope,
+                acceleration=validated.acceleration,
+                accuracy=validated.accuracy,
+                received_at=now,
+                source_address=source,
+                screen_rotation=validated.screen_rotation,
+            )
             if self._last_sequence is not None:
                 delta = (sample.sequence - self._last_sequence) & 0xFFFFFFFF
                 if delta == 0:
@@ -313,9 +575,11 @@ class PhoneImuReceiver:
 
     def _authorized(self, payload) -> bool:
         """Return True unless a token is configured and the tag does not match."""
+        supplied = getattr(payload, "auth", b"")
+        if self._token_registry is not None:
+            return bool(self._token_registry.verify_auth_tag(supplied))
         if not self._auth:
             return True
-        supplied = getattr(payload, "auth", b"")
         return hmac.compare_digest(supplied, self._auth)
 
     def _note_clock_candidate(self, candidate: float) -> None:
@@ -362,9 +626,9 @@ class PhoneImuReceiver:
             except Exception:  # pragma: no cover - callback errors must not kill the receiver
                 LOGGER.exception("phone IMU sample callback failed")
 
-    def _validate_imu(
-        self, payload: PhoneImuPacket, address, now: float
-    ) -> Optional[PhoneSample]:
+    def _validate_imu_payload(
+        self, payload: PhoneImuPacket, address
+    ) -> Optional[_ValidatedImu]:
         quaternion = np.asarray(payload.quaternion, dtype=np.float64)
         gyroscope = np.asarray(payload.gyroscope, dtype=np.float64)
         acceleration = np.asarray(payload.acceleration, dtype=np.float64)
@@ -386,37 +650,13 @@ class PhoneImuReceiver:
                 self._parse_errors += 1
             return None
 
-        phone_time = float(payload.timestamp)
-        if phone_time > 0.0:
-            self._note_clock_candidate(now - phone_time)
-            offset = self._clock_offset if self._clock_offset is not None else 0.0
-            desktop_time = phone_time + offset
-        else:
-            desktop_time = now
-        # A phone that rebooted or restored the wrong clock must not inject a
-        # pose seconds away from the frame that delivered it.
-        if (
-            not math.isfinite(desktop_time)
-            or desktop_time > now + 0.05
-            or now - desktop_time > 0.5
-        ):
-            with self._lock:
-                self._dropped_samples += 1
-            return None
-
-        try:
-            source = f"{address[0]}:{address[1]}"
-        except (IndexError, TypeError):
-            source = str(address)
-        return PhoneSample(
+        return _ValidatedImu(
             sequence=int(payload.sequence),
-            timestamp=float(desktop_time),
+            timestamp=float(payload.timestamp),
             quaternion=normalize(quaternion),
             gyroscope=gyroscope,
             acceleration=acceleration,
             accuracy=int(payload.accuracy) & 0x03,
-            received_at=now,
-            source_address=source,
             screen_rotation=int(payload.screen_rotation) & 0x03,
         )
 

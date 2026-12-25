@@ -2,7 +2,9 @@ import io
 import socket
 import struct
 import sys
+import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -163,6 +165,225 @@ def test_capture_server_rejects_bad_magic():
         server.stop()
 
 
+def test_capture_server_can_restart_after_stop():
+    server = OpenXRCaptureServer(port=0)
+    server.start()
+    server.stop()
+    assert not server.running
+    server.start()
+    client = None
+    try:
+        client = socket.create_connection(
+            ("127.0.0.1", server.local_port), timeout=2.0
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not server.stats().connected:
+            time.sleep(0.02)
+        assert server.stats().running
+        assert server.stats().connected
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()
+
+
+def test_capture_server_ignores_malformed_events_and_keeps_stream():
+    haptics = []
+    server = OpenXRCaptureServer(
+        port=0,
+        on_haptic=lambda hand, amplitude, duration: haptics.append(
+            (hand, amplitude, duration)
+        ),
+    )
+    server.start()
+    client = None
+    try:
+        client = socket.create_connection(("127.0.0.1", server.local_port), timeout=2.0)
+        client.settimeout(2.0)
+        _send_message(client, 2, b"not json")
+        _send_message(client, 2, b"\xff\xfe")
+        _send_message(
+            client,
+            2,
+            b'{"type":"haptic","hand":"left","amplitude":"nan","duration_ms":50}',
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"haptic","hand":"left","amplitude":NaN,"duration_ms":50}',
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"haptic","hand":"left","amplitude":0.5,"duration_ms":Infinity}',
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"grab","hand":"right","value":"oops","active":true}',
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"grab","hand":"right","value":0.5,"active":true}',
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"haptic","hand":"left","amplitude":0.4,"duration_ms":30}',
+        )
+        width, height, jpeg = _jpeg()
+        payload = struct.pack("<IdII", 9, 1.5, width, height) + jpeg
+        _send_message(client, 1, payload)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            stats = server.stats()
+            if stats.frames == 1 and haptics:
+                break
+            time.sleep(0.02)
+        stats = server.stats()
+        assert stats.connected
+        assert stats.frames == 1
+        assert stats.grab_right == pytest.approx(0.5)
+        assert stats.haptic_events == 1
+        assert haptics == [("left", 0.4, 0.03)]
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()
+
+
+def test_capture_server_ignores_malformed_frame_metadata_and_trusts_server_time():
+    found = []
+    server = OpenXRCaptureServer(
+        port=0,
+        on_haptic=lambda hand, amplitude, duration: found.append(
+            (hand, amplitude, duration)
+        ),
+    )
+    server.start()
+    client = None
+    try:
+        client = socket.create_connection(("127.0.0.1", server.local_port), timeout=2.0)
+        client.settimeout(2.0)
+        width, height, jpeg = _jpeg()
+        _send_message(
+            client,
+            1,
+            struct.pack("<IdII", 1, float("nan"), width, height) + jpeg,
+        )
+        _send_message(
+            client,
+            1,
+            struct.pack("<IdII", 2, 1.5, 0, height) + jpeg,
+        )
+        _send_message(
+            client,
+            1,
+            struct.pack("<IdII", 3, 1.5, width, 99999) + jpeg,
+        )
+        _send_message(
+            client,
+            2,
+            b'{"type":"haptic","hand":"right","amplitude":0.5,'
+            b'"duration_ms":20,"time":-999}',
+        )
+        _send_message(
+            client,
+            1,
+            struct.pack("<IdII", 4, 1.5, width, height) + jpeg,
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and server.stats().frames < 1:
+            time.sleep(0.02)
+        stats = server.stats()
+        assert stats.connected
+        assert stats.frames == 1
+        assert server.latest(timeout=0.1).sequence == 4
+        assert found == [("right", 0.5, 0.02)]
+        events = server.events()
+        assert events and all(item["time"] > 0.0 for item in events)
+        assert stats.last_haptic is not None
+        assert stats.last_haptic["time"] > 0.0
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()
+
+
+def test_capture_server_keeps_idle_connection_alive():
+    server = OpenXRCaptureServer(port=0)
+    server.start()
+    client = None
+    try:
+        client = socket.create_connection(("127.0.0.1", server.local_port), timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not server.stats().connected:
+            time.sleep(0.02)
+        assert server.stats().connected
+
+        # Longer than the socket's 1 s idle timeout: the capture connection
+        # must stay up and remain usable without any events in between.
+        time.sleep(1.3)
+        stats = server.stats()
+        assert stats.connected
+        assert stats.last_error == ""
+
+        width, height, jpeg = _jpeg()
+        payload = struct.pack("<IdII", 11, 1.5, width, height) + jpeg
+        _send_message(client, 1, payload)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and server.stats().frames < 1:
+            time.sleep(0.02)
+        assert server.stats().frames == 1
+        assert server.stats().connected
+        assert server.stats().last_error == ""
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()
+
+
+def test_capture_server_does_not_overlap_while_old_listener_is_stopping():
+    server = OpenXRCaptureServer(port=0)
+
+    class StuckThread:
+        def __init__(self):
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            pass
+
+    stuck = StuckThread()
+    server._running = True
+    server._thread = stuck
+    server.stop()
+    assert server._thread is stuck
+    assert server._stop.is_set()
+
+    server.start()
+    assert server._thread is stuck
+    assert not server.running
+    assert server._stop.is_set()
+    assert server._server is None
+
+    stuck.alive = False
+    server.start()
+    try:
+        assert server.running
+        assert server._thread is not stuck
+        assert not server._stop.is_set()
+        assert server.local_port > 0
+    finally:
+        server.stop()
+    assert not server.running
+
+
 def test_unpacked_remote_packet_has_no_padding_surprises():
     packet = pack_remote_data(ComposedFrame())
     assert len(packet) == 376
@@ -261,6 +482,126 @@ def test_monado_service_uses_an_external_service(tmp_path):
     listener.close()
 
 
+def test_monado_service_start_and_stop_are_serialized(tmp_path, monkeypatch):
+    from openvrcardboard.openxr import MonadoService
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+    service = MonadoService(
+        service=tmp_path / "missing-service",
+        remote_port=port,
+        log_path=tmp_path / "service.log",
+        startup_timeout=1.0,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original_start = service._start_locked
+
+    def slow_start():
+        entered.set()
+        assert release.wait(2.0)
+        original_start()
+
+    monkeypatch.setattr(service, "_start_locked", slow_start)
+    start_thread = threading.Thread(target=service.start, daemon=True)
+    stop_thread = threading.Thread(target=service.stop, daemon=True)
+    try:
+        start_thread.start()
+        assert entered.wait(1.0)
+        stop_thread.start()
+        time.sleep(0.1)
+        assert stop_thread.is_alive()
+        release.set()
+        start_thread.join(timeout=2.0)
+        stop_thread.join(timeout=2.0)
+        assert not start_thread.is_alive()
+        assert not stop_thread.is_alive()
+        assert not service.running
+    finally:
+        release.set()
+        listener.close()
+        service.stop()
+
+
+def test_openxr_manager_start_and_stop_are_serialized():
+    import types
+
+    from openvrcardboard.openxr import OpenXRManager
+
+    config = types.SimpleNamespace(
+        enabled=True,
+        manage_service=True,
+        capture_host="127.0.0.1",
+        capture_port=0,
+        remote_host="127.0.0.1",
+        remote_port=0,
+        send_rate_hz=100,
+    )
+    manager = OpenXRManager(config)
+
+    class FakeService:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.starts = 0
+            self.stops = 0
+
+        def start(self):
+            self.starts += 1
+            self.entered.set()
+            assert self.release.wait(2.0)
+
+        def stop(self):
+            self.stops += 1
+
+        def note_error(self, message):
+            pass
+
+    class FakeLink:
+        def __init__(self):
+            self.starts = 0
+            self.stops = 0
+
+        def start(self):
+            self.starts += 1
+
+        def stop(self):
+            self.stops += 1
+
+    service = FakeService()
+    capture = FakeLink()
+    remote = FakeLink()
+    manager.service = service
+    manager.capture = capture
+    manager.remote = remote
+
+    first = threading.Thread(target=manager.start, daemon=True)
+    second = threading.Thread(target=manager.start, daemon=True)
+    try:
+        first.start()
+        assert service.entered.wait(1.0)
+        second.start()
+        time.sleep(0.1)
+        assert service.starts == 1
+        assert capture.starts == 0
+        assert second.is_alive()
+        service.release.set()
+        first.join(timeout=2.0)
+        second.join(timeout=2.0)
+        assert service.starts == 2
+        assert capture.starts == 2
+        assert remote.starts == 2
+    finally:
+        service.release.set()
+        manager.stop()
+    assert service.stops == 1
+    assert capture.stops == 1
+    assert remote.stops == 1
+
+
 def test_monado_service_reports_a_missing_runtime(tmp_path, monkeypatch):
     from openvrcardboard import openxr as openxr_module
     from openvrcardboard.openxr import MonadoService, MonadoServiceError
@@ -274,3 +615,188 @@ def test_monado_service_reports_a_missing_runtime(tmp_path, monkeypatch):
     with pytest.raises(MonadoServiceError):
         service.start()
     assert not service.running
+
+
+def test_monado_service_environment_uses_matching_vulkan_icd(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard import openxr as openxr_module
+    from openvrcardboard import openxr_stack
+    from openvrcardboard.openxr import MonadoService, MonadoServiceError
+
+    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
+    monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg-runtime"))
+    monkeypatch.setattr(
+        openxr_stack,
+        "choose_vulkan_icd",
+        lambda: Path("/fake/nvidia_icd.json"),
+    )
+    captured = {}
+
+    def fake_popen(command, **kwargs):
+        captured.update(kwargs.get("env", {}))
+        raise OSError("boom")
+
+    monkeypatch.setattr(openxr_module.subprocess, "Popen", fake_popen)
+    service = MonadoService(
+        service=tmp_path / "monado-service",
+        remote_port=_free_port(),
+        log_path=tmp_path / "service.log",
+        startup_timeout=0.5,
+    )
+    with pytest.raises(MonadoServiceError, match="could not start"):
+        service.start()
+    assert captured["VK_DRIVER_FILES"] == "/fake/nvidia_icd.json"
+    assert captured["VK_ICD_FILENAMES"] == "/fake/nvidia_icd.json"
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="the fake monado-service uses a POSIX shebang",
+)
+def test_monado_service_cleans_temporary_runtime_after_start_failure(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard.openxr import MonadoService, MonadoServiceError
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / ("x" * 120)))
+    service = MonadoService(
+        service=tmp_path / "missing-service",
+        remote_port=_free_port(),
+        log_path=tmp_path / "service.log",
+        startup_timeout=0.5,
+    )
+    runtime = service._runtime_directory(tmp_path / "cache")
+    assert runtime.is_dir()
+    # Repeated calls reuse the live temporary directory.
+    assert service._runtime_directory(tmp_path / "cache") == runtime
+
+    with pytest.raises(MonadoServiceError, match="could not start"):
+        service.start()
+
+    assert not runtime.exists()
+    assert service._temporary_runtime_dir is None
+    assert not service.running
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="the fake monado-service uses a POSIX shebang",
+)
+def test_monado_service_cleans_temporary_runtime_when_service_exits(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard.openxr import MonadoService, MonadoServiceError
+
+    script = tmp_path / "monado-service"
+    script.write_text(
+        f"#!{sys.executable}\nimport sys\nprint('startup failed', flush=True)\nsys.exit(2)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / ("x" * 120)))
+    service = MonadoService(
+        service=script,
+        remote_port=_free_port(),
+        log_path=tmp_path / "service.log",
+        startup_timeout=5.0,
+    )
+    runtime = service._runtime_directory(tmp_path / "cache")
+    assert runtime.is_dir()
+
+    with pytest.raises(MonadoServiceError, match="exited during startup"):
+        service.start()
+
+    assert not runtime.exists()
+    assert service._temporary_runtime_dir is None
+    assert not service.running
+
+
+def test_remote_link_does_not_publish_socket_after_stop(monkeypatch):
+    from openvrcardboard import openxr as openxr_module
+    from openvrcardboard.openxr import MonadoRemoteLink
+
+    class FakeSocket:
+        def __init__(self):
+            self.closed = False
+
+        def setsockopt(self, *args):
+            pass
+
+        def settimeout(self, timeout):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    fake = FakeSocket()
+    monkeypatch.setattr(
+        openxr_module.socket, "create_connection", lambda *args, **kwargs: fake
+    )
+    link = MonadoRemoteLink(port=_free_port())
+    link._stop.set()
+    assert not link._connect()
+    assert fake.closed
+    assert link._socket is None
+    assert not link.stats().connected
+
+
+def test_remote_link_survives_socket_closed_before_send(monkeypatch):
+    from openvrcardboard import openxr as openxr_module
+    from openvrcardboard.openxr import MonadoRemoteLink
+
+    class FakeSocket:
+        def __init__(self):
+            self.closed = False
+
+        def sendall(self, data):
+            if self.closed:
+                raise OSError("closed")
+            raise AssertionError("unexpected send")
+
+        def close(self):
+            self.closed = True
+
+    link = MonadoRemoteLink(port=_free_port())
+    sock = FakeSocket()
+    link._socket = sock
+    link._connected = True
+    link.update_frame(ComposedFrame())
+
+    def pack_and_close(frame):
+        link._close_socket()
+        link._stop.set()
+        return b"packet"
+
+    monkeypatch.setattr(openxr_module, "pack_remote_data", pack_and_close)
+    thread = threading.Thread(target=link._loop, daemon=True)
+    thread.start()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert link.stats().send_errors == 1
+    assert sock.closed
+
+
+def test_remote_link_does_not_overlap_while_old_thread_is_stopping():
+    from openvrcardboard.openxr import MonadoRemoteLink
+
+    class StuckThread:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            pass
+
+    link = MonadoRemoteLink(port=_free_port())
+    stuck = StuckThread()
+    link._thread = stuck
+    link._running = True
+    link.stop()
+    assert link._thread is stuck
+    assert link._stop.is_set()
+
+    link.start()
+    assert link._thread is stuck
+    assert not link.running
+    assert link._stop.is_set()

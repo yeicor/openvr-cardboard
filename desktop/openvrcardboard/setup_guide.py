@@ -1,0 +1,983 @@
+"""User-facing setup checks for the desktop application.
+
+The runtime already exposes low-level counters (camera frame rate, phone rate,
+driver connection, ...).  This module turns the configuration and live runtime
+state into a short, ordered checklist that the desktop UI can show directly:
+what is ready, what needs attention, and which one-click action fixes it.
+
+It is deliberately Qt-free so it can be exercised from the CLI, diagnostics
+JSON and unit tests without a display server.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from . import integration
+from .config import AppConfig, resolve_relative, validate_config
+
+SETUP_STATE_OK = "ok"
+SETUP_STATE_INFO = "info"
+SETUP_STATE_WARN = "warn"
+SETUP_STATE_BAD = "bad"
+
+_NEEDS_ACTION = (SETUP_STATE_BAD, SETUP_STATE_WARN)
+
+
+@dataclass(frozen=True, slots=True)
+class SetupItem:
+    """One checklist row for the desktop setup guide."""
+
+    id: str
+    title: str
+    state: str
+    summary: str
+    guidance: str = ""
+    action: str = ""
+    action_label: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "state": self.state,
+            "summary": self.summary,
+            "guidance": self.guidance,
+            "action": self.action,
+            "action_label": self.action_label,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SetupReport:
+    """Ordered checklist, the recommended next step and status counts."""
+
+    items: tuple[SetupItem, ...]
+    next_item: Optional[SetupItem] = None
+    warnings: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def ok_count(self) -> int:
+        return sum(1 for item in self.items if item.state == SETUP_STATE_OK)
+
+    @property
+    def action_count(self) -> int:
+        return sum(1 for item in self.items if item.state in _NEEDS_ACTION)
+
+    @property
+    def total_count(self) -> int:
+        return len(self.items)
+
+    @property
+    def summary(self) -> str:
+        if self.action_count:
+            return f"{self.action_count} setup item(s) need attention"
+        return f"{self.ok_count}/{self.total_count} checks ready"
+
+    def item(self, item_id: str) -> Optional[SetupItem]:
+        for item in self.items:
+            if item.id == item_id:
+                return item
+        return None
+
+    def items_by_state(self, state: str) -> tuple[SetupItem, ...]:
+        return tuple(item for item in self.items if item.state == state)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "ok_count": self.ok_count,
+            "action_count": self.action_count,
+            "total_count": self.total_count,
+            "next_item": self.next_item.to_dict() if self.next_item else None,
+            "warnings": list(self.warnings),
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
+def _safe_status(runtime, status, tracking):
+    if status is not None and tracking is not None:
+        return status, tracking
+    try:
+        if status is None:
+            status = runtime.status()
+    except Exception:
+        status = None
+    try:
+        if tracking is None:
+            tracking = runtime.tracking_status()
+    except Exception:
+        tracking = None
+    return status, tracking
+
+
+def _camera_calibration_warning(warnings: list[str]) -> bool:
+    return any("could not load camera calibration" in warning for warning in warnings)
+
+
+def _phone_calibration_count(store) -> int:
+    if store is None:
+        return 0
+    counter = getattr(store, "count", None)
+    if callable(counter):
+        try:
+            return int(counter())
+        except Exception:
+            return 0
+    entries = getattr(store, "_entries", {})
+    try:
+        return len(entries)
+    except Exception:
+        return 0
+
+
+def _integration_state_path(
+    base_dir: Path, integration_state_path: Optional[Path]
+) -> Path:
+    if integration_state_path is not None:
+        return Path(integration_state_path).expanduser()
+    return base_dir / "integration.json"
+
+
+def _bundled_openxr_prefix() -> Optional[Path]:
+    try:
+        _driver, prefix = integration.bundled_paths()
+    except Exception:
+        return None
+    return Path(prefix) if prefix is not None else None
+
+
+def _missing_openxr_guidance() -> str:
+    command = integration.openxr_build_command()
+    if command:
+        return (
+            "The bundled OpenXR runtime files are missing. Build them from the "
+            f"source tree with: {command} (or use the portable Linux package). "
+            "Then open the integration dialog and register the runtime."
+        )
+    return (
+        "The bundled OpenXR runtime files are missing. Install the complete "
+        "portable Linux package, then open the integration dialog and register "
+        "the runtime."
+    )
+
+
+def evaluate_setup(
+    config: AppConfig,
+    *,
+    runtime=None,
+    base_dir: Optional[Path] = None,
+    status=None,
+    tracking: Optional[dict] = None,
+    validation_warnings: Optional[list[str]] = None,
+    integration_state_path: Optional[Path] = None,
+    check_integration: bool = True,
+    steamvr: Optional[Path | str] = None,
+) -> SetupReport:
+    """Build the setup checklist from *config* and optional live *runtime*."""
+    cfg = config
+    base = (
+        Path(base_dir)
+        if base_dir is not None
+        else Path(getattr(runtime, "base_dir", Path.cwd()))
+    )
+    if validation_warnings is None:
+        probe = copy.deepcopy(cfg)
+        try:
+            validation_warnings = validate_config(probe)
+        except Exception as exc:  # pragma: no cover - defensive
+            validation_warnings = [f"configuration validation failed: {exc}"]
+    warnings = [str(item) for item in (validation_warnings or [])]
+    runtime_warnings = [str(item) for item in getattr(runtime, "warnings", []) or []]
+    status, tracking = _safe_status(runtime, status, tracking)
+    tracking = tracking or {}
+    camera_info = dict(tracking.get("camera") or {})
+    runtime_running = bool(getattr(runtime, "running", False))
+    tracking_running = bool(tracking.get("running", False))
+
+    items: list[SetupItem] = []
+
+    if warnings:
+        items.append(
+            SetupItem(
+                id="config",
+                title="Configuration warnings",
+                state=SETUP_STATE_WARN,
+                summary="; ".join(warnings[:3])
+                + ("…" if len(warnings) > 3 else ""),
+                guidance="Review the values in Settings; invalid entries were "
+                "clamped to safe defaults.",
+                action="open_settings",
+                action_label="Open settings…",
+            )
+        )
+
+    # -- Camera -----------------------------------------------------------
+    if camera_info.get("error"):
+        camera_item = SetupItem(
+            id="camera",
+            title="Camera",
+            state=SETUP_STATE_BAD,
+            summary=str(camera_info["error"]),
+            guidance="Check that the camera is connected and not used by "
+            "another application, or choose another capture device in Settings.",
+            action="settings_camera",
+            action_label="Camera settings…",
+        )
+    elif runtime is not None and runtime_running and tracking_running:
+        if camera_info.get("opened"):
+            source = str(camera_info.get("source") or cfg.camera.source or "webcam")
+            resolution = (
+                f"{camera_info.get('width', 0)}×{camera_info.get('height', 0)}"
+                if camera_info.get("width")
+                else ""
+            )
+            detail = f"{source}"
+            if resolution:
+                detail += f" · {resolution}"
+            fps = float(camera_info.get("fps") or 0.0)
+            if fps:
+                detail += f" · {fps:.1f} fps"
+            camera_item = SetupItem(
+                id="camera",
+                title="Camera",
+                state=SETUP_STATE_OK,
+                summary=f"Streaming from {detail}",
+                action="settings_camera",
+                action_label="Camera settings…",
+            )
+        else:
+            camera_item = SetupItem(
+                id="camera",
+                title="Camera",
+                state=SETUP_STATE_WARN,
+                summary="Waiting for the first camera frame",
+                guidance="The camera has not delivered a frame yet. Give it a "
+                "moment, check the connection, or pick another device in Settings.",
+                action="settings_camera",
+                action_label="Camera settings…",
+            )
+    elif runtime is not None and runtime_running and not tracking_running:
+        camera_item = SetupItem(
+            id="camera",
+            title="Camera",
+            state=SETUP_STATE_INFO,
+            summary="Tracking is paused",
+            guidance="Press Start tracking to open the camera and resume marker, "
+            "hand and body tracking.",
+            action="start_tracking",
+            action_label="Start tracking",
+        )
+    else:
+        camera_item = SetupItem(
+            id="camera",
+            title="Camera",
+            state=SETUP_STATE_INFO,
+            summary=f"Configured for {cfg.camera.source} "
+            f"{cfg.camera.width}×{cfg.camera.height} @ {cfg.camera.fps} fps",
+            guidance="Live camera health is checked once tracking starts.",
+            action="settings_camera",
+            action_label="Camera settings…",
+        )
+    items.append(camera_item)
+
+    # -- Camera calibration ----------------------------------------------
+    if cfg.camera.source == "synthetic":
+        calibration_item = SetupItem(
+            id="calibration",
+            title="Camera calibration",
+            state=SETUP_STATE_OK,
+            summary="Built-in synthetic scene (known lens model)",
+            guidance="The synthetic camera already uses exact intrinsics, so no "
+            "chessboard calibration is needed.",
+        )
+    else:
+        calibration_path = resolve_relative(cfg.camera.calibration_file, base)
+        if _camera_calibration_warning(runtime_warnings):
+            calibration_item = SetupItem(
+                id="calibration",
+                title="Camera calibration",
+                state=SETUP_STATE_BAD,
+                summary=f"Could not load {calibration_path.name}",
+                guidance="The calibration file is unreadable or invalid; the "
+                "camera is using estimated intrinsics. Recalibrate or clear the "
+                "calibration file path in Settings.",
+                action="calibrate_camera",
+                action_label="Recalibrate…",
+            )
+        elif calibration_path.is_file():
+            calibration_item = SetupItem(
+                id="calibration",
+                title="Camera calibration",
+                state=SETUP_STATE_OK,
+                summary=f"Using {calibration_path.name}",
+                guidance="Lens intrinsics are loaded. Recalibrate if the camera, "
+                "resolution or focus distance changes.",
+                action="calibrate_camera",
+                action_label="Recalibrate…",
+            )
+        else:
+            calibration_item = SetupItem(
+                id="calibration",
+                title="Camera calibration",
+                state=SETUP_STATE_WARN,
+                summary=f"Missing {calibration_path.name} — using estimated intrinsics",
+                guidance="Calibrate the camera with a printed chessboard for "
+                "accurate marker, hand and body poses. Estimate fallback assumes "
+                f"a {cfg.camera.horizontal_fov_deg:g}° horizontal field of view.",
+                action="calibrate_camera",
+                action_label="Calibrate camera…",
+            )
+    items.append(calibration_item)
+
+    # -- Tracking engines ------------------------------------------------
+    if runtime is not None:
+        unavailable: list[str] = []
+        enabled: list[str] = []
+
+        def engine_ready(engine: str, package: str) -> bool:
+            # While the tracking worker runs, its availability methods are
+            # authoritative (they also catch model/dictionary init failures).
+            # Before Start the trackers are created lazily, so inspect the
+            # optional dependency instead of reporting a false failure.
+            if tracking_running:
+                probe = getattr(runtime, f"{engine}_available", None)
+                if callable(probe):
+                    try:
+                        return bool(probe())
+                    except Exception:
+                        return False
+            if engine == "markers":
+                try:
+                    import cv2
+
+                    return hasattr(cv2, "aruco")
+                except Exception:
+                    return False
+            try:
+                return importlib.util.find_spec(package) is not None
+            except Exception:
+                return False
+
+        if cfg.tracking.markers_enabled:
+            enabled.append("Markers")
+            if not engine_ready("markers", "cv2"):
+                unavailable.append("ArUco markers (OpenCV contrib)")
+        if cfg.tracking.hands_enabled:
+            enabled.append("Hands")
+            if not engine_ready("hands", "mediapipe"):
+                unavailable.append("MediaPipe hands")
+        if cfg.tracking.body_enabled:
+            enabled.append("Body")
+            if not engine_ready("body", "mediapipe"):
+                unavailable.append("MediaPipe body")
+        if unavailable:
+            items.append(
+                SetupItem(
+                    id="tracking_engines",
+                    title="Tracking engines",
+                    state=SETUP_STATE_BAD,
+                    summary="Unavailable: " + ", ".join(unavailable),
+                    guidance="Install the desktop 'tracking' extra "
+                    "(opencv-contrib-python and mediapipe) in the same environment "
+                    "as the app, or disable the affected tracker in Settings.",
+                    action="settings_tracking",
+                    action_label="Tracking settings…",
+                )
+            )
+        elif enabled:
+            items.append(
+                SetupItem(
+                    id="tracking_engines",
+                    title="Tracking engines",
+                    state=SETUP_STATE_OK,
+                    summary=", ".join(enabled) + " ready",
+                )
+            )
+        else:
+            items.append(
+                SetupItem(
+                    id="tracking_engines",
+                    title="Tracking engines",
+                    state=SETUP_STATE_INFO,
+                    summary="All tracking modes are disabled",
+                    guidance="Enable markers, hands or body tracking in Settings "
+                    "to get 6DoF poses.",
+                    action="settings_tracking",
+                    action_label="Tracking settings…",
+                )
+            )
+
+    # -- Marker boards ---------------------------------------------------
+    if not cfg.tracking.markers_enabled:
+        items.append(
+            SetupItem(
+                id="boards",
+                title="Marker boards",
+                state=SETUP_STATE_INFO,
+                summary="Marker tracking is off",
+                guidance="Hands, body or the phone IMU can still drive tracking.",
+                action="settings_tracking",
+                action_label="Tracking settings…",
+            )
+        )
+    else:
+        board_warnings = [
+            warning
+            for warning in warnings
+            if "board" in warning.lower() or "marker" in warning.lower()
+        ]
+        if board_warnings:
+            items.append(
+                SetupItem(
+                    id="boards",
+                    title="Marker boards",
+                    state=SETUP_STATE_WARN,
+                    summary=board_warnings[0],
+                    guidance="Fix the board geometry or marker ID ranges in the "
+                    "Boards tab so the printed scale matches the tracker.",
+                    action="settings_boards",
+                    action_label="Board settings…",
+                )
+            )
+        else:
+            items.append(
+                SetupItem(
+                    id="boards",
+                    title="Marker boards",
+                    state=SETUP_STATE_OK,
+                    summary="Print-ready 15-marker layout configured "
+                    f"({cfg.camera.dictionary})",
+                    guidance="Print the HMD/controller boards at 100% / actual "
+                    "size and measure the printed scale before first use. "
+                    f"Calibration target: {cfg.camera.calibration_board_cols}×"
+                    f"{cfg.camera.calibration_board_rows} inner corners, "
+                    f"{cfg.camera.calibration_square_mm:g} mm squares.",
+                    action="generate_markers",
+                    action_label="Print boards…",
+                )
+            )
+
+    # -- Phone and phone video ------------------------------------------
+    pairing_store = getattr(runtime, "pairing_store", None)
+    paired_count = 0
+    if pairing_store is not None:
+        counter = getattr(pairing_store, "count", None)
+        if callable(counter):
+            try:
+                paired_count = int(counter())
+            except Exception:
+                paired_count = 0
+    phone_address = str(getattr(status, "phone_address", "") or "")
+    phone_last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
+    phone_rate = float(getattr(status, "phone_rate_hz", 0.0) or 0.0)
+    phone_connected = bool(phone_address) and (
+        phone_last_seen > 0.0 and (time.monotonic() - phone_last_seen) <= 3.0
+    )
+    discovery = getattr(runtime, "discovery", None)
+    discovery_running = bool(getattr(discovery, "running", False))
+    if phone_connected:
+        accuracy = "accurate" if bool(getattr(status, "phone_accurate", True)) else "low accuracy"
+        detail = f"{phone_address}"
+        if phone_rate > 0:
+            detail += f" · {phone_rate:.0f} Hz"
+        detail += f" · {accuracy}"
+        phone_item = SetupItem(
+            id="phone",
+            title="Phone connection",
+            state=SETUP_STATE_OK,
+            summary=detail,
+            guidance="The phone is connected and streaming. Tapping Start on the "
+            "phone again reconnects; paired phones do not need a new pairing code.",
+            action="settings_phone",
+            action_label="Phone settings…",
+        )
+    elif not cfg.phone.discovery_enabled:
+        phone_item = SetupItem(
+            id="phone",
+            title="Phone connection",
+            state=SETUP_STATE_WARN,
+            summary="Automatic phone discovery is disabled",
+            guidance="Enable 'Allow phones to discover this desktop' in Settings "
+            "or use Manual host and ports on the phone.",
+            action="settings_phone",
+            action_label="Phone settings…",
+        )
+    elif runtime is not None and runtime_running and not discovery_running:
+        phone_item = SetupItem(
+            id="phone",
+            title="Phone connection",
+            state=SETUP_STATE_WARN,
+            summary="Discovery listener is not running",
+            guidance="The discovery port may already be in use by another "
+            "program. Check the port in Settings → Phone.",
+            action="settings_phone",
+            action_label="Phone settings…",
+        )
+    elif paired_count > 0:
+        phone_item = SetupItem(
+            id="phone",
+            title="Phone connection",
+            state=SETUP_STATE_INFO,
+            summary=f"{paired_count} paired phone(s) remembered — not connected",
+            guidance="Open the OpenVR Cardboard app on the phone, choose Headset "
+            "or Camera and tap Start over the same Wi‑Fi/Ethernet or USB.",
+            action="settings_phone",
+            action_label="Phone settings…",
+        )
+    else:
+        phone_item = SetupItem(
+            id="phone",
+            title="Phone connection",
+            state=SETUP_STATE_INFO,
+            summary="No phone paired yet",
+            guidance="Install the Android app, keep the desktop running, then tap "
+            "Start on the phone. Both screens show the same 6-digit code for "
+            "first-time pairing.",
+            action="phone_help",
+            action_label="Pairing guide…",
+        )
+    items.append(phone_item)
+
+    if cfg.phone.video_enabled:
+        video = getattr(runtime, "video", None)
+        video_running = bool(video is not None and getattr(video, "running", False))
+        video_error = str(getattr(status, "video_last_error", "") or "")
+        video_clients = int(getattr(status, "video_clients", 0) or 0)
+        if video_error:
+            video_item = SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_BAD,
+                summary=video_error,
+                guidance="Check the selected capture source and encoder in "
+                "Settings → Phone, then press Start phone video again.",
+                action="settings_phone",
+                action_label="Phone video settings…",
+            )
+        elif video_running and video_clients:
+            video_item = SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_OK,
+                summary=f"Streaming to {video_clients} phone(s) · "
+                f"{float(getattr(status, 'video_fps', 0.0) or 0.0):.1f} fps",
+                action="toggle_video",
+                action_label="Stop phone video",
+            )
+        elif video_running:
+            video_item = SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_OK,
+                summary="Video server ready — waiting for the phone",
+                guidance="Choose Headset mode on the phone and tap Start.",
+                action="toggle_video",
+                action_label="Stop phone video",
+            )
+        elif runtime is not None and runtime_running:
+            video_item = SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_WARN,
+                summary="Video server is stopped",
+                guidance="Press Start phone video before connecting the phone in "
+                "Headset mode, or enable 'Start streaming on launch'.",
+                action="start_video",
+                action_label="Start phone video",
+            )
+        else:
+            video_item = SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_INFO,
+                summary="Video server starts on demand",
+                guidance="Use Start phone video or connect the Android app in "
+                "Headset mode after starting the desktop app.",
+                action="start_video",
+                action_label="Start phone video",
+            )
+        items.append(video_item)
+    else:
+        items.append(
+            SetupItem(
+                id="phone_video",
+                title="Phone stereo video",
+                state=SETUP_STATE_INFO,
+                summary="Phone video streaming is disabled",
+                guidance="Camera mode still works. Enable phone video in Settings "
+                "to use the phone as a stereo headset.",
+                action="settings_phone",
+                action_label="Phone settings…",
+            )
+        )
+
+    if cfg.phone.camera_enabled:
+        receiver = getattr(runtime, "phone_camera", None)
+        receiver_info: dict = {}
+        if receiver is not None:
+            getter = getattr(receiver, "status", None)
+            if callable(getter):
+                try:
+                    receiver_info = dict(getter() or {})
+                except Exception:
+                    receiver_info = {}
+        receiver_running = bool(receiver_info.get("running", False))
+        receiver_connected = bool(receiver_info.get("connected", False))
+        camera_key = ""
+        if receiver is not None:
+            get_key = getattr(receiver, "camera_key", None)
+            if callable(get_key):
+                try:
+                    camera_key = str(get_key() or "").strip()
+                except Exception:
+                    camera_key = ""
+        store = getattr(runtime, "phone_calibrations", None)
+        calibration_count = _phone_calibration_count(store)
+        if runtime is not None and runtime_running and not receiver_running:
+            items.append(
+                SetupItem(
+                    id="phone_camera",
+                    title="Phone as tracking camera",
+                    state=SETUP_STATE_WARN,
+                    summary="Phone camera listener is not running",
+                    guidance="Check that the phone camera port is free and "
+                    "restart the desktop app, or disable phone camera mode.",
+                    action="settings_phone",
+                    action_label="Phone settings…",
+                )
+            )
+        elif receiver_connected:
+            get_name = getattr(receiver, "camera_name", None)
+            camera_name = ""
+            if callable(get_name):
+                try:
+                    camera_name = str(get_name() or "").strip()
+                except Exception:
+                    camera_name = ""
+            label = camera_name or "Phone camera"
+            if camera_key:
+                calibrated = False
+                if store is not None:
+                    checker = getattr(store, "get", None)
+                    if callable(checker):
+                        try:
+                            calibrated = checker(camera_key, 1, 1) is not None
+                        except Exception:
+                            calibrated = False
+                if calibrated:
+                    items.append(
+                        SetupItem(
+                            id="phone_camera",
+                            title="Phone as tracking camera",
+                            state=SETUP_STATE_OK,
+                            summary=f"{label} connected · calibrated",
+                            guidance="The phone's lens calibration is used for "
+                            "tracking whenever fresh phone frames arrive.",
+                            action="calibrate_phone_camera",
+                            action_label="Recalibrate phone…",
+                        )
+                    )
+                else:
+                    items.append(
+                        SetupItem(
+                            id="phone_camera",
+                            title="Phone as tracking camera",
+                            state=SETUP_STATE_WARN,
+                            summary=f"{label} connected — not calibrated",
+                            guidance="Calibrate the phone camera with a printed "
+                            "chessboard for accurate depth while streaming.",
+                            action="calibrate_phone_camera",
+                            action_label="Calibrate phone…",
+                        )
+                    )
+            else:
+                items.append(
+                    SetupItem(
+                        id="phone_camera",
+                        title="Phone as tracking camera",
+                        state=SETUP_STATE_INFO,
+                        summary=f"{label} connected",
+                        guidance=f"{calibration_count} phone camera calibration(s) "
+                        "saved. Update the Android app so it reports its camera ID "
+                        "for per-lens calibration.",
+                        action="calibrate_phone_camera",
+                        action_label="Calibrate phone…",
+                    )
+                )
+        else:
+            items.append(
+                SetupItem(
+                    id="phone_camera",
+                    title="Phone as tracking camera",
+                    state=SETUP_STATE_INFO,
+                    summary="Ready — waiting for the phone in Camera mode",
+                    guidance="Choose Camera mode on the phone and tap Start. The "
+                    "desktop releases its local webcam while phone frames arrive. "
+                    f"{calibration_count} phone camera calibration(s) saved.",
+                    action="settings_phone",
+                    action_label="Phone settings…",
+                )
+            )
+
+    # -- Gamepads --------------------------------------------------------
+    if not cfg.gamepad.enabled:
+        items.append(
+            SetupItem(
+                id="gamepads",
+                title="Gamepad controllers",
+                state=SETUP_STATE_INFO,
+                summary="Gamepad emulation is off",
+                guidance="Markers, hands and the phone still work without gamepads.",
+                action="settings_gamepad",
+                action_label="Gamepad settings…",
+            )
+        )
+    else:
+        pads = list(getattr(status, "gamepads", []) or [])
+        gamepad_error = ""
+        if runtime is not None:
+            manager = getattr(runtime, "gamepads", None)
+            getter = getattr(manager, "status", None)
+            if callable(getter):
+                try:
+                    gamepad_error = str(dict(getter() or {}).get("error", "") or "")
+                except Exception:
+                    gamepad_error = ""
+        if gamepad_error:
+            items.append(
+                SetupItem(
+                    id="gamepads",
+                    title="Gamepad controllers",
+                    state=SETUP_STATE_WARN,
+                    summary=gamepad_error,
+                    guidance="Install the desktop 'gamepad' extra (pygame-ce) and "
+                    "make sure the user can read the input devices.",
+                    action="settings_gamepad",
+                    action_label="Gamepad settings…",
+                )
+            )
+        elif pads:
+            items.append(
+                SetupItem(
+                    id="gamepads",
+                    title="Gamepad controllers",
+                    state=SETUP_STATE_OK,
+                    summary=" · ".join(pads),
+                    action="settings_gamepad",
+                    action_label="Settings…",
+                )
+            )
+        else:
+            items.append(
+                SetupItem(
+                    id="gamepads",
+                    title="Gamepad controllers",
+                    state=SETUP_STATE_INFO,
+                    summary="Optional — no Xbox-style pads detected",
+                    guidance="Connect one pad per hand, or use hand/marker "
+                    "tracking without gamepads.",
+                    action="settings_gamepad",
+                    action_label="Gamepad settings…",
+                )
+            )
+
+    # -- Integration: SteamVR driver and OpenXR runtime ------------------
+    install_state = None
+    steamvr_root: Optional[Path] = None
+    if check_integration:
+        state_file = _integration_state_path(base, integration_state_path)
+        try:
+            install_state = integration.status(state_file)
+        except Exception:
+            install_state = integration.InstallState()
+        try:
+            steamvr_root = integration.find_steamvr(steamvr)
+        except Exception:
+            steamvr_root = None
+
+    if check_integration and install_state is not None and install_state.driver:
+        driver_path = Path(install_state.driver)
+        driver_present = driver_path.exists() and (
+            driver_path / "driver.vrdrivermanifest"
+        ).is_file()
+        if driver_present:
+            connected = bool(getattr(status, "driver_connected", False))
+            if connected:
+                summary = "Installed and connected to SteamVR"
+                guidance = "This SteamVR session is receiving tracked device poses."
+            else:
+                summary = f"Installed at {driver_path}"
+                guidance = "Start or restart SteamVR to load the driver; the "
+                "desktop will then show it as connected."
+            items.append(
+                SetupItem(
+                    id="steamvr_driver",
+                    title="SteamVR driver",
+                    state=SETUP_STATE_OK,
+                    summary=summary,
+                    guidance=guidance,
+                    action="open_integration",
+                    action_label="Integration…",
+                )
+            )
+        else:
+            items.append(
+                SetupItem(
+                    id="steamvr_driver",
+                    title="SteamVR driver",
+                    state=SETUP_STATE_WARN,
+                    summary=f"Installed path is missing: {driver_path}",
+                    guidance="Reinstall the bundled driver from the integration "
+                    "dialog, then restart SteamVR.",
+                    action="open_integration",
+                    action_label="Repair integration…",
+                )
+            )
+    elif check_integration and steamvr_root is not None:
+        items.append(
+            SetupItem(
+                id="steamvr_driver",
+                title="SteamVR driver",
+                state=SETUP_STATE_WARN,
+                summary=f"SteamVR found at {steamvr_root}, driver not installed",
+                guidance="Install the bundled driver into SteamVR from the "
+                "integration dialog (reversible), then restart SteamVR.",
+                action="open_integration",
+                action_label="Set up integration…",
+            )
+        )
+    elif check_integration:
+        items.append(
+            SetupItem(
+                id="steamvr_driver",
+                title="SteamVR driver",
+                state=SETUP_STATE_INFO,
+                summary="SteamVR not detected",
+                guidance="SteamVR is required for OpenVR games. OpenXR and phone "
+                "video still work; install SteamVR and then use the integration "
+                "dialog to add the driver.",
+                action="open_integration",
+                action_label="Integration status…",
+            )
+        )
+
+    if install_state is not None:
+        if not cfg.openxr.enabled:
+            items.append(
+                SetupItem(
+                    id="openxr",
+                    title="OpenXR runtime",
+                    state=SETUP_STATE_INFO,
+                    summary="Bundled OpenXR runtime is disabled",
+                    guidance="Enable it in Settings → OpenXR if you want "
+                    "applications launched while the desktop runs to see the "
+                    "tracked headset and controllers.",
+                    action="settings_openxr",
+                    action_label="OpenXR settings…",
+                )
+            )
+        elif install_state.openxr_active_runtime:
+            active = Path(install_state.openxr_active_runtime)
+            if active.is_file():
+                items.append(
+                    SetupItem(
+                        id="openxr",
+                        title="OpenXR runtime",
+                        state=SETUP_STATE_OK,
+                        summary=f"Registered at {active}",
+                        guidance="OpenXR applications use the bundled Monado "
+                        "runtime while the desktop app is running.",
+                        action="open_integration",
+                        action_label="Integration…",
+                    )
+                )
+            else:
+                on_windows = sys.platform.startswith("win")
+                bundled = None if on_windows else _bundled_openxr_prefix()
+                if on_windows:
+                    guidance = (
+                        "On Windows, use SteamVR as the active OpenXR runtime "
+                        "or run the optional OpenXR demo package."
+                    )
+                    action_label = "Set up integration…"
+                elif bundled is not None:
+                    guidance = (
+                        "The bundled Monado runtime is available. Open the "
+                        "integration dialog and press Repair OpenXR runtime to "
+                        "rewrite the registration (reversible)."
+                    )
+                    action_label = "Repair OpenXR runtime…"
+                else:
+                    guidance = _missing_openxr_guidance()
+                    action_label = "OpenXR setup…"
+                items.append(
+                    SetupItem(
+                        id="openxr",
+                        title="OpenXR runtime",
+                        state=SETUP_STATE_WARN,
+                        summary=f"Registration file is missing: {active}",
+                        guidance=guidance,
+                        action="open_integration",
+                        action_label=action_label,
+                    )
+                )
+        else:
+            on_windows = sys.platform.startswith("win")
+            if on_windows:
+                summary = "Bundled OpenXR runtime is not registered"
+                guidance = (
+                    "On Windows, use SteamVR as the active OpenXR runtime or "
+                    "run the optional OpenXR demo package. On Linux the bundled "
+                    "integration registers Monado automatically."
+                )
+                action_label = "Set up integration…"
+            else:
+                bundled = _bundled_openxr_prefix()
+                if bundled is not None:
+                    summary = "Bundled OpenXR runtime is not registered"
+                    guidance = (
+                        "The bundled Monado runtime is available but not "
+                        "registered. Open the integration dialog and press "
+                        "Register OpenXR runtime so OpenXR applications see the "
+                        "tracked headset and controllers (reversible)."
+                    )
+                    action_label = "Register OpenXR runtime…"
+                else:
+                    summary = "Bundled OpenXR runtime files are missing"
+                    guidance = _missing_openxr_guidance()
+                    action_label = "OpenXR setup…"
+            items.append(
+                SetupItem(
+                    id="openxr",
+                    title="OpenXR runtime",
+                    state=SETUP_STATE_WARN,
+                    summary=summary,
+                    guidance=guidance,
+                    action="open_integration",
+                    action_label=action_label,
+                )
+            )
+
+    next_item: Optional[SetupItem] = None
+    for item in items:
+        if item.state in _NEEDS_ACTION and item.action:
+            next_item = item
+            break
+    if next_item is None:
+        for item in items:
+            if item.state in _NEEDS_ACTION:
+                next_item = item
+                break
+
+    return SetupReport(
+        items=tuple(items),
+        next_item=next_item,
+        warnings=tuple(warnings),
+    )

@@ -51,10 +51,20 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --prefix)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "error: --prefix requires a directory" >&2
+                usage >&2
+                exit 2
+            fi
             PREFIX="$2"
             shift 2
             ;;
         --jobs)
+            if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+                echo "error: --jobs requires a positive integer" >&2
+                usage >&2
+                exit 2
+            fi
             JOBS="$2"
             shift 2
             ;;
@@ -73,6 +83,11 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if ! [[ "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: OVRC_BUILD_JOBS must be a positive integer" >&2
+    exit 2
+fi
 
 PREFIX="$(mkdir -p "${PREFIX}" && cd "${PREFIX}" && pwd)"
 SRC="${PREFIX}/src"

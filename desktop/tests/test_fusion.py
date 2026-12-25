@@ -6,6 +6,7 @@ import pytest
 
 from openvrcardboard.config import TrackingConfig
 from openvrcardboard.fusion import (
+    PREVIEW_STALE_AFTER_S,
     AdaptiveQuaternionFilter,
     ComposedFrame,
     OneEuroFilter,
@@ -15,6 +16,9 @@ from openvrcardboard.fusion import (
     PoseSmoother,
     android_quaternion_to_play,
     apply_local_offset,
+    apply_local_rotation,
+    build_driver_previews,
+    extrapolate_pose,
     pose_is_fresh,
 )
 from openvrcardboard.mathutil import (
@@ -22,6 +26,7 @@ from openvrcardboard.mathutil import (
     angle_between,
     from_axis_angle,
     from_euler_zyx_deg,
+    from_rotvec,
     multiply,
     normalize,
     to_euler_zyx_deg,
@@ -115,6 +120,29 @@ def test_one_euro_vec3_filters_each_axis():
     assert result == pytest.approx([1.0, 2.0, 3.0])
 
 
+def test_one_euro_vec3_holds_nonfinite_axes_without_corrupting_others():
+    filter_ = OneEuroVec3(10.0, 0.0)
+    result = filter_.filter((1.0, 2.0, 3.0), 0.0)
+    assert result == pytest.approx([1.0, 2.0, 3.0])
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        result = filter_.filter((2.0, bad, 4.0), 0.01)
+        assert np.all(np.isfinite(result))
+        # The valid axes keep tracking the new sample; the bad axis holds.
+        assert result[0] > 1.0
+        assert result[1] == pytest.approx(2.0)
+        assert result[2] > 3.0
+
+    # Malformed input must not zero the vector either.
+    malformed = filter_.filter((2.0, float("nan")), 0.02)
+    assert malformed == pytest.approx(result)
+
+    # Once finite again, the held axis resumes filtering from its last value.
+    resumed = filter_.filter((2.0, 5.0, 4.0), 0.03)
+    assert 2.0 < resumed[1] < 5.0
+    assert resumed[1] > result[1]
+
+
 def test_adaptive_quaternion_filter_preserves_orientation():
     filter_ = AdaptiveQuaternionFilter(5.0, 0.1)
     target = from_euler_zyx_deg(30.0, 20.0, 10.0)
@@ -122,6 +150,39 @@ def test_adaptive_quaternion_filter_preserves_orientation():
     for index in range(10):
         result = filter_.filter(target, index * 0.01)
     assert angle_between(result, target) < math.radians(0.5)
+
+
+def test_adaptive_quaternion_filter_ignores_invalid_input_before_initialization():
+    filter_ = AdaptiveQuaternionFilter(5.0, 0.1)
+    assert angle_between(filter_.filter([float("nan"), 0.0, 0.0, 1.0], 0.0), IDENTITY) < 1e-6
+    assert angle_between(filter_.filter([0.0, 0.0, 0.0, 0.0], 0.01), IDENTITY) < 1e-6
+    assert not filter_.initialized
+    target = from_euler_zyx_deg(30.0, 20.0, 10.0)
+    assert angle_between(filter_.filter(target, 0.02), target) < 1e-6
+    assert filter_.initialized
+
+
+def test_adaptive_quaternion_filter_holds_last_orientation_on_invalid_input():
+    filter_ = AdaptiveQuaternionFilter(5.0, 0.1)
+    target = from_euler_zyx_deg(30.0, 20.0, 10.0)
+    result = filter_.filter(target, 0.0)
+    assert angle_between(result, target) < 1e-6
+
+    invalid_inputs = (
+        [float("nan"), 0.0, 0.0, 1.0],
+        [float("inf"), 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0],
+        None,
+    )
+    for index, invalid in enumerate(invalid_inputs, start=1):
+        held = filter_.filter(invalid, 0.01 * index)
+        assert angle_between(held, result) < 1e-6
+        assert filter_.initialized
+
+    # The filter resumes normally; invalid samples did not pull it to identity.
+    resumed = filter_.filter(target, 0.2)
+    assert angle_between(resumed, target) < math.radians(0.5)
 
 
 def test_adaptive_quaternion_filter_holds_a_single_frame_glitch():
@@ -174,6 +235,80 @@ def test_pose_smoother_restarts_after_long_gap():
     smoother.update(make_pose(position=(0, 0, 0), timestamp=0.0), 0.0)
     result = smoother.update(make_pose(position=(5, 0, 0), timestamp=2.0), 2.0)
     assert result.position == pytest.approx([5.0, 0.0, 0.0])
+
+
+def test_pose_smoother_holds_last_pose_on_corrupt_samples():
+    smoother = PoseSmoother(10.0, 0.0, 20.0, 0.0)
+    target = from_euler_zyx_deg(20.0, 10.0, 5.0)
+    first = smoother.update(
+        Pose(
+            position=np.array([0.5, 1.5, -0.2]),
+            rotation=target,
+            timestamp=10.0,
+        ),
+        10.0,
+    )
+    assert first.position == pytest.approx([0.5, 1.5, -0.2])
+
+    for index, (position, rotation) in enumerate(
+        (
+            ((float("nan"), 1.5, -0.2), target),
+            ((0.5, 1.5, -0.2), (float("nan"), 0.0, 0.0, 1.0)),
+            ((0.5, float("inf"), -0.2), (0.0, 0.0, 0.0, 0.0)),
+        ),
+        start=1,
+    ):
+        held = smoother.update(
+            Pose(
+                position=np.array(position, dtype=np.float64),
+                rotation=np.array(rotation, dtype=np.float64),
+                timestamp=10.0 + index * 0.01,
+            ),
+            10.0 + index * 0.01,
+        )
+        assert held.position == pytest.approx(first.position)
+        assert angle_between(held.rotation, first.rotation) < 1e-6
+        assert held.timestamp == pytest.approx(10.0 + index * 0.01)
+
+    # Valid measurements resume from the held state with no poisoned filter.
+    resumed = smoother.update(
+        Pose(
+            position=np.array([0.6, 1.5, -0.2]),
+            rotation=target,
+            timestamp=10.04,
+        ),
+        10.04,
+    )
+    assert 0.5 < resumed.position[0] < 0.6
+    assert angle_between(resumed.rotation, target) < math.radians(1.0)
+
+
+def test_pose_smoother_does_not_initialize_from_corrupt_pose():
+    smoother = PoseSmoother()
+    corrupt = Pose(
+        position=np.array([float("nan"), float("nan"), float("nan")]),
+        rotation=np.array([float("nan"), 0.0, 0.0, 1.0]),
+        timestamp=1.0,
+    )
+    rejected = smoother.update(corrupt, 1.0)
+    assert not rejected.valid
+    assert np.all(np.isfinite(rejected.position))
+    assert np.all(np.isfinite(rejected.rotation))
+    assert not smoother.initialized
+
+    target = from_euler_zyx_deg(15.0, 5.0, 0.0)
+    initialized = smoother.update(
+        Pose(
+            position=np.array([0.2, 1.6, -0.3]),
+            rotation=target,
+            timestamp=2.0,
+        ),
+        2.0,
+    )
+    assert smoother.initialized
+    assert initialized.valid
+    assert initialized.position == pytest.approx([0.2, 1.6, -0.3])
+    assert angle_between(initialized.rotation, target) < 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +410,43 @@ def test_phone_estimator_marker_alignment_predicts_between_samples():
     assert abs(roll) == pytest.approx(math.degrees(0.04), abs=0.5)
 
 
+def test_phone_estimator_rejects_corrupt_marker_and_nonfinite_clock():
+    estimator = PhonePoseEstimator(
+        recenter_on_start=True, max_prediction_ms=50, marker_blend_tau_s=0.0
+    )
+    estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.0)
+    target = from_euler_zyx_deg(30.0, 0.0, 0.0)
+    aligned = estimator.align_to_marker_orientation(target, now=10.01)
+    assert aligned is not None
+    yaw, _, _ = to_euler_zyx_deg(aligned)
+    assert yaw == pytest.approx(30.0, abs=0.5)
+
+    # A corrupt marker must not normalize to identity and erase the alignment.
+    assert (
+        estimator.align_to_marker_orientation(
+            [float("nan"), 0.0, 0.0, 1.0], now=10.02
+        )
+        is None
+    )
+    pose = estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.03)
+    yaw, _, _ = to_euler_zyx_deg(pose.rotation)
+    assert yaw == pytest.approx(30.0, abs=0.5)
+
+    # Non-finite clock arguments must not poison stored timestamps.
+    corrupt_pose = estimator.pose(now=float("nan"))
+    assert corrupt_pose is not None
+    assert math.isfinite(corrupt_pose.timestamp)
+    estimator.align_to([float("nan"), 0.0, 0.0, 1.0], now=10.04)
+    pose = estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.05)
+    yaw, _, _ = to_euler_zyx_deg(pose.rotation)
+    assert yaw == pytest.approx(30.0, abs=0.5)
+
+    estimator.recenter(now=float("nan"))
+    assert math.isfinite(estimator.pose().timestamp)
+    estimator.align_to(IDENTITY, now=float("nan"))
+    assert math.isfinite(estimator.pose().timestamp)
+
+
 def test_phone_estimator_marker_alignment_stays_locked_across_ticks():
     estimator = PhonePoseEstimator(recenter_on_start=True, marker_blend_tau_s=0.0)
     estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.0)
@@ -326,6 +498,43 @@ def test_composer_hybrid_hmd_uses_marker_position_and_phone_rotation():
     assert angle_between(frame.hmd.rotation, phone_rotation) < 1e-6
     assert frame.sources["hmd"] == "markers+phone"
     assert not frame.hmd.orientation_only
+
+
+def test_composer_holds_last_hmd_position_while_phone_remains_live():
+    config = TrackingConfig(markers_enabled=True, body_enabled=False)
+    config.pose_offsets = {"hmd": [0.1, 0.0, 0.0]}
+    composer = PoseComposer(config)
+    phone_rotation = from_euler_zyx_deg(25.0, 5.0, 0.0)
+    tracked = TrackingSnapshot()
+    tracked.markers[0] = make_pose(position=(0.2, 1.6, -0.4), timestamp=10.0)
+    tracked.phone_pose = make_pose(
+        position=(0.0, 1.65, 0.0),
+        rotation=phone_rotation,
+        timestamp=10.0,
+        orientation_only=True,
+        source="phone",
+    )
+    first = composer.update(tracked, now=10.01)
+    assert first.sources["hmd"] == "markers+phone"
+    expected_position = first.hmd.position.copy()
+
+    # The board is gone, the phone IMU stays alive: the position must stay
+    # held across every subsequent frame instead of snapping back to the
+    # neutral point or accumulating the local pose offset each frame.
+    for index in range(3):
+        phone_only = TrackingSnapshot()
+        phone_only.phone_pose = make_pose(
+            position=(0.0, 1.65, 0.0),
+            rotation=phone_rotation,
+            timestamp=10.02 + index * 0.01,
+            orientation_only=True,
+            source="phone",
+        )
+        frame = composer.update(phone_only, now=10.03 + index * 0.01)
+        assert frame.sources["hmd"] == "phone+held"
+        assert frame.hmd.orientation_only
+        assert frame.hmd.position == pytest.approx(expected_position)
+        assert angle_between(frame.hmd.rotation, phone_rotation) < 1e-6
 
 
 def test_composer_controller_source_priority_and_offsets():
@@ -469,6 +678,52 @@ def test_apply_local_offset_rotates_translation():
     assert offset.position == pytest.approx([0.0, 0.0, -1.0], abs=1e-6)
 
 
+def test_apply_local_rotation_composes_on_pose_local_frame():
+    pose = make_pose(
+        position=(0.2, 1.0, -0.5),
+        rotation=from_axis_angle((0.0, 1.0, 0.0), math.pi / 2.0),
+        velocity=np.array([0.1, 0.0, 0.0]),
+        angular_velocity=np.array([0.0, 0.5, 0.0]),
+    )
+    local = from_axis_angle((0.0, 0.0, 1.0), math.pi / 2.0)
+    rotated = apply_local_rotation(pose, local)
+    assert rotated is not pose
+    assert rotated.rotation == pytest.approx(
+        multiply(pose.rotation, local), abs=1e-9
+    )
+    assert rotated.position == pytest.approx(pose.position)
+    assert rotated.velocity == pytest.approx(pose.velocity)
+    assert rotated.angular_velocity == pytest.approx(pose.angular_velocity)
+    # A zero quaternion (unset/invalid config) is treated as identity.
+    assert apply_local_rotation(pose, (0.0, 0.0, 0.0, 0.0)).rotation == pytest.approx(
+        pose.rotation
+    )
+
+
+def test_composer_applies_marker_rotation_offsets():
+    config = TrackingConfig(markers_enabled=True, body_enabled=False)
+    config.marker_offsets = {"left": [0.0, 0.05, 0.0]}
+    config.marker_rotation_offsets = {
+        "hmd": [0.0, 0.0, 0.0, 1.0],
+        "left": from_axis_angle((0.0, 0.0, 1.0), math.pi / 2.0).tolist(),
+    }
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.markers[0] = make_pose(position=(0.0, 1.5, -0.5), timestamp=10.0)
+    snapshot.markers[5] = make_pose(position=(1.0, 1.0, 1.0), timestamp=10.0)
+    snapshot.markers[10] = make_pose(position=(2.0, 2.0, 2.0), timestamp=10.0)
+    frame = composer.update(snapshot, now=10.01)
+    assert frame.sources["hmd"] == "markers"
+    assert frame.hmd.rotation == pytest.approx(IDENTITY)
+    assert frame.sources["left"] == "markers"
+    expected_left = np.array([0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)])
+    assert angle_between(frame.left_controller.rotation, expected_left) < 1e-6
+    # Translation is still along the original marker axes (local +Y).
+    assert frame.left_controller.position == pytest.approx([1.0, 1.05, 1.0])
+    # Unconfigured marker rotations stay identity.
+    assert frame.right_controller.rotation == pytest.approx(IDENTITY)
+
+
 def test_pose_is_fresh_handles_invalid_and_zero_timestamp():
     now = time.monotonic()
     stale = make_pose(timestamp=now - 5.0)
@@ -477,3 +732,214 @@ def test_pose_is_fresh_handles_invalid_and_zero_timestamp():
     invalid = make_pose(timestamp=now)
     invalid.valid = False
     assert not pose_is_fresh(invalid, now, 0.5)
+
+
+# ---------------------------------------------------------------------------
+# Driver pose previews
+# ---------------------------------------------------------------------------
+def test_extrapolate_pose_matches_wire_velocity_and_left_multiplied_rotation():
+    omega = np.array([0.0, 0.0, math.pi / 2.0], dtype=np.float64)
+    pose = make_pose(
+        position=(0.1, 1.6, -0.4),
+        rotation=from_euler_zyx_deg(20.0, 10.0, 5.0),
+        timestamp=10.0,
+        velocity=np.array([1.0, -2.0, 0.5], dtype=np.float64),
+        angular_velocity=omega,
+    )
+    result = extrapolate_pose(pose, 0.2)
+    assert result is not pose
+    assert result.position == pytest.approx(pose.position + pose.velocity * 0.2)
+    expected_rotation = normalize(
+        multiply(from_rotvec(omega * 0.2), pose.rotation)
+    )
+    assert angle_between(result.rotation, expected_rotation) < 1e-9
+    assert result.velocity == pytest.approx(pose.velocity)
+    assert result.angular_velocity == pytest.approx(omega)
+    assert result.timestamp == pytest.approx(10.2)
+    # The published pose itself must stay untouched.
+    assert pose.position == pytest.approx([0.1, 1.6, -0.4])
+    assert pose.timestamp == pytest.approx(10.0)
+
+
+def test_extrapolate_pose_handles_nonpositive_invalid_and_nonfinite_horizon():
+    pose = make_pose(
+        position=(1.0, 2.0, 3.0),
+        timestamp=5.0,
+        velocity=np.array([10.0, 0.0, 0.0], dtype=np.float64),
+        angular_velocity=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    )
+    for horizon in (0.0, -0.1, float("nan"), float("inf")):
+        result = extrapolate_pose(pose, horizon)
+        assert result.position == pytest.approx(pose.position)
+        assert angle_between(result.rotation, pose.rotation) < 1e-9
+        assert result.timestamp == pytest.approx(5.0)
+    invalid = pose.copy()
+    invalid.valid = False
+    result = extrapolate_pose(invalid, 0.1)
+    assert not result.valid
+    assert result.position == pytest.approx(pose.position)
+
+
+def test_build_driver_previews_reports_age_horizon_sources_and_lost_devices():
+    hmd = make_pose(
+        position=(0.0, 1.6, -0.2),
+        timestamp=10.0,
+        velocity=np.array([2.0, 0.0, 0.0], dtype=np.float64),
+    )
+    left = make_pose(
+        position=(0.2, 1.2, -0.1),
+        timestamp=10.0,
+        velocity=np.array([0.0, 0.5, 0.0], dtype=np.float64),
+    )
+    lost = make_pose(position=(0.3, 1.0, 0.0), timestamp=10.0, valid=False)
+    tracker = make_pose(position=(-0.3, 0.5, 0.0), timestamp=10.0)
+    frame = ComposedFrame(
+        hmd=hmd,
+        left_controller=left,
+        right_controller=lost,
+        trackers={100: tracker},
+        sources={
+            "hmd": "markers",
+            "left": "markers+phone",
+            "right": "markers (lost)",
+            "tracker:100": "body:left_foot",
+        },
+    )
+    previews = build_driver_previews(frame, frame_time=10.0, now=10.02, prediction_ms=35.0)
+    assert set(previews) == {0, 1, 2, 100}
+
+    hmd_preview = previews[int(DeviceId.HMD)]
+    assert hmd_preview.source == "markers"
+    assert hmd_preview.prediction_ms == pytest.approx(35.0)
+    assert hmd_preview.age_ms == pytest.approx(20.0)
+    assert hmd_preview.horizon_ms == pytest.approx(55.0)
+    assert not hmd_preview.stale
+    assert hmd_preview.pose.position == pytest.approx([0.11, 1.6, -0.2])
+    assert hmd_preview.pose.timestamp == pytest.approx(10.055)
+    assert frame.hmd is not None
+    assert frame.hmd.position == pytest.approx([0.0, 1.6, -0.2])
+
+    assert previews[int(DeviceId.LEFT)].source == "markers+phone"
+    assert previews[int(DeviceId.LEFT)].pose.position == pytest.approx(
+        [0.2, 1.2 + 0.5 * 0.055, -0.1]
+    )
+    right_preview = previews[int(DeviceId.RIGHT)]
+    assert not right_preview.pose.valid
+    assert right_preview.source == "markers (lost)"
+    assert right_preview.pose.position == pytest.approx([0.3, 1.0, 0.0])
+    assert previews[100].source == "body:left_foot"
+
+
+def test_build_driver_previews_freezes_extrapolation_when_stale_but_reports_age():
+    pose = make_pose(
+        position=(0.0, 1.6, 0.0),
+        timestamp=10.0,
+        velocity=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
+    frame = ComposedFrame(hmd=pose, sources={"hmd": "markers"})
+
+    at_limit = build_driver_previews(
+        frame, 10.0, 10.0 + PREVIEW_STALE_AFTER_S, 35.0
+    )[int(DeviceId.HMD)]
+    assert not at_limit.stale
+    assert at_limit.age_ms == pytest.approx(PREVIEW_STALE_AFTER_S * 1000.0)
+    assert at_limit.horizon_ms == pytest.approx(
+        35.0 + PREVIEW_STALE_AFTER_S * 1000.0
+    )
+
+    age_s = PREVIEW_STALE_AFTER_S + 0.25
+    stale = build_driver_previews(frame, 10.0, 10.0 + age_s, 35.0)[
+        int(DeviceId.HMD)
+    ]
+    assert stale.stale
+    # The UI still reports the real frame age, but extrapolation stops
+    # accumulating age so a paused fusion thread cannot fling the overlay.
+    assert stale.age_ms == pytest.approx(age_s * 1000.0)
+    assert stale.horizon_ms == pytest.approx(35.0)
+    assert stale.pose.position == pytest.approx([0.035, 1.6, 0.0])
+
+
+def test_build_driver_previews_clamps_horizon_and_handles_missing_frame_time():
+    pose = make_pose(
+        position=(0.0, 1.6, 0.0),
+        timestamp=10.0,
+        velocity=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
+    frame = ComposedFrame(hmd=pose, sources={"hmd": "markers"})
+    clamped = build_driver_previews(
+        frame, frame_time=float("nan"), now=10.0, prediction_ms=5000.0
+    )[int(DeviceId.HMD)]
+    assert clamped.prediction_ms == pytest.approx(1000.0)
+    assert clamped.age_ms == pytest.approx(0.0)
+    assert clamped.horizon_ms == pytest.approx(1000.0)
+    assert not clamped.stale
+    negative = build_driver_previews(
+        frame, frame_time=0.0, now=10.0, prediction_ms=-5.0
+    )[int(DeviceId.HMD)]
+    assert negative.prediction_ms == pytest.approx(0.0)
+    assert negative.age_ms == pytest.approx(0.0)
+    assert negative.horizon_ms == pytest.approx(0.0)
+    assert not negative.stale
+    assert negative.pose.position == pytest.approx([0.0, 1.6, 0.0])
+
+
+def test_phone_estimator_recenter_and_align_clear_angular_velocity():
+    estimator = PhonePoseEstimator(recenter_on_start=True, max_prediction_ms=50)
+    estimator.update(
+        phone_sample(world_yaw_phone_quaternion(0.0), gyroscope=(0.0, 0.0, 2.0)),
+        now=10.0,
+    )
+    estimator.recenter(now=10.01)
+    recentered = estimator.pose(now=10.03)
+    assert recentered is not None
+    assert angle_between(recentered.rotation, IDENTITY) < 1e-6
+    assert np.linalg.norm(recentered.angular_velocity) == pytest.approx(0.0)
+
+    estimator.update(
+        phone_sample(world_yaw_phone_quaternion(0.0), gyroscope=(0.0, 0.0, 2.0)),
+        now=10.04,
+    )
+    target = from_euler_zyx_deg(90.0, 0.0, 0.0)
+    estimator.align_to(target, now=10.05)
+    aligned = estimator.pose(now=10.07)
+    assert aligned is not None
+    assert angle_between(aligned.rotation, target) < 1e-6
+    assert np.linalg.norm(aligned.angular_velocity) == pytest.approx(0.0)
+
+
+def test_composer_reset_clears_board_output_smoothers():
+    config = TrackingConfig(markers_enabled=True)
+    config.marker_output_smoothing_hz = 4.0
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.tracked_objects[5] = make_tracked_object((0.0, 0.0, 0.0), 10.0)
+    composer.update(snapshot, now=10.01)
+    assert composer._board_smoothers
+    composer.reset()
+    assert composer._board_smoothers == {}
+    assert composer._smoothers == {}
+    assert composer._smoothed_cache == {}
+
+def test_filters_hold_last_value_for_non_finite_timestamp():
+    scalar = OneEuroFilter(1.0, 0.0)
+    scalar.filter(1.0, 0.0)
+    for index in range(1, 50):
+        scalar.filter(1.0, index * 0.01)
+    assert scalar.filter(5.0, float("nan")) == pytest.approx(1.0)
+    assert scalar.filter(5.0, float("inf")) == pytest.approx(1.0)
+
+    vector = OneEuroVec3(1.0, 0.0)
+    vector.filter((1.0, 2.0, 3.0), 0.0)
+    for index in range(1, 50):
+        vector.filter((1.0, 2.0, 3.0), index * 0.01)
+    assert vector.filter((8.0, 9.0, 10.0), float("nan")) == pytest.approx(
+        [1.0, 2.0, 3.0], abs=0.1
+    )
+
+    quaternion = AdaptiveQuaternionFilter(1.0, 0.0)
+    target = from_euler_zyx_deg(20.0, 10.0, 5.0)
+    quaternion.filter(target, 0.0)
+    for index in range(1, 50):
+        result = quaternion.filter(target, index * 0.01)
+    held = quaternion.filter(from_euler_zyx_deg(170.0, 0.0, 0.0), float("nan"))
+    assert angle_between(held, result) < 1e-9

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
@@ -84,7 +84,7 @@ BODY_ROLE_JOINTS = {
 }
 
 
-def body_joint_names(roles: Optional[list[str]]) -> Optional[set[str]]:
+def body_joint_names(roles: Optional[Iterable[str]]) -> Optional[set[str]]:
     """Expand tracker role names into body landmark names.
 
     ``None`` means every joint; an empty list means no joints. Keeping those
@@ -201,24 +201,107 @@ def normalize_vector(value) -> np.ndarray:
     return vector / length
 
 
+HAND_MODEL_FINGERS = (
+    # mcp, pip, dip, tip, local x, finger fan
+    (5, 6, 7, 8, -0.50, -0.03),
+    (9, 10, 11, 12, -0.17, 0.00),
+    (13, 14, 15, 16, 0.17, 0.03),
+    (17, 18, 19, 20, 0.50, 0.07),
+)
+
+
+def hand_model_points(
+    palm_width_m: float = 0.085,
+    grip: float = 0.0,
+    pinch: float = 0.0,
+    side: str = "right",
+) -> np.ndarray:
+    """Return a canonical 21-joint hand model in the hand's local frame.
+
+    The origin is the palm centroid used by :func:`hand_pose_from_landmarks`,
+    +X is across the palm, +Y is the palm normal, and the fingers extend along
+    -Z.  Coordinates are scaled from the measured palm width so the projected
+    preview follows the tracked hand's actual size and play-space pose.
+    ``grip`` curls the fingers toward the palm and ``pinch`` brings the thumb
+    and index tips together.
+    """
+    scale = max(0.03, float(palm_width_m))
+    grip = clamp(float(grip), 0.0, 1.0)
+    pinch = clamp(float(pinch), 0.0, 1.0)
+    points = np.zeros((21, 3), dtype=np.float64)
+    # The wrist and the four MCPs average to the origin: 0.80 - 4 * 0.20 = 0.
+    points[HAND_WRIST] = (0.0, 0.0, 0.80 * scale)
+    for mcp, pip, dip, tip, x, fan in HAND_MODEL_FINGERS:
+        current = np.array([x * scale, 0.0, -0.20 * scale], dtype=np.float64)
+        points[mcp] = current
+        for joint, length, curl in (
+            (pip, 0.45, 0.35),
+            (dip, 0.30, 0.70),
+            (tip, 0.22, 1.05),
+        ):
+            angle = grip * curl
+            direction = np.array([fan, -math.sin(angle), -math.cos(angle)])
+            direction /= max(1e-9, float(np.linalg.norm(direction)))
+            current = current + direction * (length * scale)
+            points[joint] = current
+    # Thumb chain: CMC, MCP, IP, tip, on the index side of the palm.
+    points[1] = (-0.28 * scale, 0.0, 0.50 * scale)
+    points[2] = (-0.55 * scale, 0.0, 0.38 * scale)
+    points[3] = (-0.74 * scale, -0.04 * scale, 0.16 * scale)
+    points[4] = (-0.88 * scale, -0.06 * scale, -0.06 * scale)
+    if pinch > 0.0:
+        middle = 0.5 * (points[HAND_THUMB_TIP] + points[HAND_INDEX_TIP])
+        blend = 0.55 * pinch
+        points[HAND_THUMB_TIP] += (middle - points[HAND_THUMB_TIP]) * blend
+        points[HAND_INDEX_TIP] += (middle - points[HAND_INDEX_TIP]) * blend
+    # The device frame's +X follows the anatomical right side; left hands
+    # mirror the canonical right-hand layout around the palm normal.
+    if str(side).lower() == "left":
+        points[:, 0] *= -1.0
+    return points
+
+
 def hand_inputs_from_landmarks(pixels: np.ndarray) -> tuple[float, float]:
-    """Return ``(pinch, grip)`` in 0..1 from 21 hand pixels."""
+    """Return ``(pinch, grip)`` in 0..1 from 21 hand pixels.
+
+    Missing/non-finite landmarks (for example occluded fingers left as NaN by
+    the landmark smoother) are skipped instead of propagating NaN inputs to
+    the controllers.
+    """
+    pixels = np.asarray(pixels, dtype=np.float64)
     wrist = pixels[HAND_WRIST]
     palm_width = float(np.linalg.norm(pixels[HAND_INDEX_MCP] - pixels[HAND_PINKY_MCP]))
     palm_length = float(np.linalg.norm(pixels[HAND_MIDDLE_MCP] - wrist))
-    if palm_width < 1e-3 or palm_length < 1e-3:
+    if (
+        not math.isfinite(palm_width)
+        or not math.isfinite(palm_length)
+        or palm_width < 1e-3
+        or palm_length < 1e-3
+    ):
         return 0.0, 0.0
 
     pinch_distance = float(
         np.linalg.norm(pixels[HAND_THUMB_TIP] - pixels[HAND_INDEX_TIP])
     )
-    pinch = clamp(1.0 - (pinch_distance / palm_width - 0.15) / 0.85, 0.0, 1.0)
+    pinch = (
+        clamp(1.0 - (pinch_distance / palm_width - 0.15) / 0.85, 0.0, 1.0)
+        if math.isfinite(pinch_distance)
+        else 0.0
+    )
 
     openness = 0.0
+    fingertips = 0
     for tip in HAND_FINGERTIPS:
-        distance = float(np.linalg.norm(pixels[tip] - wrist)) / palm_length
-        openness += clamp((distance - 0.75) / 1.05, 0.0, 1.0)
-    grip = clamp(1.0 - openness / len(HAND_FINGERTIPS), 0.0, 1.0)
+        distance = float(np.linalg.norm(pixels[tip] - wrist))
+        if not math.isfinite(distance):
+            continue
+        fingertips += 1
+        openness += clamp((distance / palm_length - 0.75) / 1.05, 0.0, 1.0)
+    grip = (
+        clamp(1.0 - openness / fingertips, 0.0, 1.0)
+        if fingertips
+        else 0.0
+    )
     return pinch, grip
 
 
@@ -236,6 +319,17 @@ def hand_pose_from_landmarks(
     height, width = model.height, model.width
     pixels = _pixels(np.asarray(landmarks, dtype=np.float64), width, height)
     if pixels.shape[0] < 21:
+        return None
+    # The palm frame needs the wrist and all four knuckles.  Fingertips may be
+    # missing (NaN) on occluded hands and are handled by the input helper.
+    palm_indices = (
+        HAND_WRIST,
+        HAND_INDEX_MCP,
+        HAND_MIDDLE_MCP,
+        HAND_RING_MCP,
+        HAND_PINKY_MCP,
+    )
+    if not np.all(np.isfinite(pixels[list(palm_indices)])):
         return None
     palm_width_px = float(
         np.linalg.norm(pixels[HAND_INDEX_MCP] - pixels[HAND_PINKY_MCP])
@@ -274,6 +368,8 @@ def hand_pose_from_landmarks(
     _, rotation = optical_pose_to_play(
         camera_position, camera_rotation, centre, optical_rotation
     )
+    if not np.all(np.isfinite(position)) or not np.all(np.isfinite(rotation)):
+        return None
     pinch, grip = hand_inputs_from_landmarks(pixels)
     return HandObservation(
         side=side,
@@ -297,6 +393,17 @@ def _visibility_ok(visibility, indices, minimum: float) -> bool:
     return all(math.isfinite(value) and value >= minimum for value in values)
 
 
+def _visibility_score(visibility, index: int) -> float:
+    """Return a finite visibility score, defaulting malformed input to 1."""
+    if visibility is None:
+        return 1.0
+    try:
+        value = float(visibility[index])
+    except (TypeError, ValueError, IndexError):
+        return 1.0
+    return value if math.isfinite(value) else 0.0
+
+
 def _body_depth(
     pixels: np.ndarray,
     model: CameraModel,
@@ -304,15 +411,19 @@ def _body_depth(
     hip_width_m: float,
     visibility=None,
     min_visibility: float = 0.0,
-) -> float:
+) -> Optional[float]:
     """Estimate body depth from visible body widths and torso height.
 
     Shoulder and hip widths shrink when the player turns, while the vertical
     shoulder-to-hip distance stays roughly constant. Taking a weighted median of
     all three estimates makes depth noticeably steadier than relying on a
     single pair, especially when one side of the body is partly occluded.
+    Returns ``None`` when no finite, visible width or torso estimate exists
+    instead of fabricating a fixed depth pose.
     """
     focal = max(1.0, 0.5 * (model.fx + model.fy))
+    if not math.isfinite(focal):
+        return None
     estimates: list[float] = []
     weights: list[float] = []
     pairs = (
@@ -320,48 +431,53 @@ def _body_depth(
         (POSE_LEFT_HIP, POSE_RIGHT_HIP, hip_width_m),
     )
     for left, right, real_width in pairs:
-        pixel_width = float(np.linalg.norm(pixels[left] - pixels[right]))
-        if pixel_width <= 4.0:
+        pair = pixels[left] - pixels[right]
+        if not np.all(np.isfinite(pair)):
             continue
-        if visibility is not None:
-            pair_visibility = min(
-                float(visibility[left]), float(visibility[right])
-            )
-            if pair_visibility < min_visibility:
-                continue
-        else:
-            pair_visibility = 1.0
-        estimates.append(focal * real_width / pixel_width)
+        pixel_width = float(np.linalg.norm(pair))
+        if not math.isfinite(pixel_width) or pixel_width <= 4.0:
+            continue
+        pair_visibility = min(
+            _visibility_score(visibility, left),
+            _visibility_score(visibility, right),
+        )
+        if pair_visibility < min_visibility:
+            continue
+        estimate = focal * float(real_width) / pixel_width
+        if not math.isfinite(estimate) or estimate <= 0.0:
+            continue
+        estimates.append(estimate)
         weights.append(max(0.05, pair_visibility))
 
     # Torso height: shoulders to hips. This estimate is stable when the body
     # is rotated away from the camera, where width-based estimates collapse.
-    shoulder_mid = 0.5 * (pixels[POSE_LEFT_SHOULDER] + pixels[POSE_RIGHT_SHOULDER])
-    hip_mid = 0.5 * (pixels[POSE_LEFT_HIP] + pixels[POSE_RIGHT_HIP])
-    torso_height = float(np.linalg.norm(shoulder_mid - hip_mid))
-    if torso_height > 4.0 and (
-        visibility is None
-        or _visibility_ok(
-            visibility,
-            (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER, POSE_LEFT_HIP, POSE_RIGHT_HIP),
-            min_visibility,
-        )
+    torso_indices = (
+        POSE_LEFT_SHOULDER,
+        POSE_RIGHT_SHOULDER,
+        POSE_LEFT_HIP,
+        POSE_RIGHT_HIP,
+    )
+    torso_points = pixels[list(torso_indices)]
+    if np.all(np.isfinite(torso_points)) and _visibility_ok(
+        visibility, torso_indices, min_visibility
     ):
-        torso_visibility = (
-            1.0
-            if visibility is None
-            else min(
-                float(visibility[POSE_LEFT_SHOULDER]),
-                float(visibility[POSE_RIGHT_SHOULDER]),
-                float(visibility[POSE_LEFT_HIP]),
-                float(visibility[POSE_RIGHT_HIP]),
-            )
+        shoulder_mid = 0.5 * (
+            pixels[POSE_LEFT_SHOULDER] + pixels[POSE_RIGHT_SHOULDER]
         )
-        estimates.append(focal * 0.50 / torso_height)
-        weights.append(max(0.05, torso_visibility))
+        hip_mid = 0.5 * (pixels[POSE_LEFT_HIP] + pixels[POSE_RIGHT_HIP])
+        torso_height = float(np.linalg.norm(shoulder_mid - hip_mid))
+        if math.isfinite(torso_height) and torso_height > 4.0:
+            torso_visibility = min(
+                _visibility_score(visibility, index)
+                for index in torso_indices
+            )
+            estimate = focal * 0.50 / torso_height
+            if math.isfinite(estimate) and estimate > 0.0:
+                estimates.append(estimate)
+                weights.append(max(0.05, torso_visibility))
 
     if not estimates:
-        return 2.5
+        return None
     order = np.argsort(np.asarray(estimates, dtype=np.float64))
     ordered_estimates = np.asarray(estimates, dtype=np.float64)[order]
     ordered_weights = np.asarray(weights, dtype=np.float64)[order]
@@ -390,7 +506,7 @@ def body_pose_from_landmarks(
     hip_width_m: float = 0.32,
     body_scale: float = 1.0,
     position_offset=(0.0, 0.0, 0.0),
-    roles: Optional[list[str]] = None,
+    roles: Optional[Iterable[str]] = None,
     visibility=None,
     min_visibility: float = 0.0,
     depth: Optional[float] = None,
@@ -401,11 +517,16 @@ def body_pose_from_landmarks(
     tracker from snapping to a hallucinated occluded limb, which MediaPipe
     sometimes reports with a confident-looking but impossible position.
     """
-    pixels = _pixels(np.asarray(landmarks, dtype=np.float64), model.width, model.height)
+    try:
+        pixels = _pixels(
+            np.asarray(landmarks, dtype=np.float64), model.width, model.height
+        )
+    except (TypeError, ValueError):
+        return None
     if pixels.shape[0] < 33:
         return None
     if depth is None:
-        depth = _body_depth(
+        estimated_depth = _body_depth(
             pixels,
             model,
             shoulder_width_m,
@@ -413,21 +534,66 @@ def body_pose_from_landmarks(
             visibility=visibility,
             min_visibility=min_visibility,
         )
+        if estimated_depth is None:
+            # Keep the observation object for callers that inspect visibility,
+            # but do not invent a fixed-depth pose from invisible/occluded
+            # body landmarks.
+            return BodyObservation(
+                joints={},
+                rotations={},
+                landmarks=pixels,
+                depth=0.0,
+                confidence=0.0,
+            )
+        depth = estimated_depth
+    try:
+        depth = float(depth)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(depth) or depth <= 0.0:
+        return None
 
     def optical(index: int) -> np.ndarray:
-        return model.unproject(float(pixels[index, 0]), float(pixels[index, 1]), float(depth))
+        return model.unproject(
+            float(pixels[index, 0]), float(pixels[index, 1]), depth
+        )
 
     def play(index: int) -> np.ndarray:
         return optical_point_to_play(camera_position, camera_rotation, optical(index))
 
     def visible(*indices: int) -> bool:
-        return _visibility_ok(visibility, indices, min_visibility)
+        if not _visibility_ok(visibility, indices, min_visibility):
+            return False
+        return all(np.all(np.isfinite(pixels[index])) for index in indices)
 
-    hips_mid = 0.5 * (play(POSE_LEFT_HIP) + play(POSE_RIGHT_HIP))
-    shoulder_mid = 0.5 * (play(POSE_LEFT_SHOULDER) + play(POSE_RIGHT_SHOULDER))
+    def finite_point(point: np.ndarray) -> bool:
+        return bool(np.all(np.isfinite(point)))
+
+    def safe_midpoint(left: int, right: int) -> Optional[np.ndarray]:
+        left_point = play(left)
+        right_point = play(right)
+        left_ok = finite_point(left_point)
+        right_ok = finite_point(right_point)
+        if left_ok and right_ok:
+            return 0.5 * (left_point + right_point)
+        if left_ok:
+            return left_point
+        if right_ok:
+            return right_point
+        return None
+
+    hips_mid = safe_midpoint(POSE_LEFT_HIP, POSE_RIGHT_HIP)
+    shoulder_mid = safe_midpoint(POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)
     hips_visible = visible(POSE_LEFT_HIP, POSE_RIGHT_HIP)
     shoulders_visible = visible(POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)
-    anchor = hips_mid if hips_visible or not shoulders_visible else shoulder_mid
+    if (hips_visible or not shoulders_visible) and hips_mid is not None:
+        anchor = hips_mid
+    elif shoulder_mid is not None:
+        anchor = shoulder_mid
+    elif hips_mid is not None:
+        anchor = hips_mid
+    else:
+        anchor = np.zeros(3, dtype=np.float64)
     scale = clamp(float(body_scale), 0.2, 3.0)
     offset = np.asarray(position_offset, dtype=np.float64).reshape(3)
 
@@ -452,6 +618,8 @@ def body_pose_from_landmarks(
     for role, (point, required) in candidates.items():
         if accepted is not None and role not in accepted:
             continue
+        if point is None or not finite_point(point):
+            continue
         if not visible(*required):
             continue
         joints[role] = scaled(point)
@@ -462,14 +630,22 @@ def body_pose_from_landmarks(
     right_hip = play(POSE_RIGHT_HIP)
     left_shoulder = play(POSE_LEFT_SHOULDER)
     right_shoulder = play(POSE_RIGHT_SHOULDER)
-    if hips_visible:
+    body_yaw = normalize(np.array([0.0, 0.0, 0.0, 1.0]))
+    if (
+        hips_visible
+        and finite_point(left_hip)
+        and finite_point(right_hip)
+    ):
         body_yaw = _yaw_from_direction(right_hip - left_hip)
         if np.linalg.norm(_horizontal(right_hip - left_hip)) < 0.05:
-            body_yaw = _yaw_from_direction(right_shoulder - left_shoulder)
-    elif shoulders_visible:
+            if finite_point(left_shoulder) and finite_point(right_shoulder):
+                body_yaw = _yaw_from_direction(right_shoulder - left_shoulder)
+    elif (
+        shoulders_visible
+        and finite_point(left_shoulder)
+        and finite_point(right_shoulder)
+    ):
         body_yaw = _yaw_from_direction(right_shoulder - left_shoulder)
-    else:
-        body_yaw = normalize(np.array([0.0, 0.0, 0.0, 1.0]))
 
     rotations: dict[str, np.ndarray] = {}
     for role in joints:
@@ -477,7 +653,12 @@ def body_pose_from_landmarks(
             heel = POSE_LEFT_HEEL if role == "left_foot" else POSE_RIGHT_HEEL
             toe = POSE_LEFT_FOOT if role == "left_foot" else POSE_RIGHT_FOOT
             if visible(heel, toe):
-                rotations[role] = _yaw_from_direction(play(toe) - play(heel))
+                heel_point = play(heel)
+                toe_point = play(toe)
+                if finite_point(heel_point) and finite_point(toe_point):
+                    rotations[role] = _yaw_from_direction(toe_point - heel_point)
+                else:
+                    rotations[role] = body_yaw
             else:
                 rotations[role] = body_yaw
         else:

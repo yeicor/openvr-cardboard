@@ -11,6 +11,11 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+# Built native extension (the C source is tracked)
+desktop/openvrcardboard/_native*.so
+desktop/openvrcardboard/_native*.pyd
+desktop/openvrcardboard/_cuda*.so
+desktop/openvrcardboard/_cuda*.pyd
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

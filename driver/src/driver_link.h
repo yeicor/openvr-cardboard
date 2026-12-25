@@ -12,6 +12,22 @@
 
 namespace ovrc {
 
+// Decide whether a STATE sequence belongs to the current stream. A repeated
+// or slightly reordered packet from the same endpoint is stale; a large
+// backward jump (or a long silence) means the desktop restarted and reset its
+// sequence counter, so tracking must resume instead of waiting for the new
+// sequence to overtake the old one.
+inline bool AcceptStateSequence( uint32_t sequence, uint32_t lastSequence, double secondsSinceLastState )
+{
+	const int32_t delta = static_cast<int32_t>( sequence - lastSequence );
+	if ( delta > 0 )
+		return true;
+	if ( delta == 0 )
+		return false;
+	constexpr int32_t kMaxBackwardReorder = 16;
+	return delta < -kMaxBackwardReorder || secondsSinceLastState > 0.5;
+}
+
 // UDP endpoint used by the desktop app to stream device state. The receiver
 // runs on its own thread so poses can be applied at the sender's rate without
 // waiting for SteamVR's RunFrame cadence.

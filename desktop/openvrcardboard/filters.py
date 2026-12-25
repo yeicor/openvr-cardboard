@@ -17,7 +17,6 @@ from .mathutil import (
     IDENTITY,
     angle_between,
     clamp,
-    normalize,
     slerp,
 )
 
@@ -73,7 +72,9 @@ class OneEuroFilter:
             return self._last_value if self._initialized else 0.0
         timestamp = float(timestamp)
         if not math.isfinite(timestamp):
-            return value
+            # Without a usable clock, hold the smoothed value instead of
+            # leaking a raw spike through the filter.
+            return self._last_value if self._initialized else value
 
         if not self._initialized:
             self._initialized = True
@@ -131,7 +132,13 @@ class OneEuroVec3:
             item.reset()
 
     def filter(self, value, timestamp: float) -> np.ndarray:
-        vector = _finite_vector(value, 3)
+        # Sanitize per axis: each OneEuroFilter holds its previous value for a
+        # non-finite component, so one corrupt coordinate cannot zero the
+        # others or drag valid filter state toward the origin.
+        try:
+            vector = np.asarray(value, dtype=np.float64).reshape(3)
+        except (TypeError, ValueError):
+            vector = np.full(3, np.nan, dtype=np.float64)
         return np.array(
             [item.filter(vector[index], timestamp) for index, item in enumerate(self.filters)],
             dtype=np.float64,
@@ -164,10 +171,26 @@ class AdaptiveQuaternionFilter:
         self._pending_count = 0
 
     def filter(self, quaternion, timestamp: float) -> np.ndarray:
-        q = normalize(quaternion)
+        # Reject non-finite or degenerate quaternions before normalize() can
+        # substitute identity: a corrupt sample must hold the last orientation
+        # rather than pull the filter toward identity.
+        held = self._last.copy() if self._initialized else IDENTITY.copy()
+        try:
+            raw = np.asarray(quaternion, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError):
+            return held
+        if raw.size < 4:
+            return held
+        raw = raw[:4]
+        if not np.all(np.isfinite(raw)):
+            return held
+        length = float(np.linalg.norm(raw))
+        if not math.isfinite(length) or length < 1e-12:
+            return held
+        q = raw / length
         timestamp = float(timestamp)
         if not math.isfinite(timestamp):
-            return q
+            return self._last.copy() if self._initialized else q
 
         if not self._initialized:
             self._initialized = True
@@ -277,11 +300,18 @@ class LandmarkSmoother:
                     weight = float(weights[index])
                 except (TypeError, ValueError, IndexError):
                     weight = 0.0
-                if not math.isfinite(weight) or weight < min_weight:
+                if not math.isfinite(weight) or weight <= 0.0 or weight < min_weight:
                     output[index] = np.nan
                     continue
             for axis in range(self.dimensions):
+                value = float(output[index, axis])
+                if not math.isfinite(value):
+                    # Preserve missing coordinates as NaN so geometry skips
+                    # them instead of filtering a fabricated zero or holding a
+                    # stale point forever.
+                    output[index, axis] = np.nan
+                    continue
                 output[index, axis] = self.filters[index][axis].filter(
-                    output[index, axis], timestamp
+                    value, timestamp
                 )
         return output

@@ -1,6 +1,7 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "logging.h"
 #include "openvr_driver.h"
@@ -29,7 +30,7 @@ float GetFloat( const char *key, float fallback )
 {
 	vr::EVRSettingsError error = vr::VRSettingsError_None;
 	const float value = vr::VRSettings()->GetFloat( kSection, key, &error );
-	return error == vr::VRSettingsError_None ? value : fallback;
+	return error == vr::VRSettingsError_None && std::isfinite( value ) ? value : fallback;
 }
 
 std::string GetString( const char *key, const std::string &fallback )

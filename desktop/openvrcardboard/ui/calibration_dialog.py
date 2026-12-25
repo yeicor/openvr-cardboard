@@ -1,10 +1,10 @@
 """Guided chessboard camera-calibration dialog.
 
-The wizard opens the configured webcam, detects a printed chessboard, collects
-views from different angles and solves the pinhole intrinsics with OpenCV. It
-is deliberately available both from the settings and from *Tools > Calibrate
-camera* so recalibrating after moving or refocusing the camera is a two-click
-operation.
+The wizard opens the configured webcam (or an injected source such as the
+phone camera receiver), detects a printed chessboard, collects views from
+different angles and solves the pinhole intrinsics with OpenCV.  It is
+available from Settings, the Camera page and the Tools menu so recalibrating
+after moving or refocusing the camera is always two clicks away.
 
 All calibration maths lives in :mod:`openvrcardboard.calibration`; this module
 only adds the Qt workflow and camera loop.
@@ -14,22 +14,23 @@ from __future__ import annotations
 
 import copy
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -42,12 +43,40 @@ from ..calibration import (
 )
 from ..camera import CameraCapture
 from ..config import CameraConfig
+from . import theme
+from .components import PreviewWidget, SectionCard, StatusPill, ToggleSwitch
 
 LOGGER = logging.getLogger(__name__)
 
 
-def _qimage(array: np.ndarray) -> QImage:
-    array = np.asarray(array)
+class _CalibrationBridge(QObject):
+    """Carries worker results back to the Qt UI thread via queued signals."""
+
+    detection_finished = Signal(object)
+    solve_finished = Signal(object)
+
+
+def _detect_frame(
+    image: np.ndarray, cols: int, rows: int, mirror: bool
+) -> tuple[Optional[np.ndarray], np.ndarray]:
+    """Convert, detect and annotate one frame; safe to run off the UI thread."""
+    import cv2
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    corners = detect_chessboard(gray, cols, rows)
+    preview = image.copy()
+    if corners is not None:
+        cv2.drawChessboardCorners(preview, (cols, rows), corners, True)
+    if mirror:
+        preview = np.ascontiguousarray(preview[:, ::-1])
+    return corners, preview
+
+
+def _qimage(image: np.ndarray):
+    """Convert an OpenCV/NumPy frame into a detached ``QImage``."""
+    from PySide6.QtGui import QImage
+
+    array = np.asarray(image)
     if array.ndim == 3:
         rgb = np.ascontiguousarray(array[:, :, ::-1])
         height, width = rgb.shape[:2]
@@ -90,6 +119,13 @@ class CalibrationDialog(QDialog):
                 "the synthetic camera has known intrinsics and cannot be "
                 "calibrated; switch the camera source to 'webcam' first"
             )
+        try:
+            __import__("cv2")
+        except ImportError as exc:
+            raise RuntimeError(
+                "camera calibration needs the 'opencv-python' package"
+            ) from exc
+        theme.ensure_theme()
         self.config = copy.deepcopy(config)
         self.base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
         default_name = output or "camera-calibration.json"
@@ -113,34 +149,165 @@ class CalibrationDialog(QDialog):
             int(self.config.width),
             int(self.config.height),
         )
-        self._cv2 = None
         self._shutdown_done = False
+        self._detect_future: Optional[
+            Future[tuple[Optional[np.ndarray], np.ndarray]]
+        ] = None
+        self._solve_future: Optional[Future] = None
+        self._generation = 0
+        self._busy_solving = False
 
         title = "Camera calibration"
         if self._camera_name:
             title = f"{title} — {self._camera_name}"
         self.setWindowTitle(title)
-        self.resize(860, 620)
+        self.resize(1060, 720)
+        self.setMinimumSize(860, 600)
+        self._build_ui(title)
+
+        try:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="openvrcardboard-calibration"
+            )
+            self._bridge = _CalibrationBridge(self)
+            self._bridge.detection_finished.connect(self._on_detection_finished)
+            self._bridge.solve_finished.connect(self._on_solve_finished)
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._tick)
+            self._timer.start(80)
+            if self._source is None:
+                self._capture = CameraCapture(self.config)
+            else:
+                self._capture = self._source
+            self._capture.start()
+        except Exception:
+            self._shutdown()
+            raise
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self, title: str) -> None:
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(14)
 
-        instructions = QLabel(
-            "Print the chessboard and show every square to the camera. Move it "
-            "slowly through the whole view: centre, corners, close up and at an "
-            "angle. Keep it flat; views are captured automatically when the "
-            "board is still and has moved since the previous view."
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        title_label = QLabel(title)
+        title_label.setObjectName("pageTitle")
+        subtitle = QLabel(
+            "Print the chessboard at 100% / actual size, hold it flat and "
+            "capture views from different angles and distances."
         )
-        instructions.setWordWrap(True)
-        outer.addWidget(instructions)
+        subtitle.setObjectName("pageSubtitle")
+        subtitle.setWordWrap(True)
+        titles.addWidget(title_label)
+        titles.addWidget(subtitle)
+        header.addLayout(titles, 1)
+        self.status_pill = StatusPill("Starting", "muted")
+        header.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(header)
 
-        self.preview = QLabel("Opening camera…")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(640, 360)
-        self.preview.setStyleSheet(
-            "background: #11151b; border: 1px solid #30363d; color: #8b949e;"
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        # -- Live preview ---------------------------------------------------
+        preview_card = SectionCard(
+            "Live preview",
+            "Detected corners are drawn on the frame as soon as the board is visible.",
         )
-        outer.addWidget(self.preview, 1)
+        self.preview = PreviewWidget()
+        self.preview.setMinimumSize(520, 300)
+        self.preview.set_placeholder(
+            self._waiting_message or "Opening camera…",
+            "Point the camera at the printed chessboard.",
+        )
+        self.preview.set_badge("STARTING", "warn")
+        preview_card.add_widget(self.preview, 1)
 
-        controls = QHBoxLayout()
+        self.status = QLabel(self._waiting_message or "Looking for the chessboard…")
+        self.status.setObjectName("mutedLabel")
+        self.status.setWordWrap(True)
+        preview_card.add_widget(self.status)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, max(3, int(self.config.calibration_min_views)))
+        self.progress.setValue(0)
+        preview_card.add_widget(self.progress)
+
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 2, 0, 0)
+        actions.setSpacing(8)
+        auto_label = QLabel("Capture automatically")
+        auto_label.setObjectName("settingTitle")
+        self.auto_capture = ToggleSwitch()
+        self.auto_capture.setChecked(True)
+        self.auto_capture.setToolTip(
+            "Add a view automatically when the board is still and has moved "
+            "since the previous view."
+        )
+        actions.addWidget(auto_label)
+        actions.addWidget(self.auto_capture)
+        actions.addSpacing(8)
+        self.capture_button = QPushButton("Capture view")
+        self.capture_button.clicked.connect(self._capture_clicked)
+        self.reset_button = QPushButton("Reset views")
+        self.reset_button.setProperty("variant", "ghost")
+        self.reset_button.clicked.connect(self._reset_clicked)
+        actions.addWidget(self.capture_button)
+        actions.addWidget(self.reset_button)
+        actions.addStretch(1)
+        preview_card.add_layout(actions)
+        body.addWidget(preview_card, 3)
+
+        # -- Guide & settings side panel -----------------------------------
+        side_scroll = QScrollArea()
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        side_scroll.setFixedWidth(320)
+        side_content = QWidget()
+        side_layout = QVBoxLayout(side_content)
+        side_layout.setContentsMargins(0, 0, 6, 0)
+        side_layout.setSpacing(14)
+        side_scroll.setWidget(side_content)
+
+        count_card = SectionCard(
+            "Collected views",
+            "Aim for at least 8–12 varied views and an RMS error below 1 px.",
+        )
+        count_row = QHBoxLayout()
+        count_row.setContentsMargins(0, 0, 0, 0)
+        count_row.setSpacing(10)
+        count_column = QVBoxLayout()
+        count_column.setSpacing(0)
+        self.views_label = QLabel("0")
+        self.views_label.setObjectName("statValue")
+        count_caption = QLabel("views captured")
+        count_caption.setObjectName("mutedLabel")
+        count_column.addWidget(self.views_label)
+        count_column.addWidget(count_caption)
+        count_row.addLayout(count_column, 1)
+        self.quality_pill = StatusPill("Need 3+", "muted")
+        count_row.addWidget(self.quality_pill, 0, Qt.AlignmentFlag.AlignTop)
+        count_card.add_layout(count_row)
+        self.quality_hint = QLabel(
+            "Cover the centre, all four corners, close-ups and angled views."
+        )
+        self.quality_hint.setObjectName("mutedLabel")
+        self.quality_hint.setWordWrap(True)
+        count_card.add_widget(self.quality_hint)
+        side_layout.addWidget(count_card)
+
+        board_card = SectionCard(
+            "Board & target",
+            "Match these values to the chessboard you printed.",
+        )
         self.board_cols = QSpinBox()
         self.board_cols.setRange(3, 20)
         self.board_cols.setValue(int(self.config.calibration_board_cols))
@@ -160,69 +327,149 @@ class CalibrationDialog(QDialog):
         self.min_views = QSpinBox()
         self.min_views.setRange(3, 60)
         self.min_views.setValue(int(self.config.calibration_min_views))
-        controls.addWidget(QLabel("Board"))
-        controls.addWidget(self.board_cols)
-        controls.addWidget(self.board_rows)
-        controls.addWidget(QLabel("Square"))
-        controls.addWidget(self.square_mm)
-        controls.addWidget(QLabel("Minimum views"))
-        controls.addWidget(self.min_views)
-        outer.addLayout(controls)
+        self.min_views.setSuffix(" views")
+        self.min_views.valueChanged.connect(self._update_progress)
 
-        status_row = QHBoxLayout()
-        self.status = QLabel(
-            self._waiting_message or "Looking for the chessboard…"
+        board_card.add_widget(
+            self._field_row(
+                "Inner corners",
+                "Count inner corners, not squares.",
+                self._pair(self.board_cols, self.board_rows),
+            )
         )
-        self.status.setWordWrap(True)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, max(1, int(self.config.calibration_min_views)))
-        self.progress.setValue(0)
-        status_row.addWidget(self.status, 1)
-        status_row.addWidget(self.progress)
-        outer.addLayout(status_row)
+        board_card.add_widget(
+            self._field_row(
+                "Square edge",
+                "Measure one printed square with a ruler.",
+                self.square_mm,
+            )
+        )
+        board_card.add_widget(
+            self._field_row(
+                "Minimum target",
+                "Warn before calibrating with fewer views.",
+                self.min_views,
+            )
+        )
+        side_layout.addWidget(board_card)
 
-        buttons = QHBoxLayout()
-        self.auto_capture = QCheckBox("Capture views automatically")
-        self.auto_capture.setChecked(True)
-        self.capture_button = QPushButton("Capture view")
-        self.capture_button.clicked.connect(self._capture_clicked)
-        self.reset_button = QPushButton("Reset views")
-        self.reset_button.clicked.connect(self._reset_clicked)
-        self.finish_button = QPushButton("Calibrate and save…")
-        self.finish_button.setEnabled(False)
-        self.finish_button.clicked.connect(self._finish_clicked)
+        guide_card = SectionCard("How to capture good views")
+        for number, heading, text in (
+            (
+                "1",
+                "Print at actual size",
+                "Use 100% / actual size and verify the printed square size.",
+            ),
+            (
+                "2",
+                "Keep the board flat",
+                "Show every square and the white border in the frame.",
+            ),
+            (
+                "3",
+                "Vary the angle",
+                "Cover the centre, corners, a close-up and tilted views.",
+            ),
+            (
+                "4",
+                "Hold still",
+                "A view is captured when the board is still and has moved.",
+            ),
+        ):
+            guide_card.add_widget(self._step(number, heading, text))
+        side_layout.addWidget(guide_card)
+        side_layout.addStretch(1)
+        body.addWidget(side_scroll, 0)
+        outer.addLayout(body, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        footer.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.reject)
-        buttons.addWidget(self.auto_capture)
-        buttons.addWidget(self.capture_button)
-        buttons.addWidget(self.reset_button)
-        buttons.addStretch(1)
-        buttons.addWidget(self.finish_button)
-        buttons.addWidget(self.cancel_button)
-        outer.addLayout(buttons)
+        self.finish_button = QPushButton("Calibrate and save…")
+        self.finish_button.setProperty("variant", "primary")
+        self.finish_button.setEnabled(False)
+        self.finish_button.clicked.connect(self._finish_clicked)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.finish_button)
+        outer.addLayout(footer)
 
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start(80)
+        self.progress.setRange(0, max(3, int(self.config.calibration_min_views)))
+        self.views_label.setText("0")
+        self.quality_pill.set_status("Need 3+", "muted")
+        if not self._waiting_message:
+            self.status.setText(
+                "0 view(s) captured · capture at least 3 views to calibrate. "
+                "Cover corners and tilt the board."
+            )
 
-        try:
-            self._cv2 = __import__("cv2")
-        except ImportError as exc:
-            raise RuntimeError(
-                "camera calibration needs the 'opencv-python' package"
-            ) from exc
-        if self._source is None:
-            self._capture = CameraCapture(self.config)
-        else:
-            self._capture = self._source
-        self._capture.start()
+    def _field_row(self, label: str, description: str, widget: QWidget) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("settingRow")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(0, 7, 0, 7)
+        layout.setSpacing(12)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(1)
+        title = QLabel(label)
+        title.setObjectName("settingTitle")
+        hint = QLabel(description)
+        hint.setObjectName("settingDescription")
+        hint.setWordWrap(True)
+        column.addWidget(title)
+        column.addWidget(hint)
+        layout.addLayout(column, 1)
+        layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        return frame
+
+    def _pair(self, left: QWidget, right: QWidget) -> QWidget:
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(left)
+        layout.addWidget(right)
+        return container
+
+    def _step(self, number: str, heading: str, text: str) -> QWidget:
+        widget = QWidget()
+        row = QHBoxLayout(widget)
+        row.setContentsMargins(0, 2, 0, 2)
+        row.setSpacing(10)
+        badge = QLabel(number)
+        badge.setObjectName("stepBadge")
+        badge.setFixedSize(22, 22)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(1)
+        heading_label = QLabel(heading)
+        heading_label.setStyleSheet("font-weight: 600;")
+        text_label = QLabel(text)
+        text_label.setObjectName("mutedLabel")
+        text_label.setWordWrap(True)
+        column.addWidget(heading_label)
+        column.addWidget(text_label)
+        row.addLayout(column, 1)
+        return widget
 
     # ------------------------------------------------------------------
     # Camera loop
     # ------------------------------------------------------------------
     def _tick(self) -> None:
-        if self._capture is None:
+        if self._capture is None or self._shutdown_done or self._busy_solving:
             return
+        if self._detect_future is not None:
+            # A result signal may not have been delivered yet (for example
+            # when tests drive _tick directly), so consume a completed future
+            # here and keep at most one detection in flight.
+            if self._detect_future.done():
+                self._consume_detection(self._detect_future)
+            if self._detect_future is not None:
+                return
         frame = self._capture.latest_copy()
         if frame is None:
             try:
@@ -231,40 +478,90 @@ class CalibrationDialog(QDialog):
                 stats = None
             if stats is not None and stats.last_error:
                 self.status.setText(stats.last_error)
+                self.status_pill.set_status("Camera error", "bad")
+                self.preview.set_badge("ERROR", "bad")
             elif self._waiting_message:
                 self.status.setText(self._waiting_message)
             return
         image = frame.image
-        cv2 = self._cv2
+        if image is None:
+            return
         self._frame_size = (int(frame.width), int(frame.height))
-        gray = (
-            cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            if image.ndim == 3
-            else image
+        self._generation += 1
+        generation = self._generation
+        future = self._executor.submit(
+            _detect_frame,
+            image,
+            self.board_cols.value(),
+            self.board_rows.value(),
+            bool(getattr(self.config, "mirror_preview", False)),
         )
-        corners = detect_chessboard(
-            gray, self.board_cols.value(), self.board_rows.value()
-        )
-        preview = image.copy()
+        self._detect_future = future
+
+        def _finished(
+            done: Future[tuple[Optional[np.ndarray], np.ndarray]],
+        ) -> None:
+            self._emit_detection(generation, done)
+
+        future.add_done_callback(_finished)
+
+    def _emit_detection(
+        self,
+        generation: int,
+        future: Future[tuple[Optional[np.ndarray], np.ndarray]],
+    ) -> None:
+        try:
+            result: Any = future.result()
+        except Exception as exc:  # pragma: no cover - defensive worker guard
+            result = exc
+        try:
+            self._bridge.detection_finished.emit((generation, future, result))
+        except RuntimeError:
+            # The dialog was destroyed while a frame was being processed.
+            pass
+
+    def _consume_detection(
+        self,
+        future: Future[tuple[Optional[np.ndarray], np.ndarray]],
+    ) -> None:
+        if future is not self._detect_future:
+            return
+        self._detect_future = None
+        if self._shutdown_done or self._busy_solving:
+            return
+        try:
+            result = future.result()
+        except Exception as exc:  # pragma: no cover - defensive worker guard
+            self.status.setText(f"Calibration frame failed: {exc}")
+            self.status_pill.set_status("Error", "bad")
+            self.preview.set_badge("ERROR", "bad")
+            return
+        corners, preview = result
         if corners is not None:
-            cv2.drawChessboardCorners(
-                preview,
-                (self.board_cols.value(), self.board_rows.value()),
-                corners,
-                True,
-            )
             self._consider_capture(corners)
+            self.preview.set_badge("BOARD FOUND", "ok")
+            self.status_pill.set_status("Board detected", "ok")
+            self.preview.set_info(f"{len(self.views)} view(s)")
         else:
             self._stable_frames = 0
+            self.preview.set_badge("SEARCHING", "warn")
+            self.status_pill.set_status("Searching", "warn")
+            self.preview.set_info("")
         self._show(preview)
 
+    def _on_detection_finished(self, payload) -> None:
+        generation, future, _result = payload
+        if self._shutdown_done:
+            return
+        current = self._detect_future
+        if future is None or current is None:
+            return
+        if generation != self._generation or future is not current:
+            return
+        self._consume_detection(current)
+
     def _show(self, image: np.ndarray) -> None:
-        pixmap = QPixmap.fromImage(_qimage(image)).scaled(
-            self.preview.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview.setPixmap(pixmap)
+        self.preview.set_frame(_qimage(image))
 
     def _consider_capture(self, corners: np.ndarray) -> None:
         import time
@@ -272,7 +569,11 @@ class CalibrationDialog(QDialog):
         previous = self._last_corners
         if previous is not None and previous.shape == corners.shape:
             movement = float(
-                np.mean(np.linalg.norm(previous.reshape(-1, 2) - corners.reshape(-1, 2), axis=1))
+                np.mean(
+                    np.linalg.norm(
+                        previous.reshape(-1, 2) - corners.reshape(-1, 2), axis=1
+                    )
+                )
             )
         else:
             movement = float("inf")
@@ -305,12 +606,24 @@ class CalibrationDialog(QDialog):
         self._stable_frames = 0
         self._update_progress()
 
-    def _update_progress(self) -> None:
+    def _update_progress(self, *_args) -> None:
         count = len(self.views)
         target = max(3, self.min_views.value())
         self.progress.setRange(0, target)
         self.progress.setValue(min(count, target))
-        if count < target:
+        self.views_label.setText(str(count))
+        if count < 3:
+            self.quality_pill.set_status("Need 3+", "muted")
+        elif count < target:
+            self.quality_pill.set_status("Collecting", "warn")
+        else:
+            self.quality_pill.set_status("Ready", "ok")
+        if count < 3:
+            self.status.setText(
+                f"{count} view(s) captured · capture at least 3 views to "
+                "calibrate. Cover corners and tilt the board."
+            )
+        elif count < target:
             remaining = target - count
             self.status.setText(
                 f"{count} view(s) captured · {remaining} more for a solid "
@@ -318,8 +631,9 @@ class CalibrationDialog(QDialog):
             )
         else:
             self.status.setText(
-                f"{count} views captured. Move the board somewhere new or "
-                "press Calibrate and save."
+                f"{count} views captured — ready to calibrate. Move the board "
+                "somewhere new for extra coverage, or press Calibrate and save. "
+                "Aim for an RMS below 1 px."
             )
         self.finish_button.setEnabled(count >= 3)
 
@@ -339,6 +653,8 @@ class CalibrationDialog(QDialog):
         self._update_progress()
 
     def _finish_clicked(self) -> None:
+        if self._busy_solving or self._shutdown_done:
+            return
         if len(self.views) < 3:
             QMessageBox.warning(
                 self, "Camera calibration", "Capture at least three views first."
@@ -353,21 +669,88 @@ class CalibrationDialog(QDialog):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        width, height = getattr(self, "_frame_size", (self.config.width, self.config.height))
+        width, height = getattr(
+            self, "_frame_size", (self.config.width, self.config.height)
+        )
+        views = [view.copy() for view in self.views]
+        cols = self.board_cols.value()
+        rows = self.board_rows.value()
+        square_mm = self.square_mm.value()
+        self._busy_solving = True
+        self._generation += 1
+        self._timer.stop()
+        self._discard_detection()
+        self.finish_button.setEnabled(False)
+        self.capture_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+        self.status_pill.set_status("Calibrating", "warn")
+        self.status.setText(
+            "Solving camera intrinsics from the captured views…"
+        )
+        future = self._executor.submit(
+            calibrate_camera_views,
+            views,
+            (width, height),
+            cols,
+            rows,
+            square_mm,
+        )
+        self._solve_future = future
+        future.add_done_callback(
+            lambda done: self._emit_solve(done)
+        )
+
+    def _emit_solve(self, future: Future) -> None:
         try:
-            model, rms, errors = calibrate_camera_views(
-                self.views,
-                (width, height),
-                self.board_cols.value(),
-                self.board_rows.value(),
-                self.square_mm.value(),
-            )
+            result = future.result()
         except Exception as exc:
-            QMessageBox.critical(self, "Camera calibration", str(exc))
+            result = exc
+        try:
+            self._bridge.solve_finished.emit((future, result))
+        except RuntimeError:
+            pass
+
+    def _on_solve_finished(self, payload) -> None:
+        future, result = payload
+        if self._shutdown_done or future is not self._solve_future:
             return
+        self._solve_future = None
+        self._busy_solving = False
+        self.finish_button.setEnabled(len(self.views) >= 3)
+        self.capture_button.setEnabled(True)
+        self.reset_button.setEnabled(True)
+        if isinstance(result, Exception):
+            self._resume_capture()
+            QMessageBox.critical(self, "Camera calibration", str(result))
+            return
+        model, rms, errors = result
+        self._save_and_finish(model, rms, errors)
+
+    def _discard_detection(self) -> None:
+        """Drop any in-flight frame detection from before a solve/resume."""
+        future = self._detect_future
+        self._detect_future = None
+        if future is not None:
+            future.cancel()
+
+    def _resume_capture(self) -> None:
+        """Restore the live preview after solving is cancelled or fails."""
+        if self._shutdown_done:
+            return
+        self._discard_detection()
+        self.finish_button.setEnabled(len(self.views) >= 3)
+        self.capture_button.setEnabled(True)
+        self.reset_button.setEnabled(True)
+        self._update_progress()
+        self._timer.start(80)
+
+    def _save_and_finish(self, model, rms, errors) -> None:
         suffix = ""
         if errors.size:
-            suffix = f"\nPer-view error: mean {errors.mean():.2f} px, worst {errors.max():.2f} px."
+            suffix = (
+                f"\nPer-view error: mean {errors.mean():.2f} px, "
+                f"worst {errors.max():.2f} px."
+            )
         quality = (
             "excellent"
             if rms <= 0.5
@@ -383,6 +766,7 @@ class CalibrationDialog(QDialog):
                     self._camera_key, model, self._camera_name
                 )
             except (OSError, ValueError) as exc:
+                self._resume_capture()
                 QMessageBox.critical(
                     self, "Camera calibration", f"Could not save: {exc}"
                 )
@@ -406,11 +790,13 @@ class CalibrationDialog(QDialog):
             "JSON (*.json);;All files (*)",
         )
         if not path_text:
+            self._resume_capture()
             return
         target = Path(path_text).expanduser()
         try:
             model.save(target)
         except OSError as exc:
+            self._resume_capture()
             QMessageBox.critical(self, "Camera calibration", f"Could not save: {exc}")
             return
         self.calibration_file = target
@@ -439,10 +825,17 @@ class CalibrationDialog(QDialog):
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
-        self._timer.stop()
-        if self._capture is not None and self._owns_source:
+        self._generation += 1
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        capture = getattr(self, "_capture", None)
+        if capture is not None and getattr(self, "_owns_source", False):
             try:
-                self._capture.stop()
+                capture.stop()
             except Exception:
                 LOGGER.debug("camera stop failed during calibration", exc_info=True)
         self._capture = None
@@ -479,7 +872,12 @@ def _as_bool(value) -> bool:
         return False
 
 
-def calibrate_phone_camera(runtime, parent: Optional[QWidget] = None) -> Optional[float]:
+def calibrate_phone_camera(
+    runtime,
+    parent: Optional[QWidget] = None,
+    *,
+    restart_tracking: bool = True,
+) -> Optional[float]:
     """Run the chessboard wizard against the connected phone camera.
 
     Returns the RMS reprojection error when a calibration was saved, or
@@ -500,8 +898,8 @@ def calibrate_phone_camera(runtime, parent: Optional[QWidget] = None) -> Optiona
         QMessageBox.information(
             parent,
             "Calibrate phone camera",
-            "Enable the phone camera in Settings → Phone video, apply the "
-            "settings, then reconnect the phone in Camera mode.",
+            "Enable the phone camera in Settings → Phone, apply the settings, "
+            "then reconnect the phone in Camera mode.",
         )
         return None
     if not _as_bool(getattr(receiver, "running", False)):
@@ -578,5 +976,16 @@ def calibrate_phone_camera(runtime, parent: Optional[QWidget] = None) -> Optiona
             return None
         return float(dialog.rms_error)
     finally:
-        if was_tracking and not _as_bool(runtime.tracking.running):
+        if (
+            restart_tracking
+            and was_tracking
+            and not _as_bool(runtime.tracking.running)
+        ):
             runtime.start_tracking()
+
+
+__all__ = [
+    "CalibrationDialog",
+    "PhoneCameraCalibrationSource",
+    "calibrate_phone_camera",
+]

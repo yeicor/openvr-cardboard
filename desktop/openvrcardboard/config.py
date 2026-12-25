@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import math
 import os
 import sys
+import types
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Union, get_args, get_origin, get_type_hints
 
 from .camera_modes import DEFAULT_CAMERA_MODE
 
@@ -138,8 +141,8 @@ class CameraConfig:
     source: str = "webcam"  # webcam, synthetic
     index: int = 0
     # Start at the top of the shared fallback ladder. Cameras that cannot
-    # deliver 1080p120 are retried at 720p120, 1080p90, ... before the
-    # negotiated mode is accepted.
+    # deliver 1080p240 are retried at 720p240, 1080p120, 720p120, 1080p90, ...
+    # before the negotiated mode is accepted.
     width: int = DEFAULT_CAMERA_MODE.width
     height: int = DEFAULT_CAMERA_MODE.height
     fps: int = DEFAULT_CAMERA_MODE.fps
@@ -186,9 +189,13 @@ class CameraConfig:
     # The shipped 3x3 dictionary has exactly fifteen codes: five for each of
     # the HMD, left hand and right hand. Body tracking is MediaPipe-only.
     dictionary: str = CUSTOM_DICTIONARY_3X3
-    # ArUco detection runs at full capture resolution by default: the 40 mm
-    # peripheral markers are only ~33 px wide at 2 m with a 60-degree lens, so
-    # downscaling loses them. 0 disables the downscale.
+    # ArUco search runs at full capture resolution by default so large markers
+    # and fine module detail at 4K/8K are detected without losing accuracy.
+    # The CUDA marker pipeline derives an adaptive multi-window schedule from
+    # the marker size and camera FOV, so full-resolution detection covers
+    # boards from 0.5 m to 3 m without manual tuning.  A positive value caps
+    # the search width and enables the full-resolution retry fallback for
+    # distant boards.
     marker_detection_width: int = 0
     marker_refine_pose: bool = True
     max_reprojection_error: float = 4.0
@@ -323,16 +330,18 @@ class PhoneConfig:
     camera_enabled: bool = True
     camera_port: int = 8766
     camera_bitrate_mbps: float = 40.0
-    # Preferred phone-camera mode sent in camera_welcome. The phone applies the
-    # same fallback ladder, starting from the closest entry when this target
-    # cannot be opened.
-    camera_width: int = DEFAULT_CAMERA_MODE.width
-    camera_height: int = DEFAULT_CAMERA_MODE.height
-    camera_fps: int = DEFAULT_CAMERA_MODE.fps
+    # The phone chooses its own camera resolution and frame rate from the
+    # modes its hardware supports. Legacy configs may still contain
+    # camera_width/camera_height/camera_fps; they are ignored.
     # Fall back to the configured camera when no phone frame arrived for this
     # long (covers Wi-Fi stalls as well as an explicit disconnect).
     camera_timeout_s: float = 0.5
     token: str = ""
+    # LAN/USB discovery and mutual first-time pairing. Discovery uses UDP and
+    # TCP on discovery_port; usb_bridge installs adb reverse forwards for USB.
+    discovery_enabled: bool = True
+    discovery_port: int = 39103
+    usb_bridge: bool = True
     layout: str = "sbs"  # mono, sbs, top_bottom
     capture_source: str = "test"  # test, screen, camera, game, openxr
     capture_monitor: int = 1
@@ -414,20 +423,188 @@ class AppConfig:
     ui: UIConfig = field(default_factory=UIConfig)
 
 
-def _merge_dataclass(target: Any, values: dict[str, Any]) -> None:
+_INVALID = object()
+
+
+_TYPE_HINTS_CACHE: dict[type[Any], dict[str, Any]] = {}
+
+
+def _field_type_hints(cls: type[Any]) -> dict[str, Any]:
+    cached = _TYPE_HINTS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    try:
+        hints = get_type_hints(cls)
+    except Exception:
+        hints = {}
+    _TYPE_HINTS_CACHE[cls] = hints
+    return hints
+
+
+def _annotation_name(annotation: Any) -> str:
+    origin = get_origin(annotation)
+    if origin is not None:
+        args = ", ".join(_annotation_name(arg) for arg in get_args(annotation))
+        return f"{getattr(origin, '__name__', origin)}[{args}]"
+    if annotation is Any:
+        return "any JSON value"
+    if isinstance(annotation, type):
+        return annotation.__name__
+    return str(annotation)
+
+
+def _coerce_scalar(annotation: Any, incoming: Any) -> Any:
+    if annotation is bool:
+        if isinstance(incoming, bool):
+            return incoming
+        if isinstance(incoming, int) and incoming in (0, 1):
+            return bool(incoming)
+        return _INVALID
+    if annotation is int:
+        if isinstance(incoming, bool):
+            return _INVALID
+        if isinstance(incoming, int):
+            return incoming
+        if isinstance(incoming, float):
+            if math.isfinite(incoming) and incoming.is_integer():
+                return int(incoming)
+            return _INVALID
+        if isinstance(incoming, str):
+            try:
+                return int(incoming.strip())
+            except ValueError:
+                return _INVALID
+        return _INVALID
+    if annotation is float:
+        if isinstance(incoming, bool):
+            return _INVALID
+        if isinstance(incoming, (int, float)):
+            value = float(incoming)
+            return value if math.isfinite(value) else _INVALID
+        if isinstance(incoming, str):
+            try:
+                value = float(incoming.strip())
+            except ValueError:
+                return _INVALID
+            return value if math.isfinite(value) else _INVALID
+        return _INVALID
+    if annotation is str:
+        return incoming if isinstance(incoming, str) else _INVALID
+    return _INVALID
+
+
+def _coerce_value(
+    annotation: Any,
+    incoming: Any,
+    path: str,
+    warnings: Optional[list[str]],
+) -> Any:
+    """Coerce one JSON value to the type declared by a config field."""
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        union_args = [arg for arg in get_args(annotation) if arg is not type(None)]
+        for arg in union_args:
+            result = _coerce_value(arg, incoming, path, None)
+            if result is not _INVALID:
+                return result
+        return _INVALID
+    if annotation is Any:
+        if isinstance(incoming, (dict, list)):
+            return copy.deepcopy(incoming)
+        return copy.deepcopy(incoming)
+    if origin is list:
+        if not isinstance(incoming, list):
+            return _INVALID
+        item_type = get_args(annotation)[0] if get_args(annotation) else Any
+        result = []
+        for index, item in enumerate(incoming):
+            coerced = _coerce_value(
+                item_type, item, f"{path}[{index}]", None
+            )
+            if coerced is _INVALID:
+                return _INVALID
+            result.append(coerced)
+        return result
+    if origin is dict:
+        if not isinstance(incoming, dict):
+            return _INVALID
+        dict_args = get_args(annotation)
+        key_type = dict_args[0] if len(dict_args) > 0 else Any
+        value_type = dict_args[1] if len(dict_args) > 1 else Any
+        result_dict: dict[Any, Any] = {}
+        for key, value in incoming.items():
+            coerced_key = _coerce_value(key_type, key, path, None)
+            if coerced_key is _INVALID:
+                if warnings is not None:
+                    warnings.append(
+                        f"ignoring invalid config entry {path}[{key!r}]"
+                    )
+                continue
+            coerced_value = _coerce_value(
+                value_type, value, f"{path}[{key!r}]", None
+            )
+            if coerced_value is _INVALID:
+                if warnings is not None:
+                    warnings.append(
+                        f"ignoring invalid config entry {path}[{key!r}]"
+                    )
+                continue
+            result_dict[coerced_key] = coerced_value
+        return result_dict
+    return _coerce_scalar(annotation, incoming)
+
+
+def _merge_dataclass(
+    target: Any,
+    values: dict[str, Any],
+    warnings: Optional[list[str]] = None,
+    prefix: str = "",
+) -> None:
+    if not isinstance(values, dict):
+        return
+    hints = _field_type_hints(type(target))
     for item in fields(target):
         if item.name not in values:
             continue
         current = getattr(target, item.name)
         incoming = values[item.name]
-        if is_dataclass(current) and isinstance(incoming, dict):
-            _merge_dataclass(current, incoming)
-        elif isinstance(current, dict) and isinstance(incoming, dict):
-            merged = dict(current)
-            merged.update(incoming)
-            setattr(target, item.name, merged)
-        else:
-            setattr(target, item.name, incoming)
+        path = f"{prefix}{item.name}"
+        annotation = hints.get(item.name, Any)
+        if is_dataclass(current):
+            if isinstance(incoming, dict):
+                _merge_dataclass(current, incoming, warnings, f"{path}.")
+            elif warnings is not None:
+                warnings.append(
+                    f"ignoring invalid config value for {path}: expected an object"
+                )
+            continue
+        if annotation is Any:
+            annotation = _resolve_runtime_annotation(current)
+        coerced = _coerce_value(annotation, incoming, path, warnings)
+        if coerced is _INVALID:
+            if warnings is not None:
+                warnings.append(
+                    f"ignoring invalid config value for {path}: expected "
+                    f"{_annotation_name(annotation)}"
+                )
+            continue
+        setattr(target, item.name, coerced)
+
+
+def _resolve_runtime_annotation(current: Any) -> Any:
+    if isinstance(current, bool):
+        return bool
+    if isinstance(current, int):
+        return int
+    if isinstance(current, float):
+        return float
+    if isinstance(current, str):
+        return str
+    if isinstance(current, list):
+        return list[Any]
+    if isinstance(current, dict):
+        return dict[str, Any]
+    return Any
 
 
 # Validation lives in a separate module to keep this file focused on the
@@ -454,13 +631,19 @@ def load_config(path: str | Path | None = None) -> tuple[AppConfig, list[str]]:
                     version = int(values.get("config_version", 0))
                 except (TypeError, ValueError):
                     version = 0
-                if version != CONFIG_VERSION:
+                if version > CONFIG_VERSION:
                     warnings.append(
-                        f"ignoring configuration version {version} at {target}; "
-                        f"starting fresh with version {CONFIG_VERSION}"
+                        f"configuration version {version} at {target} is newer "
+                        f"than supported version {CONFIG_VERSION}; starting fresh"
                     )
                 else:
-                    _merge_dataclass(config, values)
+                    if version != CONFIG_VERSION:
+                        warnings.append(
+                            f"migrating configuration from version {version} to "
+                            f"{CONFIG_VERSION} at {target}"
+                        )
+                    _merge_dataclass(config, values, warnings)
+                    config.config_version = CONFIG_VERSION
         except (OSError, ValueError) as exc:
             warnings.append(f"could not read config {target}: {exc}")
     warnings.extend(validate_config(config))

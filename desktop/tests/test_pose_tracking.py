@@ -1,14 +1,21 @@
 
+import types
+
 import numpy as np
 import pytest
 
+import openvrcardboard.pose_tracking as pose_tracking
 from openvrcardboard.calibration import CameraModel, camera_pose
 from openvrcardboard.config import CameraConfig
 from openvrcardboard.filters import LandmarkSmoother
 from openvrcardboard.mathutil import rotate
 from openvrcardboard.pose_tracking import (
+    HAND_CONNECTIONS,
+    BodyTracker,
+    HandTracker,
     body_pose_from_landmarks,
     hand_inputs_from_landmarks,
+    hand_model_points,
     hand_pose_from_landmarks,
 )
 
@@ -239,3 +246,406 @@ def test_observation_copy_keeps_timestamp(camera):
     assert observation is not None
     observation.timestamp = 12.5
     assert observation.copy().timestamp == pytest.approx(12.5)
+
+
+def test_hand_model_preview_geometry_matches_inputs():
+    points = hand_model_points(0.085, grip=0.0, pinch=0.0)
+    assert points.shape == (21, 3)
+    # The wrist and four MCPs are centred on the observation origin.
+    centroid = points[[0, 5, 9, 13, 17]].mean(axis=0)
+    assert np.allclose(centroid, 0.0, atol=1e-9)
+    # Fingers extend along -Z and the palm spans the configured width.
+    assert points[12, 2] < points[9, 2] < points[0, 2]
+    assert points[17, 0] - points[5, 0] == pytest.approx(0.085)
+    curled = hand_model_points(0.085, grip=1.0, pinch=0.0)
+    # Grip curls the fingertips toward the palm (negative Y) and shortens
+    # their forward reach.
+    assert curled[12, 1] < -0.005
+    assert curled[12, 2] > points[12, 2]
+    pinched = hand_model_points(0.085, grip=0.0, pinch=1.0)
+    before = np.linalg.norm(points[4] - points[8])
+    after = np.linalg.norm(pinched[4] - pinched[8])
+    assert after < before
+    left = hand_model_points(0.085, grip=0.0, pinch=0.0, side="left")
+    assert np.allclose(left[:, 0], -points[:, 0])
+    assert np.allclose(left[:, 1:], points[:, 1:])
+
+
+class FakeCv2Drawing:
+    FONT_HERSHEY_SIMPLEX = 0
+    LINE_AA = 16
+
+    def __init__(self):
+        self.lines = []
+        self.circles = []
+        self.texts = []
+        self.text_styles = []
+
+    def line(self, image, start, end, color, thickness=1, line_type=0):
+        self.lines.append((tuple(start), tuple(end), color, thickness))
+
+    def circle(self, image, center, radius, color, thickness=0, line_type=0):
+        self.circles.append((tuple(center), radius, color))
+
+    def putText(self, image, text, origin, font, scale, color, thickness=1, line_type=0):
+        self.texts.append((text, tuple(origin)))
+        self.text_styles.append((text, float(scale), int(thickness)))
+
+
+def test_hand_preview_draws_projected_model_and_axes(camera, monkeypatch):
+    import sys
+    import types
+
+    model, position, rotation = camera
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    drawing = FakeCv2Drawing()
+    fake_cv2 = types.SimpleNamespace(
+        FONT_HERSHEY_SIMPLEX=FakeCv2Drawing.FONT_HERSHEY_SIMPLEX,
+        LINE_AA=FakeCv2Drawing.LINE_AA,
+        line=drawing.line,
+        circle=drawing.circle,
+        putText=drawing.putText,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    tracker = HandTracker(model, position, rotation)
+    result = tracker.draw(frame, {"right": observation})
+    assert result is frame
+    assert len(drawing.lines) >= len(HAND_CONNECTIONS) + 3
+    # Skeleton joints plus model axes origin are drawn.
+    assert len(drawing.circles) >= 21
+    assert any("right" in text and "d=" in text for text, _ in drawing.texts)
+    # The projected model lands near the observed image landmarks instead of
+    # falling back to a disconnected 2D overlay.
+    line_ends = [end for _, end, _, thickness in drawing.lines if thickness == 2]
+    assert line_ends
+    xs = [point[0] for point in line_ends]
+    ys = [point[1] for point in line_ends]
+    assert 500 < np.mean(xs) < 800
+    assert 250 < np.mean(ys) < 600
+
+
+def test_hand_and_body_overlays_scale_up_for_1080p(camera, monkeypatch):
+    import sys
+    import types
+
+    model, position, rotation = camera
+    hand = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    body = body_pose_from_landmarks(
+        make_body(), model, position, rotation, roles=["waist", "chest"]
+    )
+    assert hand is not None and body is not None
+    tracker_hand = HandTracker(model, position, rotation)
+    tracker_body = BodyTracker(model, position, rotation)
+
+    def draw_at(width, height):
+        drawing = FakeCv2Drawing()
+        fake_cv2 = types.SimpleNamespace(
+            FONT_HERSHEY_SIMPLEX=FakeCv2Drawing.FONT_HERSHEY_SIMPLEX,
+            LINE_AA=FakeCv2Drawing.LINE_AA,
+            line=drawing.line,
+            circle=drawing.circle,
+            putText=drawing.putText,
+        )
+        monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        tracker_hand.draw(frame, {"right": hand})
+        hand_styles = list(drawing.text_styles)
+        hand_thickness = drawing.lines[0][3]
+        drawing.lines.clear()
+        drawing.circles.clear()
+        drawing.texts.clear()
+        drawing.text_styles.clear()
+        tracker_body.draw(frame, body)
+        return (
+            hand_styles,
+            hand_thickness,
+            list(drawing.text_styles),
+            drawing.lines[0][3],
+        )
+
+    hand_720, hand_line_720, body_720, body_line_720 = draw_at(1280, 720)
+    hand_1080, hand_line_1080, body_1080, body_line_1080 = draw_at(1920, 1080)
+    assert hand_720[0][1] == pytest.approx(0.65)
+    assert hand_1080[0][1] == pytest.approx(0.65 * 1.5)
+    assert hand_line_1080 > hand_line_720
+    assert body_720[0][1] == pytest.approx(0.65)
+    assert body_1080[0][1] == pytest.approx(0.65 * 1.5)
+    assert body_line_1080 > body_line_720
+    # Both labels are thicker than the old single-pixel text even at 720p.
+    assert hand_720[0][2] >= 2
+    assert body_720[0][2] >= 2
+
+
+def test_hand_and_body_process_use_explicit_model_without_mutating_self(
+    camera, monkeypatch
+):
+    model, position, rotation = camera
+    target = CameraModel.estimate(1920, 1080, 60.0)
+
+    class FakeImage:
+        def __init__(self, image_format=None, data=None):
+            self.image_format = image_format
+            self.data = data
+
+    fake_mp = types.SimpleNamespace(
+        Image=FakeImage,
+        ImageFormat=types.SimpleNamespace(SRGB="srgb"),
+    )
+    monkeypatch.setattr(
+        pose_tracking, "_load_mediapipe", lambda: (fake_mp, None, None)
+    )
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+
+    hand_pixels = make_hand()
+    hand_normalised = hand_pixels / np.array([model.width, model.height])
+    hand_landmarks = [
+        types.SimpleNamespace(x=float(x), y=float(y))
+        for x, y in hand_normalised
+    ]
+    hand_result = types.SimpleNamespace(
+        hand_landmarks=[hand_landmarks],
+        handedness=[[types.SimpleNamespace(category_name="Right", score=0.9)]],
+    )
+    hands = HandTracker(model, position, rotation)
+    hands._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: hand_result
+    )
+    observations = hands.process(
+        None, timestamp=1.0, rgb=rgb, model=target
+    )
+    assert hands.model is model
+    assert "right" in observations
+    observation = observations["right"]
+    # The same normalised landmarks must be converted with the supplied
+    # 1920x1080 model, not the tracker's initial 1280x720 model.
+    assert observation.landmarks[0, 0] == pytest.approx(
+        hand_normalised[0, 0] * target.width, abs=0.5
+    )
+    assert observation.landmarks[0, 1] == pytest.approx(
+        hand_normalised[0, 1] * target.height, abs=0.5
+    )
+
+    body_pixels = make_body()
+    body_normalised = body_pixels / np.array([model.width, model.height])
+    body_landmarks = [
+        types.SimpleNamespace(
+            x=float(x), y=float(y), visibility=1.0
+        )
+        for x, y in body_normalised
+    ]
+    body_result = types.SimpleNamespace(pose_landmarks=[body_landmarks])
+    body = BodyTracker(model, position, rotation)
+    body._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: body_result
+    )
+    body_observation = body.process(
+        None, timestamp=1.0, rgb=rgb, model=target
+    )
+    assert body.model is model
+    assert body_observation is not None
+    assert body_observation.landmarks[11, 0] == pytest.approx(
+        body_normalised[11, 0] * target.width, abs=0.5
+    )
+    assert body_observation.landmarks[11, 1] == pytest.approx(
+        body_normalised[11, 1] * target.height, abs=0.5
+    )
+
+
+def test_hand_preview_falls_back_on_unprojectable_pose(camera, monkeypatch):
+    import sys
+    import types
+
+    model, position, rotation = camera
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    # Put the hand behind the camera plane.
+    observation.position = np.array([0.0, 1.5, -3.0])
+    drawing = FakeCv2Drawing()
+    fake_cv2 = types.SimpleNamespace(
+        FONT_HERSHEY_SIMPLEX=FakeCv2Drawing.FONT_HERSHEY_SIMPLEX,
+        LINE_AA=FakeCv2Drawing.LINE_AA,
+        line=drawing.line,
+        circle=drawing.circle,
+        putText=drawing.putText,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    tracker = HandTracker(model, position, rotation)
+    tracker.draw(frame, {"right": observation})
+    assert len(drawing.lines) == len(HAND_CONNECTIONS)
+    assert drawing.texts
+
+
+def test_body_depth_requires_visible_finite_landmarks(camera):
+    from openvrcardboard.pose_geometry import _body_depth
+
+    model, _, _ = camera
+    pixels = make_body()
+    assert _body_depth(
+        pixels, model, 0.40, 0.32, visibility=np.zeros(33), min_visibility=0.45
+    ) is None
+    nan_pixels = pixels.copy()
+    nan_pixels[:] = np.nan
+    assert _body_depth(nan_pixels, model, 0.40, 0.32) is None
+
+
+def test_body_tracker_filters_occluded_landmarks_and_drops_missing_depth(
+    camera, monkeypatch
+):
+    model, position, rotation = camera
+
+    class FakeImage:
+        def __init__(self, image_format=None, data=None):
+            self.image_format = image_format
+            self.data = data
+
+    fake_mp = types.SimpleNamespace(
+        Image=FakeImage,
+        ImageFormat=types.SimpleNamespace(SRGB="srgb"),
+    )
+    monkeypatch.setattr(
+        pose_tracking, "_load_mediapipe", lambda: (fake_mp, None, None)
+    )
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+    body_pixels = make_body()
+    normalised = body_pixels / np.array([model.width, model.height])
+
+    def run(visibility_values):
+        landmarks = [
+            types.SimpleNamespace(
+                x=float(x), y=float(y), visibility=float(visibility_values[index])
+            )
+            for index, (x, y) in enumerate(normalised)
+        ]
+        result = types.SimpleNamespace(pose_landmarks=[landmarks])
+        tracker = BodyTracker(model, position, rotation, min_visibility=0.45)
+        tracker._landmarker = types.SimpleNamespace(
+            detect_for_video=lambda image, stamp: result
+        )
+        return tracker, tracker.process(None, timestamp=1.0, rgb=rgb)
+
+    visibility = np.ones(33, dtype=np.float64)
+    visibility[[27, 28, 29, 30, 31, 32]] = 0.1
+    _tracker, observation = run(visibility)
+    assert observation is not None
+    # Occluded rows must be handed to geometry as NaN instead of smoothed.
+    assert np.isnan(observation.landmarks[27]).all()
+    assert "left_foot" not in observation.joints
+    assert "hips" in observation.joints
+
+    tracker, observation = run(np.full(33, 0.1, dtype=np.float64))
+    assert observation is None
+    assert tracker._last_result is None
+
+
+def test_body_pose_from_landmarks_does_not_invent_depth(camera):
+    model, position, rotation = camera
+    pixels = make_body()
+    pixels[:] = np.nan
+    observation = body_pose_from_landmarks(pixels, model, position, rotation)
+    assert observation is not None
+    assert observation.joints == {}
+    assert observation.depth == pytest.approx(0.0)
+
+
+def test_landmark_smoother_preserves_missing_coordinates_without_resetting_others():
+    smoother = LandmarkSmoother(2, 2, min_cutoff=4.0, beta=0.0)
+    for index in range(10):
+        smoother.filter([[100.0, 50.0], [200.0, 60.0]], index / 60.0)
+
+    filtered = smoother.filter(
+        [[float("nan"), 50.0], [200.0, 60.0]],
+        10 / 60.0,
+        weights=[1.0, 0.0],
+    )
+    assert np.isnan(filtered[0, 0])
+    assert np.isfinite(filtered[0, 1])
+    assert np.isnan(filtered[1]).all()
+
+    # Missing samples did not turn into zeros or reset the surviving axes.
+    resumed = smoother.filter(
+        [[100.0, 50.0], [200.0, 60.0]],
+        11 / 60.0,
+        weights=[1.0, 1.0],
+    )
+    assert np.all(np.isfinite(resumed))
+    assert resumed[0, 0] == pytest.approx(100.0, abs=1e-6)
+    assert resumed[0, 1] == pytest.approx(50.0, abs=1e-6)
+    assert resumed[1, 0] == pytest.approx(200.0, abs=1e-6)
+
+
+def test_hand_pose_rejects_missing_palm_landmarks(camera):
+    model, position, rotation = camera
+    pixels = make_hand()
+    pixels[0] = np.nan
+    assert hand_pose_from_landmarks(pixels, model, position, rotation) is None
+
+
+def test_hand_inputs_ignore_nonfinite_landmarks():
+    pixels = make_hand()
+    pixels[8] = np.nan
+    pinch, grip = hand_inputs_from_landmarks(pixels)
+    assert np.isfinite(pinch) and np.isfinite(grip)
+    assert 0.0 <= pinch <= 1.0
+    assert 0.0 <= grip <= 1.0
+
+    pixels[5] = np.nan
+    assert hand_inputs_from_landmarks(pixels) == (0.0, 0.0)
+
+
+def test_pose_overlays_skip_missing_landmarks(camera, monkeypatch):
+    import sys
+
+    model, position, rotation = camera
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    # Force the fallback 2D branch and corrupt two landmarks.
+    observation.position = np.array([0.0, 1.5, -3.0])
+    observation.landmarks = observation.landmarks.copy()
+    observation.landmarks[0] = np.nan
+    observation.landmarks[8] = np.nan
+
+    body = body_pose_from_landmarks(
+        make_body(), model, position, rotation, roles=["waist", "chest"]
+    )
+    assert body is not None
+    body.landmarks = body.landmarks.copy()
+    body.landmarks[11] = np.nan
+    body.landmarks[12] = np.nan
+
+    drawing = FakeCv2Drawing()
+    fake_cv2 = types.SimpleNamespace(
+        FONT_HERSHEY_SIMPLEX=FakeCv2Drawing.FONT_HERSHEY_SIMPLEX,
+        LINE_AA=FakeCv2Drawing.LINE_AA,
+        line=drawing.line,
+        circle=drawing.circle,
+        putText=drawing.putText,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    tracker_hand = HandTracker(model, position, rotation)
+    tracker_body = BodyTracker(model, position, rotation)
+    tracker_hand.draw(frame, {"right": observation})
+    hand_lines = len(drawing.lines)
+    assert 0 < hand_lines < len(HAND_CONNECTIONS)
+    for line in drawing.lines:
+        for point in line[:2]:
+            assert all(abs(value) < 100000 for value in point)
+    drawing.lines.clear()
+    drawing.circles.clear()
+    tracker_body.draw(frame, body)
+    assert 0 < len(drawing.lines)
+    assert len(drawing.circles) == 31
+    for line in drawing.lines:
+        for point in line[:2]:
+            assert all(abs(value) < 100000 for value in point)

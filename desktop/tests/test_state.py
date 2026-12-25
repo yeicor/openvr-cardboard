@@ -1,11 +1,13 @@
 import numpy as np
 import pytest
 
+from openvrcardboard.fusion import ComposedFrame
 from openvrcardboard.markers import MarkerDetection
 from openvrcardboard.mathutil import IDENTITY
 from openvrcardboard.pose_tracking import BodyObservation, HandObservation
 from openvrcardboard.protocol import Buttons, ControllerInput, DeviceId
 from openvrcardboard.state import SharedState
+from openvrcardboard.types import Pose
 
 
 def detection(marker_id=1, position=(0.1, 1.2, -0.4)):
@@ -134,3 +136,32 @@ def test_invalid_markers_are_not_snapshotted():
     marker.valid = False
     state.set_markers({1: marker})
     assert state.snapshot().markers == {}
+
+
+def test_driver_frame_is_published_by_reference_and_can_be_cleared():
+    state = SharedState()
+    assert state.driver_frame() is None
+
+    frame = ComposedFrame(
+        hmd=Pose(position=np.array([0.1, 1.6, -0.2]), rotation=IDENTITY.copy())
+    )
+    state.set_driver_frame(frame, timestamp=3.0, prediction_ms=42.5)
+    published = state.driver_frame()
+    assert published is not None
+    published_frame, publish_time, prediction_ms = published
+    # The 250 Hz fusion loop publishes the immutable composed frame directly.
+    assert published_frame is frame
+    assert publish_time == pytest.approx(3.0)
+    assert prediction_ms == pytest.approx(42.5)
+
+    state.set_driver_frame(frame, timestamp=4.0, prediction_ms=5000.0)
+    assert state.driver_frame()[2] == pytest.approx(1000.0)
+    state.set_driver_frame(frame, timestamp=5.0, prediction_ms=-10.0)
+    assert state.driver_frame()[2] == pytest.approx(0.0)
+    state.set_driver_frame(frame, timestamp=6.0, prediction_ms=float("nan"))
+    assert state.driver_frame()[2] == pytest.approx(0.0)
+
+    state.clear_driver_frame()
+    assert state.driver_frame() is None
+    state.set_driver_frame(None)
+    assert state.driver_frame() is None

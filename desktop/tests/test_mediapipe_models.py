@@ -132,6 +132,27 @@ def test_download_model_removes_a_corrupt_partial_file(monkeypatch, tmp_path):
     assert not (tmp_path / (spec.filename + ".part")).exists()
 
 
+def test_ssl_context_ignores_a_broken_system_ca_bundle(monkeypatch, tmp_path):
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "missing-certs"))
+    context = models._ssl_context()
+    assert context.get_ca_certs()
+
+
+def test_download_model_passes_an_ssl_context(monkeypatch, tmp_path):
+    payload = b"context"
+    spec = _spec(payload)
+    captured = {}
+
+    def fake_urlopen(request, timeout, context=None):
+        captured["context"] = context
+        return FakeResponse(payload)
+
+    monkeypatch.setattr(models.urllib.request, "urlopen", fake_urlopen)
+    models.download_model(spec, tmp_path)
+    assert isinstance(captured["context"], models.ssl.SSLContext)
+
+
 def test_download_model_wraps_network_errors(monkeypatch, tmp_path):
     spec = _spec(b"payload")
 
@@ -141,6 +162,54 @@ def test_download_model_wraps_network_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(models.urllib.request, "urlopen", fail)
     with pytest.raises(models.ModelUnavailable, match="network down"):
         models.download_model(spec, tmp_path)
+
+
+def test_download_model_removes_partial_when_oversized(monkeypatch, tmp_path):
+    spec = _spec(b"small")
+    monkeypatch.setattr(
+        models.urllib.request,
+        "urlopen",
+        lambda request, timeout: FakeResponse(b"x" * 32),
+    )
+    with pytest.raises(models.ModelUnavailable, match="larger than the pinned size"):
+        models.download_model(spec, tmp_path)
+    assert not (tmp_path / (spec.filename + ".part")).exists()
+    assert not (tmp_path / spec.filename).exists()
+
+
+def test_download_model_removes_partial_when_progress_callback_fails(
+    monkeypatch, tmp_path
+):
+    payload = b"x" * 32
+    spec = _spec(payload)
+    monkeypatch.setattr(
+        models.urllib.request, "urlopen", lambda request, timeout: FakeResponse(payload)
+    )
+
+    def fail_progress(received, total):
+        raise RuntimeError("progress failed")
+
+    with pytest.raises(RuntimeError, match="progress failed"):
+        models.download_model(spec, tmp_path, progress=fail_progress)
+    assert not (tmp_path / (spec.filename + ".part")).exists()
+    assert not (tmp_path / spec.filename).exists()
+
+
+def test_download_model_removes_partial_when_publish_fails(monkeypatch, tmp_path):
+    payload = b"x" * 32
+    spec = _spec(payload)
+    monkeypatch.setattr(
+        models.urllib.request, "urlopen", lambda request, timeout: FakeResponse(payload)
+    )
+
+    def fail_replace(source, destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(models.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        models.download_model(spec, tmp_path)
+    assert not (tmp_path / (spec.filename + ".part")).exists()
+    assert not (tmp_path / spec.filename).exists()
 
 
 def test_resolve_model_uses_a_valid_cache_entry(tmp_path):

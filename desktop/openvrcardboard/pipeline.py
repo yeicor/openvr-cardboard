@@ -8,9 +8,13 @@ composes driver poses with :class:`PoseComposer` and feeds the UDP driver link.
 from __future__ import annotations
 
 import logging
+import queue
+import sys
 import threading
 import time
-from typing import Callable, Optional
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -19,16 +23,65 @@ from .calibration import CameraModel
 from .camera import CameraCapture, CameraRouter
 from .config import AppConfig
 from .driver_link import DriverLink
-from .fusion import ComposedFrame, PhonePoseEstimator, PoseComposer
+from .fusion import (
+    ComposedFrame,
+    PhonePoseEstimator,
+    PoseComposer,
+    build_driver_previews,
+)
 from .markers import BoardTracker
+from .overlay import MirroredTextCv2
+from .pose_geometry import BodyObservation
 from .pose_tracking import (
     BodyTracker,
     HandTracker,
     TrackingUnavailable,
 )
+from .protocol import DeviceId
 from .state import SharedState
 
 LOGGER = logging.getLogger(__name__)
+
+
+def gpu_artifact_rates(config: AppConfig) -> tuple[float, float]:
+    """Return canonical CUDA output-plane cadences for a configuration.
+
+    Full-resolution BGR is only consumed by the preview/calibration paths, so
+    it is generated at the preview cadence instead of every camera frame.
+    The MediaPipe RGB plane is skipped entirely while hand and body tracking
+    are both disabled.  ``0`` means every frame and a negative value disables
+    a plane.
+    """
+    preview_fps = float(getattr(config.ui, "preview_fps", 30) or 0.0)
+    color_fps = preview_fps if preview_fps > 0.0 else -1.0
+    tracking = config.tracking
+    if tracking.hands_enabled or tracking.body_enabled:
+        inference_fps = float(max(1, int(tracking.mediapipe_max_fps)))
+    else:
+        inference_fps = -1.0
+    return color_fps, inference_fps
+
+
+def _inference_dimensions(
+    width: int, height: int, max_width: int, max_height: int
+) -> tuple[int, int]:
+    """Return the ``(height, width)`` MediaPipe input for a camera frame."""
+    width = int(width)
+    height = int(height)
+    if width <= 0 or height <= 0:
+        return max(0, height), max(0, width)
+    if max_width <= 0 and max_height <= 0:
+        return height, width
+    scale = 1.0
+    if max_width > 0:
+        scale = min(scale, float(max_width) / width)
+    if max_height > 0:
+        scale = min(scale, float(max_height) / height)
+    if scale >= 1.0:
+        return height, width
+    target_width = max(2, int(round(width * scale)))
+    target_height = max(2, int(round(height * scale)))
+    return target_height, target_width
 
 
 def _resize_for_inference(image, max_width: int, max_height: int):
@@ -45,15 +98,11 @@ def _resize_for_inference(image, max_width: int, max_height: int):
     height, width = image.shape[:2]
     if width <= 0 or height <= 0:
         return image
-    scale = 1.0
-    if max_width > 0:
-        scale = min(scale, float(max_width) / width)
-    if max_height > 0:
-        scale = min(scale, float(max_height) / height)
-    if scale >= 1.0:
+    target_height, target_width = _inference_dimensions(
+        width, height, max_width, max_height
+    )
+    if target_height == height and target_width == width:
         return image
-    target_width = max(2, int(round(width * scale)))
-    target_height = max(2, int(round(height * scale)))
     try:
         import cv2
     except ImportError:
@@ -62,6 +111,31 @@ def _resize_for_inference(image, max_width: int, max_height: int):
         columns = np.linspace(0, width - 1, target_width).astype(np.int32)
         return image[rows][:, columns]
     return cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_AREA)
+
+
+def _run_tracker(
+    tracker: Any,
+    image: Optional[np.ndarray],
+    timestamp: float,
+    *,
+    rgb: Optional[np.ndarray] = None,
+    model: Optional[CameraModel] = None,
+) -> Any:
+    """Invoke a MediaPipe tracker thread-safely with explicit frame context.
+
+    Tracker instances are shared with the preview thread, which reads their
+    drawing configuration.  Passing the active camera model per call avoids
+    mutating ``tracker.model`` from the inference thread while preview may be
+    rendering an older frame.  Keyword arguments are only forwarded when set
+    so lightweight test doubles with the older ``process(image, timestamp)``
+    signature keep working.
+    """
+    kwargs: dict[str, Any] = {}
+    if rgb is not None:
+        kwargs["rgb"] = rgb
+    if model is not None:
+        kwargs["model"] = model
+    return tracker.process(image, timestamp, **kwargs)
 
 
 class _InferenceWorker:
@@ -82,39 +156,92 @@ class _InferenceWorker:
         self.body = body
         self.inference_ms = 0.0
         self._lock = threading.Lock()
-        self._job: Optional[tuple[np.ndarray, float, Optional[CameraModel]]] = None
-        self._results: Optional[tuple[float, dict, object]] = None
+        self._job: Optional[
+            tuple[
+                Optional[np.ndarray],
+                float,
+                Optional[CameraModel],
+                Optional[np.ndarray],
+                Optional[tuple[int, int]],
+            ]
+        ] = None
+        self._results: Optional[
+            tuple[float, dict, Optional[BodyObservation], Optional[CameraModel]]
+        ] = None
         self._ready = threading.Event()
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-mediapipe", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._ready.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
             self._thread = None
+            self._stop.clear()
+            with self._lock:
+                self._job = None
+                self._results = None
+                self.inference_ms = 0.0
+            thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-mediapipe", daemon=True
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._stop.set()
+                raise
+
+    @property
+    def alive(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def stop(self, timeout: float = 2.0) -> bool:
+        """Stop the worker and report whether its thread actually exited.
+
+        Callers share the MediaPipe tracker instances with the preview thread
+        and close them on shutdown.  Closing while inference is still inside a
+        native call would be a use-after-free, so a timed-out join reports
+        ``False`` and lets the caller defer tracker cleanup.
+        """
+        with self._lifecycle_lock:
+            self._stop.set()
+            self._ready.set()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=timeout)
+            if self._thread is not None and not self._thread.is_alive():
+                self._thread = None
+            return self._thread is None
 
     def submit(
         self,
-        image: np.ndarray,
+        image: Optional[np.ndarray],
         timestamp: float,
         model: Optional[CameraModel] = None,
+        inference_rgb: Optional[np.ndarray] = None,
+        frame_size: Optional[tuple[int, int]] = None,
     ) -> None:
+        if image is None and inference_rgb is None:
+            return
         with self._lock:
-            self._job = (image, float(timestamp), model)
+            self._job = (
+                image,
+                float(timestamp),
+                model,
+                inference_rgb,
+                frame_size,
+            )
         self._ready.set()
 
-    def latest(self) -> Optional[tuple[float, dict, object]]:
+    def latest(
+        self,
+    ) -> Optional[
+        tuple[float, dict, Optional[BodyObservation], Optional[CameraModel]]
+    ]:
         with self._lock:
             return self._results
 
@@ -129,27 +256,75 @@ class _InferenceWorker:
                 self._job = None
             if job is None:
                 continue
-            image, timestamp, model = job
-            if model is not None:
-                # Marker detection and MediaPipe must use the intrinsics of
-                # the camera that produced this frame.  The router can switch
-                # between the local webcam and the phone without restarting
-                # the trackers.
-                if self.hands is not None:
-                    self.hands.model = model
-                if self.body is not None:
-                    self.body.model = model
+            image, timestamp, model, prepared_rgb, frame_size = job
             started = time.perf_counter()
             hands: dict = {}
             body = None
-            inference_image = _resize_for_inference(
-                image,
-                self.config.tracking.inference_width,
-                self.config.tracking.inference_height,
-            )
+            inference_rgb = None
+            if prepared_rgb is not None and (
+                image is not None or frame_size is not None
+            ):
+                candidate = np.asarray(prepared_rgb)
+                source_size: Optional[tuple[int, int]] = None
+                if image is not None:
+                    try:
+                        source_size = (int(image.shape[1]), int(image.shape[0]))
+                    except (AttributeError, IndexError, TypeError, ValueError):
+                        source_size = None
+                elif frame_size is not None:
+                    try:
+                        source_size = (int(frame_size[0]), int(frame_size[1]))
+                    except (TypeError, ValueError, IndexError, KeyError):
+                        source_size = None
+                if (
+                    source_size is not None
+                    and source_size[0] > 0
+                    and source_size[1] > 0
+                ):
+                    target_height, target_width = _inference_dimensions(
+                        source_size[0],
+                        source_size[1],
+                        self.config.tracking.inference_width,
+                        self.config.tracking.inference_height,
+                    )
+                    if (
+                        candidate.ndim == 3
+                        and candidate.shape[2] == 3
+                        and candidate.dtype == np.uint8
+                        and candidate.shape[0] == target_height
+                        and candidate.shape[1] == target_width
+                    ):
+                        if not candidate.flags["C_CONTIGUOUS"]:
+                            candidate = np.ascontiguousarray(candidate)
+                        inference_rgb = candidate
+            if inference_rgb is not None:
+                # GPU-prepared RGB is already the exact downsized image
+                # MediaPipe needs: no BGR->RGB copy or CPU resize per frame.
+                inference_image = image
+            elif image is not None:
+                inference_image = _resize_for_inference(
+                    image,
+                    self.config.tracking.inference_width,
+                    self.config.tracking.inference_height,
+                )
+            else:
+                # A GPU frame whose inference plane was skipped (cadence) or
+                # failed shape validation has neither BGR nor RGB input.
+                continue
             if self.hands is not None:
                 try:
-                    hands = self.hands.process(inference_image, timestamp)
+                    # Marker detection and MediaPipe must use the intrinsics
+                    # of the camera that produced this frame.  The router can
+                    # switch between the local webcam and the phone without
+                    # restarting the trackers, so pass the model explicitly
+                    # instead of mutating a tracker shared with preview.
+                    hands = _run_tracker(
+                        self.hands,
+                        inference_image,
+                        timestamp,
+                        rgb=inference_rgb,
+                        model=model,
+                    )
                     # A throttled MediaPipe result still describes the frame
                     # it was inferred from.  Publishing it with the camera
                     # timestamp would make a stale pose look fresh.
@@ -162,7 +337,13 @@ class _InferenceWorker:
                     LOGGER.debug("hand tracking failed: %s", exc)
             if self.body is not None:
                 try:
-                    body = self.body.process(inference_image, timestamp)
+                    body = _run_tracker(
+                        self.body,
+                        inference_image,
+                        timestamp,
+                        rgb=inference_rgb,
+                        model=model,
+                    )
                     body_time = (
                         body.timestamp
                         if body is not None and body.timestamp > 0.0
@@ -174,7 +355,37 @@ class _InferenceWorker:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             with self._lock:
                 self.inference_ms = elapsed_ms
-                self._results = (timestamp, hands, body)
+                self._results = (timestamp, hands, body, model)
+
+
+@dataclass(slots=True)
+class _PreparedFrame:
+    """A camera frame plus its asynchronously detected marker corners."""
+
+    image: Optional[np.ndarray]
+    timestamp: float
+    model: CameraModel
+    prepared: Optional[Any] = None
+    error: Optional[BaseException] = None
+    inference_rgb: Optional[np.ndarray] = None
+    width: int = 0
+    height: int = 0
+
+
+@dataclass(slots=True)
+class _PreviewJob:
+    """Snapshot of one detected frame waiting for the preview worker."""
+
+    image: np.ndarray
+    timestamp: float
+    model: CameraModel
+    detections: dict
+    hands: dict
+    body: Optional[BodyObservation]
+    # Intrinsics of the frame MediaPipe actually processed.  It can lag the
+    # marker frame briefly after a source switch, and observations carry pixel
+    # landmarks in that inference frame's coordinate system.
+    inference_model: Optional[CameraModel] = None
 
 
 class TrackingWorker:
@@ -220,7 +431,27 @@ class TrackingWorker:
         )
         self.frames_processed = 0
         self.frames_skipped = 0
+        self._preview_timings: deque[float] = deque(maxlen=240)
+        self._preview_timing_lock = threading.Lock()
+        self._preview_lock = threading.Lock()
+        self._preview_ready = threading.Event()
+        self._preview_stop = threading.Event()
+        self._preview_job: Optional[_PreviewJob] = None
+        self._preview_thread: Optional[threading.Thread] = None
+        # Timestamp until which tracking is under load (the preparation queue
+        # filled up).  The preview worker slows to a few updates per second
+        # while this is active so annotation/mirroring cannot steal the CPU
+        # and GIL budget that the 240 Hz tracking pipeline needs.
+        self._pipeline_backpressure_until = 0.0
+        self._last_preview_render = 0.0
         self._frame_models: dict[tuple, CameraModel] = {}
+        # Board primary marker ID -> OpenVR device ID whose composed pose is
+        # compared with the board's raw detection on the preview overlay.
+        self._marker_devices = {
+            int(config.tracking.hmd_marker_id): int(DeviceId.HMD),
+            int(config.tracking.left_marker_id): int(DeviceId.LEFT),
+            int(config.tracking.right_marker_id): int(DeviceId.RIGHT),
+        }
 
         self.markers: Optional[BoardTracker] = None
         self.hands: Optional[HandTracker] = None
@@ -229,7 +460,10 @@ class TrackingWorker:
         self._init_errors: list[str] = []
 
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
+        self._feed_thread: Optional[threading.Thread] = None
+        self._prepared_queue: Optional[queue.Queue[_PreparedFrame]] = None
         self._running = False
 
     # ------------------------------------------------------------------
@@ -239,28 +473,99 @@ class TrackingWorker:
     def running(self) -> bool:
         return self._running
 
+    def preview_stats(self) -> dict:
+        """Timing summary of the 30 Hz annotation/mirroring preview path."""
+        with self._preview_timing_lock:
+            timings = sorted(float(value) for value in self._preview_timings)
+        count = len(timings)
+        if count == 0:
+            return {"count": 0, "mean_ms": 0.0, "p95_ms": 0.0}
+        return {
+            "count": count,
+            "mean_ms": round(sum(timings) / count, 3),
+            "p95_ms": round(timings[min(count - 1, int(count * 0.95))], 3),
+        }
+
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         if self._running:
             return
+        for name in ("_thread", "_feed_thread", "_preview_thread"):
+            old = getattr(self, name)
+            if old is not None and old.is_alive():
+                LOGGER.warning(
+                    "tracking worker is still stopping; not starting another worker"
+                )
+                return
+        # OpenCV releases the GIL while scanning for markers, but Python's
+        # default 5 ms switch interval lets the PnP/EKF and preview threads
+        # hold the GIL long enough to delay detection's return and next frame.
+        # A 1 ms cap keeps 240 Hz hand-offs responsive without the overhead of
+        # sub-millisecond switching.
+        try:
+            if float(sys.getswitchinterval()) > 0.001:
+                sys.setswitchinterval(0.001)
+        except Exception:
+            pass
         self._stop.clear()
-        self._init_trackers()
-        self.state.set_hand_input_options(
-            self.config.tracking.hand_inputs,
-            self.config.tracking.hand_trigger_pinch,
-        )
-        for note in self._init_errors:
-            self.state.add_note(note)
-        if self.hands is not None or self.body is not None:
-            self.inference = _InferenceWorker(
-                self.state, self.config, self.hands, self.body
+        self._init_errors.clear()
+        self._frame_models.clear()
+        try:
+            set_rates = getattr(self.phone_camera, "set_artifact_rates", None)
+            if callable(set_rates):
+                color_fps, inference_fps = gpu_artifact_rates(self.config)
+                try:
+                    set_rates(color_fps, inference_fps)
+                except Exception:
+                    LOGGER.debug(
+                        "could not set phone artifact rates", exc_info=True
+                    )
+            self._init_trackers()
+            self.state.set_hand_input_options(
+                self.config.tracking.hand_inputs,
+                self.config.tracking.hand_trigger_pinch,
             )
-            self.inference.start()
-        self.camera.start()
-        self._running = True
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-tracking", daemon=True
-        )
-        self._thread.start()
+            for note in self._init_errors:
+                self.state.add_note(note)
+            if self.hands is not None or self.body is not None:
+                self.inference = _InferenceWorker(
+                    self.state, self.config, self.hands, self.body
+                )
+                self.inference.start()
+            self.camera.start()
+            self._running = True
+            # Prepare marker corners on a dedicated thread so the tracking
+            # thread can solve the previous frame's PnP/EKF update and draw its
+            # preview while OpenCV searches the next frame.  OpenCV releases
+            # the GIL inside detectMarkers, so the two stages genuinely run in
+            # parallel.
+            self._prepared_queue = queue.Queue(maxsize=1)
+            self._preview_stop.clear()
+            self._preview_ready.clear()
+            self._pipeline_backpressure_until = 0.0
+            self._last_preview_render = 0.0
+            with self._preview_lock:
+                self._preview_job = None
+            self._preview_thread = threading.Thread(
+                target=self._preview_loop,
+                name="openvrcardboard-preview",
+                daemon=True,
+            )
+            self._preview_thread.start()
+            self._feed_thread = threading.Thread(
+                target=self._feed_loop, name="openvrcardboard-capture", daemon=True
+            )
+            self._feed_thread.start()
+            self._thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-tracking", daemon=True
+            )
+            self._thread.start()
+        except Exception:
+            self.stop()
+            raise
         LOGGER.info("tracking worker started")
 
     def _init_trackers(self) -> None:
@@ -343,25 +648,79 @@ class TrackingWorker:
                 self.body = None
 
     def stop(self) -> None:
-        if not self._running and self._thread is None:
-            return
+        with self._lifecycle_lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        was_active = bool(
+            self._running
+            or self._thread is not None
+            or self._feed_thread is not None
+            or self._preview_thread is not None
+            or self.inference is not None
+            or self.markers is not None
+            or self.hands is not None
+            or self.body is not None
+        )
         self._running = False
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        lingering: list[str] = []
+        for name in ("_thread", "_feed_thread"):
+            thread = getattr(self, name)
+            if thread is not None:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=2.0)
+                if thread.is_alive():
+                    lingering.append(name)
+                else:
+                    setattr(self, name, None)
+            else:
+                setattr(self, name, None)
+        self._prepared_queue = None
+        self._preview_stop.set()
+        self._preview_ready.set()
+        preview_thread = self._preview_thread
+        if preview_thread is not None:
+            if preview_thread is not threading.current_thread():
+                preview_thread.join(timeout=2.0)
+            if preview_thread.is_alive():
+                lingering.append("_preview_thread")
+            else:
+                self._preview_thread = None
+        with self._preview_lock:
+            self._preview_job = None
         self.camera.stop()
         if self.inference is not None:
-            self.inference.stop()
+            inference = self.inference
             self.inference = None
-        for tracker in (self.hands, self.body, self.markers):
-            if tracker is not None:
-                tracker.close()
+            if not inference.stop():
+                lingering.append("inference")
+        trackers = [
+            tracker
+            for tracker in (self.hands, self.body, self.markers)
+            if tracker is not None
+        ]
         self.hands = None
         self.body = None
         self.markers = None
+        if lingering:
+            # Never close MediaPipe/OpenCV objects while a timed-out worker
+            # thread may still be inside a native call.  Dropping our
+            # references lets the worker release them when it finally exits.
+            LOGGER.warning(
+                "tracking worker stopped with worker threads still running (%s); "
+                "deferring tracker close",
+                ", ".join(lingering),
+            )
+        else:
+            for tracker in trackers:
+                try:
+                    tracker.close()
+                except Exception:
+                    LOGGER.debug("tracker close failed", exc_info=True)
         self.state.clear_markers()
-        LOGGER.info("tracking worker stopped")
+        if was_active:
+            LOGGER.info("tracking worker stopped")
 
     def __enter__(self) -> "TrackingWorker":
         self.start()
@@ -401,47 +760,200 @@ class TrackingWorker:
                     model = None
                     revision = 0
                 if model is not None:
-                    key = (
+                    cache_key: tuple[Any, ...] = (
                         "phone-calibrated",
                         int(frame.width),
                         int(frame.height),
                         camera_key,
                         revision,
                     )
-                    cached = self._frame_models.get(key)
+                    cached = self._frame_models.get(cache_key)
                     if cached is not None:
                         return cached
-                    self._frame_models[key] = model
+                    self._frame_models[cache_key] = model
                     return model
             try:
                 fov = float(self.phone_camera.horizontal_fov())
             except (AttributeError, TypeError, ValueError):
                 fov = 0.0
             if 10.0 <= fov <= 150.0:
-                key = (
+                cache_key = (
                     "phone",
                     int(frame.width),
                     int(frame.height),
                     round(fov, 3),
                 )
-                model = self._frame_models.get(key)
+                model = self._frame_models.get(cache_key)
                 if model is None:
                     model = CameraModel.estimate(
                         frame.width, frame.height, fov
                     )
-                    self._frame_models[key] = model
+                    self._frame_models[cache_key] = model
                 return model
-        return self.model
+        # The camera fallback ladder can negotiate a lower resolution than the
+        # configured mode (for example 1280x720 instead of 1920x1080).  All
+        # overlays and MediaPipe pixel coordinates must use intrinsics scaled
+        # to the actual frame, not the configured resolution, otherwise every
+        # projection is offset from the real image.
+        width = int(getattr(frame, "width", 0) or 0)
+        height = int(getattr(frame, "height", 0) or 0)
+        if width <= 0 or height <= 0:
+            return self.model
+        if width == self.model.width and height == self.model.height:
+            return self.model
+        cache_key = ("local", width, height)
+        cached = self._frame_models.get(cache_key)
+        if cached is None:
+            cached = self.model.scaled(width, height)
+            self._frame_models[cache_key] = cached
+        return cached
 
-    def _loop(self) -> None:
+    def _submit_preview(
+        self,
+        image: np.ndarray,
+        timestamp: float,
+        model: CameraModel,
+        detections: dict,
+        hands: dict,
+        body: Optional[BodyObservation],
+        inference_model: Optional[CameraModel] = None,
+    ) -> None:
+        job = _PreviewJob(
+            image=image,
+            timestamp=timestamp,
+            model=model,
+            detections=detections,
+            hands=hands,
+            body=body,
+            inference_model=inference_model,
+        )
+        with self._preview_lock:
+            self._preview_job = job
+            self._preview_ready.set()
+
+    def _preview_loop(self) -> None:
+        while not self._preview_stop.is_set():
+            self._preview_ready.wait(0.1)
+            with self._preview_lock:
+                job = self._preview_job
+                self._preview_job = None
+                self._preview_ready.clear()
+            if self._preview_stop.is_set():
+                return
+            if job is None:
+                continue
+            now = time.monotonic()
+            if (
+                now < self._pipeline_backpressure_until
+                and now - self._last_preview_render < 0.1
+            ):
+                # Keep the UI alive during sustained tracking load, but let
+                # the tracking pipeline win the CPU/GIL most of the time.
+                continue
+            try:
+                self._render_preview(job)
+            except Exception:
+                LOGGER.debug("preview rendering failed", exc_info=True)
+            self._last_preview_render = time.monotonic()
+
+    def _render_preview(self, job: _PreviewJob) -> None:
+        preview_started = time.perf_counter()
+        now = time.monotonic()
+        driver_poses = None
+        if self.markers is not None:
+            try:
+                published = self.state.driver_frame()
+                if published is not None:
+                    driver_frame, frame_time, prediction_ms = published
+                    driver_poses = build_driver_previews(
+                        driver_frame, frame_time, now, prediction_ms
+                    )
+            except Exception:
+                driver_poses = None
+        mirror = bool(getattr(self.config.camera, "mirror_preview", False))
+        mirror_cv2 = None
+        if mirror:
+            try:
+                import cv2
+
+                mirror_cv2 = cv2
+            except ImportError:
+                pass
+        preview_cv2 = (
+            MirroredTextCv2(mirror_cv2) if mirror_cv2 is not None else None
+        )
+        overlay = job.image.copy()
+        if self.markers is not None and (job.detections or driver_poses is not None):
+            try:
+                self.markers.draw(
+                    overlay,
+                    job.detections,
+                    now=now,
+                    driver_poses=driver_poses,
+                    marker_devices=self._marker_devices,
+                    cv2_module=preview_cv2,
+                    model=job.model,
+                )
+            except Exception:
+                pass
+        if self.hands is not None and job.hands:
+            try:
+                self.hands.draw(
+                    overlay,
+                    job.hands,
+                    cv2_module=preview_cv2,
+                    model=job.inference_model or job.model,
+                )
+            except Exception:
+                pass
+        if self.body is not None and job.body is not None:
+            try:
+                self.body.draw(
+                    overlay,
+                    job.body,
+                    cv2_module=preview_cv2,
+                    model=job.inference_model or job.model,
+                )
+            except Exception:
+                pass
+        if mirror:
+            # Mirror the annotated preview so overlays remain aligned while
+            # tracking keeps using the unmirrored frame.  Text was queued by
+            # ``MirroredTextCv2`` and is replayed after the flip so glyphs stay
+            # readable instead of reversing. cv2.flip is ~20x faster than
+            # slicing + ascontiguousarray at 720p/1080p (0.1-0.5 ms versus
+            # 5-11 ms), which keeps the preview from stealing frame budget.
+            if mirror_cv2 is not None:
+                overlay = mirror_cv2.flip(overlay, 1)
+                if preview_cv2 is not None:
+                    try:
+                        preview_cv2.replay(overlay)
+                    except Exception:
+                        pass
+            else:
+                overlay = np.ascontiguousarray(overlay[:, ::-1])
+        self.state.set_preview(overlay, job.timestamp)
+        elapsed_ms = (time.perf_counter() - preview_started) * 1000.0
+        with self._preview_timing_lock:
+            self._preview_timings.append(elapsed_ms)
+
+    def _feed_loop(self) -> None:
+        """Capture frames in order and prepare marker corners off the main loop."""
+        output = self._prepared_queue
+        if output is None:
+            return
         last_sequence = -1
         last_source = ""
-        preview_interval = 1.0 / max(
-            1, int(getattr(self.config.ui, "preview_fps", 30))
-        )
-        next_preview = 0.0
         while not self._stop.is_set():
-            frame = self.camera.latest()
+            wait_next = getattr(self.camera, "wait_frame", None)
+            frame = None
+            if callable(wait_next):
+                try:
+                    frame = wait_next(last_sequence, timeout=0.005)
+                except Exception:
+                    frame = None
+            if frame is None:
+                frame = self.camera.latest()
             if frame is None:
                 self._stop.wait(0.01)
                 continue
@@ -451,77 +963,159 @@ class TrackingWorker:
                 last_source = frame.source
                 last_sequence = frame.sequence
             elif frame.sequence == last_sequence:
-                self._stop.wait(0.002)
+                # Poll at 1 ms rather than 2 ms.  At 120 Hz a 2 ms wait adds
+                # up to a quarter of a frame of scheduling latency and makes
+                # an otherwise idle loop occasionally miss a camera tick.
+                self._stop.wait(0.001)
                 continue
             elif frame.sequence > last_sequence:
                 self.frames_skipped += frame.sequence - last_sequence - 1
             last_sequence = frame.sequence
+
+            model = self._camera_model(frame)
+            prepared = None
+            error: Optional[BaseException] = None
+            markers = self.markers
+            if markers is not None:
+                try:
+                    gray = getattr(frame, "gray", None)
+                    detection_gray = getattr(frame, "detection_gray", None)
+                    prepared = markers._prepare_detection(
+                        frame.image,
+                        frame.timestamp,
+                        model=model,
+                        gray=gray,
+                        detection_gray=detection_gray,
+                        marker_ids=getattr(frame, "marker_ids", None),
+                        marker_corners=getattr(frame, "marker_corners", None),
+                        marker_scale=getattr(frame, "marker_scale", None),
+                        width=int(getattr(frame, "width", 0) or 0),
+                        height=int(getattr(frame, "height", 0) or 0),
+                    )
+                except Exception as exc:  # keep tracking alive across OpenCV hiccups
+                    error = exc
+            item = _PreparedFrame(
+                image=frame.image,
+                timestamp=frame.timestamp,
+                model=model,
+                prepared=prepared,
+                error=error,
+                inference_rgb=getattr(frame, "inference_rgb", None),
+                width=int(getattr(frame, "width", 0) or 0),
+                height=int(getattr(frame, "height", 0) or 0),
+            )
+            while not self._stop.is_set():
+                put_started = time.monotonic()
+                try:
+                    output.put(item, timeout=0.05)
+                    if time.monotonic() - put_started > 0.001:
+                        # The tracking thread is behind: ease off preview
+                        # work until the queue drains again.
+                        self._pipeline_backpressure_until = put_started + 0.5
+                    break
+                except queue.Full:
+                    self._pipeline_backpressure_until = time.monotonic() + 0.5
+                    continue
+
+    def _loop(self) -> None:
+        input_queue = self._prepared_queue
+        if input_queue is None:
+            return
+        preview_interval = 1.0 / max(
+            1, int(getattr(self.config.ui, "preview_fps", 30))
+        )
+        next_preview = 0.0
+        while not self._stop.is_set():
+            try:
+                item = input_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if self._stop.is_set():
+                break
             self.frames_processed += 1
 
             started = time.perf_counter()
-            image = frame.image
-            timestamp = frame.timestamp
-            model = self._camera_model(frame)
+            image = item.image
+            timestamp = item.timestamp
+            model = item.model
             detections = {}
 
             if self.markers is not None:
-                self.markers.model = model
-                try:
-                    detections = self.markers.detect(image, timestamp)
-                    self.state.set_markers(detections, timestamp)
-                    # Feed the camera's exposure loop with how complete the
-                    # currently visible boards are.  A board that produced no
-                    # markers at all is not counted as expected, so pointing
-                    # the camera at a wall does not drive exposure.
-                    detected_markers = sum(
-                        len(detection.marker_ids) for detection in detections.values()
-                    )
-                    visible_markers = sum(
-                        len(self.boards[name].markers)
-                        for name, detection in detections.items()
-                        if name in self.boards
-                    )
-                    self.camera.report_marker_detection(
-                        detected_markers, visible_markers
-                    )
-                except Exception as exc:  # keep tracking alive across OpenCV hiccups
-                    LOGGER.debug("marker tracking failed: %s", exc)
+                if item.error is not None:
+                    LOGGER.debug("marker tracking failed: %s", item.error)
+                elif item.prepared is not None:
+                    try:
+                        detections = self.markers._finish_detection(item.prepared)
+                        self.state.set_markers(detections, timestamp)
+                        # Feed the camera's exposure loop with how complete the
+                        # currently visible boards are.  A board that produced no
+                        # markers at all is not counted as expected, so pointing
+                        # the camera at a wall does not drive exposure.
+                        detected_markers = sum(
+                            len(detection.marker_ids)
+                            for detection in detections.values()
+                        )
+                        visible_markers = sum(
+                            len(self.boards[detection.board].markers)
+                            for detection in detections.values()
+                            if detection.board in self.boards
+                        )
+                        self.camera.report_marker_detection(
+                            detected_markers, visible_markers
+                        )
+                    except Exception as exc:  # keep tracking alive across OpenCV hiccups
+                        LOGGER.debug("marker tracking failed: %s", exc)
             if self.inference is not None:
-                self.inference.submit(image, timestamp, model)
+                self.inference.submit(
+                    image,
+                    timestamp,
+                    model,
+                    inference_rgb=item.inference_rgb,
+                    frame_size=(item.width, item.height),
+                )
             results = self.inference.latest() if self.inference is not None else None
             hands = {}
             body = None
+            inference_model = model
             if results is not None and abs(results[0] - timestamp) <= 0.12:
                 hands = results[1]
                 body = results[2]
+                if results[3] is not None:
+                    inference_model = results[3]
             inference_ms = (
                 self.inference.inference_ms if self.inference is not None else 0.0
             )
 
             # Drawing and publishing a 720p preview at 120 Hz costs more than
-            # marker detection. The UI only refreshes at ``preview_fps``, so
-            # build the annotated copy at that rate and leave the captured
-            # image untouched otherwise.
-            now = time.monotonic()
-            if now >= next_preview:
-                next_preview = now + preview_interval
-                overlay = image.copy()
-                if self.markers is not None and detections:
-                    try:
-                        self.markers.draw(overlay, detections)
-                    except Exception:
-                        pass
-                if self.hands is not None and hands:
-                    try:
-                        self.hands.draw(overlay, hands)
-                    except Exception:
-                        pass
-                if self.body is not None and body is not None:
-                    try:
-                        self.body.draw(overlay, body)
-                    except Exception:
-                        pass
-                self.state.set_preview(overlay, timestamp)
+            # marker detection.  The UI only refreshes at ``preview_fps``, so
+            # hand the annotated copy to a dedicated worker at that rate.
+            # The tracking thread never blocks on preview drawing/mirroring;
+            # only the newest pending preview is kept so the image stays fresh.
+            # On the CUDA path ``image`` is only present at the preview
+            # cadence, so frames without BGR are simply skipped without
+            # advancing the schedule (which would lose the next colored frame).
+            if image is not None:
+                now = time.monotonic()
+                if now + preview_interval * 0.25 >= next_preview:
+                    # Advance the schedule from the previous tick instead of
+                    # from ``now``.  Resetting to ``now + interval`` after
+                    # annotation lets a few milliseconds of detection latency
+                    # drift past the next 30 Hz camera frame whenever the
+                    # source also runs at 30 Hz, cutting the real preview rate
+                    # to ~20 updates/s.  The early window absorbs sub-frame
+                    # jitter from the decoder cadence.
+                    next_preview += preview_interval
+                    if next_preview <= now:
+                        next_preview = now + preview_interval
+                    self._submit_preview(
+                        image,
+                        timestamp,
+                        model,
+                        detections,
+                        hands,
+                        body,
+                        inference_model=inference_model,
+                    )
 
             stats = self.camera.stats()
             self.state.set_status(
@@ -559,6 +1153,7 @@ class FusionWorker:
         self.on_frame = on_frame
         self.rate_hz = max(30, int(rate_hz))
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._last_phone_sequence: Optional[int] = None
@@ -575,27 +1170,55 @@ class FusionWorker:
     def last_frame(self) -> Optional[ComposedFrame]:
         return self._last_frame
 
+    @property
+    def frames(self) -> int:
+        """Number of composed frames published so far."""
+        return int(self._frames)
+
     def start(self) -> None:
-        if self._running:
-            return
-        self._stop.clear()
-        self._running = True
-        self._started_at = time.monotonic()
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-fusion", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            old = self._thread
+            if old is not None:
+                if old.is_alive():
+                    LOGGER.warning(
+                        "fusion worker is still stopping; not starting another worker"
+                    )
+                    return
+                self._thread = None
+            self._stop.clear()
+            self._running = True
+            self._started_at = time.monotonic()
+            thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-fusion", daemon=True
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._running = False
+                self._stop.set()
+                raise
         LOGGER.info("fusion worker started at %d Hz", self.rate_hz)
 
     def stop(self) -> None:
-        if not self._running and self._thread is None:
-            return
-        self._running = False
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        LOGGER.info("fusion worker stopped")
+        with self._lifecycle_lock:
+            if not self._running and self._thread is None:
+                # A headless caller may have used step() without start(); never
+                # leave a stale composed frame pointing at preview state.
+                self.state.clear_driver_frame()
+                return
+            self._running = False
+            self._stop.set()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if not thread.is_alive():
+                    self._thread = None
+            self.state.clear_driver_frame()
+            LOGGER.info("fusion worker stopped")
 
     def step(self, now: Optional[float] = None) -> ComposedFrame:
         """Compose and publish one frame (also used by headless/tests)."""
@@ -626,6 +1249,10 @@ class FusionWorker:
         frame = self.composer.update(snapshot, stamp)
         self._last_frame = frame
         self._frames += 1
+        prediction_ms = getattr(
+            self.driver, "prediction_ms", self.config.tracking.pose_prediction_ms
+        )
+        self.state.set_driver_frame(frame, stamp, prediction_ms)
         self.driver.update_frame(frame, stamp)
         if self.on_frame is not None:
             try:

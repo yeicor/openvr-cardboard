@@ -21,11 +21,16 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
 import numpy as np
+
+try:
+    from . import _native  # type: ignore[attr-defined]
+except Exception:  # optional native extension; pure Python remains the fallback
+    _native = None
 
 from .mathutil import (
     IDENTITY,
@@ -41,6 +46,11 @@ from .mathutil import (
 _EPS = 1e-9
 LOGGER = logging.getLogger(__name__)
 
+# Read-only identity template copied for the sparse 12-state transition
+# matrix.  Two tiny dense BLAS products (F P F^T) are measurably faster than
+# four strided slice updates while matching the dense reference to round-off.
+_PROPAGATION_EYE = np.eye(12, dtype=np.float64)
+
 
 class TrackingState(str, Enum):
     """Per-board tracking states exposed to the UI and diagnostics."""
@@ -53,12 +63,63 @@ class TrackingState(str, Enum):
 
 
 def _safe_sigma(covariance: np.ndarray) -> float:
-    """Largest axis standard deviation of a 3x3 covariance."""
+    """Largest axis standard deviation of a 3x3 covariance.
+
+    Closed-form symmetric 3x3 eigenvalues are ~3x faster than calling
+    ``np.linalg.eigvalsh`` and this property is sampled multiple times per
+    board per frame by the tracking and fusion paths.
+    """
     try:
-        values = np.linalg.eigvalsh(np.asarray(covariance, dtype=np.float64))
-        return float(math.sqrt(max(0.0, float(values[-1]))))
+        if _native is not None:
+            value = _native.safe_sigma3(covariance)
+            if value is not None and value is not NotImplemented:
+                return float(value)
+        cov = covariance
+        a = float(cov[0, 0])
+        b = float(cov[1, 1])
+        c = float(cov[2, 2])
+        d = 0.5 * float(cov[0, 1] + cov[1, 0])
+        e = 0.5 * float(cov[0, 2] + cov[2, 0])
+        f = 0.5 * float(cov[1, 2] + cov[2, 1])
+        mean = (a + b + c) / 3.0
+        p1 = d * d + e * e + f * f
+        p2 = (a - mean) ** 2 + (b - mean) ** 2 + (c - mean) ** 2 + 2.0 * p1
+        p = math.sqrt(max(0.0, p2 / 6.0))
+        if p < 1e-30:
+            return math.sqrt(max(0.0, max(a, b, c)))
+        inv_p = 1.0 / p
+        b00 = (a - mean) * inv_p
+        b11 = (b - mean) * inv_p
+        b22 = (c - mean) * inv_p
+        b01 = d * inv_p
+        b02 = e * inv_p
+        b12 = f * inv_p
+        det = (
+            b00 * (b11 * b22 - b12 * b12)
+            - b01 * (b01 * b22 - b12 * b02)
+            + b02 * (b01 * b12 - b11 * b02)
+        )
+        r = max(-1.0, min(1.0, det * 0.5))
+        phi = math.acos(r) / 3.0
+        largest = mean + 2.0 * p * math.cos(phi)
+        return math.sqrt(max(0.0, largest))
     except Exception:
         return float("inf")
+
+
+def _covariance_sigmas(covariance: np.ndarray) -> tuple[float, float]:
+    """Return position and orientation sigma from a 12x12 covariance."""
+    if _native is not None:
+        try:
+            result = _native.ekf_sigmas(covariance)
+            if result is not None and result is not NotImplemented:
+                return float(result[0]), float(result[1])
+        except Exception:
+            pass
+    return (
+        _safe_sigma(covariance[0:3, 0:3]),
+        _safe_sigma(covariance[6:9, 6:9]),
+    )
 
 
 @dataclass(slots=True)
@@ -80,24 +141,72 @@ class ObjectMeasurement:
     image_sigma_px: float = 1.0
     board_area_fraction: float = 0.0
     marker_ids: tuple[int, ...] = ()
+    # Size of the board's central/primary marker in the image.  A close board
+    # often pushes its small peripheral markers out of frame, leaving only the
+    # large central marker; this evidence distinguishes that reliable case
+    # from a lone tiny peripheral false positive.
+    primary_marker_side_px: float = 0.0
+    primary_marker_fraction: float = 0.0
     raw_position: Optional[np.ndarray] = None
     raw_rotation: Optional[np.ndarray] = None
+    valid: bool = field(init=False, default=True)
 
     def __post_init__(self) -> None:
+        valid = True
         self.position = np.asarray(self.position, dtype=np.float64).reshape(3)
-        self.rotation = normalize(self.rotation)
+        if not np.all(np.isfinite(self.position)):
+            valid = False
+        try:
+            raw_rotation = np.asarray(self.rotation, dtype=np.float64).reshape(4)
+        except (TypeError, ValueError):
+            raw_rotation = None
+        if (
+            raw_rotation is not None
+            and np.all(np.isfinite(raw_rotation))
+            and float(np.linalg.norm(raw_rotation)) >= 1e-12
+        ):
+            self.rotation = normalize(raw_rotation)
+        else:
+            # Keep corrupt orientations invalid instead of silently replacing
+            # them with identity, which looks like a 180-degree tracking snap.
+            self.rotation = np.full(4, np.nan, dtype=np.float64)
+            valid = False
         self.position_covariance = np.asarray(
             self.position_covariance, dtype=np.float64
         ).reshape(3, 3)
         self.orientation_covariance = np.asarray(
             self.orientation_covariance, dtype=np.float64
         ).reshape(3, 3)
-        self.confidence = float(max(0.01, min(1.0, self.confidence)))
+        if not np.all(np.isfinite(self.position_covariance)):
+            valid = False
+        if not np.all(np.isfinite(self.orientation_covariance)):
+            valid = False
+        try:
+            confidence_value = float(self.confidence)
+        except (TypeError, ValueError):
+            confidence_value = 0.0
+            valid = False
+        # NaN compares false against both clamp bounds, so an unguarded
+        # min/max would turn it into maximum confidence.
+        if not math.isfinite(confidence_value):
+            confidence_value = 0.0
+            valid = False
+        self.confidence = max(0.01, min(1.0, confidence_value))
+        try:
+            reprojection = float(self.reprojection_error)
+        except (TypeError, ValueError):
+            reprojection = math.inf
+            valid = False
+        if not math.isfinite(reprojection):
+            valid = False
         self.marker_ids = tuple(int(value) for value in self.marker_ids)
+        self.primary_marker_side_px = max(0.0, float(self.primary_marker_side_px))
+        self.primary_marker_fraction = max(0.0, float(self.primary_marker_fraction))
         if self.raw_position is not None:
             self.raw_position = np.asarray(self.raw_position, dtype=np.float64).reshape(3)
         if self.raw_rotation is not None:
             self.raw_rotation = normalize(self.raw_rotation)
+        self.valid = valid
 
     @property
     def position_sigma(self) -> float:
@@ -213,6 +322,13 @@ class _ErrorStateEkf:
         self.nis_history: deque[float] = deque(maxlen=2000)
         self.nis_total = 0
         self.nis_gate_rejections = 0
+        # Optional persistent C engine holding borrowed pointers to the state
+        # arrays above.  Keeping it across frames removes the 23-argument
+        # buffer/float marshalling from the EKF hot path while the Python
+        # arrays remain the source of truth and the fallback path is intact.
+        self._native_engine = None
+        self._native_bound = None
+        self._native_config = None
 
     # ------------------------------------------------------------------
     # Initialisation and resets
@@ -225,33 +341,36 @@ class _ErrorStateEkf:
         position_sigma: float = 0.02,
         orientation_sigma: float = 0.08,
     ) -> None:
-        self.position = np.asarray(position, dtype=np.float64).reshape(3).copy()
-        self.rotation = normalize(rotation)
-        self.velocity = np.zeros(3, dtype=np.float64)
-        self.angular_velocity = np.zeros(3, dtype=np.float64)
-        self.linear_acceleration = np.zeros(3, dtype=np.float64)
-        self.angular_acceleration = np.zeros(3, dtype=np.float64)
-        self.covariance = np.diag(
-            [
-                position_sigma**2,
-                position_sigma**2,
-                position_sigma**2,
-                0.5**2,
-                0.5**2,
-                0.5**2,
-                orientation_sigma**2,
-                orientation_sigma**2,
-                orientation_sigma**2,
-                0.6**2,
-                0.6**2,
-                0.6**2,
-            ]
-        )
+        # Update the existing arrays in place so a bound native engine keeps
+        # its pointers valid across reacquisition resets.
+        self.position[:] = np.asarray(position, dtype=np.float64).reshape(3)
+        self.rotation[:] = normalize(rotation)
+        self.velocity[:] = 0.0
+        self.angular_velocity[:] = 0.0
+        self.linear_acceleration[:] = 0.0
+        self.angular_acceleration[:] = 0.0
+        self.covariance[:] = 0.0
+        self.covariance[0, 0] = position_sigma**2
+        self.covariance[1, 1] = position_sigma**2
+        self.covariance[2, 2] = position_sigma**2
+        self.covariance[3, 3] = 0.5**2
+        self.covariance[4, 4] = 0.5**2
+        self.covariance[5, 5] = 0.5**2
+        self.covariance[6, 6] = orientation_sigma**2
+        self.covariance[7, 7] = orientation_sigma**2
+        self.covariance[8, 8] = orientation_sigma**2
+        self.covariance[9, 9] = 0.6**2
+        self.covariance[10, 10] = 0.6**2
+        self.covariance[11, 11] = 0.6**2
         self.initialized = True
         self.update_count = 0
         self.rejected_count = 0
-        self.last_update_time = float(timestamp)
-        self.last_measurement_time = float(timestamp)
+        stamp = float(timestamp)
+        if math.isfinite(stamp):
+            if stamp > self.last_update_time:
+                self.last_update_time = stamp
+            if stamp > self.last_measurement_time:
+                self.last_measurement_time = stamp
         self.nis_history.clear()
         self.nis_total = 0
         self.nis_gate_rejections = 0
@@ -276,9 +395,122 @@ class _ErrorStateEkf:
         amount = amount * amount * (3.0 - 2.0 * amount)
         return self.static_noise_scale + (1.0 - self.static_noise_scale) * amount
 
-    def _propagate(self, state: dict, dt: float, acceleration_gain: float) -> None:
+    def _native_filter_engine(self):
+        """Return a configured native engine bound to this filter, if any."""
+        module = _native
+        if module is None:
+            return None
+        engine_cls = getattr(module, "EkfEngine", None)
+        if engine_cls is None:
+            return None
+        engine = self._native_engine
+        if engine is None:
+            engine = engine_cls()
+            self._native_engine = engine
+            self._native_bound = None
+            self._native_config = None
+        bound = self._native_bound
+        if (
+            bound is None
+            or bound[0] is not self.position
+            or bound[1] is not self.velocity
+            or bound[2] is not self.rotation
+            or bound[3] is not self.angular_velocity
+            or bound[4] is not self.linear_acceleration
+            or bound[5] is not self.angular_acceleration
+            or bound[6] is not self.covariance
+        ):
+            try:
+                result = engine.bind(
+                    self.position,
+                    self.velocity,
+                    self.rotation,
+                    self.angular_velocity,
+                    self.linear_acceleration,
+                    self.angular_acceleration,
+                    self.covariance,
+                )
+            except Exception:
+                return None
+            if result is not True:
+                self._native_bound = None
+                return None
+            self._native_bound = (
+                self.position,
+                self.velocity,
+                self.rotation,
+                self.angular_velocity,
+                self.linear_acceleration,
+                self.angular_acceleration,
+                self.covariance,
+            )
+        config = (
+            self.linear_acceleration_noise,
+            self.angular_acceleration_noise,
+            self.adaptive_noise,
+            self.static_noise_scale,
+            self.stationary_speed_m_s,
+            self.moving_speed_m_s,
+            self.acceleration_tau_s,
+            self.acceleration_clamp,
+            self.angular_acceleration_clamp,
+        )
+        if config != self._native_config:
+            try:
+                result = engine.configure(*config)
+            except Exception:
+                return None
+            if result is not True:
+                self._native_config = None
+                return None
+            self._native_config = config
+        return engine
+
+    def _propagate(
+        self,
+        state: dict,
+        dt: float,
+        acceleration_gain: float,
+        *,
+        stabilize: bool = True,
+    ) -> None:
         if dt <= 0.0:
             return
+        if _native is not None:
+            try:
+                out_pos = np.empty(3, dtype=np.float64)
+                out_vel = np.empty(3, dtype=np.float64)
+                out_rot = np.empty(4, dtype=np.float64)
+                out_cov = np.empty((12, 12), dtype=np.float64)
+                result = _native.ekf_propagate(
+                    state["position"],
+                    state["velocity"],
+                    state["rotation"],
+                    state["angular_velocity"],
+                    self.linear_acceleration,
+                    state["covariance"],
+                    float(dt),
+                    float(acceleration_gain),
+                    self.linear_acceleration_noise,
+                    self.angular_acceleration_noise,
+                    self.adaptive_noise,
+                    self.static_noise_scale,
+                    self.stationary_speed_m_s,
+                    self.moving_speed_m_s,
+                    bool(stabilize),
+                    out_pos,
+                    out_vel,
+                    out_rot,
+                    out_cov,
+                )
+                if result is not NotImplemented:
+                    state["position"] = out_pos
+                    state["velocity"] = out_vel
+                    state["rotation"] = out_rot
+                    state["covariance"] = out_cov
+                    return
+            except Exception:
+                pass
         acceleration = self.linear_acceleration * acceleration_gain
         state["position"] = (
             state["position"]
@@ -286,27 +518,84 @@ class _ErrorStateEkf:
             + 0.5 * acceleration * dt * dt
         )
         state["velocity"] = state["velocity"] + acceleration * dt
-        state["rotation"] = normalize(
-            multiply(from_rotvec(state["angular_velocity"] * dt), state["rotation"])
-        )
+        angular = state["angular_velocity"]
+        ax = float(angular[0])
+        ay = float(angular[1])
+        az = float(angular[2])
+        if abs(ax) + abs(ay) + abs(az) > 1e-12:
+            # Inline from_rotvec(angular * dt) * rotation followed by
+            # normalisation; this runs on every fusion tick and avoids three
+            # temporary quaternion arrays.
+            dx = ax * dt
+            dy = ay * dt
+            dz = az * dt
+            angle = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if angle < 1e-12:
+                qdx = qdy = qdz = 0.0
+                qdw = 1.0
+            else:
+                half = 0.5 * angle
+                scale = math.sin(half) / angle
+                qdx = dx * scale
+                qdy = dy * scale
+                qdz = dz * scale
+                qdw = math.cos(half)
+            current = state["rotation"]
+            rx = float(current[0])
+            ry = float(current[1])
+            rz = float(current[2])
+            rw = float(current[3])
+            qx = qdw * rx + qdx * rw + qdy * rz - qdz * ry
+            qy = qdw * ry - qdx * rz + qdy * rw + qdz * rx
+            qz = qdw * rz + qdx * ry - qdy * rx + qdz * rw
+            qw = qdw * rw - qdx * rx - qdy * ry - qdz * rz
+            length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if not math.isfinite(length) or length < 1e-12:
+                state["rotation"] = IDENTITY.copy()
+            else:
+                inv = 1.0 / length
+                state["rotation"] = np.array(
+                    [qx * inv, qy * inv, qz * inv, qw * inv],
+                    dtype=np.float64,
+                )
+        else:
+            state["rotation"] = normalize(state["rotation"])
 
-        transition = np.eye(12, dtype=np.float64)
-        transition[0:3, 3:6] = np.eye(3) * dt
-        transition[6:9, 9:12] = np.eye(3) * dt
-
-        sa = self.linear_acceleration_noise * self._linear_noise_scale(
-            float(np.linalg.norm(state["velocity"]))
+        velocity = state["velocity"]
+        speed = math.sqrt(
+            float(velocity[0]) ** 2
+            + float(velocity[1]) ** 2
+            + float(velocity[2]) ** 2
         )
+        sa = self.linear_acceleration_noise * self._linear_noise_scale(speed)
         sal = self.angular_acceleration_noise
-        process = np.zeros((12, 12), dtype=np.float64)
-        process[0:3, 0:3] = np.eye(3) * (sa * dt * dt * 0.5) ** 2
-        process[3:6, 3:6] = np.eye(3) * (sa * dt) ** 2
-        process[6:9, 6:9] = np.eye(3) * (sal * dt * dt * 0.5) ** 2
-        process[9:12, 9:12] = np.eye(3) * (sal * dt) ** 2
-        state["covariance"] = (
-            transition @ state["covariance"] @ transition.T + process
-        )
-        state["covariance"] = self._stabilize_covariance(state["covariance"])
+        q_pos = (sa * dt * dt * 0.5) ** 2
+        q_vel = (sa * dt) ** 2
+        q_rot = (sal * dt * dt * 0.5) ** 2
+        q_omega = (sal * dt) ** 2
+        transition = _PROPAGATION_EYE.copy()
+        transition[0, 3] = dt
+        transition[1, 4] = dt
+        transition[2, 5] = dt
+        transition[6, 9] = dt
+        transition[7, 10] = dt
+        transition[8, 11] = dt
+        covariance = (transition @ state["covariance"]) @ transition.T
+        covariance[0, 0] += q_pos
+        covariance[1, 1] += q_pos
+        covariance[2, 2] += q_pos
+        covariance[3, 3] += q_vel
+        covariance[4, 4] += q_vel
+        covariance[5, 5] += q_vel
+        covariance[6, 6] += q_rot
+        covariance[7, 7] += q_rot
+        covariance[8, 8] += q_rot
+        covariance[9, 9] += q_omega
+        covariance[10, 10] += q_omega
+        covariance[11, 11] += q_omega
+        if stabilize:
+            covariance = self._stabilize_covariance(covariance)
+        state["covariance"] = covariance
 
     def _copy_state(self) -> dict:
         return {
@@ -326,7 +615,16 @@ class _ErrorStateEkf:
         make a solve fail or produce a huge gain.  A 1e-12 floor is far below
         any physical uncertainty, so it only removes numerical noise.
         """
-        covariance = 0.5 * (covariance + covariance.T)
+        covariance = covariance + covariance.T
+        covariance *= 0.5
+        try:
+            # Cholesky is the cheap positive-definite check; only pay for the
+            # full eigendecomposition if rounding has actually pushed an
+            # eigenvalue negative.
+            np.linalg.cholesky(covariance)
+            return covariance
+        except np.linalg.LinAlgError:
+            pass
         try:
             values, vectors = np.linalg.eigh(covariance)
         except np.linalg.LinAlgError:
@@ -376,156 +674,76 @@ class _ErrorStateEkf:
             return self._copy_state(), 0.0
         horizon = max(0.0, float(timestamp) - self.last_update_time)
         limited = min(horizon, self.max_prediction_s) if self.max_prediction_s > 0 else horizon
-        state = self._copy_state()
-        self._propagate(state, limited, self._acceleration_gain(limited))
+        if limited > 0.0:
+            # ``_propagate`` allocates fresh pose arrays and a fresh covariance
+            # matrix, so the filter's own arrays can be read without copying
+            # them first.  Predicted covariance is only read for its sigma in
+            # ``pose_at``, never stored back into the filter, so the expensive
+            # positive-definiteness check can be skipped on this throwaway copy.
+            engine = self._native_filter_engine()
+            if engine is not None:
+                out_pos = np.empty(3, dtype=np.float64)
+                out_vel = np.empty(3, dtype=np.float64)
+                out_rot = np.empty(4, dtype=np.float64)
+                out_cov = np.empty((12, 12), dtype=np.float64)
+                try:
+                    result = engine.predict(
+                        limited, out_pos, out_vel, out_rot, out_cov
+                    )
+                except Exception:
+                    result = None
+                if result is True:
+                    return {
+                        "position": out_pos,
+                        "velocity": out_vel,
+                        "rotation": out_rot,
+                        # Angular velocity is constant over the prediction
+                        # horizon, but the caller receives a snapshot that
+                        # must not alias the live filter array.
+                        "angular_velocity": self.angular_velocity.copy(),
+                        "covariance": out_cov,
+                    }, limited
+            state = self._nominal_state()
+            self._propagate(
+                state,
+                limited,
+                self._acceleration_gain(limited),
+                stabilize=False,
+            )
+            state["angular_velocity"] = self.angular_velocity.copy()
+        else:
+            state = self._copy_state()
         return state, limited
 
     # ------------------------------------------------------------------
     # Measurement update
     # ------------------------------------------------------------------
-    def update(
-        self,
-        position,
-        rotation,
-        position_covariance,
-        orientation_covariance,
-        confidence: float,
-        timestamp: float,
-    ) -> Optional[dict]:
-        """Apply one pose measurement.
+    def _advance_clock(self, timestamp: float) -> None:
+        """Advance the filter clock after a propagated measurement rejection.
 
-        Returns a diagnostics dictionary when the measurement was accepted and
-        ``None`` when it was rejected by the innovation gate.  A rejected
-        measurement leaves the state unchanged.
+        The state is propagated before the innovation gate is evaluated, so a
+        rejection still consumes the elapsed ``dt``.  Keeping the old clock
+        would propagate the same interval again on the next update or
+        prediction.
         """
-        if not self.initialized:
-            self.reset(position, rotation, timestamp)
-            self.last_measurement_time = float(timestamp)
-            self.last_confidence = float(confidence)
-            return {"accepted": True, "nis": 0.0, "correction": 0.0, "angle": 0.0}
+        stamp = float(timestamp)
+        if math.isfinite(stamp) and stamp > self.last_update_time:
+            self.last_update_time = stamp
 
-        dt = max(0.0, float(timestamp) - self.last_update_time)
-        if dt > 0.0:
-            state = self._nominal_state()
-            self._propagate(state, dt, self._acceleration_gain(dt))
-            self.position = state["position"]
-            self.velocity = state["velocity"]
-            self.rotation = state["rotation"]
-            self.angular_velocity = state["angular_velocity"]
-            self.covariance = state["covariance"]
-
-        measured_position = np.asarray(position, dtype=np.float64).reshape(3)
-        measured_rotation = normalize(rotation)
-        residual_position = measured_position - self.position
-        residual_rotation = to_rotvec(multiply(measured_rotation, conjugate(self.rotation)))
-
-        position_covariance = np.asarray(position_covariance, dtype=np.float64).reshape(3, 3)
-        orientation_covariance = np.asarray(
-            orientation_covariance, dtype=np.float64
-        ).reshape(3, 3)
-        # A less reliable detection gets a larger measurement covariance.
-        scale = 1.0 / max(0.05, min(1.0, float(confidence)))
-        measurement_covariance = np.zeros((6, 6), dtype=np.float64)
-        measurement_covariance[0:3, 0:3] = position_covariance * scale
-        measurement_covariance[3:6, 3:6] = orientation_covariance * scale
-
-        observation = np.zeros((6, 12), dtype=np.float64)
-        observation[0:3, 0:3] = np.eye(3)
-        observation[3:6, 6:9] = np.eye(3)
-
-        innovation_covariance = (
-            observation @ self.covariance @ observation.T + measurement_covariance
-        )
-        residual = np.concatenate([residual_position, residual_rotation])
-        try:
-            solved = np.linalg.solve(innovation_covariance, residual)
-            nis = float(residual @ solved)
-        except np.linalg.LinAlgError:
-            nis = float("inf")
-
-        gate = 25.0  # chi-square 6 DOF, ~99.97%
-        if not math.isfinite(nis):
-            self.rejected_count += 1
-            self.nis_gate_rejections += 1
-            return None
-        if nis > gate:
-            # Down-weight instead of immediately discarding: one bad pixel
-            # cluster should not freeze tracking, but two consecutive gross
-            # outliers trigger the reacquisition path in TrackedObject.
-            self.nis_gate_rejections += 1
-            inflation = min(64.0, nis / gate)
-            measurement_covariance *= inflation
-            innovation_covariance = (
-                observation @ self.covariance @ observation.T + measurement_covariance
-            )
-            try:
-                solved = np.linalg.solve(innovation_covariance, residual)
-                nis = float(residual @ solved)
-            except np.linalg.LinAlgError:
-                self.rejected_count += 1
-                return None
-            if nis > gate * 2.0:
-                self.rejected_count += 1
-                return None
-
-        try:
-            # Kalman gain K = P H^T S^-1.  Solve S X = H P and transpose
-            # instead of forming S^-1, which is slower and less stable.
-            gain = np.linalg.solve(
-                innovation_covariance, observation @ self.covariance
-            ).T
-        except np.linalg.LinAlgError:
-            self.rejected_count += 1
-            return None
-        correction = gain @ residual
-        if not np.all(np.isfinite(correction)):
-            self.rejected_count += 1
-            return None
-
-        previous_velocity = self.velocity.copy()
-        previous_angular_velocity = self.angular_velocity.copy()
-        self.position = self.position + correction[0:3]
-        self.velocity = self.velocity + correction[3:6]
-        self.rotation = normalize(
-            multiply(from_rotvec(correction[6:9]), self.rotation)
-        )
-        self.angular_velocity = self.angular_velocity + correction[9:12]
-
-        identity = np.eye(12, dtype=np.float64)
-        residual_gain = identity - gain @ observation
-        self.covariance = (
-            residual_gain @ self.covariance @ residual_gain.T
-            + gain @ measurement_covariance @ gain.T
-        )
-        self.covariance = self._stabilize_covariance(self.covariance)
-
-        # Acceleration is derived from the velocity correction, then smoothed
-        # with a time-aware first-order filter.  A genuine direction change
-        # produces a large correction in one frame; the smoothing prevents
-        # that single frame from driving the prediction.
-        if dt > 1e-3:
-            measured_acceleration = (self.velocity - previous_velocity) / dt
-            measured_angular_acceleration = (
-                self.angular_velocity - previous_angular_velocity
-            ) / dt
-            blend = 1.0 - math.exp(-dt / self.acceleration_tau_s)
-            self.linear_acceleration += blend * (
-                measured_acceleration - self.linear_acceleration
-            )
-            self.angular_acceleration += blend * (
-                measured_angular_acceleration - self.angular_acceleration
-            )
-            speed = float(np.linalg.norm(self.linear_acceleration))
-            if speed > self.acceleration_clamp:
-                self.linear_acceleration *= self.acceleration_clamp / speed
-            angular_speed = float(np.linalg.norm(self.angular_acceleration))
-            if angular_speed > self.angular_acceleration_clamp:
-                self.angular_acceleration *= (
-                    self.angular_acceleration_clamp / angular_speed
-                )
-
-        self.last_update_time = float(timestamp)
-        self.last_measurement_time = float(timestamp)
+    def _finish_accepted_update(
+        self,
+        timestamp: float,
+        confidence: float,
+        nis: float,
+        correction: float,
+        angle: float,
+    ) -> dict:
+        stamp = float(timestamp)
+        if math.isfinite(stamp):
+            if stamp > self.last_update_time:
+                self.last_update_time = stamp
+            if stamp > self.last_measurement_time:
+                self.last_measurement_time = stamp
         self.last_confidence = float(confidence)
         self.update_count += 1
         self.rejected_count = 0
@@ -544,9 +762,265 @@ class _ErrorStateEkf:
         return {
             "accepted": True,
             "nis": float(nis),
-            "correction": float(np.linalg.norm(residual_position)),
-            "angle": float(np.linalg.norm(residual_rotation)),
+            "correction": float(correction),
+            "angle": float(angle),
         }
+
+    def update(
+        self,
+        position,
+        rotation,
+        position_covariance,
+        orientation_covariance,
+        confidence: float,
+        timestamp: float,
+    ) -> Optional[dict]:
+        """Apply one pose measurement.
+
+        Returns a diagnostics dictionary when the measurement was accepted and
+        ``None`` when it was rejected by the innovation gate.  A rejected
+        measurement leaves the state unchanged.
+        """
+        if not self.initialized:
+            self.reset(position, rotation, timestamp)
+            stamp = float(timestamp)
+            if math.isfinite(stamp) and stamp > self.last_measurement_time:
+                self.last_measurement_time = stamp
+            self.last_confidence = float(confidence)
+            return {"accepted": True, "nis": 0.0, "correction": 0.0, "angle": 0.0}
+
+        dt = max(0.0, float(timestamp) - self.last_update_time)
+        if _native is not None:
+            native_result = None
+            try:
+                engine = self._native_filter_engine()
+                if engine is not None:
+                    native_result = engine.update(
+                        dt,
+                        float(confidence),
+                        position,
+                        rotation,
+                        position_covariance,
+                        orientation_covariance,
+                    )
+            except Exception:
+                native_result = None
+            if native_result is None or native_result is NotImplemented:
+                try:
+                    native_result = _native.ekf_update(
+                        self.position,
+                        self.velocity,
+                        self.rotation,
+                        self.angular_velocity,
+                        self.linear_acceleration,
+                        self.angular_acceleration,
+                        self.covariance,
+                        dt,
+                        self._acceleration_gain(dt),
+                        self.linear_acceleration_noise,
+                        self.angular_acceleration_noise,
+                        self.adaptive_noise,
+                        self.static_noise_scale,
+                        self.stationary_speed_m_s,
+                        self.moving_speed_m_s,
+                        self.acceleration_tau_s,
+                        self.acceleration_clamp,
+                        self.angular_acceleration_clamp,
+                        position,
+                        rotation,
+                        position_covariance,
+                        orientation_covariance,
+                        float(confidence),
+                    )
+                except Exception:
+                    native_result = None
+            if native_result is not None and native_result is not NotImplemented:
+                (
+                    accepted,
+                    nis,
+                    residual_position_norm,
+                    residual_angle_norm,
+                    gate_rejected,
+                ) = native_result
+                nis = float(nis)
+                if gate_rejected:
+                    self.nis_gate_rejections += 1
+                if not accepted:
+                    self.rejected_count += 1
+                    self._advance_clock(timestamp)
+                    return None
+                return self._finish_accepted_update(
+                    timestamp,
+                    confidence,
+                    nis,
+                    residual_position_norm,
+                    residual_angle_norm,
+                )
+
+        if dt > 0.0:
+            state = self._nominal_state()
+            # The post-update covariance is stabilised below on every path;
+            # deferring the check here avoids a redundant Cholesky
+            # factorisation on each accepted frame.
+            self._propagate(
+                state, dt, self._acceleration_gain(dt), stabilize=False
+            )
+            self.position = state["position"]
+            self.velocity = state["velocity"]
+            self.rotation = state["rotation"]
+            self.angular_velocity = state["angular_velocity"]
+            self.covariance = state["covariance"]
+
+        measured_position = np.asarray(position, dtype=np.float64).reshape(3)
+        measured_rotation = normalize(rotation)
+        residual_position = measured_position - self.position
+        residual_rotation = to_rotvec(multiply(measured_rotation, conjugate(self.rotation)))
+
+        position_covariance = np.asarray(position_covariance, dtype=np.float64).reshape(3, 3)
+        orientation_covariance = np.asarray(
+            orientation_covariance, dtype=np.float64
+        ).reshape(3, 3)
+        # A less reliable detection gets a larger measurement covariance.
+        scale = 1.0 / max(0.05, min(1.0, float(confidence)))
+        position_covariance = position_covariance * scale
+        orientation_covariance = orientation_covariance * scale
+
+        covariance = self.covariance
+        # H selects position rows 0:3 and rotation error rows 6:9.  Computing
+        # H P and H P H^T by slicing avoids two dense matmuls per update.
+        hp = np.empty((6, 12), dtype=np.float64)
+        hp[0:3, :] = covariance[0:3, :]
+        hp[3:6, :] = covariance[6:9, :]
+        innovation_covariance = np.empty((6, 6), dtype=np.float64)
+        innovation_covariance[0:3, 0:3] = covariance[0:3, 0:3] + position_covariance
+        innovation_covariance[0:3, 3:6] = covariance[0:3, 6:9]
+        innovation_covariance[3:6, 0:3] = covariance[6:9, 0:3]
+        innovation_covariance[3:6, 3:6] = (
+            covariance[6:9, 6:9] + orientation_covariance
+        )
+        residual = np.empty(6, dtype=np.float64)
+        residual[0:3] = residual_position
+        residual[3:6] = residual_rotation
+        # Solve the innovation covariance against the residual and H P in one
+        # call on the common accepted path; forming S^-1 is slower and less
+        # stable.
+        rhs = np.empty((6, 13), dtype=np.float64)
+        rhs[:, 0] = residual
+        rhs[:, 1:] = hp
+        solved_both = None
+        try:
+            solved_both = np.linalg.solve(innovation_covariance, rhs)
+            nis = float(residual @ solved_both[:, 0])
+        except np.linalg.LinAlgError:
+            nis = float("inf")
+
+        gate = 25.0  # chi-square 6 DOF, ~99.97%
+        if not math.isfinite(nis):
+            self.covariance = self._stabilize_covariance(self.covariance)
+            self.rejected_count += 1
+            self.nis_gate_rejections += 1
+            self._advance_clock(timestamp)
+            return None
+        if nis > gate:
+            # Down-weight instead of immediately discarding: one bad pixel
+            # cluster should not freeze tracking, but two consecutive gross
+            # outliers trigger the reacquisition path in TrackedObject.
+            self.nis_gate_rejections += 1
+            inflation = min(64.0, nis / gate)
+            innovation_covariance[0:3, 0:3] += position_covariance * (inflation - 1.0)
+            innovation_covariance[3:6, 3:6] += (
+                orientation_covariance * (inflation - 1.0)
+            )
+            solved_both = None
+            try:
+                solved_both = np.linalg.solve(innovation_covariance, rhs)
+                nis = float(residual @ solved_both[:, 0])
+            except np.linalg.LinAlgError:
+                self.covariance = self._stabilize_covariance(self.covariance)
+                self.rejected_count += 1
+                self._advance_clock(timestamp)
+                return None
+            if nis > gate * 2.0:
+                self.covariance = self._stabilize_covariance(self.covariance)
+                self.rejected_count += 1
+                self._advance_clock(timestamp)
+                return None
+
+        if solved_both is None:
+            try:
+                solved_both = np.linalg.solve(innovation_covariance, rhs)
+            except np.linalg.LinAlgError:
+                self.covariance = self._stabilize_covariance(self.covariance)
+                self.rejected_count += 1
+                self._advance_clock(timestamp)
+                return None
+        gain = solved_both[:, 1:].T
+        correction = gain @ residual
+        if not np.all(np.isfinite(correction)):
+            self.covariance = self._stabilize_covariance(self.covariance)
+            self.rejected_count += 1
+            self._advance_clock(timestamp)
+            return None
+
+        self.position = self.position + correction[0:3]
+        self.velocity = self.velocity + correction[3:6]
+        self.rotation = normalize(
+            multiply(from_rotvec(correction[6:9]), self.rotation)
+        )
+        self.angular_velocity = self.angular_velocity + correction[9:12]
+
+        # P_new = (I - K H) P = P - K (H P).  The Joseph form is algebraically
+        # identical for the optimal gain; the compact form saves three 12x12
+        # matmuls and _stabilize_covariance symmetrises/floors it afterwards.
+        self.covariance = self._stabilize_covariance(covariance - gain @ hp)
+
+        # Acceleration is derived from the velocity correction, then smoothed
+        # with a time-aware first-order filter.  A genuine direction change
+        # produces a large correction in one frame; the smoothing prevents
+        # that single frame from driving the prediction.  Since the update is
+        # additive, the velocity delta is exactly the correction slice.
+        if dt > 1e-3:
+            measured_acceleration = correction[3:6] / dt
+            measured_angular_acceleration = correction[9:12] / dt
+            blend = 1.0 - math.exp(-dt / self.acceleration_tau_s)
+            self.linear_acceleration += blend * (
+                measured_acceleration - self.linear_acceleration
+            )
+            self.angular_acceleration += blend * (
+                measured_angular_acceleration - self.angular_acceleration
+            )
+            speed = math.hypot(
+                float(self.linear_acceleration[0]),
+                float(self.linear_acceleration[1]),
+                float(self.linear_acceleration[2]),
+            )
+            if speed > self.acceleration_clamp:
+                self.linear_acceleration *= self.acceleration_clamp / speed
+            angular_speed = math.hypot(
+                float(self.angular_acceleration[0]),
+                float(self.angular_acceleration[1]),
+                float(self.angular_acceleration[2]),
+            )
+            if angular_speed > self.angular_acceleration_clamp:
+                self.angular_acceleration *= (
+                    self.angular_acceleration_clamp / angular_speed
+                )
+
+        return self._finish_accepted_update(
+            timestamp,
+            confidence,
+            nis,
+            math.hypot(
+                float(residual_position[0]),
+                float(residual_position[1]),
+                float(residual_position[2]),
+            ),
+            math.hypot(
+                float(residual_rotation[0]),
+                float(residual_rotation[1]),
+                float(residual_rotation[2]),
+            ),
+        )
 
     def _nominal_state(self) -> dict:
         return {
@@ -562,11 +1036,11 @@ class _ErrorStateEkf:
     # ------------------------------------------------------------------
     @property
     def position_sigma(self) -> float:
-        return _safe_sigma(self.covariance[0:3, 0:3])
+        return _covariance_sigmas(self.covariance)[0]
 
     @property
     def orientation_sigma(self) -> float:
-        return _safe_sigma(self.covariance[6:9, 6:9])
+        return _covariance_sigmas(self.covariance)[1]
 
 
 @dataclass(slots=True)
@@ -604,6 +1078,7 @@ class TrackedObject:
         max_reprojection_px: float = 4.0,
         min_confidence: float = 0.25,
         acceleration_tau_s: float = 0.12,
+        min_central_marker_fraction: float = 0.12,
     ):
         self.name = str(name)
         self.primary_marker_id = int(primary_marker_id)
@@ -619,6 +1094,13 @@ class TrackedObject:
         self.min_markers_tracking = max(1, int(min_markers_tracking))
         self.max_reprojection_px = max(0.1, float(max_reprojection_px))
         self.min_confidence = max(0.0, min(1.0, float(min_confidence)))
+        # A central-marker-only measurement is accepted for (re)acquisition
+        # only when the marker is large in the image, i.e. the board is close
+        # enough that its 40 mm periphery can legitimately fall outside the
+        # frame.  This preserves the rejection of tiny false marker seeds.
+        self.min_central_marker_fraction = max(
+            0.0, min(1.0, float(min_central_marker_fraction))
+        )
         self.filter = _ErrorStateEkf(
             linear_acceleration_noise=process_noise,
             angular_acceleration_noise=angular_process_noise,
@@ -637,9 +1119,25 @@ class TrackedObject:
         self.last_distance = 0.0
         self.reacquire_streak = 0
         self.rejected_streak = 0
+        self._accepted_count = 0
         self._blend: Optional[_Blend] = None
         self._last_output: Optional[ObjectPose] = None
         self._lock = threading.RLock()
+
+    @property
+    def accepted_count(self) -> int:
+        """Monotonic count of observations accepted by the state machine."""
+        with self._lock:
+            return self._accepted_count
+
+    def _mark_accepted(self, capture: float, stamp: float) -> None:
+        self._accepted_count += 1
+        if capture > self.last_detection_time:
+            self.last_detection_time = capture
+        if capture > self.last_capture_time:
+            self.last_capture_time = capture
+        if stamp > self.last_update_time:
+            self.last_update_time = stamp
 
     # ------------------------------------------------------------------
     # Observation handling
@@ -654,15 +1152,62 @@ class TrackedObject:
         capture = float(measurement.capture_time)
         stamp = capture if now is None else float(now)
         with self._lock:
+            if not (math.isfinite(capture) and math.isfinite(stamp)):
+                return self.state
+            if (
+                not measurement.valid
+                or not math.isfinite(measurement.confidence)
+                or not np.all(np.isfinite(measurement.position))
+                or not np.all(np.isfinite(measurement.rotation))
+                or not np.all(np.isfinite(measurement.position_covariance))
+                or not np.all(np.isfinite(measurement.orientation_covariance))
+                or not math.isfinite(measurement.reprojection_error)
+            ):
+                # Malformed detections are dropped before they can seed or
+                # poison an otherwise healthy filter/state machine.
+                return self.state
             had_state = self.filter.initialized
+            if had_state and (
+                capture < self.last_capture_time
+                or stamp < self.last_update_time
+            ):
+                # An out-of-order measurement must not roll the state machine
+                # or filter back behind already-processed frames.
+                return self.state
             gap = (
                 capture - self.last_detection_time
                 if self.last_detection_time > 0.0
                 else math.inf
             )
             previous_state = self.state
+            good_measurement = (
+                measurement.marker_count >= self.min_markers_tracking
+                and measurement.reprojection_error <= self.max_reprojection_px
+                and measurement.confidence >= self.min_confidence
+            )
+            central_only = (
+                measurement.marker_count == 1
+                and len(measurement.marker_ids) == 1
+                and int(measurement.marker_ids[0]) == self.primary_marker_id
+            )
+            strong_central = (
+                central_only
+                and measurement.primary_marker_fraction
+                >= self.min_central_marker_fraction
+                and measurement.reprojection_error <= self.max_reprojection_px
+                and measurement.confidence >= self.min_confidence
+            )
+            acceptable_measurement = good_measurement or strong_central
 
             if not had_state:
+                # A lone peripheral marker (or other low-quality solve) must
+                # not seed the filter or publish a pose.  A large, low-error
+                # central marker is still allowed to acquire at DEGRADED,
+                # because close to the camera the peripheral markers can leave
+                # the field of view while the board remains perfectly usable.
+                if not acceptable_measurement:
+                    self.rejected_streak += 1
+                    return self.state
                 self.filter.reset(
                     measurement.position,
                     measurement.rotation,
@@ -670,10 +1215,10 @@ class TrackedObject:
                     position_sigma=max(0.005, measurement.position_sigma),
                     orientation_sigma=max(math.radians(0.1), measurement.orientation_sigma),
                 )
-                self.state = TrackingState.TRACKING
-                self.last_detection_time = capture
-                self.last_update_time = stamp
-                self.last_capture_time = capture
+                self.state = (
+                    TrackingState.TRACKING if good_measurement else TrackingState.DEGRADED
+                )
+                self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
                 self._remember_output()
                 return self.state
@@ -684,6 +1229,16 @@ class TrackedObject:
                 or self.rejected_streak >= self.reacquire_frames
             )
             if reinitialize:
+                # Never re-anchor the filter on a lone peripheral marker.  A
+                # close central marker is a valid degraded reacquisition.
+                if not acceptable_measurement:
+                    self.rejected_streak += 1
+                    if self.state in (
+                        TrackingState.TRACKING,
+                        TrackingState.DEGRADED,
+                    ):
+                        self.state = TrackingState.DEGRADED
+                    return self.state
                 # A long interruption invalidates velocity.  Restart from the
                 # measurement and blend the visible output over a short window
                 # so the virtual object does not snap.
@@ -705,9 +1260,7 @@ class TrackedObject:
                         started_at=stamp,
                         duration=self.reacquire_blend_s,
                     )
-                self.last_detection_time = capture
-                self.last_update_time = stamp
-                self.last_capture_time = capture
+                self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
                 self._remember_output()
                 return self.state
@@ -744,25 +1297,24 @@ class TrackedObject:
                 return self.state
 
             self.rejected_streak = 0
-            self.last_detection_time = capture
-            self.last_update_time = stamp
-            self.last_capture_time = capture
+            self._mark_accepted(capture, stamp)
             self._accept_metadata(measurement)
 
-            good_measurement = (
-                measurement.marker_count >= self.min_markers_tracking
-                and measurement.reprojection_error <= self.max_reprojection_px
-                and measurement.confidence >= self.min_confidence
-            )
             if previous_state in (
                 TrackingState.PREDICTING,
                 TrackingState.REACQUIRING,
                 TrackingState.LOST,
             ):
                 self.reacquire_streak += 1
-                if good_measurement and self.reacquire_streak >= self.reacquire_frames:
-                    self.state = TrackingState.TRACKING
-                    self.reacquire_streak = 0
+                if self.reacquire_streak >= self.reacquire_frames:
+                    if good_measurement:
+                        self.state = TrackingState.TRACKING
+                        self.reacquire_streak = 0
+                    elif strong_central:
+                        self.state = TrackingState.DEGRADED
+                        self.reacquire_streak = 0
+                    else:
+                        self.state = TrackingState.REACQUIRING
                 else:
                     self.state = TrackingState.REACQUIRING
             elif good_measurement:
@@ -776,7 +1328,11 @@ class TrackedObject:
         self.last_measurement_confidence = float(measurement.confidence)
         self.last_reprojection_error = float(measurement.reprojection_error)
         self.last_marker_count = int(measurement.marker_count)
-        self.last_distance = float(measurement.distance)
+        try:
+            distance = float(measurement.distance)
+        except (TypeError, ValueError):
+            distance = 0.0
+        self.last_distance = distance if math.isfinite(distance) else 0.0
 
     # ------------------------------------------------------------------
     # Output
@@ -788,6 +1344,10 @@ class TrackedObject:
         for a future display time; this method never adds a hidden horizon.
         """
         stamp = float(now)
+        if not math.isfinite(stamp):
+            # An invalid query time must not predict to a bogus horizon or
+            # advance the state machine into LOST.
+            return None
         with self._lock:
             if not self.filter.initialized:
                 return None
@@ -798,11 +1358,29 @@ class TrackedObject:
                 elif age > self.hold_time_s and self.state != TrackingState.REACQUIRING:
                     self.state = TrackingState.PREDICTING
 
-            state, horizon = self.filter.predict_to(stamp)
-            position_covariance = state["covariance"][0:3, 0:3]
-            orientation_covariance = state["covariance"][6:9, 6:9]
-            position_sigma = _safe_sigma(position_covariance)
-            orientation_sigma = _safe_sigma(orientation_covariance)
+            # On the common immediate-read path ``stamp`` is the just-updated
+            # filter time, so there is nothing to propagate.  Building the
+            # output from the filter arrays directly avoids copying the full
+            # 12x12 covariance just to read two 3x3 sigmas from it.
+            if stamp <= self.filter.last_update_time:
+                covariance = self.filter.covariance
+                output_arrays = (
+                    self.filter.position.copy(),
+                    self.filter.rotation.copy(),
+                    self.filter.velocity.copy(),
+                    self.filter.angular_velocity.copy(),
+                )
+            else:
+                state, horizon = self.filter.predict_to(stamp)
+                covariance = state["covariance"]
+                # ``predict_to`` already returns freshly allocated arrays.
+                output_arrays = (
+                    state["position"],
+                    state["rotation"],
+                    state["velocity"],
+                    state["angular_velocity"],
+                )
+            position_sigma, orientation_sigma = _covariance_sigmas(covariance)
             if (
                 self.state != TrackingState.LOST
                 and (
@@ -820,10 +1398,10 @@ class TrackedObject:
             )
             confidence = float(max(0.0, min(1.0, confidence)))
             output = ObjectPose(
-                position=state["position"].copy(),
-                rotation=state["rotation"].copy(),
-                velocity=state["velocity"].copy(),
-                angular_velocity=state["angular_velocity"].copy(),
+                position=output_arrays[0],
+                rotation=output_arrays[1],
+                velocity=output_arrays[2],
+                angular_velocity=output_arrays[3],
                 linear_acceleration=self.filter.linear_acceleration.copy(),
                 angular_acceleration=self.filter.angular_acceleration.copy(),
                 position_sigma=float(position_sigma),
@@ -854,11 +1432,12 @@ class TrackedObject:
                     output.rotation = slerp(
                         blend.start_rotation, output.rotation, alpha
                     )
-            self._last_output = output.copy()
+            self._last_output = output
             return output
 
     def _remember_output(self) -> None:
         # Store the current filtered pose for the next reacquisition blend.
+        position_sigma, orientation_sigma = _covariance_sigmas(self.filter.covariance)
         output = ObjectPose(
             position=self.filter.position.copy(),
             rotation=self.filter.rotation.copy(),
@@ -866,8 +1445,8 @@ class TrackedObject:
             angular_velocity=self.filter.angular_velocity.copy(),
             linear_acceleration=self.filter.linear_acceleration.copy(),
             angular_acceleration=self.filter.angular_acceleration.copy(),
-            position_sigma=self.filter.position_sigma,
-            orientation_sigma=self.filter.orientation_sigma,
+            position_sigma=position_sigma,
+            orientation_sigma=orientation_sigma,
             confidence=self.last_measurement_confidence,
             state=self.state,
             timestamp=self.last_update_time,

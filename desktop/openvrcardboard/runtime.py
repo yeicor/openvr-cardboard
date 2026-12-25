@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from .adb_bridge import AdbBridge
 from .calibration import (
     CameraCalibrationStore,
     camera_model_for_config,
@@ -22,15 +23,18 @@ from .config import (
     save_config,
     validate_config,
 )
+from .discovery import PairRequest, PhoneDiscoveryServer
 from .driver_link import DriverLink
 from .fusion import PhonePoseEstimator, PoseComposer
 from .game import GameInput
 from .gamepad import GamepadManager
 from .openxr import OpenXRManager
+from .pairing import PairingStore, TokenRegistry
 from .phone_camera import PhoneCameraReceiver
 from .phone_link import PhoneImuReceiver
-from .pipeline import FusionWorker, TrackingWorker
+from .pipeline import FusionWorker, TrackingWorker, gpu_artifact_rates
 from .protocol import DeviceId
+from .setup_guide import SetupReport, evaluate_setup
 from .state import SharedState
 from .types import PhoneSample, RuntimeStatus
 from .video import VideoError
@@ -67,6 +71,11 @@ class Runtime:
             self.state.add_note(warning)
         self._warnings = warnings
 
+        self.pairing_store = PairingStore(self.base_dir / "phone_peers.json")
+        self.token_registry = TokenRegistry()
+        self._pair_request_handler = None
+        self._refresh_phone_tokens()
+
         self.driver = DriverLink(
             host=config.driver.udp_host,
             port=config.driver.udp_port,
@@ -77,9 +86,37 @@ class Runtime:
         self.phone = PhoneImuReceiver(
             port=config.phone.imu_port,
             token=config.phone.token,
+            token_registry=self.token_registry,
+            tcp=True,
             on_sample=self._on_phone_sample,
         )
-        self.phone_camera = PhoneCameraReceiver(config.phone)
+        artifact_color_fps, artifact_inference_fps = gpu_artifact_rates(config)
+        boards = config.tracking.boards
+        marker_size = max(
+            float(getattr(board, "central_marker_m", 0.08))
+            for board in (boards.hmd, boards.left, boards.right)
+        )
+        self.phone_camera = PhoneCameraReceiver(
+            config.phone,
+            token_registry=self.token_registry,
+            detection_width=config.camera.marker_detection_width,
+            inference_width=config.tracking.inference_width,
+            inference_height=config.tracking.inference_height,
+            color_fps=artifact_color_fps,
+            inference_fps=artifact_inference_fps,
+            marker_size=marker_size,
+            horizontal_fov_deg=config.camera.horizontal_fov_deg,
+            copy_gray=False,
+        )
+        self.discovery = PhoneDiscoveryServer(
+            config.phone,
+            self.pairing_store,
+            token_registry=self.token_registry,
+            on_pair_request=self._handle_pair_request,
+            on_peers_changed=self._refresh_phone_tokens,
+            on_event=self._on_phone_event,
+        )
+        self.adb_bridge = AdbBridge(config.phone)
         self.estimator = PhonePoseEstimator(
             neutral_position=config.tracking.manual_hmd_position,
             recenter_on_start=config.tracking.phone_recenter_on_start,
@@ -116,6 +153,85 @@ class Runtime:
         self._running = False
         self._video_error = ""
         self._started_at = 0.0
+        self._setup_lock = threading.Lock()
+        self._setup_cache: Optional[SetupReport] = None
+        self._setup_cache_at = 0.0
+        self._setup_cache_integration = False
+
+    @classmethod
+    def _construct(
+        cls,
+        config: AppConfig,
+        config_path: Optional[Path] = None,
+    ) -> "Runtime":
+        """Build a runtime and release any sockets if construction fails.
+
+        Components bind sockets in their constructors (the phone IMU link and
+        driver UDP socket).  If a later component raises, garbage collection
+        is not prompt enough to guarantee the port is free before
+        ``apply_config`` tries to restore the previous runtime.
+        """
+        runtime = cls.__new__(cls)
+        try:
+            runtime.__init__(config, config_path)  # type: ignore[misc]
+        except Exception:
+            runtime._cleanup_partial()
+            raise
+        return runtime
+
+    def _cleanup_partial(self) -> None:
+        for name in (
+            "tracking",
+            "fusion",
+            "gamepads",
+            "openxr",
+            "adb_bridge",
+            "discovery",
+            "phone_camera",
+            "phone",
+            "driver",
+            "video",
+        ):
+            component = getattr(self, name, None)
+            if component is None:
+                continue
+            stop = getattr(component, "stop", None)
+            if not callable(stop):
+                continue
+            try:
+                stop()
+            except Exception:
+                LOGGER.debug(
+                    "failed to clean up partial %s", name, exc_info=True
+                )
+
+    def _bind_callbacks(self) -> None:
+        """Point component callbacks at this runtime after a dict swap.
+
+        ``apply_config`` moves components from a freshly constructed runtime
+        into ``self`` with ``__dict__.update``.  Bound methods installed by
+        the temporary instance would otherwise keep it alive and read stale
+        attribute snapshots if the runtime changes again.
+        """
+        driver = getattr(self, "driver", None)
+        if driver is not None:
+            driver.on_haptic = self._on_haptic
+        phone = getattr(self, "phone", None)
+        if phone is not None:
+            phone.on_sample = self._on_phone_sample
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None:
+            discovery.on_pair_request = self._handle_pair_request
+            discovery.on_peers_changed = self._refresh_phone_tokens
+            discovery.on_event = self._on_phone_event
+        fusion = getattr(self, "fusion", None)
+        openxr = getattr(self, "openxr", None)
+        if fusion is not None and openxr is not None:
+            fusion.on_frame = self.openxr.update_frame
+        if openxr is not None:
+            capture = getattr(openxr, "capture", None)
+            if capture is not None:
+                capture.on_haptic = self._on_openxr_haptic
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -139,12 +255,24 @@ class Runtime:
 
             try:
                 self.driver.start()
-            except OSError as exc:
+            except Exception as exc:
                 problems.append(f"driver link: {exc}")
                 self.state.set_status(last_error=f"driver link: {exc}")
+            if self.config.phone.discovery_enabled:
+                try:
+                    self.discovery.start()
+                except Exception as exc:
+                    problems.append(f"phone discovery: {exc}")
+                    self.state.set_status(last_error=f"phone discovery: {exc}")
+            if self.config.phone.usb_bridge:
+                try:
+                    self.adb_bridge.start()
+                except Exception as exc:
+                    problems.append(f"USB bridge: {exc}")
+                    self.state.set_status(last_error=f"USB bridge: {exc}")
             try:
                 self.phone.start()
-            except OSError as exc:
+            except Exception as exc:
                 problems.append(f"phone IMU: {exc}")
                 self.state.set_status(last_error=f"phone IMU: {exc}")
 
@@ -164,12 +292,16 @@ class Runtime:
             if self.config.openxr.enabled:
                 try:
                     self.openxr.start()
-                except OSError as exc:
+                except Exception as exc:
                     problems.append(f"OpenXR bridge: {exc}")
                     self.state.set_status(last_error=f"OpenXR bridge: {exc}")
 
             if self.config.gamepad.enabled:
-                self.gamepads.start()
+                try:
+                    self.gamepads.start()
+                except Exception as exc:
+                    problems.append(f"gamepads: {exc}")
+                    self.state.set_status(last_error=f"gamepads: {exc}")
             else:
                 self.state.add_note("gamepad emulation is disabled")
 
@@ -185,12 +317,16 @@ class Runtime:
                     problems.append(f"tracking: {exc}")
                     self.state.set_status(last_error=f"tracking: {exc}")
 
-            self.fusion.start()
+            try:
+                self.fusion.start()
+            except Exception as exc:
+                problems.append(f"fusion: {exc}")
+                self.state.set_status(last_error=f"fusion: {exc}")
 
             if self.config.phone.stream_on_launch and self.config.phone.video_enabled:
                 try:
                     self.start_video()
-                except VideoError as exc:
+                except Exception as exc:
                     problems.append(f"video: {exc}")
                     self._video_error = str(exc)
         for problem in problems:
@@ -210,6 +346,8 @@ class Runtime:
                     self.openxr.running,
                     self.phone.local_port,
                     self.phone_camera.running,
+                    self.discovery.running,
+                    self.adb_bridge.running,
                     self.driver.local_port,
                     self.video is not None,
                 )
@@ -217,13 +355,25 @@ class Runtime:
                 return
             self._running = False
             self.stop_video()
-            self.fusion.stop()
-            self.tracking.stop()
-            self.gamepads.stop()
-            self.openxr.stop()
-            self.phone_camera.stop()
-            self.phone.stop()
-            self.driver.stop()
+            for name, component in (
+                ("USB bridge", self.adb_bridge),
+                ("phone discovery", self.discovery),
+                ("fusion worker", self.fusion),
+                ("tracking worker", self.tracking),
+                ("gamepad manager", self.gamepads),
+                ("OpenXR bridge", self.openxr),
+                ("phone camera", self.phone_camera),
+                ("phone IMU", self.phone),
+                ("driver link", self.driver),
+            ):
+                stop = getattr(component, "stop", None)
+                if not callable(stop):
+                    continue
+                try:
+                    stop()
+                except Exception as exc:
+                    LOGGER.warning("failed to stop %s: %s", name, exc)
+                    self.state.add_note(f"failed to stop {name}: {exc}")
         LOGGER.info("runtime stopped")
 
     def __enter__(self) -> "Runtime":
@@ -273,16 +423,37 @@ class Runtime:
 
     def start_video(self) -> None:
         if self.config.phone.video_enabled is False:
-            raise VideoError("phone video is disabled in the configuration")
+            error = "phone video is disabled in the configuration"
+            self._video_error = error
+            raise VideoError(error)
         with self._lock:
             if self.video is not None and self.video.running:
                 return
-            server = VideoStreamServer(
-                self.config.phone,
-                view_provider=self._game_input,
-                capture_provider=self.openxr.capture,
-            )
-            server.start()
+            stale = self.video
+            if stale is not None:
+                self.video = None
+                try:
+                    stale.stop()
+                except Exception as exc:
+                    LOGGER.debug("stale video stop failed: %s", exc)
+            try:
+                server = VideoStreamServer(
+                    self.config.phone,
+                    view_provider=self._game_input,
+                    capture_provider=self.openxr.capture,
+                    token_registry=self.token_registry,
+                )
+                try:
+                    server.start()
+                except BaseException:
+                    try:
+                        server.stop()
+                    except Exception:
+                        LOGGER.debug("failed to clean up video server", exc_info=True)
+                    raise
+            except Exception as exc:
+                self._video_error = str(exc)
+                raise
             self.video = server
             self._video_error = ""
             self.state.add_note(
@@ -291,13 +462,15 @@ class Runtime:
 
     def stop_video(self) -> None:
         with self._lock:
-            if self.video is None:
+            self._video_error = ""
+            video = self.video
+            self.video = None
+            if video is None:
                 return
             try:
-                self.video.stop()
+                video.stop()
             except Exception as exc:
                 LOGGER.debug("video stop failed: %s", exc)
-            self.video = None
 
     def toggle_video(self) -> bool:
         if self.video is not None and self.video.running:
@@ -320,6 +493,99 @@ class Runtime:
         return video.stats() if video is not None else None
 
     # ------------------------------------------------------------------
+    # Pairing / discovery callbacks
+    # ------------------------------------------------------------------
+    def set_pair_request_handler(self, handler) -> None:
+        """Install the UI callback that approves phone pairing requests."""
+        self._pair_request_handler = handler
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None:
+            discovery.set_pair_request_handler(self._handle_pair_request)
+
+    def _handle_pair_request(self, request: PairRequest) -> bool:
+        handler = self._pair_request_handler
+        if handler is None:
+            LOGGER.info(
+                "declining pairing request from %s (%s): no desktop UI",
+                request.phone_name,
+                request.address,
+            )
+            self.state.add_note(
+                f"pairing request from {request.phone_name} declined (no approval UI)"
+            )
+            return False
+        try:
+            return bool(handler(request))
+        except Exception:
+            LOGGER.exception("pairing confirmation failed")
+            return False
+
+    def _refresh_phone_tokens(self) -> None:
+        tokens = [str(self.config.phone.token or "")]
+        tokens.extend(self.pairing_store.all_tokens())
+        self.token_registry.update(tokens)
+
+    def _on_phone_event(self, message: str, detail: dict) -> None:
+        LOGGER.info("%s", message)
+        self.state.add_note(message)
+
+    def clear_paired_phones(self) -> int:
+        removed = self.pairing_store.clear_peers()
+        self._refresh_phone_tokens()
+        if removed:
+            self.state.add_note(f"forgot {removed} paired phone(s)")
+            self.invalidate_setup()
+        return removed
+
+    # ------------------------------------------------------------------
+    # User-facing setup / health guidance
+    # ------------------------------------------------------------------
+    def invalidate_setup(self) -> None:
+        """Force the next setup report to re-run integration discovery."""
+        with self._setup_lock:
+            self._setup_cache = None
+            self._setup_cache_at = 0.0
+            self._setup_cache_integration = False
+
+    def setup_report(
+        self,
+        *,
+        max_age_s: float = 2.0,
+        check_integration: bool = True,
+    ) -> SetupReport:
+        """Return the ordered setup/health checklist for the UI.
+
+        Live camera/phone state is cheap, while discovering SteamVR and reading
+        the integration record touches the filesystem. The full report is
+        therefore cached for a couple of seconds so the main window can refresh
+        often without doing I/O on every timer tick.
+        """
+        now = time.monotonic()
+        with self._setup_lock:
+            cached = self._setup_cache
+            if (
+                cached is not None
+                and max_age_s > 0
+                and (now - self._setup_cache_at) <= max_age_s
+                and (not check_integration or self._setup_cache_integration)
+            ):
+                # Reports built without integration still contain the live
+                # items; callers that only need camera/phone state can reuse
+                # whatever was computed most recently.
+                return cached
+        report = evaluate_setup(
+            self.config,
+            runtime=self,
+            base_dir=self.base_dir,
+            check_integration=check_integration,
+        )
+        with self._setup_lock:
+            self._setup_cache = report
+            self._setup_cache_at = time.monotonic()
+            self._setup_cache_integration = bool(check_integration)
+        return report
+
+    # ------------------------------------------------------------------
     # Config
     # ------------------------------------------------------------------
     def save(self) -> Path:
@@ -331,40 +597,50 @@ class Runtime:
         """Replace config and restart components so changes take effect."""
         warnings = validate_config(config)
         old_config = self.config
+        pair_request_handler = self._pair_request_handler
         was_running = self._running
         was_tracking = self.tracking.running
         was_video = self.video is not None and self.video.running
-        # The phone IMU receiver binds its UDP port in the constructor, so the
-        # previous runtime must be stopped before the replacement is built.
+        # The phone IMU receiver binds its UDP and TCP ports in the
+        # constructor, so the previous runtime must be stopped before the
+        # replacement is built.
         self.stop()
         try:
-            new_runtime = Runtime(config, self.config_path)
+            new_runtime = Runtime._construct(config, self.config_path)
         except Exception as exc:  # pragma: no cover - defensive
             LOGGER.exception("could not rebuild runtime")
             warnings.append(f"could not apply configuration: {exc}")
             try:
-                restored = Runtime(old_config, self.config_path)
-            except Exception:
+                restored = Runtime._construct(old_config, self.config_path)
+            except Exception as restore_exc:
                 LOGGER.exception("could not restore previous runtime")
-                self.state.add_note(warnings[-1])
+                warnings.append(
+                    f"could not restore previous configuration: {restore_exc}"
+                )
+                for warning in warnings:
+                    self.state.add_note(warning)
                 return warnings
+            restored.set_pair_request_handler(pair_request_handler)
             self.__dict__.update(restored.__dict__)
+            self._bind_callbacks()
             for warning in warnings:
                 self.state.add_note(warning)
             if was_running:
-                self.start(start_tracking=was_tracking)
-                self._restore_video(was_video, warnings)
+                warnings.extend(self.start(start_tracking=was_tracking))
+            self._restore_video(was_video, warnings)
             return warnings
+        new_runtime.set_pair_request_handler(pair_request_handler)
         # Move the freshly built components into this instance so callers
         # holding a Runtime reference keep working.
         self.__dict__.update(new_runtime.__dict__)
+        self._bind_callbacks()
         for warning in warnings:
             self.state.add_note(warning)
         if was_running:
             # Do not silently start a camera the user had stopped; the driver,
             # phone link and video follow their own configuration.
-            self.start(start_tracking=was_tracking)
-            self._restore_video(was_video, warnings)
+            warnings.extend(self.start(start_tracking=was_tracking))
+        self._restore_video(was_video, warnings)
         return warnings
 
     def _restore_video(self, was_video: bool, warnings: list[str]) -> None:
@@ -375,7 +651,7 @@ class Runtime:
             return
         try:
             self.start_video()
-        except VideoError as exc:
+        except Exception as exc:
             warnings.append(f"video: {exc}")
             self.state.add_note(f"video: {exc}")
 
@@ -548,6 +824,7 @@ class Runtime:
             "body": body,
             "gamepad_inputs": inputs,
             "composed": composed,
+            "setup": self.setup_report().to_dict(),
         }
 
     # ------------------------------------------------------------------
@@ -574,7 +851,7 @@ class Runtime:
 
 def create_runtime(path: Optional[str] = None) -> Runtime:
     config, warnings = load_config(path)
-    runtime = Runtime(config, Path(path) if path else None)
+    runtime = Runtime._construct(config, Path(path) if path else None)
     for warning in warnings:
         runtime.state.add_note(warning)
     return runtime

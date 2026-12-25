@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -38,6 +39,7 @@ from .config import default_config_dir
 from .fusion import ComposedFrame
 from .mathutil import normalize
 from .monado_ipc import monado_socket_fits
+from .openxr_stack import apply_vulkan_icd_environment
 from .protocol import Buttons, ControllerInput, DeviceId
 
 LOGGER = logging.getLogger(__name__)
@@ -259,6 +261,7 @@ class MonadoService:
             else default_config_dir() / "monado-service.log"
         )
         self.startup_timeout = max(0.5, float(startup_timeout))
+        self._lifecycle_lock = threading.RLock()
         self._process: Optional[subprocess.Popen] = None
         self._external = False
         self._temporary_runtime_dir: Optional[Path] = None
@@ -305,16 +308,28 @@ class MonadoService:
         ).expanduser()
         if monado_socket_fits(runtime_dir):
             return runtime_dir
-        temporary = Path(tempfile.mkdtemp(prefix="openvrcardboard-monado-"))
-        self._temporary_runtime_dir = temporary
-        LOGGER.info(
-            "using %s for Monado's IPC socket because %s is too long",
-            temporary,
-            runtime_dir,
-        )
+        temporary = self._temporary_runtime_dir
+        if temporary is None or not temporary.is_dir():
+            temporary = Path(tempfile.mkdtemp(prefix="openvrcardboard-monado-"))
+            self._temporary_runtime_dir = temporary
+            LOGGER.info(
+                "using %s for Monado's IPC socket because %s is too long",
+                temporary,
+                runtime_dir,
+            )
         return temporary
 
+    def _cleanup_temporary_runtime(self) -> None:
+        temporary = self._temporary_runtime_dir
+        self._temporary_runtime_dir = None
+        if temporary is not None:
+            shutil.rmtree(temporary, ignore_errors=True)
+
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         if self.running:
             return
         self._error = ""
@@ -335,7 +350,6 @@ class MonadoService:
             )
 
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        log = self.log_path.open("ab")
         env = os.environ.copy()
         # Monado writes a pidfile into XDG_RUNTIME_DIR and falls back to a
         # literal "~/.cache" (which it cannot open) when neither variable is
@@ -343,43 +357,46 @@ class MonadoService:
         cache_home = Path(
             env.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
         ).expanduser()
-        runtime_dir = self._runtime_directory(cache_home)
-        cache_home.mkdir(parents=True, exist_ok=True)
-        runtime_dir.mkdir(parents=True, exist_ok=True)
         try:
-            runtime_dir.chmod(0o700)
-        except OSError:
-            pass
-        env["XDG_CACHE_HOME"] = str(cache_home)
-        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
-        env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
-        env["XRT_COMPOSITOR_NULL"] = "1"
-        env.setdefault("XRT_COMPOSITOR_NULL_FPS", "90")
-        if not env.get("VK_ICD_FILENAMES"):
-            lavapipe = Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
-            if lavapipe.exists():
-                env["VK_ICD_FILENAMES"] = str(lavapipe)
-        try:
-            self._process = subprocess.Popen(
-                [str(self.service)],
-                stdin=subprocess.PIPE,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=not sys.platform.startswith("win"),
-            )
-        except OSError as exc:
-            self._process = None
-            raise MonadoServiceError(
-                f"could not start {self.service}: {exc}"
-            ) from exc
-        finally:
-            log.close()
+            with self.log_path.open("ab") as log:
+                runtime_dir = self._runtime_directory(cache_home)
+                cache_home.mkdir(parents=True, exist_ok=True)
+                runtime_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    runtime_dir.chmod(0o700)
+                except OSError:
+                    pass
+                env["XDG_CACHE_HOME"] = str(cache_home)
+                env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+                env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
+                env["XRT_COMPOSITOR_NULL"] = "1"
+                env.setdefault("XRT_COMPOSITOR_NULL_FPS", "90")
+                # The null compositor shares textures with the client through
+                # the Vulkan driver. Use a GL-vendor-matching ICD rather than
+                # a hard-coded lavapipe path that may not even be installed.
+                apply_vulkan_icd_environment(env)
+                try:
+                    self._process = subprocess.Popen(
+                        [str(self.service)],
+                        stdin=subprocess.PIPE,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        start_new_session=not sys.platform.startswith("win"),
+                    )
+                except OSError as exc:
+                    self._process = None
+                    raise MonadoServiceError(
+                        f"could not start {self.service}: {exc}"
+                    ) from exc
+        except BaseException:
+            self._cleanup_temporary_runtime()
+            raise
 
         deadline = time.monotonic() + self.startup_timeout
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
-                self._process = None
+                self._terminate()
                 raise MonadoServiceError(
                     "monado-service exited during startup:\n" + self._tail()
                 )
@@ -415,13 +432,11 @@ class MonadoService:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5.0)
-        temporary = self._temporary_runtime_dir
-        self._temporary_runtime_dir = None
-        if temporary is not None:
-            shutil.rmtree(temporary, ignore_errors=True)
+        self._cleanup_temporary_runtime()
 
     def stop(self) -> None:
-        self._terminate()
+        with self._lifecycle_lock:
+            self._terminate()
 
 
 @dataclass(slots=True)
@@ -447,7 +462,9 @@ class MonadoRemoteLink:
         self.port = int(port)
         self.rate_hz = max(1, int(rate_hz))
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._lock = threading.Lock()
+        self._socket_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._frame: Optional[ComposedFrame] = None
         self._running = False
@@ -460,25 +477,43 @@ class MonadoRemoteLink:
         return self._running
 
     def start(self) -> None:
-        if self._running:
-            return
-        self._stop.clear()
-        self._running = True
-        self._stats.running = True
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-monado", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            if self._thread is not None and self._thread.is_alive():
+                LOGGER.warning(
+                    "Monado remote link is still stopping; not starting a second sender"
+                )
+                return
+            self._thread = None
+            self._stop.clear()
+            self._running = True
+            self._stats.running = True
+            thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-monado", daemon=True
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._running = False
+                self._stats.running = False
+                self._stop.set()
+                raise
         LOGGER.info("Monado remote link targeting %s:%d", self.host, self.port)
 
     def stop(self) -> None:
-        self._running = False
-        self._stats.running = False
-        self._stop.set()
-        self._close_socket()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        with self._lifecycle_lock:
+            self._running = False
+            self._stats.running = False
+            self._stop.set()
+            self._close_socket()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if not thread.is_alive():
+                    self._thread = None
 
     def update_frame(self, frame: ComposedFrame, now: Optional[float] = None) -> None:
         snapshot = frame.copy()
@@ -497,9 +532,10 @@ class MonadoRemoteLink:
         return stats
 
     def _close_socket(self) -> None:
-        sock = self._socket
-        self._socket = None
-        self._connected = False
+        with self._socket_lock:
+            sock = self._socket
+            self._socket = None
+            self._connected = False
         if sock is not None:
             try:
                 sock.close()
@@ -508,18 +544,31 @@ class MonadoRemoteLink:
 
     def _connect(self) -> bool:
         self._stats.connect_attempts += 1
+        sock = None
         try:
             sock = socket.create_connection((self.host, self.port), timeout=0.5)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(0.2)
-            self._socket = sock
-            self._connected = True
-            self._stats.last_error = ""
-            LOGGER.info("connected to Monado remote driver on %s:%d", self.host, self.port)
-            return True
         except OSError as exc:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             self._stats.last_error = str(exc)
             return False
+        with self._socket_lock:
+            if self._stop.is_set():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            self._socket = sock
+            self._connected = True
+        self._stats.last_error = ""
+        LOGGER.info("connected to Monado remote driver on %s:%d", self.host, self.port)
+        return True
 
     def _loop(self) -> None:
         period = 1.0 / self.rate_hz
@@ -537,9 +586,14 @@ class MonadoRemoteLink:
                 self._stop.wait(0.01)
                 continue
 
+            with self._socket_lock:
+                sock = self._socket
+            if sock is None:
+                continue
+
             try:
                 packet = pack_remote_data(frame)
-                self._socket.sendall(packet)
+                sock.sendall(packet)
                 self._stats.packets += 1
             except (OSError, RuntimeError) as exc:
                 self._stats.send_errors += 1
@@ -603,6 +657,7 @@ class OpenXRCaptureServer:
         self._stop = threading.Event()
         self._condition = threading.Condition()
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[socket.socket] = None
         self._client: Optional[socket.socket] = None
@@ -632,45 +687,86 @@ class OpenXRCaptureServer:
         return int(self.port)
 
     def start(self) -> None:
-        if self._running:
-            return
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((self.host, self.port))
-        server.listen(2)
-        server.settimeout(0.5)
-        self._server = server
-        self._running = True
-        self._error = ""
-        self._thread = threading.Thread(
-            target=self._accept_loop, name="openvrcardboard-xr-capture", daemon=True
-        )
-        self._thread.start()
-        LOGGER.info("OpenXR capture server listening on %s:%d", self.host, self.port)
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            old = self._thread
+            if old is not None:
+                if old.is_alive():
+                    LOGGER.warning(
+                        "OpenXR capture server is still stopping; not starting another listener"
+                    )
+                    return
+                self._thread = None
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server.bind((self.host, self.port))
+                server.listen(2)
+                server.settimeout(0.5)
+            except Exception:
+                try:
+                    server.close()
+                except OSError:
+                    pass
+                raise
+            self._stop.clear()
+            self._server = server
+            self._running = True
+            self._error = ""
+            thread = threading.Thread(
+                target=self._accept_loop,
+                args=(server,),
+                name="openvrcardboard-xr-capture",
+                daemon=True,
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except Exception:
+                if self._thread is thread:
+                    self._thread = None
+                self._running = False
+                if self._server is server:
+                    self._server = None
+                try:
+                    server.close()
+                except OSError:
+                    pass
+                raise
+            LOGGER.info("OpenXR capture server listening on %s:%d", self.host, self.port)
 
     def stop(self) -> None:
-        self._running = False
-        self._stop.set()
-        with self._condition:
-            self._condition.notify_all()
-        client = self._client
-        self._client = None
-        if client is not None:
-            try:
-                client.close()
-            except OSError:
-                pass
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
+        with self._lifecycle_lock:
+            self._running = False
+            self._stop.set()
+            with self._condition:
+                self._condition.notify_all()
+            client = self._client
+            self._client = None
+            server = self._server
             self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        with self._lock:
-            self._connected = False
+            thread = self._thread
+            if client is not None:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+            if server is not None:
+                try:
+                    server.close()
+                except OSError:
+                    pass
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+            if (
+                thread is not None
+                and self._thread is thread
+                and not thread.is_alive()
+            ):
+                self._thread = None
+            with self._lock:
+                self._connected = False
 
     # ------------------------------------------------------------------
     # Frame access
@@ -716,21 +812,45 @@ class OpenXRCaptureServer:
     # ------------------------------------------------------------------
     # Socket handling
     # ------------------------------------------------------------------
-    def _accept_loop(self) -> None:
-        assert self._server is not None
+    def _accept_loop(self, server: socket.socket) -> None:
         while not self._stop.is_set():
             try:
-                client, address = self._server.accept()
+                client, address = server.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            client.settimeout(1.0)
+            if self._stop.is_set():
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                break
+            try:
+                client.settimeout(1.0)
+            except OSError:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
             with self._lock:
-                previous = self._client
-                self._client = client
-                self._connected = True
-                self._client_address = f"{address[0]}:{address[1]}"
+                if self._stop.is_set():
+                    stop_now = True
+                    previous = None
+                    self._client_address = ""
+                else:
+                    stop_now = False
+                    previous = self._client
+                    self._client = client
+                    self._connected = True
+                    self._client_address = f"{address[0]}:{address[1]}"
+            if stop_now:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                break
             if previous is not None:
                 try:
                     previous.close()
@@ -756,7 +876,18 @@ class OpenXRCaptureServer:
     def _read_exact(self, client: socket.socket, size: int) -> bytes:
         chunks = bytearray()
         while len(chunks) < size:
-            data = client.recv(size - len(chunks))
+            if self._stop.is_set():
+                raise ConnectionError("capture server stopped")
+            try:
+                data = client.recv(size - len(chunks))
+            except socket.timeout:
+                # An idle shim is healthy; keep the connection alive until it
+                # sends a frame/event or the server shuts down.
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    raise ConnectionError("capture server stopped") from None
+                raise
             if not data:
                 raise ConnectionError("capture connection closed")
             chunks.extend(data)
@@ -783,6 +914,21 @@ class OpenXRCaptureServer:
         jpeg = payload[CAPTURE_FRAME_HEADER.size :]
         if not jpeg.startswith(b"\xff\xd8"):
             raise ValueError("capture frame is not JPEG")
+        if (
+            not math.isfinite(timestamp)
+            or not 16 <= width <= 16384
+            or not 16 <= height <= 16384
+        ):
+            self._error = (
+                "ignored malformed capture frame: invalid timestamp or dimensions"
+            )
+            LOGGER.debug(
+                "ignored malformed OpenXR capture frame: ts=%s %sx%s",
+                timestamp,
+                width,
+                height,
+            )
+            return
         now = time.monotonic()
         with self._lock:
             self._latest = CaptureFrame(
@@ -803,24 +949,51 @@ class OpenXRCaptureServer:
         with self._condition:
             self._condition.notify_all()
 
+    @staticmethod
+    def _finite_number(value) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @staticmethod
+    def _reject_json_constant(token: str):
+        raise ValueError(f"non-finite JSON constant {token}")
+
     def _handle_event(self, payload: bytes) -> None:
-        event = json.loads(payload.decode("utf-8"))
+        try:
+            event = json.loads(
+                payload.decode("utf-8"), parse_constant=self._reject_json_constant
+            )
+        except (UnicodeDecodeError, ValueError, TypeError) as exc:
+            self._error = f"ignored malformed capture event: {exc}"
+            LOGGER.debug("ignored malformed OpenXR capture event: %s", exc)
+            return
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", ""))
         now = time.monotonic()
         haptic = None
         with self._lock:
-            self._events.append({"time": now, **event})
+            self._events.append({**event, "type": kind, "time": now})
             del self._events[: max(0, len(self._events) - self._event_history)]
             if kind == "haptic":
-                self._haptic_events += 1
-                self._last_haptic = {"time": now, **event}
-                haptic = event
+                amplitude = self._finite_number(event.get("amplitude", 0.0))
+                duration_ms = self._finite_number(event.get("duration_ms", 25.0))
+                if amplitude is not None and duration_ms is not None:
+                    self._haptic_events += 1
+                    self._last_haptic = {
+                        **event,
+                        "type": kind,
+                        "time": now,
+                    }
+                    haptic = (amplitude, duration_ms)
             elif kind == "grab":
                 hand = str(event.get("hand", ""))
-                if hand in self._grabs:
-                    self._grabs[hand] = float(event.get("value", 0.0))
+                value = self._finite_number(event.get("value", 0.0))
+                if hand in self._grabs and value is not None:
+                    self._grabs[hand] = value
                     self._grab_active[hand] = bool(event.get("active", False))
             elif kind == "ready":
                 LOGGER.info(
@@ -830,11 +1003,11 @@ class OpenXRCaptureServer:
                     event.get("fps"),
                 )
         if haptic is not None and self.on_haptic is not None:
-            hand = str(haptic.get("hand", ""))
+            hand = str(event.get("hand", ""))
             if hand not in ("left", "right"):
                 return
-            amplitude = max(0.0, min(1.0, float(haptic.get("amplitude", 0.0))))
-            duration_ms = float(haptic.get("duration_ms", 25.0))
+            amplitude = max(0.0, min(1.0, haptic[0]))
+            duration_ms = haptic[1]
             if duration_ms <= 0.0:
                 # XR_MIN_HAPTIC_DURATION asks the runtime to pick a length;
                 # the synthetic gamepad needs a concrete value.
@@ -866,6 +1039,7 @@ class OpenXRManager:
             port=int(getattr(config, "remote_port", 4242)),
             rate_hz=int(getattr(config, "send_rate_hz", 100)),
         )
+        self._lifecycle_lock = threading.RLock()
         self.enabled = bool(getattr(config, "enabled", False))
         self.manage_service = bool(getattr(config, "manage_service", True))
         self.service = MonadoService(
@@ -878,26 +1052,29 @@ class OpenXRManager:
         return self.capture.running or self.remote.running or self.service.running
 
     def start(self) -> None:
-        if not self.enabled:
-            return
-        service_error = ""
-        if self.manage_service:
-            try:
-                self.service.start()
-            except (MonadoServiceError, OSError) as exc:
-                # An external service may still appear later; keep the capture
-                # and remote links available and surface the problem in stats.
-                service_error = str(exc)
-                LOGGER.warning("Monado service: %s", exc)
-        if service_error:
-            self.service.note_error(service_error)
-        self.capture.start()
-        self.remote.start()
+        with self._lifecycle_lock:
+            if not self.enabled:
+                return
+            service_error = ""
+            if self.manage_service:
+                try:
+                    self.service.start()
+                except (MonadoServiceError, OSError) as exc:
+                    # An external service may still appear later; keep the
+                    # capture and remote links available and surface the
+                    # problem in stats.
+                    service_error = str(exc)
+                    LOGGER.warning("Monado service: %s", exc)
+            if service_error:
+                self.service.note_error(service_error)
+            self.capture.start()
+            self.remote.start()
 
     def stop(self) -> None:
-        self.remote.stop()
-        self.capture.stop()
-        self.service.stop()
+        with self._lifecycle_lock:
+            self.remote.stop()
+            self.capture.stop()
+            self.service.stop()
 
     def update_frame(self, frame: ComposedFrame, now: Optional[float] = None) -> None:
         if self.enabled:

@@ -8,7 +8,7 @@ from openvrcardboard.boards import boards_from_config
 from openvrcardboard.calibration import CameraModel, camera_model_for_config
 from openvrcardboard.config import AppConfig, CameraConfig
 from openvrcardboard.markers import BoardTracker
-from openvrcardboard.mathutil import angle_between
+from openvrcardboard.mathutil import OPTICAL_TO_VIEW, angle_between, rotate
 
 cv2 = pytest.importorskip("cv2")
 if not hasattr(cv2, "aruco"):
@@ -65,6 +65,17 @@ def test_synthetic_scene_exposes_every_marker_pose(scene):
             position, rotation = poses[marker.marker_id]
             assert np.all(np.isfinite(position))
             assert np.linalg.norm(rotation) == pytest.approx(1.0)
+
+
+def test_tracker_rejects_markers_below_minimum_pixel_size(scene):
+    tracker = make_tracker(scene)
+    tracker.min_marker_side_px = 50.0
+    assert tracker.detect(scene.render(0.0), timestamp=0.0) == {}
+    # The default threshold keeps real printed markers at this test range
+    # (peripheral markers are ~13-15 px at 2.6 m).
+    default = make_tracker(scene)
+    detections = default.detect(scene.render(0.0), timestamp=0.0)
+    assert set(detections) == {0, 5, 10}
 
 
 def test_synthetic_boards_decode_into_six_dof_poses(scene):
@@ -185,3 +196,48 @@ def test_synthetic_clip_caches_frames_and_loops(scene):
     assert np.abs(repeated.astype(np.int16) - first.astype(np.int16)).mean() < 4.0
     clip.clear()
     assert clip.cached_frames == 0
+
+
+def test_tracker_draw_uses_actual_frame_intrinsics_after_resolution_fallback(scene):
+    tracker = make_tracker(scene)
+    # Simulate a camera configured at 1080p that negotiated a 720p stream.
+    tracker.model = scene.model.scaled(1920, 1080)
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    assert set(detections) == {0, 5, 10}
+    tracker.draw(frame, detections, now=0.0)
+    ground_truth = scene.board_poses(0.0)
+    for marker_id, name in ((0, "hmd"), (5, "left"), (10, "right")):
+        position, rotation = ground_truth[name]
+        expected = scene._project_board_points(
+            tracker.boards[name], position, rotation, tracker.boards[name].outer_points
+        )
+        assert expected is not None
+        assert np.max(np.abs(detections[marker_id].board_corners - expected)) < 2.0
+
+
+def test_close_board_tracks_from_large_central_marker_when_periphery_leaves_frame(
+    scene,
+):
+    tracker = make_tracker(scene)
+    board = scene.boards["hmd"]
+    _, board_rotation = scene.object_poses(0.0)["hmd"]
+    # At 0.14 m the 80 mm centre marker fits the 720p frame, while the small
+    # peripheral markers are clipped by the image borders.
+    optical = np.array([0.0, 0.0, 0.14], dtype=np.float64)
+    position = scene.camera_position + rotate(
+        scene.camera_rotation, rotate(OPTICAL_TO_VIEW, optical)
+    )
+    frame = np.zeros((scene.height, scene.width, 3), dtype=np.uint8)
+    scene._draw_board(frame, board, position, board_rotation)
+    base = time.monotonic()
+    for index in range(5):
+        detections = tracker.detect(frame, timestamp=base + index / 30.0)
+        assert set(detections) == {board.primary_id}
+        detection = detections[board.primary_id]
+        assert detection.marker_count == 1
+        assert detection.valid
+        assert detection.state.value == "DEGRADED"
+        assert 0.11 < detection.distance < 0.17
+        # A consecutive close frame must stay usable and keep filtering.
+        frame = frame.copy()

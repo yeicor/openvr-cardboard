@@ -38,6 +38,8 @@ from openvrcardboard.boards import (  # noqa: E402
     boards_from_config,
 )
 from openvrcardboard.config import AppConfig  # noqa: E402
+from openvrcardboard.fusion import PoseComposer  # noqa: E402
+from openvrcardboard.markers import BoardTracker  # noqa: E402
 from openvrcardboard.mathutil import (  # noqa: E402
     OPTICAL_TO_VIEW,
     angle_between,
@@ -45,8 +47,6 @@ from openvrcardboard.mathutil import (  # noqa: E402
     from_rotvec,
     normalize,
 )
-from openvrcardboard.fusion import PoseComposer  # noqa: E402
-from openvrcardboard.markers import BoardTracker  # noqa: E402
 from openvrcardboard.synthetic import SyntheticScene, _pose_rotation  # noqa: E402
 from openvrcardboard.types import TrackingSnapshot  # noqa: E402
 

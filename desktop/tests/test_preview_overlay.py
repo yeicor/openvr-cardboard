@@ -1,0 +1,664 @@
+"""Preview overlay tests: raw detections vs. driver-bound smooth poses.
+
+The preview must keep the current per-frame board detections visible while also
+drawing the smoothed, offset, predicted pose the driver actually receives, in
+distinct colours and with a strong-difference warning.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from openvrcardboard.boards import boards_from_config
+from openvrcardboard.config import AppConfig
+from openvrcardboard.fusion import ComposedFrame, DriverPosePreview
+from openvrcardboard.markers import (
+    BOARD_OUTLINE_COLOR,
+    CORNER_INLIER_COLOR,
+    DRIVER_AXIS_COLOR,
+    DRIVER_LOST_COLOR,
+    DRIVER_STALE_COLOR,
+    LEGEND_BG_COLOR,
+    RAW_AXIS_COLOR,
+    STRONG_DIFF_ANGLE_RAD,
+    STRONG_DIFF_COLOR,
+    STRONG_DIFF_POSITION_M,
+    BoardTracker,
+)
+from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize
+from openvrcardboard.overlay import (
+    MirroredTextCv2,
+    OverlayStyle,
+    overlay_scale,
+    put_text,
+    text_size,
+)
+from openvrcardboard.protocol import DeviceId
+from openvrcardboard.types import Pose
+
+cv2 = pytest.importorskip("cv2")
+if not hasattr(cv2, "aruco"):
+    pytest.skip("OpenCV aruco module is required for overlay tests", allow_module_level=True)
+
+from openvrcardboard.synthetic import SyntheticScene  # noqa: E402
+
+RGB_FALLBACK_COLORS = ((40, 40, 240), (40, 220, 40), (240, 160, 40))
+
+
+class _CvRecorder:
+    """Transparent cv2 proxy that records draw calls for assertions."""
+
+    def __init__(self, real):
+        self._real = real
+        self.calls = []
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def _record(self, name, args, kwargs):
+        self.calls.append((name, args, kwargs))
+        return getattr(self._real, name)(*args, **kwargs)
+
+    def line(self, *args, **kwargs):
+        return self._record("line", args, kwargs)
+
+    def arrowedLine(self, *args, **kwargs):
+        return self._record("arrowedLine", args, kwargs)
+
+    def circle(self, *args, **kwargs):
+        return self._record("circle", args, kwargs)
+
+    def rectangle(self, *args, **kwargs):
+        return self._record("rectangle", args, kwargs)
+
+    def putText(self, *args, **kwargs):
+        return self._record("putText", args, kwargs)
+
+    def polylines(self, *args, **kwargs):
+        return self._record("polylines", args, kwargs)
+
+
+def _setup():
+    config = AppConfig()
+    boards = boards_from_config(config.tracking)
+    scene = SyntheticScene(1280, 720, boards=boards)
+    scene.camera_position = np.array([0.0, 1.20, -2.00], dtype=np.float64)
+    tracker = BoardTracker(
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        boards=boards,
+        dictionary=config.camera.dictionary,
+        max_reprojection_error=config.camera.max_reprojection_error,
+    )
+    marker_devices = {
+        int(config.tracking.hmd_marker_id): int(DeviceId.HMD),
+        int(config.tracking.left_marker_id): int(DeviceId.LEFT),
+        int(config.tracking.right_marker_id): int(DeviceId.RIGHT),
+    }
+    return scene, tracker, boards, config, marker_devices
+
+
+def _recording_draw(tracker, frame, detections, previews, marker_devices):
+    recorder = _CvRecorder(tracker._load_cv2())
+    previous = tracker._cv2
+    tracker._cv2 = recorder
+    try:
+        tracker.draw(
+            frame,
+            detections,
+            now=0.0,
+            driver_poses=previews,
+            marker_devices=marker_devices,
+        )
+    finally:
+        tracker._cv2 = previous
+    return recorder
+
+
+def _lines_with_color(recorder, color):
+    """Non-legend line calls of one colour."""
+    result = []
+    for name, args, _kwargs in recorder.calls:
+        if name != "line" or args[3] != color:
+            continue
+        start, end = args[1], args[2]
+        if max(start[0], end[0]) < 320 and max(start[1], end[1]) < 120:
+            continue
+        result.append(args)
+    return result
+
+
+def _texts(recorder):
+    return [args[1] for name, args, _kwargs in recorder.calls if name == "putText"]
+
+
+def _preview(
+    position,
+    rotation=IDENTITY,
+    *,
+    device_id=DeviceId.HMD,
+    source="markers",
+    valid=True,
+    stale=False,
+    prediction_ms=35.0,
+    horizon_ms=None,
+):
+    pose = Pose(
+        position=np.asarray(position, dtype=np.float64).copy(),
+        rotation=normalize(rotation),
+        timestamp=0.0,
+        valid=valid,
+        source=source,
+    )
+    return DriverPosePreview(
+        device_id=int(device_id),
+        pose=pose,
+        source=source,
+        prediction_ms=float(prediction_ms),
+        age_ms=10.0,
+        horizon_ms=float(prediction_ms if horizon_ms is None else horizon_ms),
+        stale=bool(stale),
+    )
+
+
+def test_draw_shows_raw_detections_and_driver_pose_in_distinct_colors():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    assert set(detections) == {0, 5, 10}
+    previews = {
+        marker_devices[marker_id]: _preview(
+            detections[marker_id].raw_position,
+            detections[marker_id].raw_rotation,
+            device_id=device_id,
+        )
+        for marker_id, device_id in marker_devices.items()
+    }
+    recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
+
+    # Every board keeps its amber raw axes; each device also has a cyan driver
+    # triad at the same pose because both poses match within the strong
+    # threshold.
+    assert len(_lines_with_color(recorder, RAW_AXIS_COLOR)) >= 9
+    driver_lines = _lines_with_color(recorder, DRIVER_AXIS_COLOR)
+    assert len(driver_lines) == 9
+    assert all(args[4] == 2 for args in driver_lines)
+    assert not [c for c in recorder.calls if c[0] == "arrowedLine"]
+    assert not _lines_with_color(recorder, STRONG_DIFF_COLOR)
+
+    texts = _texts(recorder)
+    assert any("DRIVER HMD markers +35ms" in text for text in texts)
+    assert any("d=" in text and "a=" in text for text in texts)
+    assert any("RAW current detection" in text for text in texts)
+    assert any("DRIVER smooth+predict +35 ms" in text for text in texts)
+    # Board outlines and detected marker corners are still drawn.
+    outline_calls = [
+        args
+        for name, args, _kwargs in recorder.calls
+        if name == "polylines" and args[3] == BOARD_OUTLINE_COLOR
+    ]
+    assert outline_calls
+    assert any(
+        name == "polylines" and args[3] == CORNER_INLIER_COLOR
+        for name, args, _kwargs in recorder.calls
+    )
+
+
+def test_draw_uses_detection_corners_not_a_newer_last_estimate():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    assert "hmd" in tracker._last_estimates
+    # Simulate the tracking thread solving a newer frame while preview is
+    # still rendering this one.  The shared newest estimate used to leak its
+    # corners into the older preview frame.
+    tracker._last_estimates["hmd"].corners = {
+        0: np.full((4, 2), 9999.0, dtype=np.float64)
+    }
+    recorder = _recording_draw(tracker, frame, detections, None, marker_devices)
+    corner_polylines = [
+        args[1]
+        for name, args, _kwargs in recorder.calls
+        if name == "polylines" and args[3] == CORNER_INLIER_COLOR
+    ]
+    assert corner_polylines
+    points = np.concatenate(
+        [
+            np.asarray(quad, dtype=np.float64).reshape(-1, 2)
+            for group in corner_polylines
+            for quad in group
+        ],
+        axis=0,
+    )
+    assert points.min() >= 0.0
+    assert points.max() < 5000.0
+
+
+def test_draw_strong_difference_uses_magenta_and_connects_central_marker_anchors():
+    scene, tracker, boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    hmd = detections[int(DeviceId.HMD)]
+    raw_position = np.asarray(hmd.raw_position, dtype=np.float64)
+    raw_rotation = normalize(hmd.raw_rotation)
+    driver_position = raw_position + np.array(
+        [STRONG_DIFF_POSITION_M * 4.0, 0.0, 0.0], dtype=np.float64
+    )
+    previews = {
+        int(DeviceId.HMD): _preview(
+            driver_position, raw_rotation, device_id=DeviceId.HMD
+        )
+    }
+    recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
+
+    strong_lines = _lines_with_color(recorder, STRONG_DIFF_COLOR)
+    assert len(strong_lines) >= 3
+    assert all(args[4] == 3 for args in strong_lines)
+
+    arrows = [
+        args
+        for name, args, _ in recorder.calls
+        if name == "arrowedLine" and args[3] == STRONG_DIFF_COLOR
+    ]
+    assert len(arrows) == 1
+    arrow = arrows[0]
+    board = boards["hmd"]
+    expected_raw = tracker._project_play_point(
+        tracker._board_anchor_play(board, raw_position, raw_rotation), scene.model
+    )
+    expected_driver = tracker._project_play_point(
+        tracker._board_anchor_play(board, driver_position, raw_rotation), scene.model
+    )
+    assert expected_raw is not None and expected_driver is not None
+    assert tuple(arrow[1]) == expected_raw
+    assert tuple(arrow[2]) == expected_driver
+
+    circles = [
+        args
+        for name, args, _ in recorder.calls
+        if name == "circle" and args[3] == STRONG_DIFF_COLOR
+    ]
+    assert len(circles) == 1
+    assert circles[0][1] == expected_driver
+
+    texts = _texts(recorder)
+    assert any(text.startswith("STRONG DRIVER HMD") for text in texts)
+    assert any("RAW current detection" in text for text in texts)
+    # The raw overlay is still present.
+    assert len(_lines_with_color(recorder, RAW_AXIS_COLOR)) >= 9
+
+
+def test_draw_strong_difference_triggers_on_rotation_alone():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    hmd = detections[int(DeviceId.HMD)]
+    rotated = normalize(
+        multiply_quat(
+            from_axis_angle((0.0, 1.0, 0.0), STRONG_DIFF_ANGLE_RAD * 2.0),
+            hmd.raw_rotation,
+        )
+    )
+    previews = {
+        int(DeviceId.HMD): _preview(
+            hmd.raw_position, rotated, device_id=DeviceId.HMD
+        )
+    }
+    recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
+    assert len(_lines_with_color(recorder, STRONG_DIFF_COLOR)) >= 3
+    assert any(text.startswith("STRONG DRIVER HMD") for text in _texts(recorder))
+
+
+def test_draw_stale_strong_diff_uses_stale_color_not_magenta():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    hmd = detections[int(DeviceId.HMD)]
+    driver_position = np.asarray(hmd.raw_position) + np.array([0.05, 0.0, 0.0])
+    previews = {
+        int(DeviceId.HMD): _preview(
+            driver_position,
+            hmd.raw_rotation,
+            device_id=DeviceId.HMD,
+            stale=True,
+        )
+    }
+    recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
+    assert len(_lines_with_color(recorder, DRIVER_STALE_COLOR)) >= 3
+    arrows = [
+        args
+        for name, args, _ in recorder.calls
+        if name == "arrowedLine" and args[3] == DRIVER_STALE_COLOR
+    ]
+    assert len(arrows) == 1
+    circles = [
+        args
+        for name, args, _ in recorder.calls
+        if name == "circle" and args[3] == DRIVER_STALE_COLOR
+    ]
+    assert len(circles) == 1
+    assert not _lines_with_color(recorder, STRONG_DIFF_COLOR)
+    assert any("STALE" in text for text in _texts(recorder))
+
+
+def test_draw_lost_and_non_marker_devices_without_detections():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    hmd_position = np.array([0.0, 1.2, -1.4], dtype=np.float64)
+    previews = {
+        int(DeviceId.HMD): _preview(
+            hmd_position,
+            IDENTITY,
+            device_id=DeviceId.HMD,
+            source="phone",
+            prediction_ms=35.0,
+        ),
+        int(DeviceId.LEFT): _preview(
+            (0.4, 1.1, -1.4),
+            IDENTITY,
+            device_id=DeviceId.LEFT,
+            source="markers (lost)",
+            valid=False,
+        ),
+    }
+    recorder = _recording_draw(tracker, frame, {}, previews, marker_devices)
+
+    # Generic cyan triad for a phone-sourced HMD plus the legend, even though
+    # this frame contained no marker detections at all.
+    assert len(_lines_with_color(recorder, DRIVER_AXIS_COLOR)) == 3
+    texts = _texts(recorder)
+    assert any("DRIVER HMD phone +35ms" in text for text in texts)
+    assert any("DRIVER left markers (lost) LOST" in text for text in texts)
+    lost_lines = _lines_with_color(recorder, DRIVER_LOST_COLOR)
+    assert len(lost_lines) == 2
+    assert not _lines_with_color(recorder, RAW_AXIS_COLOR)
+    assert any(
+        name == "rectangle" and args[3] == (24, 24, 24)
+        for name, args, _kwargs in recorder.calls
+    )
+
+
+def test_draw_filtered_rgb_fallback_only_runs_before_any_driver_frame():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    only_hmd = {int(DeviceId.HMD): detections[int(DeviceId.HMD)]}
+
+    # No driver frame published yet: show the smoothed EKF interpolation in RGB
+    # alongside the amber raw detection.
+    no_driver = _recording_draw(tracker, frame.copy(), only_hmd, None, marker_devices)
+    for color in RGB_FALLBACK_COLORS:
+        assert len(_lines_with_color(no_driver, color)) == 1
+    assert len(_lines_with_color(no_driver, RAW_AXIS_COLOR)) == 3
+    assert not any(
+        name == "rectangle" and args[3] == (24, 24, 24)
+        for name, args, _kwargs in no_driver.calls
+    )
+
+    # A published but invalid marker-sourced driver pose shows the lost X; it
+    # must not fall back to the RGB filtered triad.
+    lost_preview = {
+        int(DeviceId.HMD): _preview(
+            detections[int(DeviceId.HMD)].raw_position,
+            IDENTITY,
+            device_id=DeviceId.HMD,
+            source="markers (lost)",
+            valid=False,
+        )
+    }
+    with_driver = _recording_draw(
+        tracker, frame.copy(), only_hmd, lost_preview, marker_devices
+    )
+    for color in RGB_FALLBACK_COLORS:
+        assert _lines_with_color(with_driver, color) == []
+    assert len(_lines_with_color(with_driver, RAW_AXIS_COLOR)) == 3
+    assert len(_lines_with_color(with_driver, DRIVER_LOST_COLOR)) == 2
+
+
+def test_draw_empty_preview_map_does_not_draw_legend():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    recorder = _recording_draw(tracker, frame, {}, {}, marker_devices)
+    assert recorder.calls == []
+
+
+def test_overlay_scale_is_resolution_aware_and_text_stays_in_bounds():
+    assert overlay_scale(1280, 720) == pytest.approx(1.0)
+    assert overlay_scale(640, 360) == pytest.approx(1.0)
+    assert overlay_scale(1920, 1080) == pytest.approx(1.5)
+    assert overlay_scale(3840, 2160) == pytest.approx(3.0)
+    assert overlay_scale(7680, 4320) == pytest.approx(3.0)
+    style = OverlayStyle.for_frame(np.zeros((1080, 1920, 3), dtype=np.uint8))
+    assert style.px(2) == 3
+    assert style.font(0.5) == pytest.approx(0.75)
+
+    # Helper text placed near the bottom-right corner is pulled back inside
+    # the frame instead of being clipped or disappearing.
+    text = "a long readable helper label"
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    small = OverlayStyle(1.0, 320, 240)
+    x, y = put_text(
+        cv2,
+        frame,
+        text,
+        (319, 239),
+        (255, 255, 255),
+        font_scale=0.8,
+        thickness=2,
+        style=small,
+    )
+    width, _height, baseline = text_size(cv2, text, 0.8, 2)
+    assert 1 <= x and x + width <= 320 - 1
+    assert y <= 240 - baseline - 1
+    assert frame.any()
+
+
+def test_mirrored_text_queue_keeps_upright_glyphs_at_mirrored_position():
+    frame = np.zeros((80, 240, 3), dtype=np.uint8)
+    queue = MirroredTextCv2(cv2)
+    text = "DRIVER HMD +35ms"
+    scale = 0.7
+    thickness = 2
+    color = (255, 220, 0)
+    origin = (20, 45)
+
+    # Shapes pass through immediately so the later image flip mirrors them.
+    queue.line(frame, (0, 10), (40, 10), (0, 255, 0), 1)
+    assert frame.any()
+    before_shapes = frame.copy()
+
+    queue.putText(
+        frame,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+    # Text is deferred until the frame has been flipped.
+    assert np.array_equal(frame, before_shapes)
+
+    mirrored = cv2.flip(frame, 1)
+    queue.replay(mirrored)
+    assert queue._pending == []
+
+    width, _height, _baseline = text_size(cv2, text, scale, thickness)
+    expected = np.zeros_like(frame)
+    cv2.putText(
+        expected,
+        text,
+        (239 - origin[0] - width, origin[1]),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+    # The glyphs sit at the mirrored location, upright.
+    text_only = mirrored[20:60, :]
+    expected_only = expected[20:60, :]
+    assert np.array_equal(text_only, expected_only)
+    # The old whole-frame flip mirrored the glyphs themselves horizontally.
+    old_flip = np.zeros_like(frame)
+    cv2.putText(
+        old_flip,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+    old_flip = cv2.flip(old_flip, 1)
+    assert not np.array_equal(text_only, old_flip[20:60, :])
+
+
+def test_mirrored_legend_is_cached_and_its_text_stays_upright():
+    _scene, tracker, _boards, _config, _markers = _setup()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    style = OverlayStyle.for_frame(frame)
+    queue = MirroredTextCv2(cv2)
+    annotated = frame.copy()
+    tracker._draw_legend(queue, annotated, 35.0, style=style)
+    # The mirrored legend is rendered into a cached patch, so no text is
+    # deferred per frame and the geometry is pre-flipped for the pipeline.
+    assert queue._pending == []
+    assert not np.array_equal(annotated, frame)
+    second = frame.copy()
+    tracker._draw_legend(queue, second, 35.0, style=style)
+    assert np.array_equal(annotated, second)
+
+    mirrored = cv2.flip(annotated, 1)
+    ys, xs = np.where(np.any(mirrored != 0, axis=2))
+    assert ys.size > 0
+    top, bottom = int(ys.min()), int(ys.max())
+    left, right = int(xs.min()), int(xs.max())
+    # The legend moved to the mirrored top-right corner.
+    assert left > style.width // 2
+    assert top == style.px(2)
+    assert right == style.width - 1 - style.px(2)
+
+    # Recreate the upright first-row legend text at its final mirrored layout.
+    font_scale = style.font(0.72)
+    thickness = max(2, style.px(2))
+    padding = style.px(7)
+    swatch = style.px(18)
+    gap = style.px(7)
+    rows = (
+        "RAW current detection",
+        "DRIVER smooth+predict +35 ms",
+        f"STRONG diff >= {STRONG_DIFF_POSITION_M * 1000:.0f} mm / "
+        f"{math.degrees(STRONG_DIFF_ANGLE_RAD):.1f} deg",
+    )
+    text_height = max(
+        text_size(cv2, text, font_scale, thickness)[1] for text in rows
+    )
+    first_width = text_size(cv2, rows[0], font_scale, thickness)[0]
+    text_x = right - padding - swatch - gap - first_width
+    text_y = top + padding + text_height
+    text_layer = np.zeros_like(frame)
+    cv2.putText(
+        text_layer,
+        rows[0],
+        (text_x, text_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        RAW_AXIS_COLOR,
+        thickness,
+        cv2.LINE_AA,
+    )
+    mask = np.any(text_layer != 0, axis=2)
+    assert mask.any()
+    expected = frame.copy()
+    expected[top : bottom + 1, left : right + 1] = LEGEND_BG_COLOR
+    cv2.putText(
+        expected,
+        rows[0],
+        (text_x, text_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        RAW_AXIS_COLOR,
+        thickness,
+        cv2.LINE_AA,
+    )
+    # The first row matches upright glyphs exactly, not the reversed glyphs
+    # produced by flipping the whole annotated image.
+    assert np.array_equal(mirrored[mask], expected[mask])
+
+
+def test_marker_overlay_text_grows_with_1080p_resolution():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    previews = {
+        marker_devices[int(DeviceId.HMD)]: _preview(
+            detections[int(DeviceId.HMD)].raw_position,
+            detections[int(DeviceId.HMD)].raw_rotation,
+            device_id=DeviceId.HMD,
+        )
+    }
+    small = _recording_draw(tracker, frame.copy(), detections, previews, marker_devices)
+    large_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    large = _recording_draw(tracker, large_frame, detections, previews, marker_devices)
+
+    def legend_call(recorder):
+        for name, args, _kwargs in recorder.calls:
+            if name == "putText" and args[1].startswith("RAW current detection"):
+                return args
+        raise AssertionError("legend text was not drawn")
+
+    small_legend = legend_call(small)
+    large_legend = legend_call(large)
+    assert small_legend[4] == pytest.approx(0.72)
+    assert large_legend[4] == pytest.approx(0.72 * 1.5)
+    assert small_legend[6] >= 2
+    assert large_legend[6] > small_legend[6]
+
+    # The board labels are readable (not 0.36-0.42 as before) at 720p and
+    # scale proportionally at 1080p.
+    small_scales = [
+        args[4]
+        for name, args, _kwargs in small.calls
+        if name == "putText" and "TRACKING" in args[1]
+    ]
+    large_scales = [
+        args[4]
+        for name, args, _kwargs in large.calls
+        if name == "putText" and "TRACKING" in args[1]
+    ]
+    assert small_scales
+    assert min(small_scales) >= 0.7
+    assert large_scales
+    assert min(large_scales) / min(small_scales) == pytest.approx(1.5)
+
+
+def multiply_quat(a, b):
+    from openvrcardboard.mathutil import multiply
+
+    return multiply(a, b)
+
+
+def test_composed_frame_used_for_driver_previews_does_not_leak_offsets():
+    # Preview evaluation copies poses before extrapolating, so the shared
+    # composed frame stays untouched for the 250 Hz driver link.
+    position = np.array([0.1, 1.6, -0.4], dtype=np.float64)
+    pose = Pose(
+        position=position,
+        rotation=IDENTITY.copy(),
+        velocity=np.array([1.0, 0.0, 0.0]),
+        timestamp=10.0,
+    )
+    frame = ComposedFrame(hmd=pose, sources={"hmd": "markers"})
+    from openvrcardboard.fusion import build_driver_previews
+
+    previews = build_driver_previews(frame, 10.0, 10.02, 35.0)
+    assert previews[int(DeviceId.HMD)].pose.position[0] == pytest.approx(0.155)
+    assert pose.position[0] == pytest.approx(0.1)
+    assert math.isfinite(previews[int(DeviceId.HMD)].pose.position[1])

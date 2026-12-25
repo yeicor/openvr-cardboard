@@ -20,6 +20,7 @@ import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Stream description sent by the desktop in `welcome` and `video_config`.
@@ -81,11 +82,15 @@ class VideoClient(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
-    private var reconnecting = false
+    private val reconnecting = AtomicBoolean(false)
+    private val connectionGeneration = AtomicLong(0)
+    private val sessionGeneration = AtomicLong(0)
+    @Volatile
     private var webSocket: WebSocket? = null
     private var client: OkHttpClient? = null
 
     private val decodeLock = Object()
+    private val hardwareLock = Any()
     private var decodeThread: Thread? = null
     private var pendingJpeg: FrameJob? = null
     private var hardwareQueue = ArrayDeque<FrameJob>()
@@ -109,19 +114,24 @@ class VideoClient(
     private var formatLayout = Protocol.LAYOUT_MONO
     private var formatCsd = ByteArray(0)
     private var surface: Surface? = null
+    @Volatile
     private var fallbackRequested = false
 
+    // Set under hardwareLock before each configure/queue call so decoder
+    // callbacks can drop frames from a superseded session.
+    private var hardwareCallbackGeneration = 0L
     private val hardwareDecoder = HardwareVideoDecoder(
-        onFrame = { onHardwareFrame() },
+        onFrame = { onHardwareFrame(hardwareCallbackGeneration) },
         onError = { message ->
             Log.w(TAG, "hardware decoder: $message")
-            requestFallback(message)
+            if (isCurrent(hardwareCallbackGeneration)) requestFallback(message)
         },
     )
     private var decoderCodec = ""
     private var decoderWidth = 0
     private var decoderHeight = 0
 
+    private val decodeOptions = BitmapFactory.Options()
     private var statsAt = 0L
     private var statsFrames = 0L
     private var statsDropped = 0L
@@ -130,18 +140,24 @@ class VideoClient(
 
     fun start() {
         if (running.getAndSet(true)) return
+        val generation = sessionGeneration.incrementAndGet()
         statsAt = SystemClock.elapsedRealtime()
         statsFrames = 0
         statsDropped = 0
         statsReplaced = 0
         fallbackRequested = false
+        reconnecting.set(false)
         synchronized(decodeLock) {
             pendingJpeg = null
             hardwareQueue.clear()
             hardwareNeedsKeyframe = true
             hardwareReset = true
-            decodeThread = Thread({ decodeLoop() }, "openvrcardboard-video-decode").apply {
+            decodeThread = Thread(
+                { decodeLoop(generation) },
+                "openvrcardboard-video-decode",
+            ).apply {
                 priority = Thread.NORM_PRIORITY + 1
+                isDaemon = true
                 start()
             }
         }
@@ -150,6 +166,7 @@ class VideoClient(
 
     fun stop() {
         if (!running.getAndSet(false)) return
+        connectionGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         synchronized(decodeLock) {
             pendingJpeg = null
@@ -174,7 +191,7 @@ class VideoClient(
         }
         if (thread != null && thread !== Thread.currentThread()) {
             try {
-                thread.join(500)
+                thread.join(150)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -189,6 +206,9 @@ class VideoClient(
         listener.onVideoStatus("Video stopped")
     }
 
+    private fun isCurrent(generation: Long): Boolean =
+        running.get() && sessionGeneration.get() == generation
+
     /**
      * Supply the surface used by the hardware decoder. MainActivity calls this
      * from `surfaceCreated`/`surfaceDestroyed`; the decode thread reconfigures
@@ -196,8 +216,11 @@ class VideoClient(
      */
     fun setSurface(value: Surface?) {
         synchronized(decodeLock) {
+            if (surface === value) return
             surface = value
             hardwareReset = true
+            hardwareNeedsKeyframe = true
+            hardwareQueue.clear()
             decodeLock.notifyAll()
         }
     }
@@ -233,104 +256,121 @@ class VideoClient(
         }
     }
 
-    private fun buildUrl(): String {
-        var base = host.trim().trimEnd('/')
-        if (!base.startsWith("ws://") && !base.startsWith("wss://")) {
-            // Accept "host", "host:port" and bare IPv6 addresses. A host that
-            // already carries a port keeps it instead of gaining a second one.
-            val hasPort = base.matches(Regex(".*:\\d+$")) || base.startsWith("[")
-            base = if (hasPort) "ws://$base" else "ws://$base:$port"
-        }
-        if (!base.substringAfter("://").contains('/')) {
-            base += "/video"
-        }
-        if (token.isBlank()) return base
-        val separator = if (base.contains('?')) '&' else '?'
-        return "$base${separator}token=${java.net.URLEncoder.encode(token, "UTF-8")}"
-    }
-
     private fun connect() {
         if (!running.get()) return
+        val generation = connectionGeneration.incrementAndGet()
         fallbackRequested = false
-        val http = OkHttpClient.Builder()
+        val request = try {
+            Request.Builder()
+                .url(
+                    DesktopEndpoint.webSocketUrl(
+                        host,
+                        port,
+                        "/video",
+                        token,
+                    ),
+                )
+                .build()
+        } catch (error: Exception) {
+            lastError = error.message ?: "invalid address"
+            listener.onVideoError("Video address error: $lastError")
+            return
+        }
+        // Reuse one OkHttp client across reconnects: its dispatcher threads
+        // and connection pool stay warm instead of being rebuilt every retry.
+        val http = client ?: OkHttpClient.Builder()
             .pingInterval(10, TimeUnit.SECONDS)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
-        client = http
-        val request = try {
-            Request.Builder().url(buildUrl()).build()
-        } catch (error: Exception) {
-            lastError = error.message ?: "invalid URL"
-            listener.onVideoError("Video URL error: $lastError")
-            scheduleReconnect()
-            return
-        }
-        listener.onVideoStatus("Connecting to ${buildUrl()}")
-        webSocket = http.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (!running.get()) {
-                    webSocket.close(1000, "stopped")
-                    return
-                }
-                lastError = ""
-                listener.onVideoStatus("Video connected")
-                val hello = JSONObject()
-                    .put("type", "hello")
-                    .put("protocol", 2)
-                    .put("name", android.os.Build.MODEL)
-                    .put("width", displayWidth)
-                    .put("height", displayHeight)
-                    .put("sensor_hz", sensorHz)
-                webSocket.send(hello.toString())
-            }
+            .also { client = it }
+        listener.onVideoStatus(
+            "Connecting to ${DesktopEndpoint.displayAddress(host, port)}",
+        )
+        webSocket = http.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                private fun current(): Boolean =
+                    running.get() && connectionGeneration.get() == generation
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!running.get()) return
-                try {
-                    val message = JSONObject(text)
-                    when (message.optString("type")) {
-                        "welcome" -> handleWelcome(message)
-                        "video_config" -> handleVideoConfig(message)
-                        "recenter" -> listener.onVideoRecenter()
-                        "error" -> {
-                            lastError = message.optString("message", "desktop error")
-                            listener.onVideoError(lastError)
-                        }
-                        else -> Unit
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (!current()) {
+                        webSocket.close(1000, "stopped")
+                        return
                     }
-                } catch (_: Exception) {
-                    // Ignore malformed or unknown control messages.
+                    lastError = ""
+                    listener.onVideoStatus("Video connected")
+                    val hello = JSONObject()
+                        .put("type", "hello")
+                        .put("protocol", 2)
+                        .put("name", android.os.Build.MODEL)
+                        .put("width", displayWidth)
+                        .put("height", displayHeight)
+                        .put("sensor_hz", sensorHz)
+                    webSocket.send(hello.toString())
                 }
-            }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!running.get()) return
-                enqueue(bytes.toByteArray())
-            }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!current()) return
+                    try {
+                        val message = JSONObject(text)
+                        when (message.optString("type")) {
+                            "welcome" -> handleWelcome(message)
+                            "video_config" -> handleVideoConfig(message)
+                            "recenter" -> listener.onVideoRecenter()
+                            "error" -> {
+                                lastError = message.optString("message", "desktop error")
+                                listener.onVideoError(lastError)
+                            }
+                            else -> Unit
+                        }
+                    } catch (_: Exception) {
+                        // Ignore malformed or unknown control messages.
+                    }
+                }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-            }
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (!current()) return
+                    enqueue(bytes.toByteArray())
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!running.get()) return
-                listener.onVideoStatus("Video closed")
-                scheduleReconnect()
-            }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
 
-            override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
-                if (!running.get()) return
-                lastError = error.message ?: error.javaClass.simpleName
-                listener.onVideoError("Video link failed: $lastError")
-                scheduleReconnect()
-            }
-        })
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!current()) return
+                    listener.onVideoStatus("Video closed")
+                    scheduleReconnect(generation)
+                }
+
+                override fun onFailure(
+                    webSocket: WebSocket,
+                    error: Throwable,
+                    response: Response?,
+                ) {
+                    if (!current()) return
+                    val code = response?.code
+                    if (code == 401 || code == 403) {
+                        connectionGeneration.incrementAndGet()
+                        lastError = DesktopControl.PAIRING_EXPIRED_MESSAGE
+                        listener.onVideoError(lastError)
+                        return
+                    }
+                    lastError = error.message ?: error.javaClass.simpleName
+                    val suffix = if (code != null) " (HTTP $code)" else ""
+                    listener.onVideoError("Video link failed: $lastError$suffix")
+                    scheduleReconnect(generation)
+                }
+            },
+        )
     }
 
     private fun handleWelcome(message: JSONObject) {
         val video = message.optJSONObject("video") ?: return
-        val codec = video.optString("codec", video.optString("format", "jpeg")).lowercase()
+        val codec = HardwareVideoDecoder.canonicalCodec(
+            video.optString("codec", video.optString("format", "jpeg")),
+        )
         val width = video.optInt("width", 0)
         val height = video.optInt("height", 0)
         val fps = video.optInt("fps", 0)
@@ -344,6 +384,7 @@ class VideoClient(
             requestFallback("no $codec decoder on this phone")
             return
         }
+        fallbackRequested = false
         applyFormat(codec, width, height, fps, layout, csd)
         listener.onVideoStatus(
             "Stream ${layoutName(layout)} ${width}x$height ${codec.uppercase()} @ $fps fps",
@@ -351,30 +392,51 @@ class VideoClient(
     }
 
     private fun handleVideoConfig(message: JSONObject) {
-        val codec = message.optString("codec", "jpeg").lowercase()
+        val codec = HardwareVideoDecoder.canonicalCodec(
+            message.optString("codec", "jpeg"),
+        )
         val csd = decodeBase64(message.optString("csd", ""))
         var width = 0
         var height = 0
         var fps = 0
         var layout = Protocol.LAYOUT_MONO
+        var effectiveCodec = codec
+        var effectiveCsd = csd
+        var fallbackReason: String? = null
         synchronized(decodeLock) {
             if (formatWidth <= 0 || formatHeight <= 0) return
-            applyFormatLocked(
-                codec,
-                formatWidth,
-                formatHeight,
-                formatFps,
-                formatLayout,
-                csd,
-            )
+            width = message.optInt("width", formatWidth).takeIf { it > 0 }
+                ?: formatWidth
+            height = message.optInt("height", formatHeight).takeIf { it > 0 }
+                ?: formatHeight
+            fps = message.optInt("fps", formatFps).takeIf { it > 0 }
+                ?: formatFps
+            layout = if (message.has("layout")) {
+                layoutValue(message.optString("layout", "sbs"))
+            } else {
+                formatLayout
+            }
+            if (codec != "jpeg" && !HardwareVideoDecoder.supports(codec)) {
+                // A mid-stream codec switch to something this phone cannot
+                // decode must take the same JPEG fallback as the welcome.
+                effectiveCodec = "jpeg"
+                fallbackReason = "no $codec decoder on this phone"
+                applyFormatLocked("jpeg", width, height, fps, layout, ByteArray(0))
+            } else {
+                effectiveCodec = codec
+                fallbackReason = null
+                applyFormatLocked(codec, width, height, fps, layout, csd)
+            }
             width = formatWidth
             height = formatHeight
             fps = formatFps
             layout = formatLayout
+            effectiveCsd = formatCsd
         }
         listener.onVideoFormat(
-            VideoFormat(codec, width, height, fps, layout, csd),
+            VideoFormat(effectiveCodec, width, height, fps, layout, effectiveCsd),
         )
+        fallbackReason?.let { requestFallback(it) }
     }
 
     private fun applyFormat(
@@ -399,20 +461,27 @@ class VideoClient(
         layout: Int,
         csd: ByteArray,
     ) {
-        val changed = codec != formatCodec ||
+        val canonical = HardwareVideoDecoder.canonicalCodec(codec)
+        val structureChanged = canonical != formatCodec ||
             width != formatWidth ||
-            height != formatHeight ||
-            !csd.contentEquals(formatCsd)
-        formatCodec = codec
+            height != formatHeight
+        val csdChanged = !csd.contentEquals(formatCsd)
+        formatCodec = canonical
         formatWidth = width
         formatHeight = height
         formatFps = fps
         formatLayout = layout
-        formatCsd = csd
-        if (changed) {
+        if (csdChanged) {
+            formatCsd = csd
+        }
+        if (structureChanged || csdChanged) {
+            if (structureChanged) fallbackRequested = false
+            // MediaCodec only reads codec-specific data (SPS/PPS/VPS) during
+            // configure(), so new parameter sets for the same codec/size must
+            // rebuild the decoder before the next keyframe.
             hardwareReset = true
             hardwareNeedsKeyframe = true
-            if (codec == "jpeg") hardwareQueue.clear()
+            hardwareQueue.clear()
             decodeLock.notifyAll()
         }
     }
@@ -427,7 +496,7 @@ class VideoClient(
     }
 
     private fun requestFallback(reason: String) {
-        if (fallbackRequested) return
+        if (!running.get() || fallbackRequested) return
         fallbackRequested = true
         Log.w(TAG, "requesting JPEG fallback: $reason")
         try {
@@ -489,14 +558,18 @@ class VideoClient(
                     droppedFrames += 1
                     return
                 }
+                // A keyframe can reset the reference chain: discard the stale
+                // queued frames and keep this keyframe instead of dropping it
+                // and waiting for yet another keyframe.
+                val discarded = hardwareQueue.size
                 hardwareQueue.clear()
-                hardwareNeedsKeyframe = false
-                droppedFrames += 1
+                droppedFrames += discarded.toLong()
             }
             if (hardwareNeedsKeyframe && !keyframe) {
                 droppedFrames += 1
                 return
             }
+            // Only mark a keyframe satisfied once it is actually queued.
             hardwareNeedsKeyframe = false
             hardwareQueue.addLast(job)
             queuedFrames += 1
@@ -504,15 +577,15 @@ class VideoClient(
         }
     }
 
-    private fun decodeLoop() {
+    private fun decodeLoop(generation: Long) {
         try {
-            while (running.get()) {
+            while (isCurrent(generation)) {
                 var jpeg: FrameJob? = null
                 var hardware: FrameJob? = null
                 var reset: Boolean
                 synchronized(decodeLock) {
                     while (
-                        running.get() &&
+                        isCurrent(generation) &&
                         pendingJpeg == null &&
                         hardwareQueue.isEmpty() &&
                         !hardwareReset
@@ -524,7 +597,7 @@ class VideoClient(
                             return
                         }
                     }
-                    if (!running.get()) return
+                    if (!isCurrent(generation)) return
                     reset = hardwareReset
                     hardwareReset = false
                     jpeg = pendingJpeg
@@ -538,17 +611,22 @@ class VideoClient(
                 val software = jpeg
                 val compressed = hardware
                 if (reset) {
-                    releaseHardwareDecoder()
-                    continue
+                    releaseHardwareDecoderIfCurrent(generation)
                 }
                 if (software != null) {
-                    decodeAndDeliver(software)
+                    decodeAndDeliver(software, generation)
                 } else if (compressed != null) {
-                    decodeHardware(compressed)
+                    decodeHardware(compressed, generation)
                 }
             }
         } finally {
-            releaseHardwareDecoder()
+            synchronized(hardwareLock) {
+                // A newer session owns (and resets) the shared decoder; only
+                // release it here when no replacement session has started.
+                if (sessionGeneration.get() == generation) {
+                    releaseHardwareDecoder()
+                }
+            }
         }
     }
 
@@ -565,76 +643,133 @@ class VideoClient(
         val timestamp: Double,
     )
 
-    private fun decodeHardware(job: FrameJob) {
+    private fun decodeHardware(job: FrameJob, generation: Long) {
         val currentSurface: Surface?
         val codec: String
+        val fps: Int
+        val formatC: ByteArray
+        val jobCodec = HardwareVideoDecoder.canonicalCodec(job.codec)
         synchronized(decodeLock) {
             currentSurface = surface
             codec = formatCodec
+            fps = formatFps
+            formatC = formatCsd
         }
-        if (codec == "jpeg" || job.codec != codec) return
-        if (currentSurface == null || !currentSurface.isValid) {
-            droppedFrames += 1
+        if (codec == "jpeg" || jobCodec != codec) {
+            incrementDropped()
             return
         }
-        if (
-            !hardwareDecoder.configured ||
-            decoderCodec != job.codec ||
-            decoderWidth != job.width ||
-            decoderHeight != job.height
-        ) {
-            releaseHardwareDecoder()
-            val csd = if (formatCsd.isNotEmpty()) {
-                formatCsd
-            } else {
-                HardwareVideoDecoder.parameterSets(job.codec, job.data, job.offset, job.size)
-            }
-            val configured = hardwareDecoder.configure(
-                job.codec,
-                job.width,
-                job.height,
-                csd,
-                currentSurface,
-            )
-            if (!configured) {
-                droppedFrames += 1
+        synchronized(hardwareLock) {
+            if (!isCurrent(generation)) return
+            if (fallbackRequested) {
+                incrementDropped()
                 return
             }
-            decoderCodec = job.codec
-            decoderWidth = job.width
-            decoderHeight = job.height
+            if (currentSurface == null || !currentSurface.isValid) {
+                // Wait for a fresh keyframe once a usable surface returns.
+                dropAndRequireKeyframe()
+                return
+            }
+            hardwareCallbackGeneration = generation
+            if (
+                !hardwareDecoder.configured ||
+                decoderCodec != jobCodec ||
+                decoderWidth != job.width ||
+                decoderHeight != job.height
+            ) {
+                releaseHardwareDecoder()
+                val csd = if (formatC.isNotEmpty()) {
+                    formatC
+                } else {
+                    HardwareVideoDecoder.parameterSets(
+                        jobCodec,
+                        job.data,
+                        job.offset,
+                        job.size,
+                    )
+                }
+                val configured = hardwareDecoder.configure(
+                    jobCodec,
+                    job.width,
+                    job.height,
+                    csd,
+                    currentSurface,
+                    fps,
+                )
+                if (!configured) {
+                    dropAndRequireKeyframe()
+                    return
+                }
+                decoderCodec = jobCodec
+                decoderWidth = job.width
+                decoderHeight = job.height
+            }
+            if (!hardwareDecoder.queue(
+                    job.data,
+                    job.offset,
+                    job.size,
+                    job.keyframe,
+                    job.timestamp,
+                )
+            ) {
+                // The decoder either rejected a dependent frame or ran out of
+                // input buffers.  Drop the remaining dependent queue and wait
+                // for a keyframe instead of feeding a broken reference chain.
+                dropAndRequireKeyframe()
+            }
         }
-        if (!hardwareDecoder.queue(
-                job.data,
-                job.offset,
-                job.size,
-                job.keyframe,
-                job.timestamp,
-            )
-        ) {
+    }
+
+    private fun incrementDropped() {
+        synchronized(decodeLock) {
             droppedFrames += 1
+        }
+    }
+
+    private fun dropAndRequireKeyframe() {
+        synchronized(decodeLock) {
+            droppedFrames += 1
+            hardwareNeedsKeyframe = true
+            hardwareQueue.clear()
+        }
+    }
+
+    private fun releaseHardwareDecoderIfCurrent(generation: Long) {
+        synchronized(hardwareLock) {
+            if (!isCurrent(generation)) return
+            releaseHardwareDecoder()
         }
     }
 
     private fun releaseHardwareDecoder() {
-        hardwareDecoder.release()
-        decoderCodec = ""
-        decoderWidth = 0
-        decoderHeight = 0
+        synchronized(hardwareLock) {
+            hardwareDecoder.release()
+            decoderCodec = ""
+            decoderWidth = 0
+            decoderHeight = 0
+        }
     }
 
-    private fun onHardwareFrame() {
+    private fun onHardwareFrame(generation: Long) {
+        val layout: Int
+        val width: Int
+        val height: Int
         synchronized(decodeLock) {
+            if (!isCurrent(generation)) return
             decodedFrames += 1
             statsFrames += 1
+            layout = formatLayout
+            width = formatWidth
+            height = formatHeight
         }
         listener.onHardwareFrame()
-        reportStats(formatLayout, formatWidth, formatHeight)
+        reportStats(layout, width, height)
     }
 
-    private fun decodeAndDeliver(job: FrameJob) {
+    private fun decodeAndDeliver(job: FrameJob, generation: Long) {
         var reusable: Bitmap? = null
         synchronized(decodeLock) {
+            if (!isCurrent(generation)) return
             if (job.width != poolWidth || job.height != poolHeight) {
                 while (freeBitmaps.isNotEmpty()) {
                     freeBitmaps.removeLast().recycle()
@@ -651,11 +786,10 @@ class VideoClient(
         }
 
         val reusableBitmap = reusable
-        val options = BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.RGB_565
-            inMutable = true
-            reusableBitmap?.let { inBitmap = it }
-        }
+        val options = decodeOptions
+        options.inPreferredConfig = Bitmap.Config.RGB_565
+        options.inMutable = true
+        options.inBitmap = reusableBitmap
         val started = SystemClock.elapsedRealtimeNanos()
         var bitmap = decode(job.data, job.offset, options)
         if (bitmap == null && reusableBitmap != null) {
@@ -669,14 +803,29 @@ class VideoClient(
         if (bitmap == null) {
             synchronized(decodeLock) {
                 if (reusableBitmap != null && !reusableBitmap.isRecycled) {
-                    freeBitmaps.addLast(reusableBitmap)
+                    if (isCurrent(generation) && freeBitmaps.size < MAX_POOL) {
+                        freeBitmaps.addLast(reusableBitmap)
+                    } else {
+                        reusableBitmap.recycle()
+                    }
                 }
-                decodeFailures += 1
+                if (isCurrent(generation)) decodeFailures += 1
             }
             return
         }
 
         synchronized(decodeLock) {
+            if (!isCurrent(generation)) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                if (
+                    reusableBitmap != null &&
+                    reusableBitmap !== bitmap &&
+                    !reusableBitmap.isRecycled
+                ) {
+                    reusableBitmap.recycle()
+                }
+                return
+            }
             if (
                 reusableBitmap != null &&
                 reusableBitmap !== bitmap &&
@@ -690,10 +839,16 @@ class VideoClient(
             decodedFrames += 1
             statsFrames += 1
         }
-        Log.v(
-            TAG,
-            "decoded frame ${job.width}x${job.height} in %.2f ms".format(elapsedMs),
-        )
+        if (Log.isLoggable(TAG, android.util.Log.VERBOSE)) {
+            Log.v(
+                TAG,
+                "decoded frame ${job.width}x${job.height} in %.2f ms".format(elapsedMs),
+            )
+        }
+        if (!isCurrent(generation)) {
+            release(bitmap)
+            return
+        }
         listener.onVideoFrame(bitmap, job.layout)
         reportStats(job.layout, job.width, job.height)
     }
@@ -709,6 +864,7 @@ class VideoClient(
     }
 
     private fun reportStats(layout: Int, width: Int, height: Int) {
+        if (!running.get()) return
         val now = SystemClock.elapsedRealtime()
         if (statsAt == 0L) {
             statsAt = now
@@ -756,15 +912,13 @@ class VideoClient(
         else -> "mono"
     }
 
-    private fun scheduleReconnect() {
-        if (!running.get() || reconnecting) return
-        reconnecting = true
+    private fun scheduleReconnect(generation: Long) {
+        if (!running.get() || connectionGeneration.get() != generation) return
+        if (!reconnecting.compareAndSet(false, true)) return
         mainHandler.postDelayed({
-            reconnecting = false
-            if (!running.get()) return@postDelayed
-            try {
-                client?.dispatcher?.executorService?.shutdown()
-            } catch (_: Exception) {
+            reconnecting.set(false)
+            if (!running.get() || connectionGeneration.get() != generation) {
+                return@postDelayed
             }
             connect()
         }, 2000)

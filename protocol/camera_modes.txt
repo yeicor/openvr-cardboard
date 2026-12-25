@@ -1,5 +1,7 @@
 # Shared camera fallback ladder used by the desktop and Android capture paths.
 # Lines beginning with '#' are comments. Each data line is: width height fps
+1920 1080 240
+1280 720 240
 1920 1080 120
 1280 720 120
 1920 1080 90

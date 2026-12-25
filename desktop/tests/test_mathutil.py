@@ -7,6 +7,7 @@ from openvrcardboard.mathutil import (
     IDENTITY,
     angle_between,
     apply_deadzone,
+    clamp,
     conjugate,
     from_axis_angle,
     from_euler_zyx_deg,
@@ -16,6 +17,7 @@ from openvrcardboard.mathutil import (
     inverse,
     multiply,
     normalize,
+    normalize_axis,
     rotate,
     slerp,
     to_euler_zyx_deg,
@@ -84,6 +86,29 @@ def test_slerp_handles_shortest_path():
     middle = slerp(a, b, 0.5)
     yaw = to_euler_zyx_deg(middle)[0]
     assert abs(abs(yaw) - 180.0) < 1e-6
+
+
+def test_clamp_and_deadzone_handle_nonfinite_values():
+    assert clamp(float("nan"), 0.0, 1.0) == 0.0
+    assert apply_deadzone(float("inf"), 0.1) == 0.0
+    assert apply_deadzone(float("nan"), 0.1) == 0.0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_math_inputs_fall_back_to_safe_values(bad):
+    for q in (
+        inverse([bad, 0.0, 0.0, 1.0]),
+        from_rotvec([bad, 0.0, 0.0]),
+        from_axis_angle((bad, 0.0, 0.0), 1.0),
+        from_axis_angle((1.0, 0.0, 0.0), bad),
+        from_matrix(np.full((3, 3), bad)),
+    ):
+        assert np.all(np.isfinite(q))
+        assert angle_between(q, IDENTITY) < 1e-6
+    axis = normalize_axis([bad, 0.0, 0.0])
+    assert np.all(np.isfinite(axis))
+    assert float(np.linalg.norm(axis)) == pytest.approx(1.0)
+    assert math.isfinite(clamp(bad, 0.0, 1.0))
 
 
 def test_from_two_vectors_and_deadzone():

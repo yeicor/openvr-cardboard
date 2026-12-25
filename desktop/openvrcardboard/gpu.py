@@ -11,6 +11,7 @@ once per process unless ``refresh=True`` is passed.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import shutil
@@ -36,6 +37,12 @@ class GpuCapabilities:
     ffmpeg: str = ""
     encoders: set[str] = field(default_factory=set)
     reason: str = ""
+    # Optional compiled CUDA/NVDEC phone-camera backend (``_cuda``).  This is
+    # independent of NVENC: decoding works on any supported NVIDIA GPU even
+    # when the machine has no hardware video encoder.
+    cuda: bool = False
+    cuda_decoder: bool = False
+    cuda_reason: str = ""
 
     @property
     def nvenc(self) -> bool:
@@ -64,13 +71,40 @@ class GpuCapabilities:
         return "jpeg"
 
     def summary(self) -> str:
+        cuda_note = ", CUDA pipeline" if self.cuda_decoder else ""
         if self.available:
             memory = f", {self.memory_mb} MiB" if self.memory_mb else ""
             codecs = ", ".join(
                 sorted(name for name in self.encoders if name.endswith("_nvenc"))
             )
-            return f"{self.name}{memory} (NVENC: {codecs or 'none'})"
+            return (
+                f"{self.name}{memory} (NVENC: {codecs or 'none'}{cuda_note})"
+            )
+        if self.cuda_decoder:
+            memory = f", {self.memory_mb} MiB" if self.memory_mb else ""
+            return f"{self.name or 'NVIDIA GPU'}{memory} (CPU encoder{cuda_note})"
         return f"no NVIDIA GPU detected ({self.reason or 'nvidia-smi unavailable'})"
+
+
+def cuda_extension_status() -> tuple[bool, str]:
+    """Return ``(available, reason)`` for the optional ``_cuda`` extension.
+
+    Availability here only means the extension is importable and was built
+    with the CUDA pipeline enabled.  Device/driver failures are still handled
+    by :class:`openvrcardboard.phone_camera.PhoneCameraReceiver`, which falls
+    back to the ffmpeg decoder if decoder construction fails.
+    """
+    for variable in ("OPENVRCARDBOARD_DISABLE_CUDA", "OPENVRCARDBOARD_DISABLE_GPU"):
+        disabled = os.environ.get(variable, "").strip().lower()
+        if disabled in ("1", "true", "yes", "on"):
+            return False, f"GPU acceleration disabled by {variable}"
+    try:
+        _cuda = importlib.import_module("openvrcardboard._cuda")
+    except Exception as exc:
+        return False, f"CUDA extension not available ({exc})"
+    if not int(getattr(_cuda, "available", 0) or 0):
+        return False, "CUDA extension reported unavailable"
+    return True, ""
 
 
 def _bundled_ffmpeg() -> Optional[str]:
@@ -191,6 +225,9 @@ def detect_gpu(ffmpeg: str = "", refresh: bool = False) -> GpuCapabilities:
             ffmpeg=executable,
             encoders=encoders,
             reason="GPU acceleration disabled by OPENVRCARDBOARD_DISABLE_GPU",
+            cuda=False,
+            cuda_decoder=False,
+            cuda_reason="GPU acceleration disabled by OPENVRCARDBOARD_DISABLE_GPU",
         )
     key = (executable, os.environ.get("OPENVRCARDBOARD_GPU", ""))
     if not refresh:
@@ -214,6 +251,16 @@ def detect_gpu(ffmpeg: str = "", refresh: bool = False) -> GpuCapabilities:
     else:
         reason = gpu_error
 
+    cuda_available, cuda_reason = cuda_extension_status()
+    if not cuda_available:
+        cuda = False
+        cuda_detail = cuda_reason
+    elif gpu_error:
+        cuda = False
+        cuda_detail = gpu_error
+    else:
+        cuda = True
+        cuda_detail = ""
     capabilities = GpuCapabilities(
         available=available,
         name=name or ("NVIDIA GPU" if nvenc else ""),
@@ -222,6 +269,9 @@ def detect_gpu(ffmpeg: str = "", refresh: bool = False) -> GpuCapabilities:
         ffmpeg=executable,
         encoders=encoders,
         reason=reason,
+        cuda=cuda,
+        cuda_decoder=cuda,
+        cuda_reason=cuda_detail,
     )
     with _LOCK:
         _CACHE[key] = capabilities

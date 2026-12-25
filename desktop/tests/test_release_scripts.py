@@ -24,6 +24,7 @@ def _load(name: str):
 
 prepare_release = _load("prepare_release")
 generate_sbom = _load("generate_sbom")
+install_driver = _load("install_driver")
 
 
 def _fixture_assets(tmp_path: Path) -> Path:
@@ -70,6 +71,20 @@ def test_prepare_release_flattens_names_and_archives_drivers(tmp_path):
         assert "openvrcardboard/driver.vrdrivermanifest" in archive.getnames()
     with zipfile.ZipFile(output / "openvrcardboard-steamvr-driver-1.2.3-windows-x64.zip") as archive:
         assert "openvrcardboard/driver.vrdrivermanifest" in archive.namelist()
+
+
+def test_prepare_release_preserves_platform_wheel_tags(tmp_path):
+    assets = _fixture_assets(tmp_path)
+    pure_wheel = assets / "desktop-package" / "openvrcardboard-1.2.3-py3-none-any.whl"
+    pure_wheel.unlink()
+    pure_wheel.with_name(
+        "openvrcardboard-1.2.3-cp312-cp312-linux_x86_64.whl"
+    ).write_bytes(b"wheel")
+    output = tmp_path / "out"
+    prepare_release.collect(assets, None, output, "1.2.3")
+    assert (
+        output / "openvrcardboard-1.2.3-cp312-cp312-linux_x86_64.whl"
+    ).is_file()
 
 
 def test_prepare_release_reports_missing_windows_installer(tmp_path):
@@ -141,6 +156,25 @@ def test_sbom_is_deterministic(tmp_path):
     assert first == second
     assert first["serialNumber"].startswith("urn:uuid:")
     assert first["metadata"]["component"]["version"] == "1.2.3"
+    assert (
+        generate_sbom.build_sbom(components, "1.2.4")["serialNumber"]
+        != first["serialNumber"]
+    )
+
+
+def test_sbom_normalizes_purl_names_per_pep_503():
+    assert (
+        generate_sbom._purl("Alpha..Pkg__Core", "2.0")
+        == "pkg:pypi/alpha-pkg-core@2.0"
+    )
+
+
+def test_calibrate_camera_rejects_non_positive_capture_dimensions():
+    calibrate_camera = _load("calibrate_camera")
+    with pytest.raises(SystemExit, match="--width and --height must be positive"):
+        calibrate_camera.main(["--width", "0"])
+    with pytest.raises(SystemExit, match="--fps must be positive"):
+        calibrate_camera.main(["--fps", "0"])
 
 
 def test_sbom_main_writes_json_and_rejects_a_missing_lock(tmp_path, capsys):
@@ -171,3 +205,86 @@ version = "2.0"
         ]
     ) == 2
     assert "could not read" in capsys.readouterr().err
+
+
+def _driver_fixture(root: Path, version: str) -> Path:
+    root.mkdir(parents=True)
+    (root / "driver.vrdrivermanifest").write_text(
+        json.dumps({"name": "openvrcardboard", "version": version}),
+        encoding="utf-8",
+    )
+    (root / "bin").mkdir()
+    (root / "bin" / "driver.so").write_bytes(version.encode("utf-8"))
+    return root
+
+
+def test_install_driver_backs_up_without_overwriting_older_backups(tmp_path):
+    source = _driver_fixture(tmp_path / "source", "new")
+    drivers = tmp_path / "SteamVR" / "drivers"
+    destination = _driver_fixture(drivers / "openvrcardboard", "old")
+
+    installed = install_driver.install(source, drivers, force=True)
+    assert installed == destination
+    assert json.loads(
+        (destination / "driver.vrdrivermanifest").read_text(encoding="utf-8")
+    )["version"] == "new"
+
+    second_source = _driver_fixture(tmp_path / "source-2", "newer")
+    install_driver.install(second_source, drivers, force=True)
+    backups = sorted((drivers.parent / ".openvrcardboard-backups").iterdir())
+    assert len(backups) == 2
+    versions = {
+        json.loads((backup / "driver.vrdrivermanifest").read_text(encoding="utf-8"))[
+            "version"
+        ]
+        for backup in backups
+    }
+    assert versions == {"old", "new"}
+
+
+def test_install_driver_copy_failure_preserves_destination_and_cleans_staging(
+    tmp_path, monkeypatch
+):
+    source = _driver_fixture(tmp_path / "source", "new")
+    drivers = tmp_path / "SteamVR" / "drivers"
+    destination = _driver_fixture(drivers / "openvrcardboard", "old")
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(install_driver.shutil, "copytree", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        install_driver.install(source, drivers, force=True)
+
+    assert json.loads(
+        (destination / "driver.vrdrivermanifest").read_text(encoding="utf-8")
+    )["version"] == "old"
+    assert not list(drivers.glob(".openvrcardboard-staging-*"))
+    assert not (drivers.parent / ".openvrcardboard-backups").exists()
+
+
+def test_install_driver_restores_backup_when_swap_fails(tmp_path, monkeypatch):
+    source = _driver_fixture(tmp_path / "source", "new")
+    destination = tmp_path / "custom" / "my-driver"
+    _driver_fixture(destination, "old")
+
+    def fail_rename(self, target):
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    with pytest.raises(OSError, match="rename failed"):
+        install_driver._install_directory(
+            source,
+            destination,
+            force=True,
+            require_manifest=False,
+            staging_name=".staging-test",
+            backup_root=destination.parent / ".openvrcardboard-backups",
+        )
+
+    assert json.loads(
+        (destination / "driver.vrdrivermanifest").read_text(encoding="utf-8")
+    )["version"] == "old"
+    assert not (destination.parent / ".staging-test").exists()
+    backups = destination.parent / ".openvrcardboard-backups"
+    assert not backups.exists() or not list(backups.iterdir())

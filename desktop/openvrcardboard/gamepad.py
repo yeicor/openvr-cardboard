@@ -13,7 +13,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from .config import GamepadConfig
 from .mathutil import apply_deadzone, clamp
@@ -39,7 +39,7 @@ class GamepadInfo:
 class _Pad:
     index: int
     side: str
-    joystick: object
+    joystick: Any
     name: str = ""
 
 
@@ -199,9 +199,19 @@ def normalize_trigger(value: float) -> float:
         value = float(value)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(value):
+        return 0.0
     if value < 0.0:
         return clamp((value + 1.0) / 2.0, 0.0, 1.0)
     return clamp(value, 0.0, 1.0)
+
+
+def _finite(value: float, fallback: float = 0.0) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return value if math.isfinite(value) else fallback
 
 
 def map_gamepad(
@@ -214,23 +224,24 @@ def map_gamepad(
     pressed: set[str],
 ) -> ControllerInput:
     """Convert semantic gamepad values to a driver controller input."""
-    deadzone = clamp(float(config.deadzone), 0.0, 0.6)
+    deadzone = clamp(_finite(config.deadzone, 0.0), 0.0, 0.6)
+    threshold = clamp(_finite(config.trigger_threshold, 0.5), 0.0, 1.0)
     invert_y = config.invert_left_y if device_id == DeviceId.LEFT else config.invert_right_y
-    stick_x = apply_deadzone(left_stick[0], deadzone)
-    stick_y = apply_deadzone(left_stick[1], deadzone)
+    stick_x = apply_deadzone(_finite(left_stick[0]), deadzone)
+    stick_y = apply_deadzone(_finite(left_stick[1]), deadzone)
     if invert_y:
         stick_y = -stick_y
-    pad_x = apply_deadzone(right_stick[0], deadzone)
-    pad_y = apply_deadzone(right_stick[1], deadzone)
+    pad_x = apply_deadzone(_finite(right_stick[0]), deadzone)
+    pad_y = apply_deadzone(_finite(right_stick[1]), deadzone)
     if invert_y:
         pad_y = -pad_y
 
-    trigger_value = clamp(float(trigger), 0.0, 1.0)
-    grip_value = clamp(float(grip), 0.0, 1.0)
+    trigger_value = clamp(_finite(trigger, 0.0), 0.0, 1.0)
+    grip_value = clamp(_finite(grip, 0.0), 0.0, 1.0)
     buttons = Buttons(0)
-    if trigger_value >= clamp(float(config.trigger_threshold), 0.0, 1.0):
+    if trigger_value >= threshold:
         buttons |= Buttons.TRIGGER_CLICK
-    if grip_value >= clamp(float(config.trigger_threshold), 0.0, 1.0):
+    if grip_value >= threshold:
         buttons |= Buttons.GRIP_CLICK
     if trigger_value > 0.0:
         buttons |= Buttons.TRIGGER_TOUCH
@@ -288,9 +299,10 @@ class GamepadManager:
             0.25, float(getattr(config, "hotplug_interval_s", 1.0))
         )
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._running = False
-        self._pygame = None
+        self._pygame: Any = None
         self._pads: dict[str, _Pad] = {}
         self._all: list[GamepadInfo] = []
         self._error = ""
@@ -309,34 +321,54 @@ class GamepadManager:
         return self._error
 
     def start(self) -> None:
-        if self._running:
-            return
-        self._stop.clear()
-        self._running = True
-        self._last_scan = 0.0
-        self._thread = threading.Thread(
-            target=self._loop, name="openvrcardboard-gamepad", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            old = self._thread
+            if old is not None:
+                if old.is_alive():
+                    LOGGER.warning(
+                        "gamepad manager is still stopping; not starting another poller"
+                    )
+                    return
+                self._thread = None
+            self._stop.clear()
+            self._running = True
+            self._error = ""
+            self._last_scan = 0.0
+            thread = threading.Thread(
+                target=self._loop, name="openvrcardboard-gamepad", daemon=True
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._running = False
+                self._stop.set()
+                raise
         LOGGER.info(
             "gamepad manager started (%s)",
             "synthetic controllers" if self.config.synthetic else "pygame joysticks",
         )
 
     def stop(self) -> None:
-        if not self._running and self._thread is None:
-            return
-        self._running = False
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        self._pads.clear()
-        try:
-            self.state.set_gamepads({}, {}, timestamp=time.monotonic())
-        except Exception:
-            pass
-        LOGGER.info("gamepad manager stopped")
+        with self._lifecycle_lock:
+            thread = self._thread
+            if not self._running and thread is None:
+                return
+            self._running = False
+            self._stop.set()
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if not thread.is_alive():
+                    self._thread = None
+            self._pads.clear()
+            try:
+                self.state.set_gamepads({}, {}, timestamp=time.monotonic())
+            except Exception:
+                pass
+            LOGGER.info("gamepad manager stopped")
 
     def __enter__(self) -> "GamepadManager":
         self.start()
@@ -375,12 +407,15 @@ class GamepadManager:
 
         infos: list[GamepadInfo] = []
         pads: dict[str, _Pad] = {}
+        scan_error = ""
         for index in range(count):
             try:
                 joystick = pygame.joystick.Joystick(index)
                 joystick.init()
             except Exception as exc:
                 LOGGER.debug("could not open gamepad %d: %s", index, exc)
+                if not scan_error:
+                    scan_error = f"could not open gamepad {index}: {exc}"
                 continue
             name = ""
             guid = ""
@@ -414,11 +449,12 @@ class GamepadManager:
                 joystick = pygame.joystick.Joystick(chosen.index)
                 joystick.init()
             except Exception as exc:
-                self._error = f"could not open gamepad {chosen.index}: {exc}"
+                scan_error = f"could not open gamepad {chosen.index}: {exc}"
                 continue
             pads[side] = _Pad(index=chosen.index, side=side, joystick=joystick, name=chosen.name)
             chosen.side = side
 
+        self._error = scan_error
         changed = {side: pad.index for side, pad in pads.items()} != {
             side: pad.index for side, pad in self._pads.items()
         }
@@ -478,7 +514,7 @@ class GamepadManager:
             now = time.monotonic()
             elapsed = now - self._synthetic_started
             inputs: dict[int, ControllerInput] = {}
-            for side, pad in self._pads.items():
+            for side, pad in list(self._pads.items()):
                 scripted = synthetic_gamepad_state(elapsed, side)
                 shoulder = (
                     SyntheticJoystick.BUTTON_LEFT_SHOULDER
@@ -524,6 +560,28 @@ class GamepadManager:
             else:
                 next_time = time.monotonic()
 
+    def _supports_hotplug_events(self, pygame: Any) -> bool:
+        event = getattr(pygame, "event", None)
+        return (
+            callable(getattr(event, "get", None))
+            and getattr(pygame, "JOYDEVICEADDED", None) is not None
+            and getattr(pygame, "JOYDEVICEREMOVED", None) is not None
+        )
+
+    def _poll_hotplug_events(self, pygame: Any) -> bool:
+        """Return whether SDL queued a joystick add/remove event."""
+        event = getattr(pygame, "event", None)
+        getter = getattr(event, "get", None)
+        added = getattr(pygame, "JOYDEVICEADDED", None)
+        removed = getattr(pygame, "JOYDEVICEREMOVED", None)
+        if not callable(getter) or added is None or removed is None:
+            return False
+        try:
+            events = getter([int(added), int(removed)])
+        except Exception:
+            return False
+        return bool(events)
+
     def _loop(self) -> None:
         if self.config.synthetic:
             self._synthetic_loop()
@@ -547,14 +605,20 @@ class GamepadManager:
             self._running = False
             return
 
+        hotplug_events = self._supports_hotplug_events(pygame)
         period = 1.0 / self.poll_hz
         next_time = time.monotonic()
         while not self._stop.is_set():
             now = time.monotonic()
             # Hotplug scans are rate-limited even when no pad is connected.
             # Re-initialising SDL's joystick subsystem on every poll iteration
-            # burned a full CPU core and starved the Qt event loop.
-            if now - self._last_scan >= self.hotplug_interval_s:
+            # burned a full CPU core and starved the Qt event loop; on SDL2
+            # event builds even a once-per-second full re-init can stall for
+            # ~100 ms, so prefer joystick add/remove events there.
+            if self._last_scan == 0.0 or (
+                not hotplug_events
+                and now - self._last_scan >= self.hotplug_interval_s
+            ):
                 self._last_scan = now
                 try:
                     self._scan()
@@ -565,6 +629,13 @@ class GamepadManager:
                 pygame.event.pump()
             except Exception:
                 pass
+            if hotplug_events and self._poll_hotplug_events(pygame):
+                self._last_scan = time.monotonic()
+                try:
+                    self._scan()
+                except Exception as exc:
+                    self._error = f"gamepad scan failed: {exc}"
+                    LOGGER.debug("gamepad scan failed: %s", exc)
 
             inputs: dict[int, ControllerInput] = {}
             names: dict[int, str] = {}

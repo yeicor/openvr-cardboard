@@ -20,6 +20,8 @@ from .config import (
 
 
 def _float_list(value: Any, length: int, fallback: list[float]) -> list[float]:
+    if isinstance(value, (str, bytes, bytearray)) or not hasattr(value, "__iter__"):
+        return list(fallback)
     try:
         result = [float(v) for v in list(value)]
     except (TypeError, ValueError):
@@ -35,6 +37,8 @@ def _vector_dict(value: Any, length: int) -> dict[str, list[float]]:
         return {}
     result: dict[str, list[float]] = {}
     for key, vector in value.items():
+        if isinstance(vector, (str, bytes, bytearray)):
+            continue
         try:
             numbers = [float(v) for v in list(vector)]
         except (TypeError, ValueError):
@@ -178,6 +182,10 @@ def validate_config(config: AppConfig) -> list[str]:
     cfg.camera.max_reprojection_error = _clamp(cfg.camera.max_reprojection_error, 0.1, 100.0, float)
     cfg.camera.mirror_preview = bool(cfg.camera.mirror_preview)
     cfg.camera.horizontal_fov_deg = _clamp(cfg.camera.horizontal_fov_deg, 10.0, 150.0, float)
+    cfg.camera.calibration_file = (
+        str(cfg.camera.calibration_file or "").strip()
+        or "camera_calibration.json"
+    )
     cfg.camera.phone_calibration_file = (
         str(cfg.camera.phone_calibration_file or "").strip()
         or "phone_calibrations.json"
@@ -308,11 +316,19 @@ def validate_config(config: AppConfig) -> list[str]:
         "left_hand",
         "right_hand",
     }
-    cfg.tracking.tracker_roles = [
-        role if role in allowed_roles else "waist" for role in cfg.tracking.tracker_roles[:16]
+    raw_roles = cfg.tracking.tracker_roles
+    if not isinstance(raw_roles, (list, tuple)):
+        warnings.append(
+            "tracking.tracker_roles must be a list; using default roles"
+        )
+        raw_roles = []
+    cleaned_roles = [
+        role if isinstance(role, str) and role in allowed_roles else "waist"
+        for role in raw_roles[:16]
     ]
-    while len(cfg.tracking.tracker_roles) < 16:
-        cfg.tracking.tracker_roles.append("waist")
+    while len(cleaned_roles) < 16:
+        cleaned_roles.append("waist")
+    cfg.tracking.tracker_roles = cleaned_roles
     for board_name in ("hmd", "left", "right"):
         _validate_board(
             getattr(cfg.tracking.boards, board_name), board_name, warnings
@@ -350,14 +366,14 @@ def validate_config(config: AppConfig) -> list[str]:
 
     cfg.phone.imu_port = int(_clamp(cfg.phone.imu_port, 1, 65535, int))
     cfg.phone.video_port = int(_clamp(cfg.phone.video_port, 1, 65535, int))
+    cfg.phone.discovery_port = int(_clamp(cfg.phone.discovery_port, 1, 65535, int))
+    cfg.phone.discovery_enabled = bool(cfg.phone.discovery_enabled)
+    cfg.phone.usb_bridge = bool(cfg.phone.usb_bridge)
     cfg.phone.camera_enabled = bool(cfg.phone.camera_enabled)
     cfg.phone.camera_port = int(_clamp(cfg.phone.camera_port, 1, 65535, int))
     cfg.phone.camera_bitrate_mbps = _clamp(
         cfg.phone.camera_bitrate_mbps, 1.0, 200.0, float
     )
-    cfg.phone.camera_width = int(_clamp(cfg.phone.camera_width, 160, 7680, int))
-    cfg.phone.camera_height = int(_clamp(cfg.phone.camera_height, 120, 4320, int))
-    cfg.phone.camera_fps = int(_clamp(cfg.phone.camera_fps, 1, 240, int))
     cfg.phone.camera_timeout_s = _clamp(cfg.phone.camera_timeout_s, 0.1, 10.0, float)
     if cfg.phone.camera_enabled and cfg.phone.camera_port in (
         cfg.phone.imu_port,
@@ -368,6 +384,16 @@ def validate_config(config: AppConfig) -> list[str]:
             "phone.video_port; phone camera disabled"
         )
         cfg.phone.camera_enabled = False
+    if cfg.phone.discovery_enabled and cfg.phone.discovery_port in (
+        cfg.phone.imu_port,
+        cfg.phone.video_port,
+        cfg.phone.camera_port,
+    ):
+        warnings.append(
+            "phone.discovery_port must differ from phone.imu_port, "
+            "phone.video_port and phone.camera_port; discovery disabled"
+        )
+        cfg.phone.discovery_enabled = False
     if cfg.phone.layout not in ("mono", "sbs", "top_bottom"):
         warnings.append(f"unknown phone layout {cfg.phone.layout!r}; using sbs")
         cfg.phone.layout = "sbs"
@@ -382,7 +408,7 @@ def validate_config(config: AppConfig) -> list[str]:
         cfg.openxr.enabled = True
     cfg.phone.width = int(_clamp(cfg.phone.width, 160, 3840, int))
     cfg.phone.height = int(_clamp(cfg.phone.height, 120, 2160, int))
-    cfg.phone.fps = int(_clamp(cfg.phone.fps, 1, 120, int))
+    cfg.phone.fps = int(_clamp(cfg.phone.fps, 1, 240, int))
     if cfg.phone.codec not in ("auto", "jpeg", "hevc", "av1", "h264"):
         warnings.append(f"unknown phone codec {cfg.phone.codec!r}; using auto")
         cfg.phone.codec = "auto"
@@ -407,9 +433,25 @@ def validate_config(config: AppConfig) -> list[str]:
     lens.eye_offset_x = _clamp(lens.eye_offset_x, -0.25, 0.25, float)
     lens.eye_offset_y = _clamp(lens.eye_offset_y, -0.25, 0.25, float)
     lens.overscan = _clamp(lens.overscan, 0.0, 0.25, float)
-    cfg.phone.capture_region = [int(v) for v in cfg.phone.capture_region[:4]]
-    if cfg.phone.capture_region and len(cfg.phone.capture_region) != 4:
-        cfg.phone.capture_region = []
+    raw_region = cfg.phone.capture_region
+    if isinstance(raw_region, (list, tuple)):
+        try:
+            region = [int(v) for v in raw_region[:4]]
+        except (TypeError, ValueError):
+            warnings.append("phone.capture_region must contain integers; ignoring it")
+            region = []
+        if region and len(region) != 4:
+            warnings.append(
+                "phone.capture_region needs x, y, width and height; ignoring it"
+            )
+            region = []
+    else:
+        if raw_region not in (None, []):
+            warnings.append(
+                "phone.capture_region needs x, y, width and height; ignoring it"
+            )
+        region = []
+    cfg.phone.capture_region = region
 
     cfg.gamepad.synthetic = bool(cfg.gamepad.synthetic)
     cfg.gamepad.poll_hz = int(_clamp(cfg.gamepad.poll_hz, 50, 1000, int))
@@ -422,9 +464,6 @@ def validate_config(config: AppConfig) -> list[str]:
     cfg.gamepad.right_index = int(_clamp(cfg.gamepad.right_index, 0, 15, int))
     if cfg.gamepad.left_index == cfg.gamepad.right_index and not cfg.gamepad.synthetic:
         warnings.append("left and right gamepads use the same index")
-    if cfg.gamepad.controller_profile == "auto":
-        cfg.gamepad.controller_profile = cfg.driver.controller_profile
-
     cfg.openxr.enabled = bool(cfg.openxr.enabled)
     cfg.openxr.manage_service = bool(cfg.openxr.manage_service)
     cfg.openxr.remote_port = int(_clamp(cfg.openxr.remote_port, 1, 65535, int))
@@ -439,7 +478,20 @@ def validate_config(config: AppConfig) -> list[str]:
         warnings.append("OpenXR capture and remote ports are the same; using 39102/4242")
         cfg.openxr.capture_port = 39102
         cfg.openxr.remote_port = 4242
+    if (
+        cfg.phone.discovery_enabled
+        and cfg.openxr.enabled
+        and cfg.phone.discovery_port == cfg.openxr.capture_port
+    ):
+        warnings.append(
+            "phone.discovery_port must differ from openxr.capture_port; "
+            "discovery disabled"
+        )
+        cfg.phone.discovery_enabled = False
 
     cfg.ui.preview_width = int(_clamp(cfg.ui.preview_width, 240, 1920, int))
     cfg.ui.preview_fps = int(_clamp(cfg.ui.preview_fps, 1, 60, int))
+    cfg.ui.dark_theme = bool(cfg.ui.dark_theme)
+    cfg.ui.start_tracking_on_launch = bool(cfg.ui.start_tracking_on_launch)
+    cfg.ui.minimize_to_tray = bool(cfg.ui.minimize_to_tray)
     return warnings

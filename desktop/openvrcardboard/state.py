@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
@@ -17,7 +17,11 @@ from .markers import MarkerDetection
 from .mathutil import clamp, normalize
 from .pose_tracking import BodyObservation, HandObservation
 from .protocol import Buttons, ControllerInput, DeviceId
+from .tracking_state import ObjectPose
 from .types import PhoneSample, Pose, RuntimeStatus, TrackingSnapshot
+
+if TYPE_CHECKING:
+    from .fusion import ComposedFrame
 
 GRIP_CLICK_THRESHOLD = 0.6
 
@@ -57,6 +61,13 @@ class SharedState:
         self._preview: Optional[np.ndarray] = None
         self._preview_time = 0.0
         self._preview_sequence = 0
+        # Latest composed frame actually handed to the driver link.  The frame
+        # is published by reference (it is immutable after composer.update) so
+        # the 250 Hz fusion loop pays for one assignment, not a deep copy.
+        self._driver_frame: Optional["ComposedFrame"] = None
+        self._driver_frame_time = 0.0
+        self._driver_prediction_ms = 0.0
+        self._driver_frame_sequence = 0
         self._status = RuntimeStatus()
         self._recenter_requested = False
         self._recenter_count = 0
@@ -179,6 +190,52 @@ class SharedState:
             self._preview_time = stamp
             self._preview_sequence += 1
 
+    def set_driver_frame(
+        self,
+        frame: Optional["ComposedFrame"],
+        timestamp: Optional[float] = None,
+        prediction_ms: float = 0.0,
+    ) -> None:
+        """Publish the latest frame sent to the driver link.
+
+        ``frame`` is treated as immutable after publication.  ``PoseComposer``
+        creates a fresh frame on every tick, so storing the reference costs
+        nothing at 250 Hz while giving the preview the exact poses, offsets,
+        source selection and prediction horizon the driver receives.
+        """
+        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        horizon = float(prediction_ms)
+        if not np.isfinite(horizon):
+            horizon = 0.0
+        horizon = min(1000.0, max(0.0, horizon))
+        with self._lock:
+            self._driver_frame = frame
+            self._driver_frame_time = stamp
+            self._driver_prediction_ms = horizon
+            self._driver_frame_sequence += 1
+
+    def clear_driver_frame(self) -> None:
+        with self._lock:
+            self._driver_frame = None
+            self._driver_frame_time = 0.0
+            self._driver_prediction_ms = 0.0
+
+    def driver_frame(self) -> Optional[tuple["ComposedFrame", float, float]]:
+        """Return ``(frame, publish_time, prediction_ms)`` for preview use.
+
+        The returned frame must be treated as read-only; its pose objects are
+        shared with the fusion loop's latest publication.  Callers that need
+        to mutate poses must copy them first (preview evaluation does).
+        """
+        with self._lock:
+            if self._driver_frame is None:
+                return None
+            return (
+                self._driver_frame,
+                self._driver_frame_time,
+                self._driver_prediction_ms,
+            )
+
     # ------------------------------------------------------------------
     # Status
     # ------------------------------------------------------------------
@@ -273,7 +330,7 @@ class SharedState:
             for marker_id, detection in detections.items()
             if detection.valid
         }
-        tracked_objects = {}
+        tracked_objects: dict[int, ObjectPose] = {}
         if board_tracker is not None:
             # Predict outside the shared-state lock: the tracking thread takes
             # the tracker lock before publishing detections, so holding both in

@@ -3,7 +3,9 @@ package dev.openvrcardboard.phone
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
+import android.hardware.HardwareBuffer
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
@@ -14,6 +16,7 @@ import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.media.ImageReader
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
@@ -34,26 +37,31 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
- * Camera-mode client: captures the rear camera with Camera2, encodes H.264
- * with MediaCodec and uploads Annex-B access units to the desktop.
+ * Camera-mode client: captures the selected Camera2 camera (rear by default,
+ * or the front camera), encodes H.264 with MediaCodec and uploads Annex-B
+ * access units to the desktop.
  *
- * The stream prefers a 1280x720 mode and requests the highest supported rate
- * up to 120 fps, using a constrained high-speed session when the device only
- * exposes 120 fps there. Only the newest frames are kept; if the network
- * falls behind the queue is cleared and a keyframe is requested so the
- * decoder never receives a broken reference chain.
+ * The stream targets the resolution and frame rate selected in the phone UI
+ * (the best supported mode by default), trying the requested mode first and
+ * then falling back down the shared ladder. It uses a constrained high-speed
+ * session when the device only exposes the rate there. Only the newest frames
+ * are kept; if the network falls behind the queue is cleared and a keyframe
+ * is requested so the decoder never receives a broken reference chain.
  */
 class CameraStreamer(
     private val host: String,
     private val port: Int,
     private val token: String,
     private val listener: Listener,
+    requestedMode: CameraModeRequest = CameraModes.DEFAULT_MODE,
+    private val cameraId: String? = null,
 ) {
     interface Listener {
         fun onCameraStatus(message: String)
@@ -64,9 +72,21 @@ class CameraStreamer(
     private companion object {
         const val TAG = "OpenVRCardboard"
         const val MAX_QUEUE = 24
+        const val MAX_WEBSOCKET_QUEUE_BYTES = 2L * 1024L * 1024L
         const val DEFAULT_BITRATE_MBPS = 40.0
-        const val RECONNECT_MS = 2000L
+        const val MIN_BITRATE_MBPS = 1.0
+        const val MAX_BITRATE_MBPS = 200.0
+        const val RECONNECT_MS = 2500L
+        const val FATAL_RECONNECT_MS = 10_000L
         const val MODE_RETRY_MS = 250L
+        // All camera/encoder teardown and setup runs on one serial worker so
+        // the UI thread never joins threads or configures MediaCodec, and a
+        // restart cannot race the previous camera close.
+        private val pipelineExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "openvrcardboard-camera-pipeline").apply {
+                isDaemon = true
+            }
+        }
     }
 
     private data class CameraMode(
@@ -93,15 +113,22 @@ class CameraStreamer(
         val presentationTimeUs: Long,
     )
 
+    private data class EncoderCandidate(
+        val name: String,
+        val video: MediaCodecInfo.VideoCapabilities,
+    )
+
     private val running = AtomicBoolean(false)
     private val pipelineStarted = AtomicBoolean(false)
     private val pipelineGeneration = AtomicLong(0)
+    private val connectionGeneration = AtomicLong(0)
     // Some devices advertise constrained high-speed modes that the camera HAL
     // cannot actually start (observed as ERROR_CAMERA_DEVICE). Retry with a
     // standard capture session instead of reconnecting in a loop forever.
     private val highSpeedDisabled = AtomicBoolean(false)
     private val disconnecting = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var webSocket: WebSocket? = null
     private var client: OkHttpClient? = null
     private var reconnect: Runnable? = null
@@ -113,8 +140,10 @@ class CameraStreamer(
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    @Volatile
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
+    private var previewReader: ImageReader? = null
     private var codecConfig = ByteArray(0)
 
     private val encoding = AtomicBoolean(false)
@@ -123,35 +152,49 @@ class CameraStreamer(
     private var droppingUntilKeyframe = false
 
     private var sequence = 0
-    private var encodedFrames = 0L
-    private var sentFrames = 0L
-    private var droppedFrames = 0L
+    private val encodedFrames = AtomicLong(0)
+    private val sentFrames = AtomicLong(0)
+    private val droppedFrames = AtomicLong(0)
+    private var encoderCandidates: List<EncoderCandidate>? = null
     private var selectedWidth = 0
     private var selectedHeight = 0
     private var selectedFps = 0
-    private var requestedMode = CameraModes.DEFAULT_MODE
+    private val requestedMode: CameraModeRequest = requestedMode.takeIf {
+        it.width > 0 && it.height > 0 && it.fps > 0
+    } ?: CameraModes.DEFAULT_MODE
     private var modeAttempts: List<ModeAttempt> = emptyList()
     private var modeAttemptIndex = 0
     private var sensorRotation = 0
     private var horizontalFovDeg = 0.0
+    private var cameraFacingLabel = "rear"
     private var bitrateMbps = DEFAULT_BITRATE_MBPS
     private var statsAt = 0L
-    private var statsFrames = 0L
+    private val statsFrames = AtomicLong(0)
+    @Volatile
     private var lastError = ""
 
     fun start() {
         if (running.getAndSet(true)) return
         statsAt = SystemClock.elapsedRealtime()
-        statsFrames = 0
+        statsFrames.set(0)
         connect()
     }
 
-    fun stop() {
-        if (!running.getAndSet(false)) return
+    /**
+     * Stop the stream and camera pipeline. The expensive teardown runs on the
+     * serial pipeline worker; [completion] fires after the camera and encoder
+     * are fully closed (on that worker thread), so a restart can wait for it
+     * without ever blocking the UI thread.
+     */
+    fun stop(completion: (() -> Unit)? = null) {
+        if (!running.getAndSet(false)) {
+            completion?.invoke()
+            return
+        }
+        connectionGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         reconnect = null
         disconnecting.set(false)
-        stopPipeline()
         modeAttempts = emptyList()
         modeAttemptIndex = 0
         val socket = webSocket
@@ -172,80 +215,87 @@ class CameraStreamer(
             queueLock.notifyAll()
         }
         listener.onCameraStatus("Camera stopped")
+        requestTeardown(completion)
     }
 
     // ------------------------------------------------------------------
     // WebSocket
     // ------------------------------------------------------------------
-    private fun buildUrl(): String {
-        var base = host.trim().trimEnd('/')
-        if (!base.startsWith("ws://") && !base.startsWith("wss://")) {
-            val hasPort = base.matches(Regex(".*:\\d+$")) || base.startsWith("[")
-            base = if (hasPort) "ws://$base" else "ws://$base:$port"
-        }
-        if (!base.substringAfter("://").contains('/')) {
-            base += "/camera"
-        }
-        if (token.isBlank()) return base
-        val separator = if (base.contains('?')) '&' else '?'
-        return "$base${separator}token=${java.net.URLEncoder.encode(token, "UTF-8")}"
-    }
+    private fun buildUrl(): String = DesktopEndpoint.webSocketUrl(
+        host,
+        port,
+        "/camera",
+        token,
+    )
 
     private fun connect() {
         if (!running.get()) return
+        val generation = connectionGeneration.incrementAndGet()
         reconnect = null
         lastError = ""
-        val http = OkHttpClient.Builder()
+        val request = try {
+            Request.Builder().url(buildUrl()).build()
+        } catch (error: Exception) {
+            val message = "Camera address error: ${error.message ?: error}"
+            lastError = message
+            listener.onCameraError(message)
+            return
+        }
+        // Reuse the HTTP client across reconnects so dispatcher threads and
+        // pooled connections are not rebuilt on every retry.
+        val http = client ?: OkHttpClient.Builder()
             .pingInterval(10, TimeUnit.SECONDS)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
-        client = http
-        val request = Request.Builder().url(buildUrl()).build()
-        webSocket = http.newWebSocket(request, socketListener)
-        listener.onCameraStatus("Connecting to $host:$port…")
+            .also { client = it }
+        webSocket = http.newWebSocket(request, socketListener(generation))
+        listener.onCameraStatus(
+            "Connecting to ${DesktopEndpoint.displayAddress(host, port)}…",
+        )
     }
 
-    private val socketListener = object : WebSocketListener() {
+    private fun isConnectionCurrent(generation: Long): Boolean =
+        running.get() && connectionGeneration.get() == generation
+
+    private fun socketListener(generation: Long) = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+            if (!isConnectionCurrent(generation)) {
+                webSocket.close(1000, "superseded")
+                return
+            }
             Log.i(TAG, "camera websocket connected")
             // The welcome message may carry the configured bitrate. Start the
             // camera promptly even if the desktop is an older build.
-            mainHandler.postDelayed({ startPipelineIfNeeded() }, 1500)
+            mainHandler.postDelayed({
+                if (isConnectionCurrent(generation)) startPipelineIfNeeded()
+            }, 1500)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!isConnectionCurrent(generation)) return
             try {
                 val payload = JSONObject(text)
                 when (payload.optString("type")) {
                     "camera_welcome" -> {
                         if (payload.has("bitrate_mbps")) {
-                            bitrateMbps = payload.optDouble(
+                            val requested = payload.optDouble(
                                 "bitrate_mbps",
                                 DEFAULT_BITRATE_MBPS,
                             )
-                        }
-                        val width = payload.optInt("prefer_width", 0)
-                        val height = payload.optInt("prefer_height", 0)
-                        val fps = payload.optInt("prefer_fps", 0)
-                        val modeChanged = width in 16..7680 &&
-                            height in 16..4320 &&
-                            fps in 1..240 &&
-                            CameraModeRequest(width, height, fps) != requestedMode
-                        if (modeChanged) {
-                            requestedMode = CameraModeRequest(width, height, fps)
-                        }
-                        mainHandler.post {
-                            if (modeChanged && pipelineStarted.get()) {
-                                // The desktop's target arrived after the
-                                // fallback timer had already started the
-                                // pipeline. Rebuild the ladder from it.
-                                modeAttempts = emptyList()
-                                modeAttemptIndex = 0
-                                restartPipeline()
-                            } else {
-                                startPipelineIfNeeded()
+                            if (requested.isFinite()) {
+                                bitrateMbps = requested.coerceIn(
+                                    MIN_BITRATE_MBPS,
+                                    MAX_BITRATE_MBPS,
+                                )
                             }
+                        }
+                        // Resolution and FPS come from the phone's own
+                        // supported-mode dropdowns. Older desktops may still
+                        // send prefer_* hints; ignore them. The bitrate above
+                        // stays desktop-controlled.
+                        mainHandler.post {
+                            if (isConnectionCurrent(generation)) startPipelineIfNeeded()
                         }
                     }
                     "camera_request_keyframe" -> requestKeyframe()
@@ -265,22 +315,30 @@ class CameraStreamer(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (!running.get()) return
-            handleDisconnect("desktop closed the camera stream")
+            if (!isConnectionCurrent(generation)) return
+            val detail = reason.trim().ifEmpty { "desktop closed the camera stream" }
+            handleDisconnect(detail)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
-            if (!running.get()) return
-            handleDisconnect(t.message ?: "camera connection failed")
+            if (!isConnectionCurrent(generation)) return
+            val code = response?.code
+            if (code == 401 || code == 403) {
+                lastError = DesktopControl.PAIRING_EXPIRED_MESSAGE
+                listener.onCameraError(lastError)
+                return
+            }
+            val suffix = if (code != null) " (HTTP $code)" else ""
+            handleDisconnect((t.message ?: "camera connection failed") + suffix)
         }
     }
 
-    private fun handleDisconnect(message: String) {
+    private fun handleDisconnect(message: String, retryDelayMs: Long = RECONNECT_MS) {
         if (!running.get()) return
         if (!disconnecting.compareAndSet(false, true)) return
+        val generation = connectionGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         reconnect = null
-        stopPipeline()
         modeAttempts = emptyList()
         modeAttemptIndex = 0
         val socket = webSocket
@@ -289,25 +347,30 @@ class CameraStreamer(
             socket?.cancel()
         } catch (_: Exception) {
         }
-        val http = client
-        client = null
-        try {
-            http?.dispatcher?.executorService?.shutdown()
-            http?.connectionPool?.evictAll()
-        } catch (_: Exception) {
-        }
-        if (!running.get()) return
         if (message != lastError) {
             lastError = message
             listener.onCameraError(message)
         }
-        val retry = Runnable {
-            reconnect = null
-            disconnecting.set(false)
-            if (running.get()) connect()
+        requestTeardown {
+            mainHandler.post {
+                if (!running.get() ||
+                    connectionGeneration.get() != generation
+                ) {
+                    return@post
+                }
+                val retry = Runnable {
+                    reconnect = null
+                    disconnecting.set(false)
+                    if (running.get() &&
+                        connectionGeneration.get() == generation
+                    ) {
+                        connect()
+                    }
+                }
+                reconnect = retry
+                mainHandler.postDelayed(retry, retryDelayMs)
+            }
         }
-        reconnect = retry
-        mainHandler.postDelayed(retry, RECONNECT_MS)
     }
 
     // ------------------------------------------------------------------
@@ -316,22 +379,32 @@ class CameraStreamer(
     private fun startPipelineIfNeeded() {
         if (!running.get()) return
         if (!pipelineStarted.compareAndSet(false, true)) return
-        try {
-            openCamera()
-        } catch (exc: Exception) {
-            val message = "camera setup failed: ${exc.message ?: exc}"
-            if (!retryNextMode(message)) {
-                pipelineStarted.set(false)
-                handleDisconnect(message)
+        val generation = pipelineGeneration.incrementAndGet()
+        pipelineExecutor.execute {
+            if (!pipelineCurrent(generation) || !pipelineStarted.get()) return@execute
+            try {
+                openCamera(generation)
+            } catch (exc: Exception) {
+                // A stop or a newer pipeline invalidates this queued attempt
+                // even if `running` became true again for a new session.
+                if (!pipelineCurrent(generation)) return@execute
+                val message = "camera setup failed: ${exc.message ?: exc}"
+                val fatal = isFatalCameraError(message)
+                if (!retryNextMode(message, fatal)) {
+                    pipelineStarted.set(false)
+                    handleDisconnect(
+                        message,
+                        if (fatal) FATAL_RECONNECT_MS else RECONNECT_MS,
+                    )
+                }
             }
         }
     }
 
-    private fun openCamera() {
+    private fun openCamera(generation: Long) {
         // Closing a camera is asynchronous. A generation token lets a late
         // onOpened/onConfigured callback close itself instead of resurrecting
         // a stopped pipeline or leaking the camera after a quick restart.
-        val generation = pipelineGeneration.incrementAndGet()
         val context = AppContextHolder.context
         if (context.checkSelfPermission(Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
@@ -339,12 +412,23 @@ class CameraStreamer(
             throw IllegalStateException("camera permission was not granted")
         }
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val cameraId = manager.cameraIdList.firstOrNull { id ->
-            manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
-        } ?: manager.cameraIdList.firstOrNull()
-            ?: throw IllegalStateException("no camera is available")
-        val characteristics = manager.getCameraCharacteristics(cameraId)
+        val availableIds = manager.cameraIdList
+        val requestedId = cameraId?.trim().orEmpty()
+        val selectedId = if (requestedId.isNotEmpty() && requestedId in availableIds) {
+            requestedId
+        } else {
+            availableIds.firstOrNull { id ->
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: availableIds.firstOrNull()
+                ?: throw IllegalStateException("no camera is available")
+        }
+        val characteristics = manager.getCameraCharacteristics(selectedId)
+        cameraFacingLabel = when (characteristics.get(CameraCharacteristics.LENS_FACING)) {
+            CameraCharacteristics.LENS_FACING_FRONT -> "front"
+            CameraCharacteristics.LENS_FACING_BACK -> "rear"
+            else -> "camera"
+        }
         sensorRotation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         horizontalFovDeg = horizontalFov(characteristics)
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -375,17 +459,71 @@ class CameraStreamer(
             selectedHeight,
             selectedFps,
         )
+        if (!pipelineCurrent(generation)) {
+            try {
+                codec.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                codec.release()
+            } catch (_: Exception) {
+            }
+            try {
+                surface.release()
+            } catch (_: Exception) {
+            }
+            return
+        }
         encoder = codec
         inputSurface = surface
         codecConfig = ByteArray(0)
         encoding.set(true)
-        startEncoderThread(codec)
-        startSenderThread()
+        startEncoderThread(codec, generation)
+        startSenderThread(generation)
 
         val thread = HandlerThread("openvrcardboard-camera").apply { start() }
         cameraThread = thread
         val handler = Handler(thread.looper)
         cameraHandler = handler
+
+        val outputs = mutableListOf<Surface>()
+        if (mode.highSpeed) {
+            // Constrained high-speed capture only runs 3A and produces a real
+            // image when it has both a preview and a recording target. The
+            // preview ImageReader must be listed first so the HAL selects the
+            // preview+video high-speed pipeline that accepts the encoder
+            // surface, and it is drained here so buffers are not exhausted.
+            try {
+                val reader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ImageReader.newInstance(
+                        selectedWidth,
+                        selectedHeight,
+                        ImageFormat.PRIVATE,
+                        2,
+                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE,
+                    )
+                } else {
+                    ImageReader.newInstance(
+                        selectedWidth,
+                        selectedHeight,
+                        ImageFormat.PRIVATE,
+                        2,
+                    )
+                }
+                reader.setOnImageAvailableListener({ imageReader ->
+                    try {
+                        imageReader.acquireLatestImage()?.close()
+                    } catch (_: Exception) {
+                    }
+                }, handler)
+                previewReader = reader
+                outputs.add(reader.surface)
+            } catch (exc: Exception) {
+                failPipeline(mode, "camera preview failed: ${exc.message ?: exc}")
+                return
+            }
+        }
+        outputs.add(surface)
 
         val stateCallback = object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
@@ -395,7 +533,7 @@ class CameraStreamer(
                 }
                 cameraDevice = device
                 try {
-                    createSession(device, surface, mode, generation)
+                    createSession(device, outputs, mode, generation)
                 } catch (exc: Exception) {
                     failPipeline(mode, "camera session failed: ${exc.message ?: exc}")
                 }
@@ -413,11 +551,13 @@ class CameraStreamer(
                 device.close()
                 if (cameraDevice === device) cameraDevice = null
                 if (!pipelineCurrent(generation)) return
-                failPipeline(mode, "camera error $error")
+                failPipeline(mode, cameraErrorMessage(error))
             }
         }
-        manager.openCamera(cameraId, stateCallback, handler)
+        if (!pipelineCurrent(generation)) return
+        manager.openCamera(selectedId, stateCallback, handler)
 
+        if (!pipelineCurrent(generation)) return
         try {
             webSocket?.send(
                 JSONObject()
@@ -425,10 +565,10 @@ class CameraStreamer(
                     .put("protocol", 1)
                     .put("name", "${Build.MANUFACTURER} ${Build.MODEL}")
                     .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
-                    .put("camera_id", cameraId)
+                    .put("camera_id", selectedId)
                     .put(
                         "camera_name",
-                        "${Build.MANUFACTURER} ${Build.MODEL} rear camera",
+                        "${Build.MANUFACTURER} ${Build.MODEL} $cameraFacingLabel camera",
                     )
                     .put("width", selectedWidth)
                     .put("height", selectedHeight)
@@ -442,7 +582,8 @@ class CameraStreamer(
         } catch (_: Exception) {
         }
         listener.onCameraStatus(
-            "Camera $cameraId: $selectedWidth×$selectedHeight @ $selectedFps fps " +
+            "${cameraFacingLabel.replaceFirstChar { it.uppercase() }} camera $selectedId: " +
+                "$selectedWidth×$selectedHeight @ $selectedFps fps " +
                 "(${bitrateMbps.toInt()} Mbps, rotation $sensorRotation°)",
         )
     }
@@ -469,13 +610,9 @@ class CameraStreamer(
         }
     }
 
-    private fun chooseEncoder(
-        width: Int,
-        height: Int,
-        desiredFps: Int = 60,
-    ): EncoderChoice {
-        var fallback: EncoderChoice? = null
-        var best: EncoderChoice? = null
+    private fun encoderCandidates(): List<EncoderCandidate> {
+        encoderCandidates?.let { return it }
+        val result = mutableListOf<EncoderCandidate>()
         try {
             val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in codecs.codecInfos) {
@@ -492,27 +629,41 @@ class CameraStreamer(
                     continue
                 }
                 val video = capabilities.videoCapabilities ?: continue
-                val supported = try {
-                    video.isSizeSupported(width, height)
-                } catch (_: Exception) {
-                    false
-                }
-                if (!supported) continue
-                val maxFps = try {
-                    video.getSupportedFrameRatesFor(width, height).upper.toInt()
-                } catch (_: Exception) {
-                    continue
-                }.coerceIn(1, 240)
-                val choice = EncoderChoice(info.name, maxFps, supportsSize = true)
-                if (fallback == null) fallback = choice
-                // Prefer the first platform-ranked encoder that can sustain
-                // the target rate, then the fastest remaining one. Platform
-                // order keeps hardware codecs ahead of software when their
-                // limits are equal.
-                if (maxFps >= desiredFps) return choice
-                if (best == null || maxFps > best.maxFps) best = choice
+                result.add(EncoderCandidate(info.name, video))
             }
         } catch (_: Exception) {
+        }
+        encoderCandidates = result
+        return result
+    }
+
+    private fun chooseEncoder(
+        width: Int,
+        height: Int,
+        desiredFps: Int = 60,
+    ): EncoderChoice {
+        var fallback: EncoderChoice? = null
+        var best: EncoderChoice? = null
+        for (candidate in encoderCandidates()) {
+            val supported = try {
+                candidate.video.isSizeSupported(width, height)
+            } catch (_: Exception) {
+                false
+            }
+            if (!supported) continue
+            val maxFps = try {
+                candidate.video.getSupportedFrameRatesFor(width, height).upper.toInt()
+            } catch (_: Exception) {
+                continue
+            }.coerceIn(1, 240)
+            val choice = EncoderChoice(candidate.name, maxFps, supportsSize = true)
+            if (fallback == null) fallback = choice
+            // Prefer the first platform-ranked encoder that can sustain
+            // the target rate, then the fastest remaining one. Platform
+            // order keeps hardware codecs ahead of software when their
+            // limits are equal.
+            if (maxFps >= desiredFps) return choice
+            if (best == null || maxFps > best.maxFps) best = choice
         }
         return best ?: fallback ?: EncoderChoice("", 120, supportsSize = false)
     }
@@ -796,11 +947,11 @@ class CameraStreamer(
         ) {
             val highRanges = map.getHighSpeedVideoFpsRangesFor(highSize)?.toList()
                 .orEmpty()
-            // Some devices only publish [120, 240]; running that at 240 would
-            // double the bitrate and defeat a 120 FPS target, so stay
-            // standard there.
+            // Respect the caller's target cap: a 120 FPS target must not
+            // select a variable [120, 240] range and silently double the
+            // frame rate and bitrate, while a 240 FPS target may use it.
             val usableHigh = highRanges.filter {
-                it.upper <= minOf(120, encoderMaxFps) && it.upper >= 60
+                it.upper <= encoderMaxFps && it.upper >= 60
             }
             val highRange = usableHigh
                 .filter { it.lower == it.upper }
@@ -859,7 +1010,7 @@ class CameraStreamer(
 
     private fun createSession(
         device: CameraDevice,
-        surface: Surface,
+        outputs: List<Surface>,
         mode: CameraMode,
         generation: Long,
     ) {
@@ -874,7 +1025,10 @@ class CameraStreamer(
                 }
                 captureSession = session
                 try {
-                    startRepeating(device, session, surface, mode, characteristics)
+                    startRepeating(device, session, outputs, mode, characteristics)
+                    // A working session clears the previous failure so the
+                    // same error can be reported again after a recovery.
+                    lastError = ""
                 } catch (exc: Exception) {
                     failPipeline(mode, "could not start camera: ${exc.message ?: exc}")
                 }
@@ -888,24 +1042,24 @@ class CameraStreamer(
         }
         if (mode.highSpeed) {
             device.createConstrainedHighSpeedCaptureSession(
-                listOf(surface),
+                outputs,
                 callback,
                 cameraHandler,
             )
         } else {
-            device.createCaptureSession(listOf(surface), callback, cameraHandler)
+            device.createCaptureSession(outputs, callback, cameraHandler)
         }
     }
 
     private fun startRepeating(
         device: CameraDevice,
         session: CameraCaptureSession,
-        surface: Surface,
+        surfaces: List<Surface>,
         mode: CameraMode,
         characteristics: CameraCharacteristics,
     ) {
         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-        request.addTarget(surface)
+        surfaces.forEach { request.addTarget(it) }
         request.set(CaptureRequest.CONTROL_MODE, CameraCharacteristics.CONTROL_MODE_AUTO)
         request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         request.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
@@ -959,54 +1113,70 @@ class CameraStreamer(
     // ------------------------------------------------------------------
     // Encoding and upload
     // ------------------------------------------------------------------
-    private fun startEncoderThread(codec: MediaCodec) {
-        val thread = Thread({ encodeLoop(codec) }, "openvrcardboard-camera-encode")
+    private fun startEncoderThread(codec: MediaCodec, generation: Long) {
+        val thread = Thread(
+            { encodeLoop(codec, generation) },
+            "openvrcardboard-camera-encode",
+        )
         thread.priority = Thread.NORM_PRIORITY + 1
         encoderThread = thread
         thread.start()
     }
 
-    private fun encodeLoop(codec: MediaCodec) {
+    private fun encodeLoop(codec: MediaCodec, generation: Long) {
         val info = MediaCodec.BufferInfo()
-        while (encoding.get()) {
-            val index = try {
-                codec.dequeueOutputBuffer(info, 10_000)
-            } catch (exc: Exception) {
-                if (encoding.get()) reportError("encoder failed: ${exc.message ?: exc}")
-                return
-            }
-            when {
-                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val format = codec.outputFormat
-                    val sps = readCodecBuffer(format.getByteBuffer("csd-0"))
-                    val pps = readCodecBuffer(format.getByteBuffer("csd-1"))
-                    if (sps.isNotEmpty() || pps.isNotEmpty()) {
-                        codecConfig = sps + pps
-                    }
-                }
-                index >= 0 -> {
-                    val keyframe =
-                        info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                    if (info.size > 0) {
-                        val data = ByteArray(info.size)
-                        codec.getOutputBuffer(index)?.let { buffer ->
-                            buffer.position(info.offset)
-                            buffer.limit(info.offset + info.size)
-                            buffer.get(data)
+        while (pipelineCurrent(generation) && encoding.get()) {
+            try {
+                val index = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val format = codec.outputFormat
+                        val sps = readCodecBuffer(format.getByteBuffer("csd-0"))
+                        val pps = readCodecBuffer(format.getByteBuffer("csd-1"))
+                        if (sps.isNotEmpty() || pps.isNotEmpty()) {
+                            codecConfig = sps + pps
                         }
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                            if (data.isNotEmpty()) codecConfig = data
-                        } else if (data.isNotEmpty()) {
-                            val payload = if (keyframe && codecConfig.isNotEmpty()) {
-                                codecConfig + data
-                            } else {
-                                data
+                    }
+                    index >= 0 -> {
+                        if (!pipelineCurrent(generation)) {
+                            codec.releaseOutputBuffer(index, false)
+                            return
+                        }
+                        val keyframe =
+                            info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        if (info.size > 0) {
+                            val data = ByteArray(info.size)
+                            codec.getOutputBuffer(index)?.let { buffer ->
+                                buffer.position(info.offset)
+                                buffer.limit(info.offset + info.size)
+                                buffer.get(data)
                             }
-                            enqueueFrame(payload, keyframe, info.presentationTimeUs)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                if (data.isNotEmpty()) codecConfig = data
+                            } else if (data.isNotEmpty()) {
+                                val payload = if (keyframe && codecConfig.isNotEmpty()) {
+                                    codecConfig + data
+                                } else {
+                                    data
+                                }
+                                enqueueFrame(
+                                    payload,
+                                    keyframe,
+                                    info.presentationTimeUs,
+                                    generation,
+                                )
+                            }
                         }
+                        codec.releaseOutputBuffer(index, false)
                     }
-                    codec.releaseOutputBuffer(index, false)
                 }
+            } catch (exc: Exception) {
+                if (pipelineCurrent(generation) && encoding.get()) {
+                    val message = "encoder failed: ${exc.message ?: exc}"
+                    reportError(message)
+                    handleDisconnect(message)
+                }
+                return
             }
         }
     }
@@ -1019,32 +1189,44 @@ class CameraStreamer(
         return bytes
     }
 
-    private fun enqueueFrame(payload: ByteArray, keyframe: Boolean, ptsUs: Long) {
+    private fun enqueueFrame(
+        payload: ByteArray,
+        keyframe: Boolean,
+        ptsUs: Long,
+        generation: Long,
+    ) {
+        var needsKeyframe = false
+        var accepted = false
         synchronized(queueLock) {
-            if (!running.get() || !encoding.get()) return
+            if (!pipelineCurrent(generation) || !encoding.get()) return
             if (droppingUntilKeyframe && !keyframe) {
-                droppedFrames += 1
+                droppedFrames.incrementAndGet()
                 return
             }
             if (keyframe) droppingUntilKeyframe = false
             if (sendQueue.size >= MAX_QUEUE) {
                 sendQueue.clear()
                 droppingUntilKeyframe = true
-                droppedFrames += 1
-                requestKeyframe()
-                return
+                droppedFrames.incrementAndGet()
+                needsKeyframe = true
+            } else {
+                sendQueue.addLast(EncodedFrame(payload, keyframe, ptsUs))
+                queueLock.notifyAll()
+                accepted = true
             }
-            sendQueue.addLast(EncodedFrame(payload, keyframe, ptsUs))
-            queueLock.notifyAll()
         }
-        encodedFrames += 1
+        if (needsKeyframe) requestKeyframe()
+        if (accepted) encodedFrames.incrementAndGet()
     }
 
-    private fun startSenderThread() {
+    private fun startSenderThread(generation: Long) {
         val thread = Thread({
-            while (running.get() && encoding.get()) {
+            while (pipelineCurrent(generation) && encoding.get()) {
                 val frame = synchronized(queueLock) {
-                    while (sendQueue.isEmpty() && running.get() && encoding.get()) {
+                    while (sendQueue.isEmpty() &&
+                        pipelineCurrent(generation) &&
+                        encoding.get()
+                    ) {
                         try {
                             queueLock.wait(200)
                         } catch (_: InterruptedException) {
@@ -1052,9 +1234,28 @@ class CameraStreamer(
                             return@synchronized null
                         }
                     }
-                    sendQueue.pollFirst()
+                    if (!pipelineCurrent(generation)) null else sendQueue.pollFirst()
                 } ?: continue
+                if (!pipelineCurrent(generation)) break
                 val socket = webSocket ?: continue
+                val queuedBytes = try {
+                    socket.queueSize()
+                } catch (_: Exception) {
+                    0L
+                }
+                if (queuedBytes > MAX_WEBSOCKET_QUEUE_BYTES) {
+                    // OkHttp buffers outgoing WebSocket frames internally. If
+                    // that queue backs up, discard to the next keyframe rather
+                    // than accumulate latency outside our own send queue.
+                    synchronized(queueLock) {
+                        sendQueue.clear()
+                        droppingUntilKeyframe = true
+                        queueLock.notifyAll()
+                    }
+                    droppedFrames.incrementAndGet()
+                    requestKeyframe()
+                    continue
+                }
                 val packet = Protocol.cameraPacket(
                     sequence,
                     frame.presentationTimeUs / 1_000_000.0,
@@ -1064,18 +1265,27 @@ class CameraStreamer(
                     frame.keyframe,
                 )
                 sequence = (sequence + 1) and 0x7FFFFFFF
-                val sent = try {
-                    socket.send(packet.toByteString())
-                } catch (_: Exception) {
-                    false
+                val sendError = try {
+                    if (socket.send(packet.toByteString())) {
+                        null
+                    } else {
+                        "desktop closed the camera stream"
+                    }
+                } catch (exc: Exception) {
+                    exc.message ?: exc.javaClass.simpleName
                 }
-                if (sent) {
-                    sentFrames += 1
-                    statsFrames += 1
-                    reportStats()
+                if (sendError == null) {
+                    sentFrames.incrementAndGet()
+                    statsFrames.incrementAndGet()
+                    reportStats(generation)
                 } else {
                     synchronized(queueLock) {
                         sendQueue.clear()
+                    }
+                    if (pipelineCurrent(generation)) {
+                        val message = "camera upload failed: $sendError"
+                        reportError(message)
+                        handleDisconnect(message)
                     }
                     break
                 }
@@ -1085,12 +1295,16 @@ class CameraStreamer(
         thread.start()
     }
 
-    private fun reportStats() {
+    private fun reportStats(generation: Long) {
+        if (!pipelineCurrent(generation)) return
         val now = SystemClock.elapsedRealtime()
         if (statsAt == 0L) statsAt = now
         val elapsed = now - statsAt
         if (elapsed < 1000L) return
-        val fps = statsFrames * 1000.0 / elapsed
+        val framesInWindow = statsFrames.getAndSet(0)
+        val fps = framesInWindow * 1000.0 / elapsed
+        val sent = sentFrames.get()
+        val dropped = droppedFrames.get()
         listener.onCameraStatus(
             "Camera %dx%d @ %d fps · rot %d° · sent %.0f fps · %d frames · %d dropped"
                 .format(
@@ -1099,21 +1313,20 @@ class CameraStreamer(
                     selectedFps,
                     sensorRotation,
                     fps,
-                    sentFrames,
-                    droppedFrames,
+                    sent,
+                    dropped,
                 ),
         )
         Log.i(
             TAG,
             "camera stream %.1f fps, encoded=%d sent=%d dropped=%d".format(
                 fps,
-                encodedFrames,
-                sentFrames,
-                droppedFrames,
+                encodedFrames.get(),
+                sent,
+                dropped,
             ),
         )
         statsAt = now
-        statsFrames = 0
     }
 
     private fun requestKeyframe() {
@@ -1126,14 +1339,30 @@ class CameraStreamer(
         }
     }
 
-    private fun stopPipeline() {
+    private fun beginTeardown() {
         pipelineGeneration.incrementAndGet()
         pipelineStarted.set(false)
         encoding.set(false)
         synchronized(queueLock) {
             sendQueue.clear()
+            droppingUntilKeyframe = false
             queueLock.notifyAll()
         }
+    }
+
+    /**
+     * Invalidate the pipeline immediately (so late camera callbacks close
+     * themselves), then close camera/encoder resources on the serial worker.
+     */
+    private fun requestTeardown(completion: (() -> Unit)? = null) {
+        beginTeardown()
+        pipelineExecutor.execute {
+            finishTeardown()
+            completion?.invoke()
+        }
+    }
+
+    private fun finishTeardown() {
         val session = captureSession
         captureSession = null
         try {
@@ -1148,6 +1377,16 @@ class CameraStreamer(
         cameraDevice = null
         try {
             device?.close()
+        } catch (_: Exception) {
+        }
+        val reader = previewReader
+        previewReader = null
+        try {
+            reader?.setOnImageAvailableListener(null, null)
+        } catch (_: Exception) {
+        }
+        try {
+            reader?.close()
         } catch (_: Exception) {
         }
         // Let the encoder thread notice encoding=false and leave dequeue before
@@ -1201,15 +1440,36 @@ class CameraStreamer(
         codecConfig = ByteArray(0)
     }
 
+    private fun cameraErrorMessage(error: Int): String = when (error) {
+        1 -> "camera is in use by another app"
+        2 -> "too many cameras are already in use"
+        3 -> "camera is disabled by device policy"
+        4 -> "camera device reported a fatal error"
+        5 -> "camera service is unavailable"
+        else -> "camera error $error"
+    }
+
+    private fun isFatalCameraError(message: String): Boolean = listOf(
+        "permission",
+        "no camera",
+        "camera disabled",
+        "camera is disabled",
+        "in use",
+    ).any { message.contains(it, ignoreCase = true) }
+
     private fun failPipeline(mode: CameraMode, message: String) {
-        val text = if (mode.highSpeed) {
+        val fatal = isFatalCameraError(message)
+        val text = if (mode.highSpeed && !fatal) {
             "$message; trying the next camera mode"
         } else {
             message
         }
-        if (!retryNextMode(text)) {
+        if (!retryNextMode(text, fatal)) {
             pipelineStarted.set(false)
-            handleDisconnect(text)
+            handleDisconnect(
+                text,
+                if (fatal) FATAL_RECONNECT_MS else RECONNECT_MS,
+            )
         }
     }
 
@@ -1218,8 +1478,9 @@ class CameraStreamer(
      * WebSocket. If every high-speed candidate failed, rebuild the ladder
      * without constrained high-speed sessions and try once more.
      */
-    private fun retryNextMode(message: String): Boolean {
+    private fun retryNextMode(message: String, fatal: Boolean = isFatalCameraError(message)): Boolean {
         reportError(message)
+        if (fatal) return false
         if (modeAttempts.isNotEmpty() && modeAttemptIndex + 1 < modeAttempts.size) {
             modeAttemptIndex += 1
             val next = modeAttempts[modeAttemptIndex].mode
@@ -1243,10 +1504,17 @@ class CameraStreamer(
     }
 
     private fun restartPipeline() {
-        stopPipeline()
-        mainHandler.postDelayed({
-            if (running.get() && !pipelineStarted.get()) startPipelineIfNeeded()
-        }, MODE_RETRY_MS)
+        val generation = connectionGeneration.get()
+        requestTeardown {
+            mainHandler.postDelayed({
+                if (running.get() &&
+                    connectionGeneration.get() == generation &&
+                    !pipelineStarted.get()
+                ) {
+                    startPipelineIfNeeded()
+                }
+            }, MODE_RETRY_MS)
+        }
     }
 
     private fun reportError(message: String) {

@@ -2,9 +2,10 @@
 """Generate printable marker sheets and a calibration chessboard.
 
 Each tracked object uses one rigid board: a large central ArUco marker plus
-four smaller peripheral markers that share a single PnP solve.  Print the HTML
-at 100% / actual size on white paper, check the 100 mm ruler with a real ruler,
-cut along the dashed outline, and mount the board flat on the device.
+four smaller peripheral markers that share a single PnP solve.  Print the
+vector PDF (preferred) or HTML sheet at 100% / actual size on white paper,
+check the 100 mm ruler with a real ruler, cut along the dashed outline, and
+mount the board flat on the device.
 
 Examples:
 

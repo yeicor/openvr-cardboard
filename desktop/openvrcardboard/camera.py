@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import struct
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -23,13 +26,90 @@ from .config import CameraConfig
 LOGGER = logging.getLogger(__name__)
 
 
+class FrameRateMeter:
+    """Sliding-window wall-clock event rate estimator.
+
+    Exponential smoothing of ``1 / dt`` is unusable for bursty sources: one
+    pair of frames delivered back-to-back by a decoder or socket buffer can
+    report hundreds of frames per second even though the stream is paced at
+    120 fps. Counting events inside a fixed wall-time window bounds the rate
+    by frames / seconds instead of by the shortest inter-arrival gap.
+    """
+
+    def __init__(self, window_s: float = 0.5) -> None:
+        self.window_s = max(0.05, float(window_s))
+        self._times: deque[float] = deque()
+        self._started = 0.0
+        self._rate = 0.0
+
+    def reset(self) -> None:
+        self._times.clear()
+        self._started = 0.0
+        self._rate = 0.0
+
+    @property
+    def rate(self) -> float:
+        return float(self._rate)
+
+    def update(self, now: float) -> float:
+        stamp = float(now)
+        if self._started == 0.0:
+            self._started = stamp
+        times = self._times
+        times.append(stamp)
+        cutoff = stamp - self.window_s + 1e-9
+        while times and times[0] <= cutoff:
+            times.popleft()
+        # Wait for one full window so a burst at startup cannot set a bogus
+        # initial rate from a tiny elapsed denominator.
+        if stamp - self._started >= self.window_s:
+            self._rate = len(times) / self.window_s
+        return self._rate
+
+# Linux V4L2 control used to stop UVC auto-exposure from stretching exposure
+# over several frames (which drops the frame rate and adds motion blur).
+_V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903
+# _IOWR('V', 28, struct v4l2_control) with v4l2_control = {__u32 id; __s32 value}.
+_VIDIOC_S_CTRL = (3 << 30) | (8 << 16) | (ord("V") << 8) | 28
+
+
+def _set_v4l2_control(index: int, control_id: int, value: int) -> bool:
+    """Best-effort write of one V4L2 integer control on Linux.
+
+    Opening the device a second time for a control ioctl works while OpenCV is
+    streaming. Any failure (non-Linux platform, missing device, unsupported
+    control) is ignored so capture still works everywhere else.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX platform
+        return False
+    try:
+        fd = os.open(f"/dev/video{int(index)}", os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, struct.pack("Ii", int(control_id), int(value)))
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
+
+
 class CameraError(RuntimeError):
     """Raised when OpenCV is unavailable or the camera cannot be opened."""
 
 
 @dataclass(slots=True)
 class CameraFrame:
-    image: np.ndarray
+    # ``None`` is only used by the on-demand CUDA phone path, where most
+    # frames carry just gray/detection planes and full BGR is produced at the
+    # preview cadence.
+    image: Optional[np.ndarray]
     timestamp: float
     sequence: int
     width: int
@@ -37,6 +117,53 @@ class CameraFrame:
     # "webcam", "synthetic" or "phone". Tracking uses it to reset its sequence
     # bookkeeping when the active source changes.
     source: str = ""
+    # Optional precomputed artifacts from a hardware decoder (currently the
+    # CUDA phone-camera pipeline).  They are plain NumPy views into the
+    # decoder's pinned host buffer; keeping any view alive also keeps the
+    # underlying buffer alive.  CPU capture paths leave them as ``None`` and
+    # the existing image-based fallbacks run unchanged.
+    gray: Optional[np.ndarray] = None
+    detection_gray: Optional[np.ndarray] = None
+    inference_rgb: Optional[np.ndarray] = None
+    brightness: float = -1.0
+    # Optional GPU marker detections from a hardware decoder.  ``marker_scale``
+    # is the analysis-image scale stored in the marker header; ``None`` means
+    # no GPU result is available and the CPU ArUco path must run.
+    marker_ids: Optional[np.ndarray] = None
+    marker_corners: Optional[np.ndarray] = None
+    marker_scale: Optional[float] = None
+
+    def copy(self) -> "CameraFrame":
+        """Return an independent copy of the frame and all prepared views."""
+        return CameraFrame(
+            image=None if self.image is None else self.image.copy(),
+            timestamp=self.timestamp,
+            sequence=self.sequence,
+            width=self.width,
+            height=self.height,
+            source=self.source,
+            gray=None if self.gray is None else self.gray.copy(),
+            detection_gray=(
+                None
+                if self.detection_gray is None
+                else self.detection_gray.copy()
+            ),
+            inference_rgb=(
+                None
+                if self.inference_rgb is None
+                else self.inference_rgb.copy()
+            ),
+            brightness=self.brightness,
+            marker_ids=(
+                None if self.marker_ids is None else self.marker_ids.copy()
+            ),
+            marker_corners=(
+                None
+                if self.marker_corners is None
+                else self.marker_corners.copy()
+            ),
+            marker_scale=self.marker_scale,
+        )
 
 
 @dataclass(slots=True)
@@ -105,13 +232,14 @@ class CameraCapture:
         self.config = config
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._lifecycle_lock = threading.RLock()
         self._marker_ids = tuple(int(value) for value in (marker_ids or (0, 5, 10)))
         self._boards = boards
 
         self._lock = threading.Lock()
         self._frame: Optional[CameraFrame] = None
         self._stats = CameraStats()
-        self._last_frame_time = 0.0
+        self._fps_meter = FrameRateMeter()
         self._running = False
 
         self._cv2 = None
@@ -136,6 +264,12 @@ class CameraCapture:
         self._exposure_level: Optional[float] = None
         self._gain_level: Optional[float] = None
         self._auto_exposure_hint = 0.0
+        self._dynamic_framerate_disabled = False
+        # Flipped off during open when the camera has no usable manual gain
+        # control and sensor automatic exposure must stay in charge.
+        self._marker_control_enabled = bool(
+            config.auto_marker_control
+        ) and float(config.camera_aggressiveness) > 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -144,39 +278,92 @@ class CameraCapture:
     def running(self) -> bool:
         return self._running
 
+    @property
+    def stopping(self) -> bool:
+        """True while a previous capture thread is still unwinding."""
+        with self._lifecycle_lock:
+            thread = self._thread
+            return thread is not None and thread.is_alive()
+
     def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._stop.clear()
-        with self._lock:
-            self._frame = None
-            self._stats.running = True
-            self._stats.opened = False
-            self._stats.last_error = ""
-            self._last_frame_time = 0.0
-        self._thread = threading.Thread(
-            target=self._capture_loop, name="openvrcardboard-camera", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            previous = self._thread
+            if previous is not None and previous.is_alive():
+                # The previous capture thread is still unwinding its blocked
+                # read.  Starting another thread would open a second capture
+                # and race the first thread's release, so wait for it to exit
+                # before allowing a restart.
+                LOGGER.warning(
+                    "camera capture thread is still stopping; not starting a second thread"
+                )
+                return
+            self._thread = None
+            self._running = True
+            self._stop.clear()
+            with self._lock:
+                self._frame = None
+                self._stats.running = True
+                self._stats.opened = False
+                self._stats.last_error = ""
+                self._stats.fps = 0.0
+                self._fps_meter.reset()
+            thread = threading.Thread(
+                target=self._run_capture,
+                name="openvrcardboard-camera",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
         if getattr(self.config, "source", "webcam") == "synthetic":
             LOGGER.info("camera capture starting (synthetic scene)")
         else:
             LOGGER.info("camera capture starting (index %d)", self.config.index)
 
     def stop(self) -> None:
-        if not self._running and self._thread is None:
-            return
-        self._running = False
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        self._release()
         with self._lock:
+            self._frame = None
+        with self._lifecycle_lock:
+            thread = self._thread
+            if not self._running and thread is None:
+                self._stop.set()
+                return
+            self._running = False
+            self._stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        with self._lifecycle_lock:
+            current = self._thread
+            if current is not None and not current.is_alive():
+                self._thread = None
+            still_alive = current is not None and current.is_alive()
+        if not still_alive:
+            # The capture thread performs its own release in ``_run_capture``;
+            # only release here when there was no live owner (for example a
+            # manually supplied capture in tests).
+            self._release()
+        else:
+            LOGGER.warning(
+                "camera capture thread did not stop within 2.0 s; deferring release until it exits"
+            )
+        with self._lock:
+            self._frame = None
             self._stats.running = False
             self._stats.opened = False
         LOGGER.info("camera capture stopped")
+
+    def _run_capture(self) -> None:
+        try:
+            self._capture_loop()
+        finally:
+            # The capture thread owns closing the device and clearing its own
+            # handle, so stop() can never release a device while read() runs
+            # or start a second thread over a live one.
+            self._release()
+            with self._lifecycle_lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     def __enter__(self) -> "CameraCapture":
         self.start()
@@ -281,6 +468,7 @@ class CameraCapture:
             return False
 
         self._capture = capture
+        self._disable_dynamic_framerate(cv2)
         self._apply_camera_controls(cv2, capture)
         width, height, actual_fps, actual_fourcc = self._capture_mode(cv2, capture)
         requested_fps = int(self.config.fps)
@@ -348,7 +536,11 @@ class CameraCapture:
             if fps > 0:
                 capture.set(cv2.CAP_PROP_FPS, float(fps))
             if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
-                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                # Two buffers keep delivery continuous while still limiting
+                # the backlog to a single frame. A one-buffer V4L2 queue makes
+                # some UVC webcams (e.g. Bison/SunplusIT 5986:211c) alternate
+                # capture and delivery, halving 30 FPS to 15 FPS.
+                capture.set(cv2.CAP_PROP_BUFFERSIZE, 2)
             if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
                 capture.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000)
         except Exception as exc:
@@ -411,11 +603,70 @@ class CameraCapture:
             return False
         return True
 
+    def _disable_dynamic_framerate(self, cv2) -> None:
+        """Keep Linux UVC auto-exposure from lowering the frame rate.
+
+        ``V4L2_CID_EXPOSURE_AUTO_PRIORITY`` (``exposure_dynamic_framerate``)
+        allows the camera's auto-exposure to stretch exposure across frame
+        intervals. In dim light that halves the frame rate and adds motion
+        blur, so tracking disables it. Cameras that do not expose the control
+        simply ignore the request.
+        """
+        # CAP_V4L2 is only present in Linux builds of OpenCV; test doubles
+        # also omit it, which keeps unit tests away from real devices.
+        if not hasattr(cv2, "CAP_V4L2"):
+            return
+        backend = (self.config.backend or "auto").lower()
+        if backend not in ("auto", "v4l2", "any"):
+            return
+        accepted = _set_v4l2_control(
+            self.config.index, _V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0
+        )
+        self._dynamic_framerate_disabled = accepted
+        if accepted:
+            LOGGER.debug("disabled V4L2 exposure_dynamic_framerate")
+
+    def _probe_gain_control(self, cv2, capture) -> tuple[bool, Optional[float]]:
+        """Return whether the backend accepts a manual gain control.
+
+        Some UVC webcams expose no gain control to V4L2 even though their
+        sensor uses internal gain in auto-exposure mode. Forcing manual
+        exposure on those cameras turns off that gain and makes the image
+        much darker; the marker loop keeps sensor auto-exposure instead.
+        """
+        prop = getattr(cv2, "CAP_PROP_GAIN", None)
+        if prop is None:
+            return False, None
+        requested = float(self.config.gain) if float(self.config.gain) >= 0.0 else 16.0
+        try:
+            accepted = capture.set(prop, requested)
+        except Exception:
+            return False, None
+        if accepted is False:
+            return False, None
+        readback = self._get_prop(cv2, capture, "CAP_PROP_GAIN", -1.0)
+        if not math.isfinite(readback) or readback < 0.0:
+            return False, None
+        return True, readback
+
     def _apply_camera_controls(self, cv2, capture) -> None:
         config = self.config
-        marker_control = bool(config.auto_marker_control) and float(
+        marker_requested = bool(config.auto_marker_control) and float(
             config.camera_aggressiveness
         ) > 0.0
+        marker_control = marker_requested
+        if marker_requested and config.auto_exposure:
+            gain_supported, _gain_readback = self._probe_gain_control(cv2, capture)
+            if not gain_supported:
+                # Without manual gain, taking manual exposure would disable
+                # the sensor's own auto gain and cap brightness at the frame
+                # interval. Leave the camera's automatic exposure in charge.
+                marker_control = False
+                LOGGER.info(
+                    "camera has no usable manual gain control; "
+                    "keeping sensor automatic exposure"
+                )
+        self._marker_control_enabled = marker_control
         controls: list[tuple[str, bool, float]] = []
         if hasattr(cv2, "CAP_PROP_AUTOFOCUS"):
             controls.append(("CAP_PROP_AUTOFOCUS", True, 1.0 if config.autofocus else 0.0))
@@ -435,8 +686,11 @@ class CameraCapture:
                 controls.append(("CAP_PROP_EXPOSURE", False, initial))
                 self._exposure_level = initial
             if config.gain >= 0 and hasattr(cv2, "CAP_PROP_GAIN"):
-                controls.append(("CAP_PROP_GAIN", False, config.gain))
-                self._gain_level = config.gain
+                gain = float(config.gain)
+                if marker_control:
+                    gain = min(gain, float(config.camera_max_gain))
+                controls.append(("CAP_PROP_GAIN", False, gain))
+                self._gain_level = gain
             elif marker_control and hasattr(cv2, "CAP_PROP_GAIN"):
                 # Start from the camera's current gain instead of jumping to
                 # the maximum.
@@ -588,7 +842,36 @@ class CameraCapture:
             visible = self._visible_markers
             detection_age = now - self._last_detection_time
             visible_age = now - self._last_visible_time
-        if detection_age > 1.0 or visible <= 0 or visible_age > 1.0:
+            had_visible = self._last_visible_time > 0.0
+        if not self._marker_control_enabled:
+            # Sensor auto-exposure is in charge (no usable manual gain
+            # control). Do not change controls; only refresh the evidence
+            # shown in the status panel, throttled to the same interval.
+            self._last_auto_action = now
+            brightness = 0.0
+            try:
+                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                brightness = float(np.mean(gray)) / 255.0
+            except Exception:
+                pass
+            live_exposure = -1.0
+            live_gain = -1.0
+            if self._capture is not None:
+                live_exposure = self._get_prop(
+                    cv2, self._capture, "CAP_PROP_EXPOSURE", -1.0
+                )
+                live_gain = self._get_prop(cv2, self._capture, "CAP_PROP_GAIN", -1.0)
+            with self._lock:
+                self._stats.brightness = brightness
+                self._stats.exposure = live_exposure
+                self._stats.gain = live_gain
+                self._stats.detected_markers = detected
+                self._stats.visible_markers = visible
+            return
+        recent_visible = (
+            detection_age <= 1.0 and visible > 0 and visible_age <= 1.0
+        )
+        if not recent_visible and had_visible:
             # Only recover markers that were on screen moments ago.  Without
             # this, pointing the camera at a wall would drive exposure to the
             # limit because the last seen board never expires.
@@ -599,27 +882,48 @@ class CameraCapture:
             brightness = float(np.mean(gray)) / 255.0
         except Exception:
             return
-        self._last_auto_action = now
         target = max(0.1, min(0.9, float(config.camera_target_brightness)))
-        coverage = detected / max(1, visible)
+        # Once every marker is visible, a dimmer image is acceptable: the
+        # shortest exposure that still detects the whole board is what removes
+        # motion blur.  Only recover brightness below this floor, or when
+        # marker coverage actually drops.
+        minimum_brightness = max(0.10, target * 0.35)
+        dark_without_markers = not recent_visible and brightness < minimum_brightness
+        if not recent_visible and not dark_without_markers:
+            # No board has ever been seen and the image is already usable:
+            # leave exposure alone rather than shortening it blindly.
+            return
+        self._last_auto_action = now
+        coverage = detected / max(1, visible) if visible > 0 else 0.0
         changed = False
 
         exposure = self._exposure_level
-        gain = self._gain_level
+        current_gain = self._gain_level
         if exposure is None:
             exposure = self._initial_exposure(cv2, self._capture)
-        if gain is None:
-            gain = max(0.0, float(config.gain) if config.gain >= 0 else 0.0)
+        if current_gain is None:
+            current_gain = max(0.0, float(config.gain) if config.gain >= 0 else 0.0)
 
-        def apply(name: str, value: float) -> bool:
+        def apply(name: str, value: float) -> Optional[float]:
             prop = getattr(cv2, name, None)
             if prop is None or self._capture is None:
-                return False
+                return None
             try:
-                self._capture.set(prop, float(value))
-                return True
+                accepted = self._capture.set(prop, float(value))
             except Exception:
-                return False
+                return None
+            if accepted is False:
+                return None
+            actual = float(value)
+            try:
+                reported = float(self._capture.get(prop))
+            except Exception:
+                reported = 0.0
+            # V4L2 clamps controls to the sensor range and reports the
+            # effective value. Ignore 0/unknown values used by test doubles.
+            if math.isfinite(reported) and reported != 0.0:
+                actual = reported
+            return actual
 
         log2_exposure = exposure is not None and exposure <= 0.0
         step = 0.25 + 0.75 * aggressiveness
@@ -627,45 +931,100 @@ class CameraCapture:
             exposure_step = step * 0.5
         else:
             exposure_step = max(1.0, (exposure or 1.0) * 0.12 * step)
-
-        if coverage < 0.75:
-            # Missing markers: undo a too-aggressive shortening.  If gain can
-            # still rise, do that first so the extra light is blur-free.
-            if gain < float(config.camera_max_gain) and brightness < target:
-                gain = min(float(config.camera_max_gain), max(gain + 8.0 * step, 8.0))
-                changed = apply("CAP_PROP_GAIN", gain)
-            elif exposure is not None:
-                exposure = self._step_exposure(exposure, +1, exposure_step, log2_exposure)
-                changed = apply("CAP_PROP_EXPOSURE", exposure)
-        elif brightness < target - 0.06:
-            if gain < float(config.camera_max_gain):
-                gain = min(float(config.camera_max_gain), max(gain + 8.0 * step, 8.0))
-                changed = apply("CAP_PROP_GAIN", gain)
-            elif exposure is not None:
-                exposure = self._step_exposure(exposure, +1, exposure_step, log2_exposure)
-                changed = apply("CAP_PROP_EXPOSURE", exposure)
-        else:
-            # Complete coverage and adequate brightness: trade gain for a
-            # shorter exposure, which is the only way to remove motion blur.
-            if brightness > target + 0.18 and gain > 0.0:
-                gain = max(0.0, gain - 8.0 * step)
-                changed = apply("CAP_PROP_GAIN", gain)
-            elif exposure is not None:
-                shorter = self._step_exposure(
-                    exposure, -1, exposure_step, log2_exposure
+        dark_ratio = max(0.0, target - brightness) / max(target, 1e-6)
+        if dark_ratio > 0.35:
+            # Move much faster when the frame is nearly black so a camera
+            # starting from a stale minimum exposure recovers in seconds.
+            if log2_exposure:
+                exposure_step = max(exposure_step, step * (0.5 + 2.0 * dark_ratio))
+            else:
+                exposure_step = max(
+                    exposure_step,
+                    max(1.0, (exposure or 1.0) * (0.15 + 0.7 * dark_ratio) * step),
                 )
-                if abs(shorter - exposure) > 1e-9:
-                    exposure = shorter
-                    changed = apply("CAP_PROP_EXPOSURE", exposure)
-                if brightness < target - 0.10 and gain < float(config.camera_max_gain):
-                    gain = min(float(config.camera_max_gain), max(gain + 4.0 * step, 4.0))
-                    changed = apply("CAP_PROP_GAIN", gain) or changed
+
+        max_gain = float(config.camera_max_gain)
+        gain_level: float = min(float(current_gain), max_gain)
+
+        def add_light() -> None:
+            nonlocal gain_level, exposure, changed
+            if gain_level < max_gain:
+                candidate = min(max_gain, max(gain_level + 8.0 * step, 8.0))
+                applied = apply("CAP_PROP_GAIN", candidate)
+                if applied is not None and applied > gain_level + 1e-9:
+                    gain_level = applied
+                    changed = True
+                    return
+                # The camera rejected or clamped the gain control (many laptop
+                # webcams have none); remember that and use exposure instead.
+                gain_level = max_gain
+            if exposure is not None:
+                candidate = self._step_exposure(
+                    exposure, +1, exposure_step, log2_exposure
+                )
+                applied = apply("CAP_PROP_EXPOSURE", candidate)
+                if (
+                    applied is not None
+                    and abs(applied - exposure) > 1e-9
+                ):
+                    exposure = applied
+                    changed = True
+
+        def shorten_exposure() -> None:
+            nonlocal exposure, changed
+            if exposure is None:
+                return
+            shorter = self._step_exposure(
+                exposure, -1, exposure_step, log2_exposure
+            )
+            if abs(shorter - exposure) <= 1e-9:
+                return
+            # Predict the brightness after shortening.  Stop at the floor so
+            # the controller settles at the shortest usable exposure instead
+            # of oscillating between "too dark" and "too blurry".
+            if exposure > 0.0 and log2_exposure is False:
+                projected = brightness * (shorter / max(exposure, 1e-6))
+                if projected < minimum_brightness and brightness >= minimum_brightness:
+                    return
+            applied = apply("CAP_PROP_EXPOSURE", shorter)
+            if applied is not None and abs(applied - exposure) > 1e-9:
+                exposure = applied
+                changed = True
+
+        if dark_without_markers:
+            add_light()
+        elif coverage < 0.75:
+            # Missing markers: recover light first.  If gain can still rise
+            # that is blur-free, otherwise lengthen exposure.
+            add_light()
+        elif brightness < minimum_brightness:
+            add_light()
+        else:
+            # Every marker is visible and the image is above the dark floor:
+            # trade excess gain for shorter exposure, the only way to remove
+            # motion blur.  Trim gain when the frame is much brighter than the
+            # target; otherwise shorten exposure directly.  If shortening
+            # makes the frame dark, compensate with gain when available.
+            if brightness > target + 0.18 and gain_level > 0.0:
+                candidate = max(0.0, gain_level - 8.0 * step)
+                applied = apply("CAP_PROP_GAIN", candidate)
+                if applied is not None and applied < gain_level - 1e-9:
+                    gain_level = applied
+                    changed = True
+            else:
+                shorten_exposure()
+                if brightness < target - 0.10 and gain_level < max_gain:
+                    candidate = min(max_gain, max(gain_level + 4.0 * step, 4.0))
+                    applied = apply("CAP_PROP_GAIN", candidate)
+                    if applied is not None and applied > gain_level + 1e-9:
+                        gain_level = applied
+                        changed = True
 
         self._exposure_level = exposure
-        self._gain_level = gain
+        self._gain_level = gain_level
         with self._lock:
             self._stats.exposure = float(exposure) if exposure is not None else -1.0
-            self._stats.gain = float(gain)
+            self._stats.gain = float(gain_level)
             self._stats.brightness = brightness
             self._stats.detected_markers = detected
             self._stats.visible_markers = visible
@@ -682,25 +1041,22 @@ class CameraCapture:
 
     def _publish_frame(self, image: np.ndarray, elapsed_ms: float, stamp: float) -> None:
         image = np.asarray(image)
-        if self.config.mirror_preview and image.ndim == 3:
-            image = np.ascontiguousarray(image[:, ::-1])
+        # Keep the captured frame in its true camera orientation.  Marker,
+        # hand and body tracking all work in the physical optical frame, so
+        # mirroring here would invert handedness and break ArUco decoding.
+        # ``mirror_preview`` is applied only when publishing the annotated UI
+        # preview in the tracking pipeline.
         with self._lock:
+            if self._stop.is_set():
+                return
             self._stats.frames += 1
             self._stats.frame_ms = (
                 0.9 * self._stats.frame_ms + 0.1 * elapsed_ms
                 if self._stats.frame_ms
                 else elapsed_ms
             )
-            if self._last_frame_time > 0.0:
-                dt = stamp - self._last_frame_time
-                if 1e-5 < dt < 2.0:
-                    instant = 1.0 / dt
-                    self._stats.fps = (
-                        instant
-                        if self._stats.fps <= 0.0
-                        else 0.9 * self._stats.fps + 0.1 * instant
-                    )
-            self._last_frame_time = stamp
+            if stamp > 0.0:
+                self._stats.fps = self._fps_meter.update(stamp)
             self._stats.width = int(image.shape[1]) if image.ndim >= 2 else 0
             self._stats.height = int(image.shape[0]) if image.ndim >= 2 else 0
             sequence = self._stats.frames
@@ -851,8 +1207,6 @@ class CameraCapture:
             else:
                 next_frame = time.monotonic()
 
-        self._release()
-
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
@@ -865,13 +1219,7 @@ class CameraCapture:
         frame = self.latest()
         if frame is None:
             return None
-        return CameraFrame(
-            image=frame.image.copy(),
-            timestamp=frame.timestamp,
-            sequence=frame.sequence,
-            width=frame.width,
-            height=frame.height,
-        )
+        return frame.copy()
 
     def stats(self) -> CameraStats:
         with self._lock:
@@ -923,6 +1271,7 @@ class CameraRouter:
         self.phone = phone
         self.timeout_s = max(0.05, float(timeout_s))
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._base_lock = threading.Lock()
@@ -937,38 +1286,46 @@ class CameraRouter:
             return self._running
 
     def start(self) -> None:
-        with self._lock:
-            if self._running:
-                return
-            self._running = True
-            self._phone_active = False
-            # Wait for the first latest() call before choosing a source, so a
-            # phone that is already streaming never opens the local camera.
-            self._want_local = None
-        self._stop.clear()
-        self._wake.clear()
-        thread = threading.Thread(
-            target=self._manage_loop,
-            name="openvrcardboard-camera-router",
-            daemon=True,
-        )
-        with self._lock:
-            self._thread = thread
-        thread.start()
+        with self._lifecycle_lock:
+            with self._lock:
+                if self._running:
+                    return
+                self._stop.clear()
+                self._wake.clear()
+                self._running = True
+                self._phone_active = False
+                # Wait for the first latest() call before choosing a source,
+                # so a phone that is already streaming never opens the local
+                # camera.
+                self._want_local = None
+                thread = threading.Thread(
+                    target=self._manage_loop,
+                    name="openvrcardboard-camera-router",
+                    daemon=True,
+                )
+                self._thread = thread
+                try:
+                    thread.start()
+                except BaseException:
+                    self._thread = None
+                    self._running = False
+                    self._stop.set()
+                    raise
         LOGGER.info("camera router started")
 
     def stop(self) -> None:
-        with self._lock:
-            self._running = False
-            self._phone_active = False
-            self._want_local = None
-            thread = self._thread
-            self._thread = None
-        self._stop.set()
-        self._wake.set()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=3.0)
-        self._stop_base()
+        with self._lifecycle_lock:
+            with self._lock:
+                self._running = False
+                self._phone_active = False
+                self._want_local = None
+                self._stop.set()
+                self._wake.set()
+                thread = self._thread
+                self._thread = None
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=3.0)
+            self._stop_base()
         LOGGER.info("camera router stopped")
 
     def __enter__(self) -> "CameraRouter":
@@ -992,6 +1349,11 @@ class CameraRouter:
     def _start_base(self) -> None:
         with self._base_lock:
             if self._stop.is_set() or getattr(self.base, "running", False):
+                return
+            if getattr(self.base, "stopping", False):
+                # The previous capture thread is still unwinding its read;
+                # retrying start() would only spam warnings and cannot open a
+                # second capture until that thread exits.
                 return
             try:
                 self.base.start()
@@ -1018,36 +1380,81 @@ class CameraRouter:
         except Exception:
             return None
 
+    def _activate_phone(self) -> None:
+        with self._lock:
+            changed = not self._phone_active or self._want_local is not False
+            self._phone_active = True
+            self._want_local = False
+        if changed:
+            self._wake.set()
+
+    def _fall_back_to_local(self) -> Optional[CameraFrame]:
+        with self._lock:
+            was_active = self._phone_active
+            changed = was_active or self._want_local is not True
+            self._phone_active = False
+            self._want_local = True
+        if changed:
+            self._wake.set()
+        if was_active:
+            LOGGER.info("phone camera stopped; reopening the local camera")
+        if not getattr(self.base, "running", False):
+            return None
+        return self.base.latest()
+
     def latest(self) -> Optional[CameraFrame]:
         frame = self._phone_frame()
         if frame is not None:
-            with self._lock:
-                self._phone_active = True
-                self._want_local = False
-            self._wake.set()
+            self._activate_phone()
             return frame
+        return self._fall_back_to_local()
 
-        with self._lock:
-            was_active = self._phone_active
-            self._phone_active = False
-            self._want_local = True
-        self._wake.set()
-        if was_active:
-            LOGGER.info("phone camera stopped; reopening the local camera")
-        return self.base.latest()
+    def wait_frame(
+        self, after_sequence: int, timeout: float = 0.005
+    ) -> Optional[CameraFrame]:
+        """Wait for the next frame from the active source.
+
+        Phone streams deliver a small ordered queue through ``wait_frame`` so
+        bursts are processed rather than overwritten by ``latest()``. Local
+        captures keep the existing newest-frame polling behaviour.
+        """
+        phone = self.phone
+        if phone is not None:
+            waiter = getattr(phone, "wait_frame", None)
+            if callable(waiter):
+                try:
+                    frame = waiter(after_sequence, timeout)
+                except Exception:
+                    frame = None
+                if frame is not None:
+                    self._activate_phone()
+                    return frame
+            fresh = self._phone_frame()
+            if fresh is not None:
+                # The phone stream is still fresh even though no newer frame
+                # was ready within the short wait (for example while the
+                # decoder is recovering to a requested keyframe). Keep the
+                # phone selected instead of tearing down to the local camera
+                # on every brief gap.
+                self._activate_phone()
+                if fresh.sequence > int(after_sequence):
+                    return fresh
+                return None
+        return self._fall_back_to_local()
 
     def latest_copy(self) -> Optional[CameraFrame]:
+        phone_copy = getattr(self.phone, "latest_copy", None) if self.phone else None
+        if callable(phone_copy) and self.phone_active():
+            try:
+                frame = phone_copy()
+            except Exception:
+                frame = None
+            if frame is not None:
+                return frame
         frame = self.latest()
         if frame is None:
             return None
-        return CameraFrame(
-            image=frame.image.copy(),
-            timestamp=frame.timestamp,
-            sequence=frame.sequence,
-            width=frame.width,
-            height=frame.height,
-            source=frame.source,
-        )
+        return frame.copy()
 
     def phone_active(self) -> bool:
         with self._lock:

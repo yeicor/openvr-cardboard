@@ -1,6 +1,7 @@
 """Phone-as-webcam protocol, receiver and camera routing tests."""
 
 import json
+import threading
 import time
 
 import numpy as np
@@ -40,13 +41,27 @@ class FakeDecoder:
         self.frames = 0
         self.closed = False
         self.failed = False
+        self.reset_calls = 0
         FakeDecoder.instances.append(self)
 
     def feed(self, data: bytes, keyframe: bool) -> None:
         self.feeds.append((bytes(data), bool(keyframe)))
 
+    def reset_stream(self) -> None:
+        self.reset_calls += 1
+
     def close(self) -> None:
         self.closed = True
+
+
+class BlockingCloseDecoder(FakeDecoder):
+    close_started = threading.Event()
+    release_close = threading.Event()
+
+    def close(self) -> None:
+        self.close_started.set()
+        self.release_close.wait(5.0)
+        super().close()
 
 
 class FakeBaseCamera:
@@ -175,9 +190,6 @@ def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):
         camera_enabled=True,
         camera_port=0,
         camera_bitrate_mbps=55.0,
-        camera_width=1280,
-        camera_height=720,
-        camera_fps=120,
         token="shared-token",
     )
     receiver = PhoneCameraReceiver(config, host="127.0.0.1")
@@ -209,11 +221,9 @@ def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):
         welcome = json.loads(connection.recv(timeout=2.0))
         assert welcome["type"] == "camera_welcome"
         assert welcome["bitrate_mbps"] == pytest.approx(55.0)
-        assert (
-            welcome["prefer_width"],
-            welcome["prefer_height"],
-            welcome["prefer_fps"],
-        ) == (1280, 720, 120)
+        assert "prefer_width" not in welcome
+        assert "prefer_height" not in welcome
+        assert "prefer_fps" not in welcome
 
         # A malformed hello must not tear down the session before the phone
         # retries the handshake.
@@ -287,6 +297,91 @@ def _wait_for(predicate, timeout: float = 2.0):
     return predicate()
 
 
+def test_camera_router_start_and_stop_are_serialized(monkeypatch):
+    from types import SimpleNamespace
+
+    from openvrcardboard import camera as camera_module
+
+    real_thread = threading.Thread
+    base = FakeBaseCamera(make_frame(10, "webcam"))
+    router = CameraRouter(base)
+    start_entered = threading.Event()
+    release_start = threading.Event()
+
+    class DelayedThread:
+        def __init__(self, target=None, name=None, daemon=None):
+            self.target = target
+            self.started = False
+            self.joins = []
+
+        def start(self):
+            start_entered.set()
+            assert release_start.wait(2.0)
+            self.started = True
+
+        def is_alive(self):
+            return self.started
+
+        def join(self, timeout=None):
+            if not self.started:
+                raise RuntimeError("cannot join thread before it is started")
+            self.joins.append(timeout)
+
+    threads = []
+
+    class Factory(DelayedThread):
+        def __init__(self, target=None, name=None, daemon=None):
+            super().__init__(target=target, name=name, daemon=daemon)
+            threads.append(self)
+
+    monkeypatch.setattr(
+        camera_module,
+        "threading",
+        SimpleNamespace(
+            Thread=Factory,
+            Event=threading.Event,
+            Lock=threading.Lock,
+            RLock=threading.RLock,
+            current_thread=threading.current_thread,
+        ),
+    )
+    start_errors = []
+    starter = real_thread(
+        target=lambda: _capture_error(router.start, start_errors), daemon=True
+    )
+    starter.start()
+    assert start_entered.wait(2.0)
+    stop_errors = []
+    stopper = real_thread(
+        target=lambda: _capture_error(router.stop, stop_errors), daemon=True
+    )
+    stopper.start()
+    time.sleep(0.05)
+    # stop() must not join the unstarted router thread or clear the running
+    # start state's stop flag while start() is still establishing it.
+    assert stopper.is_alive()
+    release_start.set()
+    starter.join(2.0)
+    stopper.join(2.0)
+    assert not starter.is_alive()
+    assert not stopper.is_alive()
+    assert start_errors == []
+    assert stop_errors == []
+    assert len(threads) == 1
+    assert threads[0].started
+    assert threads[0].joins == [3.0]
+    assert not router.running
+    assert router._stop.is_set()
+    assert not base.running
+
+
+def _capture_error(callback, errors):
+    try:
+        callback()
+    except BaseException as exc:
+        errors.append(exc)
+
+
 def test_camera_router_releases_local_camera_and_reopens_it():
     local = make_frame(10, "webcam")
     phone = make_frame(200, "phone")
@@ -321,6 +416,42 @@ def test_camera_router_releases_local_camera_and_reopens_it():
         copied.image[0, 0, 0] = 99
         assert phone.image[0, 0, 0] == 200
     finally:
+        router.stop()
+    assert not base.running
+
+
+def test_camera_router_does_not_return_stale_local_frame_while_reopening():
+    local = make_frame(10, "webcam")
+    phone = make_frame(200, "phone")
+    start_entered = threading.Event()
+    release_start = threading.Event()
+
+    class StaleBaseCamera(FakeBaseCamera):
+        def start(self):
+            start_entered.set()
+            release_start.wait(2.0)
+            super().start()
+
+        def latest(self):
+            return self.frame
+
+    base = StaleBaseCamera(local)
+    phone_camera = FakePhoneCamera(phone)
+    router = CameraRouter(base, phone_camera, timeout_s=0.5)
+    try:
+        router.start()
+        assert router.latest() is phone
+        assert _wait_for(lambda: not base.running)
+        phone_camera.connected = False
+        assert router.latest() is None
+        assert not router.phone_active()
+        assert start_entered.wait(2.0)
+        assert not base.running
+        release_start.set()
+        assert _wait_for(lambda: base.running)
+        assert _wait_for(router.latest) is local
+    finally:
+        release_start.set()
         router.stop()
     assert not base.running
 
@@ -402,6 +533,7 @@ def test_receiver_replacement_keeps_new_connection_and_decoder(monkeypatch):
             time.sleep(0.02)
         assert receiver.connected()
         assert not decoder.closed
+        assert decoder.reset_calls == 1
         assert receiver.status()["info"]["fps"] == 90
 
         second.send(pack_camera_frame(4, 3.0, 1280, 720, b"\x00\x00\x01\x65three", True))
@@ -410,6 +542,91 @@ def test_receiver_replacement_keeps_new_connection_and_decoder(monkeypatch):
             time.sleep(0.02)
         assert len(decoder.feeds) == 3
     finally:
+        for connection in (first, second):
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+        receiver.stop()
+
+
+def test_old_connection_cleanup_cannot_clobber_replacement_session(monkeypatch):
+    FakeDecoder.instances.clear()
+    BlockingCloseDecoder.close_started.clear()
+    BlockingCloseDecoder.release_close.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", BlockingCloseDecoder)
+    config = PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    receiver = PhoneCameraReceiver(config, host="127.0.0.1")
+    first = None
+    second = None
+    try:
+        receiver.start()
+        from websockets.sync.client import connect
+
+        url = f"ws://127.0.0.1:{receiver.local_port}/camera"
+        first = connect(url, open_timeout=5.0, close_timeout=2.0, legacy=True)
+        assert json.loads(first.recv(timeout=2.0))["type"] == "camera_welcome"
+        first.send(
+            json.dumps(
+                {
+                    "type": "camera_hello",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 120,
+                    "camera_id": "0",
+                }
+            )
+        )
+        first.send(pack_camera_frame(1, 1.0, 1280, 720, b"\x00\x00\x01\x65one", True))
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not FakeDecoder.instances:
+            time.sleep(0.02)
+        assert FakeDecoder.instances
+
+        # Drop the first phone socket abruptly. Its handler enters the
+        # cleanup path and blocks closing the old decoder.
+        first.close_socket()
+        assert BlockingCloseDecoder.close_started.wait(2.0)
+
+        # The phone reconnects with another camera while that cleanup is
+        # still blocked; the stale cleanup must not clear the new session.
+        second = connect(url, open_timeout=5.0, close_timeout=2.0, legacy=True)
+        assert json.loads(second.recv(timeout=2.0))["type"] == "camera_welcome"
+        second.send(
+            json.dumps(
+                {
+                    "type": "camera_hello",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 120,
+                    "camera_id": "1",
+                    "camera_name": "Test front camera",
+                }
+            )
+        )
+        second.send(pack_camera_frame(2, 2.0, 1280, 720, b"\x00\x00\x01\x65two", True))
+        assert _wait_for(
+            lambda: receiver.status()["info"].get("camera_id") == "1"
+        )
+        assert receiver.status()["connected"]
+        assert receiver.connected()
+
+        BlockingCloseDecoder.release_close.set()
+        time.sleep(0.2)
+        assert receiver.status()["connected"]
+        assert receiver.connected()
+        assert receiver.status()["camera_id"] == "1"
+        assert receiver.camera_name() == "Test front camera"
+
+        # Frames on the replacement session still reach its decoder after
+        # the old handler has finished unwinding.
+        second.send(pack_camera_frame(3, 3.0, 1280, 720, b"\x00\x00\x01\x65three", True))
+        assert len(FakeDecoder.instances) >= 2
+        replacement = FakeDecoder.instances[-1]
+        assert _wait_for(lambda: len(replacement.feeds) >= 2)
+    finally:
+        BlockingCloseDecoder.release_close.set()
         for connection in (first, second):
             if connection is not None:
                 try:
@@ -496,8 +713,54 @@ def test_tracking_worker_uses_reported_phone_intrinsics():
         assert phone_model.fx == pytest.approx(
             (1280 * 0.5) / np.tan(np.radians(70.0) * 0.5)
         )
-        assert worker._camera_model(local) is local_model
+        local_scaled = worker._camera_model(local)
+        assert (local_scaled.width, local_scaled.height) == (local.width, local.height)
+        assert local_scaled.fx == pytest.approx(
+            local_model.fx * local.width / local_model.width
+        )
+        assert worker._camera_model(local) is local_scaled
         assert worker._camera_model(phone_frame) is phone_model
+    finally:
+        worker.stop()
+
+
+def test_tracking_worker_scales_local_intrinsics_to_fallback_resolution():
+    from openvrcardboard.calibration import CameraModel
+
+    local = CameraFrame(
+        image=np.zeros((720, 1280, 3), dtype=np.uint8),
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=1280,
+        height=720,
+        source="webcam",
+    )
+    configured = CameraModel.estimate(1920, 1080, 60.0)
+    worker = TrackingWorker(
+        SharedState(),
+        AppConfig(),
+        configured,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=FakeBaseCamera(local),
+    )
+    try:
+        model = worker._camera_model(local)
+        assert (model.width, model.height) == (1280, 720)
+        assert model.fx == pytest.approx(configured.fx * 2.0 / 3.0)
+        assert model.fy == pytest.approx(configured.fy * 2.0 / 3.0)
+        assert model.cx == pytest.approx(640.0)
+        assert model.cy == pytest.approx(360.0)
+        assert worker._camera_model(local) is model
+        matching = CameraFrame(
+            image=np.zeros((1080, 1920, 3), dtype=np.uint8),
+            timestamp=time.monotonic(),
+            sequence=2,
+            width=1920,
+            height=1080,
+            source="webcam",
+        )
+        assert worker._camera_model(matching) is configured
     finally:
         worker.stop()
 
@@ -612,3 +875,779 @@ def test_h264_decoder_decodes_an_annex_b_stream():
         assert decoder.frames >= 1
     finally:
         decoder.close()
+
+
+def test_h264_decoder_survives_closed_ffmpeg_streams():
+    import queue
+    from types import SimpleNamespace
+
+    class ClosedStdin:
+        def write(self, _data):
+            raise ValueError("I/O operation on closed file")
+
+    class ClosedStderr:
+        def readline(self):
+            raise ValueError("I/O operation on closed file")
+
+    def bare_decoder(process):
+        decoder = phone_camera._H264Decoder.__new__(phone_camera._H264Decoder)
+        decoder._stop = threading.Event()
+        decoder._queue = queue.Queue()
+        decoder._process = process
+        decoder._error = ""
+        decoder._failed = False
+        decoder.on_error = errors.append
+        return decoder
+
+    errors: list[str] = []
+    decoder = bare_decoder(SimpleNamespace(stdin=ClosedStdin()))
+    decoder._queue.put((b"frame", True))
+    decoder._write_loop()
+    assert decoder.failed
+    assert errors and "ffmpeg input closed" in errors[0]
+
+    errors.clear()
+    decoder = bare_decoder(SimpleNamespace(stderr=ClosedStderr()))
+    decoder._stderr_loop()
+    assert not decoder.failed
+
+
+def test_h264_decoder_reset_stream_drops_queued_frames_until_keyframe():
+    import queue
+
+    decoder = phone_camera._H264Decoder.__new__(phone_camera._H264Decoder)
+    decoder._stop = threading.Event()
+    decoder._lock = threading.Lock()
+    decoder._queue = queue.Queue(8)
+    decoder._waiting_keyframe = False
+    decoder._last_keyframe_request = 0.0
+    decoder.on_keyframe_request = lambda: None
+    decoder.dropped = 0
+    decoder.feed(b"old-key", True)
+    decoder.feed(b"old-delta", False)
+    assert decoder._queue.qsize() == 2
+
+    decoder.reset_stream()
+    assert decoder._queue.empty()
+    assert decoder._waiting_keyframe
+    decoder.feed(b"stale-delta", False)
+    assert decoder.dropped == 1
+    assert decoder._queue.empty()
+    decoder.feed(b"new-key", True)
+    assert decoder._queue.qsize() == 1
+    assert not decoder._waiting_keyframe
+
+
+def test_h264_decoder_drops_decoded_frames_across_stream_reset():
+    import queue
+    from types import SimpleNamespace
+
+    frame_bytes = 4 * 6 * 3
+    payloads = [bytes([index + 1]) * frame_bytes for index in range(4)]
+
+    class FakeStdout:
+        def __init__(self):
+            self.calls = 0
+
+        def readinto(self, buffer):
+            index = self.calls
+            self.calls += 1
+            if index == 1:
+                decoder.reset_stream()
+            elif index == 3:
+                decoder.feed(b"new-key", True)
+            payload = payloads[index]
+            buffer[:] = payload
+            return len(payload)
+
+    received = []
+    decoder = phone_camera._H264Decoder.__new__(phone_camera._H264Decoder)
+    decoder.width = 4
+    decoder.height = 6
+    decoder._stop = threading.Event()
+    decoder._lock = threading.RLock()
+    decoder._generation = 0
+    decoder._stream_reset_pending = False
+    decoder._queue = queue.Queue(maxsize=8)
+    decoder._waiting_keyframe = False
+    decoder._last_keyframe_request = 0.0
+    decoder.dropped = 0
+    decoder.frames = 0
+    decoder._error = ""
+    decoder._failed = False
+    decoder.on_keyframe_request = None
+    decoder.on_error = None
+    decoder._process = SimpleNamespace(stdout=FakeStdout())
+
+    def on_frame(image, _elapsed_ms):
+        received.append(int(image[0, 0, 0]))
+        if len(received) == 2:
+            decoder._stop.set()
+
+    decoder.on_frame = on_frame
+    decoder._read_loop()
+    assert received == [1, 4]
+    assert decoder.frames == 2
+
+
+def test_h264_decoder_overflow_keeps_keyframe_and_requests_when_missing():
+    import queue
+
+    decoder = phone_camera._H264Decoder.__new__(phone_camera._H264Decoder)
+    decoder._stop = threading.Event()
+    decoder._lock = threading.Lock()
+    decoder._queue = queue.Queue(maxsize=2)
+    decoder._waiting_keyframe = False
+    decoder._last_keyframe_request = 0.0
+    requests: list[float] = []
+    decoder.on_keyframe_request = lambda: requests.append(time.monotonic())
+    decoder.dropped = 0
+
+    decoder.feed(b"old-key", True)
+    decoder.feed(b"old-delta", False)
+    decoder.feed(b"new-key", True)
+    assert decoder._queue.qsize() == 1
+    assert decoder._queue.get_nowait() == (b"new-key", True)
+    assert decoder.dropped == 2
+    assert not decoder._waiting_keyframe
+    assert not requests
+
+    decoder.feed(b"delta-0", False)
+    decoder.feed(b"delta-1", False)
+    decoder.feed(b"delta-2", False)
+    assert decoder._queue.empty()
+    assert decoder._waiting_keyframe
+    assert decoder.dropped == 5
+    assert len(requests) == 1
+    decoder.feed(b"stale-delta", False)
+    assert decoder.dropped == 6
+
+
+def test_stale_decoder_callback_cannot_publish_after_disconnect_or_stop(
+    monkeypatch,
+):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    receiver._accept_frames = True
+    receiver._active_session = 1
+    decoder = receiver._ensure_decoder(4, 6, session=1)
+    assert isinstance(decoder, FakeDecoder)
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    image[:] = 42
+    decoder.on_frame(image, 1.0)
+    assert receiver.latest() is not None
+    assert receiver.stats().frames == 1
+
+    # Disconnect invalidates publication before an in-flight callback returns.
+    with receiver._lock:
+        receiver._connected = False
+        receiver._accept_frames = False
+        receiver._frame = None
+        receiver._pending.clear()
+    late = np.full((4, 6, 3), 99, dtype=np.uint8)
+    decoder.on_frame(late, 2.0)
+    assert receiver.latest() is None
+    assert receiver.wait_frame(0, timeout=0.01) is None
+    assert receiver.stats().frames == 1
+    assert receiver.stats().opened is False
+
+    # stop() must also reject callbacks from a decoder detached by shutdown.
+    with receiver._lock:
+        receiver._connected = True
+        receiver._accept_frames = True
+        receiver._active_session = 2
+        receiver._running = True
+    decoder.on_frame(image, 3.0)
+    assert receiver.stats().frames == 2
+    receiver.stop()
+    assert receiver.latest() is None
+    decoder.on_frame(late, 4.0)
+    assert receiver.latest() is None
+    assert receiver.stats().frames == 2
+
+
+def test_receiver_uses_paired_tokens_from_registry(monkeypatch):
+    from openvrcardboard.pairing import TokenRegistry
+
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    registry = TokenRegistry(["paired-token"])
+    config = PhoneConfig(
+        camera_enabled=True,
+        camera_port=0,
+        camera_bitrate_mbps=55.0,
+        token="ignored-legacy",
+    )
+    receiver = PhoneCameraReceiver(
+        config, host="127.0.0.1", token_registry=registry
+    )
+    connection = None
+    try:
+        receiver.start()
+        port = receiver.local_port
+        from websockets.exceptions import ConnectionClosed
+        from websockets.sync.client import connect
+
+        with connect(
+            f"ws://127.0.0.1:{port}/camera?token=ignored-legacy",
+            open_timeout=5.0,
+            close_timeout=2.0,
+        ) as rejected:
+            try:
+                message = json.loads(rejected.recv(timeout=2.0))
+            except ConnectionClosed:
+                message = {"type": "error"}
+            assert message["type"] == "error"
+
+        connection = connect(
+            f"ws://127.0.0.1:{port}/camera?token=paired-token",
+            open_timeout=5.0,
+            close_timeout=2.0,
+            legacy=True,
+        )
+        welcome = json.loads(connection.recv(timeout=2.0))
+        assert welcome["type"] == "camera_welcome"
+
+        # New pairings added to the live registry are accepted without a
+        # restart.
+        connection.close()
+        connection = None
+        registry.update(["paired-token", "second-paired-token"])
+        with connect(
+            f"ws://127.0.0.1:{port}/camera?token=second-paired-token",
+            open_timeout=5.0,
+            close_timeout=2.0,
+            legacy=True,
+        ) as second:
+            welcome = json.loads(second.recv(timeout=2.0))
+            assert welcome["type"] == "camera_welcome"
+    finally:
+        if connection is not None:
+            connection.close()
+        receiver.stop()
+
+
+def test_binary_frame_feed_is_serialized_with_decoder_session_lock(monkeypatch):
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._active_session = 1
+    observed = {}
+
+    class LockCheckingDecoder(FakeDecoder):
+        def feed(self, data: bytes, keyframe: bool) -> None:
+            observed["lock_held"] = receiver._decoder_lock.locked()
+            observed["session"] = receiver._active_session
+            super().feed(data, keyframe)
+
+    monkeypatch.setattr(phone_camera, "_H264Decoder", LockCheckingDecoder)
+    packet = pack_camera_frame(1, 1.0, 1280, 720, b"\x00\x00\x01\x65", True)
+    receiver._handle_binary(packet, None, session=1)
+    assert observed == {"lock_held": True, "session": 1}
+    assert FakeDecoder.instances
+    assert FakeDecoder.instances[-1].feeds == [(b"\x00\x00\x01\x65", True)]
+
+    # A stale session packet is dropped before it can reach the decoder.
+    stale = pack_camera_frame(2, 2.0, 1280, 720, b"\x00\x00\x01\x65", True)
+    receiver._active_session = 2
+    receiver._handle_binary(stale, None, session=1)
+    assert len(FakeDecoder.instances[-1].feeds) == 1
+
+
+class WaitingFakeDecoder(FakeDecoder):
+    """Fake decoder with the real keyframe-wait behaviour."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._waiting_keyframe = False
+
+    def feed(self, data: bytes, keyframe: bool) -> None:
+        if self._waiting_keyframe and not keyframe:
+            self.dropped += 1
+            if self.on_keyframe_request is not None:
+                self.on_keyframe_request()
+            return
+        if keyframe:
+            self._waiting_keyframe = False
+        super().feed(data, keyframe)
+
+
+def test_receiver_precreates_decoder_after_hello_without_keyframe_burst(
+    monkeypatch,
+):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", WaitingFakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        host="127.0.0.1",
+    )
+    requests: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: requests.append(payload)
+    )
+    connection = None
+    try:
+        receiver.start()
+        from websockets.sync.client import connect
+
+        connection = connect(
+            f"ws://127.0.0.1:{receiver.local_port}/camera",
+            open_timeout=5.0,
+            close_timeout=2.0,
+            legacy=True,
+        )
+        assert json.loads(connection.recv(timeout=2.0))["type"] == "camera_welcome"
+        connection.send(
+            json.dumps(
+                {
+                    "type": "camera_hello",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 120,
+                    "codec": "h264",
+                    "camera_id": "0",
+                }
+            )
+        )
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        decoder = FakeDecoder.instances[0]
+        assert decoder._waiting_keyframe is True
+        time.sleep(0.15)
+        assert requests == []
+
+        # A delta before the first IDR is dropped and asks for one keyframe;
+        # a second delta inside the debounce window must not duplicate it.
+        connection.send(
+            pack_camera_frame(1, 1.0, 1280, 720, b"\x00\x00\x01\x41one", False)
+        )
+        assert _wait_for(lambda: decoder.dropped == 1, timeout=2.0)
+        assert _wait_for(lambda: len(requests) == 1, timeout=2.0)
+        connection.send(
+            pack_camera_frame(2, 2.0, 1280, 720, b"\x00\x00\x01\x41two", False)
+        )
+        assert _wait_for(lambda: decoder.dropped == 2, timeout=2.0)
+        time.sleep(0.05)
+        assert len(requests) == 1
+        assert requests[0] == {"type": "camera_request_keyframe"}
+
+        connection.send(
+            pack_camera_frame(3, 3.0, 1280, 720, b"\x00\x00\x01\x65key", True)
+        )
+        assert _wait_for(lambda: len(decoder.feeds) == 1, timeout=2.0)
+        assert decoder.feeds == [(b"\x00\x00\x01\x65key", True)]
+        assert len(FakeDecoder.instances) == 1
+    finally:
+        if connection is not None:
+            connection.close()
+        receiver.stop()
+
+
+def test_receiver_precreate_is_cancelled_by_the_first_frame(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._schedule_decoder_precreate(16, 16, 1)
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x65key", True),
+            None,
+            session=1,
+        )
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        time.sleep(0.25)
+        assert len(FakeDecoder.instances) == 1
+        assert receiver._decoder is FakeDecoder.instances[0]
+        assert receiver._decoder_starting_size is None
+    finally:
+        receiver.stop()
+
+
+def test_receiver_async_decoder_buffers_frames_during_cuda_warmup(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    warmup = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", True)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", warmup)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    requests: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: requests.append(payload)
+    )
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x41delta", False),
+            None,
+            session=1,
+        )
+        assert not FakeDecoder.instances
+        assert receiver._decoder_warmup_pending
+        assert receiver._predecode_dropped == 1
+        assert requests == []
+
+        receiver._handle_binary(
+            pack_camera_frame(2, 2.0, 16, 16, b"\x00\x00\x01\x65key", True),
+            None,
+            session=1,
+        )
+        receiver._handle_binary(
+            pack_camera_frame(3, 3.0, 16, 16, b"\x00\x00\x01\x41delta2", False),
+            None,
+            session=1,
+        )
+        assert not FakeDecoder.instances
+        assert [keyframe for _payload, keyframe in receiver._decoder_pending] == [
+            True,
+            False,
+        ]
+
+        warmup.set()
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        decoder = FakeDecoder.instances[0]
+        assert _wait_for(lambda: len(decoder.feeds) == 2, timeout=2.0)
+        assert decoder.feeds == [
+            (b"\x00\x00\x01\x65key", True),
+            (b"\x00\x00\x01\x41delta2", False),
+        ]
+        assert receiver._decoder is decoder
+        assert receiver._decoder_starting_size is None
+        assert receiver._predecode_dropped == 1
+        time.sleep(0.05)
+        assert requests == []
+    finally:
+        warmup.set()
+        receiver.stop()
+
+
+def test_receiver_requests_keyframe_after_warmup_when_buffer_is_empty(
+    monkeypatch,
+):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    warmup = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", True)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", warmup)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    requests: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: requests.append(payload)
+    )
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x41delta", False),
+            None,
+            session=1,
+        )
+        assert receiver._predecode_dropped == 1
+        # No keyframe request bursts while the cold warmup is still running.
+        assert requests == []
+        warmup.set()
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        assert _wait_for(lambda: len(requests) == 1, timeout=2.0)
+        decoder = FakeDecoder.instances[0]
+        assert decoder._waiting_keyframe is True
+        time.sleep(0.05)
+        assert len(requests) == 1
+        assert requests[0] == {"type": "camera_request_keyframe"}
+        assert receiver._decoder is decoder
+    finally:
+        warmup.set()
+        receiver.stop()
+
+
+def test_receiver_predecode_overflow_keeps_incoming_keyframe(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    warmup = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", True)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", warmup)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    requests: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: requests.append(payload)
+    )
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x65key1", True),
+            None,
+            session=1,
+        )
+        assert len(receiver._decoder_pending) == 1
+        depth = phone_camera._CUDA_QUEUE_DEPTH
+        for index in range(depth):
+            receiver._handle_binary(
+                pack_camera_frame(
+                    index + 2,
+                    float(index + 2),
+                    16,
+                    16,
+                    f"\x00\x00\x01\x41delta-{index}".encode(),
+                    False,
+                ),
+                None,
+                session=1,
+            )
+        assert receiver._predecode_dropped == depth + 1
+        assert not receiver._decoder_pending
+        assert receiver._decoder_pending_waiting
+        assert requests == []
+
+        new_key = b"\x00\x00\x01\x65key2"
+        receiver._handle_binary(
+            pack_camera_frame(999, 99.0, 16, 16, new_key, True),
+            None,
+            session=1,
+        )
+        assert [payload for payload, _key in receiver._decoder_pending] == [
+            new_key
+        ]
+        warmup.set()
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        decoder = FakeDecoder.instances[0]
+        assert _wait_for(lambda: len(decoder.feeds) == 1, timeout=2.0)
+        assert decoder.feeds == [(new_key, True)]
+        assert receiver._predecode_dropped == depth + 1
+        assert requests == []
+    finally:
+        warmup.set()
+        receiver.stop()
+
+
+def test_receiver_discards_async_decoder_when_session_is_replaced(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    warmup = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", True)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", warmup)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x65old-key", True),
+            None,
+            session=1,
+        )
+        assert receiver._decoder_starting_session == 1
+        with receiver._lock:
+            receiver._active_session = 2
+        warmup.set()
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        stale = FakeDecoder.instances[0]
+        assert _wait_for(lambda: stale.closed, timeout=2.0)
+        assert stale.feeds == []
+        assert receiver._decoder is None
+        assert receiver._decoder_starting_size is None
+        assert receiver._decoder_starting_session == 0
+        assert receiver._predecode_dropped == 1
+    finally:
+        warmup.set()
+        receiver.stop()
+
+
+def test_receiver_detach_cancels_pending_async_decoder_creation(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    monkeypatch.setattr(phone_camera, "_KEYFRAME_REQUEST_INTERVAL_S", 5.0)
+    warmup = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", True)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", warmup)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x65key", True),
+            None,
+            session=1,
+        )
+        assert receiver._detach_decoder(1) is None
+        assert receiver._decoder_starting_size is None
+        assert receiver._decoder_starting_session == 0
+        assert receiver._predecode_dropped == 1
+        warmup.set()
+        time.sleep(0.25)
+        assert FakeDecoder.instances == []
+        assert receiver._decoder is None
+    finally:
+        warmup.set()
+        receiver.stop()
+
+
+def test_receiver_disconnect_cancels_scheduled_precreate(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._schedule_decoder_precreate(16, 16, 1)
+        with receiver._lock:
+            receiver._active_session = 0
+            receiver._connected = False
+            receiver._accept_frames = False
+        receiver._detach_decoder(1)
+        time.sleep(0.25)
+        assert FakeDecoder.instances == []
+        assert receiver._decoder is None
+        assert receiver._decoder_starting_size is None
+    finally:
+        receiver.stop()
+
+
+def test_receiver_keyframe_requests_are_debounced(monkeypatch):
+    assert phone_camera._KEYFRAME_REQUEST_INTERVAL_S > 0.0
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: sent.append(payload)
+    )
+    for _ in range(4):
+        receiver._request_keyframe()
+    assert sent == [{"type": "camera_request_keyframe"}]
+    receiver._last_keyframe_request -= (
+        phone_camera._KEYFRAME_REQUEST_INTERVAL_S + 0.01
+    )
+    receiver._request_keyframe()
+    assert len(sent) == 2
+
+
+def test_receiver_predecode_keyframe_requests_are_throttled(monkeypatch):
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0, token="")
+    )
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        receiver, "_send_current_json", lambda payload: sent.append(payload)
+    )
+    receiver._request_predecode_keyframe()
+    receiver._request_predecode_keyframe()
+    assert sent == [{"type": "camera_request_keyframe"}]
+    interval = phone_camera._KEYFRAME_REQUEST_INTERVAL_S + 0.01
+    receiver._last_predecode_keyframe_request -= interval
+    receiver._last_keyframe_request -= interval
+    receiver._request_predecode_keyframe()
+    assert len(sent) == 2
+
+
+def test_camera_router_wait_frame_keeps_phone_during_gap_and_falls_back():
+    local = make_frame(10, "webcam")
+
+    def phone_frame(sequence: int) -> CameraFrame:
+        image = np.full((4, 6, 3), 200, dtype=np.uint8)
+        return CameraFrame(
+            image=image,
+            timestamp=time.monotonic(),
+            sequence=sequence,
+            width=6,
+            height=4,
+            source="phone",
+        )
+
+    class QueuePhone:
+        def __init__(self, frame: CameraFrame):
+            self.frame = frame
+            self.connected = True
+            self.waiter_result = None
+            self.waiter_error = None
+            self.waited: list[tuple[int, float]] = []
+
+        def wait_frame(self, after_sequence: int, timeout: float = 0.005):
+            self.waited.append((int(after_sequence), float(timeout)))
+            if self.waiter_error is not None:
+                raise self.waiter_error
+            return self.waiter_result
+
+        def frame_if_active(self, timeout=None):
+            return self.frame if self.connected else None
+
+    first = phone_frame(5)
+    phone = QueuePhone(first)
+    base = FakeBaseCamera(local)
+    router = CameraRouter(base, phone, timeout_s=0.5)
+    try:
+        router.start()
+        phone.waiter_result = first
+        assert router.wait_frame(4, timeout=0.02) is first
+        assert router.phone_active()
+        assert phone.waited == [(4, 0.02)]
+        assert _wait_for(lambda: not base.running)
+        assert base.starts == 0
+
+        # The phone is still active but no newer frame arrived in the short
+        # wait; keep the phone selected instead of reopening the local camera.
+        phone.waiter_result = None
+        assert router.wait_frame(5, timeout=0.01) is None
+        assert router.phone_active()
+        time.sleep(0.15)
+        assert base.starts == 0
+
+        # A broken waiter falls back to frame_if_active freshness.
+        newer = phone_frame(6)
+        phone.frame = newer
+        phone.waiter_error = RuntimeError("phone link closing")
+        assert router.wait_frame(5, timeout=0.01) is newer
+        assert router.phone_active()
+        assert base.starts == 0
+
+        # Once the phone goes stale the router hands control to the local
+        # camera, which reopens asynchronously.
+        phone.waiter_error = None
+        phone.waiter_result = None
+        phone.connected = False
+        fallback = router.wait_frame(5, timeout=0.01)
+        assert fallback is None or fallback is local
+        assert _wait_for(lambda: not router.phone_active())
+        assert _wait_for(lambda: base.running)
+        assert _wait_for(lambda: router.wait_frame(5, timeout=0.01) is local)
+        assert router.latest() is local
+    finally:
+        router.stop()
+    assert not base.running

@@ -73,6 +73,26 @@ def test_build_state_packet_sets_flags_and_inputs():
     assert controller_input.buttons == Buttons.TRIGGER_CLICK
 
 
+def test_driver_link_closes_socket_if_bind_fails():
+    class FailingSocket:
+        def __init__(self):
+            self.closed = False
+
+        def setblocking(self, value):
+            pass
+
+        def bind(self, address):
+            raise OSError("bind failed")
+
+        def close(self):
+            self.closed = True
+
+    failing = FailingSocket()
+    with pytest.raises(OSError):
+        DriverLink(port=9, socket_factory=lambda *args: failing)
+    assert failing.closed
+
+
 def test_driver_link_sends_state_to_target():
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
@@ -211,6 +231,21 @@ def test_driver_link_survives_a_malformed_state_input_id():
         server.close()
 
 
+def test_driver_link_stop_closes_unstarted_socket_and_can_start_again():
+    link = DriverLink(port=9)
+    try:
+        assert link.local_port > 0
+        link.stop()
+        assert link.local_port == 0
+        link.start()
+        assert link.running
+        assert link.local_port > 0
+    finally:
+        link.stop()
+    assert not link.running
+    assert link.local_port == 0
+
+
 def test_driver_link_can_restart():
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
@@ -227,3 +262,51 @@ def test_driver_link_can_restart():
     finally:
         link.stop()
         server.close()
+
+
+def test_driver_link_does_not_overlap_a_lingering_worker_thread():
+    link = DriverLink(port=9)
+    fake_threads = [
+        type(
+            "LingeringThread",
+            (),
+            {"is_alive": lambda self: True, "join": lambda self, timeout=None: None},
+        )()
+    ]
+    link._threads = fake_threads
+    try:
+        link.start()
+        assert not link.running
+        assert link._threads is fake_threads
+        assert link.local_port > 0
+    finally:
+        link._threads = []
+        link.stop()
+
+
+def test_driver_link_cleans_up_when_a_worker_thread_fails_to_start(monkeypatch):
+    import openvrcardboard.driver_link as driver_link_module
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start worker")
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(driver_link_module.threading, "Thread", FailingThread)
+    link = DriverLink(port=9)
+    try:
+        with pytest.raises(RuntimeError, match="cannot start worker"):
+            link.start()
+        assert not link.running
+        assert link._stop.is_set()
+        assert link._threads == []
+    finally:
+        link.stop()

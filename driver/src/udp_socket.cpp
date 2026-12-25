@@ -193,6 +193,26 @@ bool UdpSocket::SendTo( const void *data, std::size_t size, const UdpEndpoint &t
 	return true;
 }
 
+bool UdpSocket::SameEndpoint( const UdpEndpoint &a, const UdpEndpoint &b )
+{
+	if ( a.address.ss_family != b.address.ss_family )
+		return false;
+	if ( a.address.ss_family == AF_INET ) {
+		const auto *left = reinterpret_cast<const sockaddr_in *>( &a.address );
+		const auto *right = reinterpret_cast<const sockaddr_in *>( &b.address );
+		return left->sin_port == right->sin_port && left->sin_addr.s_addr == right->sin_addr.s_addr;
+	}
+#ifdef AF_INET6
+	if ( a.address.ss_family == AF_INET6 ) {
+		const auto *left = reinterpret_cast<const sockaddr_in6 *>( &a.address );
+		const auto *right = reinterpret_cast<const sockaddr_in6 *>( &b.address );
+		return left->sin6_port == right->sin6_port &&
+			   std::memcmp( &left->sin6_addr, &right->sin6_addr, sizeof( left->sin6_addr ) ) == 0;
+	}
+#endif
+	return false;
+}
+
 std::string UdpSocket::EndpointToString( const UdpEndpoint &endpoint )
 {
 	char host[ INET6_ADDRSTRLEN ]{};

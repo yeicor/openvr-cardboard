@@ -22,6 +22,8 @@ class CameraMode:
 
 
 DEFAULT_CAMERA_MODES: tuple[CameraMode, ...] = (
+    CameraMode(1920, 1080, 240),
+    CameraMode(1280, 720, 240),
     CameraMode(1920, 1080, 120),
     CameraMode(1280, 720, 120),
     CameraMode(1920, 1080, 90),

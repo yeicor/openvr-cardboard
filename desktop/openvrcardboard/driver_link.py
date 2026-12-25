@@ -93,6 +93,7 @@ class DriverLink:
 
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._threads: list[threading.Thread] = []
         self._running = False
         self._frame: Optional[ComposedFrame] = None
@@ -109,8 +110,15 @@ class DriverLink:
     # ------------------------------------------------------------------
     def _open_socket(self) -> socket.socket:
         sock = self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setblocking(False)
-        sock.bind(("0.0.0.0", 0))
+        try:
+            sock.setblocking(False)
+            sock.bind(("0.0.0.0", 0))
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
         return sock
 
     @property
@@ -125,35 +133,73 @@ class DriverLink:
         return self._running
 
     def start(self) -> None:
-        if self._running:
-            return
-        if self._socket.fileno() < 0:
-            self._socket = self._open_socket()
-        self._running = True
-        self._stop.clear()
-        self._stats.running = True
-        self._threads = [
-            threading.Thread(target=self._send_loop, name="openvrcardboard-send", daemon=True),
-            threading.Thread(target=self._receive_loop, name="openvrcardboard-recv", daemon=True),
-        ]
-        for thread in self._threads:
-            thread.start()
-        LOGGER.info("driver link sending to %s:%d from UDP port %d", self.host, self.port, self.local_port)
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            if any(thread.is_alive() for thread in self._threads):
+                # A previous stop could not join a blocked callback thread.
+                # Starting another pair would race that thread's socket use.
+                LOGGER.warning(
+                    "driver link threads are still stopping; not starting another pair"
+                )
+                return
+            self._threads = []
+            if self._socket.fileno() < 0:
+                self._socket = self._open_socket()
+            self._stop.clear()
+            self._running = True
+            self._stats.running = True
+            threads = [
+                threading.Thread(
+                    target=self._send_loop, name="openvrcardboard-send", daemon=True
+                ),
+                threading.Thread(
+                    target=self._receive_loop,
+                    name="openvrcardboard-recv",
+                    daemon=True,
+                ),
+            ]
+            self._threads = threads
+            try:
+                for thread in threads:
+                    thread.start()
+            except BaseException:
+                self._running = False
+                self._stats.running = False
+                self._stop.set()
+                for thread in threads:
+                    if thread.is_alive():
+                        thread.join(timeout=1.0)
+                self._threads = []
+                raise
+            LOGGER.info(
+                "driver link sending to %s:%d from UDP port %d",
+                self.host,
+                self.port,
+                self.local_port,
+            )
 
     def stop(self) -> None:
-        if not self._running:
-            return
-        self._running = False
-        self._stats.running = False
-        self._stop.set()
-        for thread in self._threads:
-            thread.join(timeout=1.0)
-        self._threads.clear()
-        try:
-            self._socket.close()
-        except OSError:
-            pass
-        LOGGER.info("driver link stopped")
+        with self._lifecycle_lock:
+            was_running = self._running
+            self._running = False
+            self._stats.running = False
+            self._stop.set()
+            current = threading.current_thread()
+            threads = [thread for thread in self._threads if thread is not current]
+            for thread in threads:
+                thread.join(timeout=1.0)
+            self._threads = [
+                thread
+                for thread in self._threads
+                if thread.is_alive() and thread is current
+            ]
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            if was_running:
+                LOGGER.info("driver link stopped")
 
     def __enter__(self) -> "DriverLink":
         self.start()
@@ -331,6 +377,8 @@ def build_state_packet(
     for device_id, pose in frame.devices():
         position = _finite3(pose.position)
         rotation = normalize(_finite4(pose.rotation, (0.0, 0.0, 0.0, 1.0)))
+        velocity = _finite3(pose.velocity)
+        angular_velocity = _finite3(pose.angular_velocity)
         flags = DeviceFlags.CONNECTED
         if pose.valid:
             flags |= DeviceFlags.POSE_VALID
@@ -339,10 +387,19 @@ def build_state_packet(
         devices.append(
             DevicePose(
                 device_id=int(device_id),
-                position=tuple(float(v) for v in position),
-                rotation=tuple(float(v) for v in rotation),
-                velocity=tuple(float(v) for v in _finite3(pose.velocity)),
-                angular_velocity=tuple(float(v) for v in _finite3(pose.angular_velocity)),
+                position=(float(position[0]), float(position[1]), float(position[2])),
+                rotation=(
+                    float(rotation[0]),
+                    float(rotation[1]),
+                    float(rotation[2]),
+                    float(rotation[3]),
+                ),
+                velocity=(float(velocity[0]), float(velocity[1]), float(velocity[2])),
+                angular_velocity=(
+                    float(angular_velocity[0]),
+                    float(angular_velocity[1]),
+                    float(angular_velocity[2]),
+                ),
                 flags=flags,
             )
         )

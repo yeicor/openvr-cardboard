@@ -28,6 +28,9 @@ dependencies = [
     "numpy>=2.0",
     "Pillow>=11.0",
     "websockets>=15.0",
+    # Bundled CA roots for the MediaPipe model downloader; system stores are
+    # missing or stale on some portable/frozen Linux and Windows setups.
+    "certifi>=2024.2.2",
 ]
 
 [project.optional-dependencies]
@@ -86,18 +89,9 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
-# These modules are fully annotated today. Add files here as they reach the
-# same bar; a failing type check then blocks CI instead of accumulating noise.
-files = [
-    "openvrcardboard/camera_modes.py",
-    "openvrcardboard/config.py",
-    "openvrcardboard/config_validation.py",
-    "openvrcardboard/installer.py",
-    "openvrcardboard/mediapipe_models.py",
-    "openvrcardboard/netutil.py",
-    "openvrcardboard/phone_camera.py",
-    "openvrcardboard/protocol.py",
-]
+# The full desktop package is type-checked so regressions in optional
+# integrations and UI code fail CI instead of accumulating noise.
+files = ["openvrcardboard"]
 warn_unused_ignores = true
 no_implicit_optional = true
 

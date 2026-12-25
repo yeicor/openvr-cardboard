@@ -16,7 +16,7 @@ import io
 import logging
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional, cast
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -328,28 +328,47 @@ class ScreenSource(VideoSource):
     def __init__(self, monitor: int = 1, region: Optional[list[int]] = None):
         self.monitor = int(monitor)
         self.region = list(region) if region and len(region) == 4 else None
-        self._mss = None
-        self._capture = None
+        self._mss: Any = None
+        self._capture: Any = None
 
     def open(self) -> None:
+        self.close()
         try:
             import mss
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise VideoSourceError("screen capture needs the 'mss' package") from exc
         # mss 10 renamed the factory to MSS and kept mss() as a deprecated alias.
         factory = getattr(mss, "MSS", None) or getattr(mss, "mss")
-        self._mss = factory()
-        monitors = self._mss.monitors
-        if self.region:
-            x, y, width, height = (int(v) for v in self.region)
-            if width <= 0 or height <= 0:
-                raise VideoSourceError("screen capture region has an invalid size")
-            self._capture = {"left": x, "top": y, "width": width, "height": height}
-        else:
-            index = self.monitor
-            if index < 1 or index >= len(monitors):
-                index = 1 if len(monitors) > 1 else 0
-            self._capture = monitors[index]
+        instance = factory()
+        try:
+            monitors = instance.monitors
+            if not monitors:
+                raise VideoSourceError("screen capture found no monitors")
+            if self.region:
+                x, y, width, height = (int(v) for v in self.region)
+                if width <= 0 or height <= 0:
+                    raise VideoSourceError("screen capture region has an invalid size")
+                capture = {
+                    "left": x,
+                    "top": y,
+                    "width": width,
+                    "height": height,
+                }
+            else:
+                index = self.monitor
+                if index < 1 or index >= len(monitors):
+                    index = 1 if len(monitors) > 1 else 0
+                capture = monitors[index]
+        except Exception:
+            try:
+                instance.close()
+            except Exception:
+                pass
+            self._mss = None
+            self._capture = None
+            raise
+        self._mss = instance
+        self._capture = capture
 
     def read(self) -> Image.Image:
         if self._mss is None or self._capture is None:
@@ -377,7 +396,7 @@ class CameraSource(VideoSource):
         self.width = max(160, int(width))
         self.height = max(120, int(height))
         self.fps = max(1, int(fps))
-        self._capture = None
+        self._capture: Any = None
 
     def open(self) -> None:
         try:
@@ -502,10 +521,13 @@ def create_source(
     if config.capture_source == "game":
         from .game import StereoGameSource
 
-        return StereoGameSource(
-            config.layout,
-            config.width,
-            config.height,
-            view_provider=view_provider,
+        return cast(
+            VideoSource,
+            StereoGameSource(
+                config.layout,
+                config.width,
+                config.height,
+                view_provider=view_provider,
+            ),
         )
     return TestPatternSource(config.width, config.height, config.test_pattern)

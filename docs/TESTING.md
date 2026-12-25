@@ -25,7 +25,7 @@ uv run pytest -q --cov
 ```
 
 `uv.lock` pins every dependency. Ruff checks correctness and import order,
-mypy covers the fully annotated core modules listed in `pyproject.toml`, and
+mypy type-checks the full desktop package configured in `pyproject.toml`, and
 `pytest-cov` enforces the floor in `[tool.coverage.report]`. The same commands
 run in the CI `quality` job. To wire them into a local git hook, run
 `uv run --directory desktop pre-commit install --config ../.pre-commit-config.yaml`
@@ -44,18 +44,46 @@ skip themselves on a bare workstation. NVENC detection is disabled with
 `OPENVRCARDBOARD_DISABLE_GPU=1` by default, so the video suite exercises the
 same JPEG/CPU fallback that CI and non-NVIDIA machines use; GPU-specific
 encoder checks are capability-gated and only run when an NVIDIA device and
-NVENC ffmpeg are actually present.
+NVENC ffmpeg are actually present. `test_cuda.py` locally clears those disable
+variables and runs its real GPU tests only when the optional
+`openvrcardboard._cuda` extension, a CUDA device and a CUVID-capable ffmpeg are
+available; the pure-Python wrapper/lifecycle tests always run. The suite-wide
+fixture also verifies that forcing the CPU path does not hide regressions in
+the ffmpeg fallback.
 
 `test_boards.py` checks exact synthetic projections, robust PnP with a
 corrupted marker, object mounting transforms, covariance behaviour and
 central-only solves. `test_tracking_state.py` checks the filter, NIS gating,
 state transitions, exact-time prediction, acceleration estimation,
-reacquisition blending, a 10,000-update positive-definiteness run and a
-stationary tracker-to-composer jitter check. `test_fusion.py` includes the
+reacquisition blending, malformed-measurement and non-finite timestamp
+rejection without state mutation, a 10,000-update positive-definiteness run
+and a stationary tracker-to-composer jitter check. `test_native.py` checks the
+optional C hot-path extension (`openvrcardboard._native`, built by
+`desktop/setup.py`) against the pure-Python and OpenCV reference paths,
+including rejected EKF updates, covariance stabilisation, multiple distortion
+models and the no-extension fallback (the native parity tests skip when the
+extension was not compiled). `test_cuda.py` covers the CUDA/NVDEC phone-camera
+backend: the fused NV12 kernel's gray, area-resized detection gray,
+area-averaged inference RGB, BGR and brightness outputs against ffmpeg/OpenCV
+references (including BT.709 TV-range metadata and skipped output planes),
+extension availability and disable switches, argument validation and close
+semantics, zero-copy pinned buffer views and ownership, queue overflow and
+keyframe recovery, decode error propagation, cadence selection, a real
+WebSocket `PhoneCameraReceiver` decode through CUDA, and the `TrackingWorker`
+path that tracks from GPU gray/detection planes with no full-resolution BGR
+image. `test_phone_camera.py` covers the phone camera protocol, session
+takeover/cleanup ordering, stream resets and stale-frame suppression after
+disconnect/stop in addition to the ffmpeg fallback. The optional CUDA extension is built with `desktop/setup.py` when `nvcc`
+and ffmpeg development packages are installed; `OPENVRCARDBOARD_REQUIRE_CUDA=1`
+makes that build mandatory. `test_fusion.py` includes the
 quaternion glitch-hold policy: a single >140° jump is held and only accepted
 after three consistent samples. `test_synthetic.py` renders complete
 five-marker boards with the custom 3×3 dictionary and asserts detection, pose
-accuracy and frame-to-frame orientation continuity. `test_phone_link.py` covers
+accuracy and frame-to-frame orientation continuity; `test_synthetic_camera.py`
+covers the physical camera model (seeded sensor noise, rolling-shutter exposure
+weights, deterministic frames and projected ground truth), and
+`test_benchmark_gpu_markers.py` covers the synthetic realistic/ideal benchmark
+inputs and raw HEVC frame limiting. `test_phone_link.py` covers
 the clock-offset estimate, one-sample reorder buffer and stale/duplicate
 rejection. `test_installer.py` covers the CLI install/uninstall/status paths,
 `test_mediapipe_models.py` covers model lookup, cache verification and atomic
@@ -120,8 +148,10 @@ once and passes the artifact to the desktop and emulator jobs.
 `docker/android.Dockerfile` starts from Gradle 9.9.1/JDK 17 and installs
 Android SDK Platform 37.0 and Build-Tools 37.0.0. The default entry point runs
 `testDebugUnitTest assembleDebug`; the JVM tests validate the Kotlin wire
-encoder against the layouts in [`PROTOCOL.md`](PROTOCOL.md). Gradle caches live
-in the named volume `openvrcardboard-gradle-cache`, so repeated runs are faster.
+encoder against the layouts in [`PROTOCOL.md`](PROTOCOL.md), camera mode
+selection, desktop discovery/endpoint parsing, pairing and approval handling,
+and TCP frame reassembly. Gradle caches live in the named volume
+`openvrcardboard-gradle-cache`, so repeated runs are faster.
 
 ```bash
 scripts/run-e2e.sh android

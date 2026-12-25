@@ -21,12 +21,26 @@ The short version:
   under a 6 px horizontal blur where the others lose four.
 - The tracking stage costs 7.5 ms mean and 9.8 ms p99 at 1080p on the test
   machine, with no frame over the 33 ms budget in 300 frames.
+- On the 12-thread reference machine the pipelined tracker sustains 720p240 at
+  about 240 processed FPS in the real `TrackingWorker` (and through the full
+  phone-camera WebSocket → ffmpeg → ordered FIFO fallback path), plus 720p120
+  and 1080p60 with full headroom for serialized detection, with all three
+  boards `TRACKING` and the 30 Hz raw-plus-driver preview running on a separate
+  worker.
+- With the optional CUDA/NVDEC phone-camera backend, one fused preprocessing
+  kernel per frame plus cadenced preview/inference planes sustains 1080p240
+  (and 1080p300) end to end through the real WebSocket, receiver, decoder and
+  `TrackingWorker` with zero skipped/dropped frames and all three boards
+  `TRACKING`. Its OpenCV-compatible GPU ArUco pipeline keeps OpenCV's 3/23 px
+  windows for standard/downscaled detection, adds geometric adaptive windows
+  for 4K/8K full-resolution markers at 0.5–3 m, skips the full gray D2H copy
+  when no consumer needs it, and keeps full-resolution OpenCV as the fallback.
 
 ## Environment
 
 Absolute timings depend on the CPU, OpenCV build, enabled SIMD paths and the
 number of worker threads. The numbers below are a reference point from a
-desktop x86_64 machine running Python 3.14, OpenCV 5.1 and NumPy 2.5; rerun the
+desktop x86_64 machine running Python 3.13.12, OpenCV 5.1.0 and NumPy 2.5.5; rerun the
 benchmark locally for your own hardware.
 
 The measurement setup is a 1920 × 1080, 30 FPS synthetic camera using
@@ -378,11 +392,357 @@ The synthetic renderer costs about 77 ms per frame at 1080p on the test machine,
 which is why `frame_*` is not a usable pipeline FPS. Camera capture and MediaPipe
 inference are not part of this benchmark.
 
+## High-FPS pipeline proof
+
+The development webcam only negotiates `1280x720@30 MJPG`, so sustained
+720p240, 720p120 and 1080p60 performance is proven with deterministic
+pre-rendered frames. The harness separates full-frame detection from the
+complete paced `TrackingWorker` loop; the latter runs a real 250 Hz
+`FusionWorker` and copies every composed frame like `DriverLink`, while the
+preview path builds the annotated/mirrored 30 Hz image with raw detections and
+driver poses on a separate worker. MediaPipe hand/body inference is disabled
+because it already runs on its own decoupled worker in the application.
+
+```bash
+cd desktop
+uv run python ../scripts/benchmark_high_fps.py
+```
+
+The script writes `artifacts/high-fps-benchmark.json` and exits non-zero if a
+gate fails. Reference results (Intel Core i7-9750H, 12 logical CPUs, Python
+3.13.12, NumPy 2.5.5, OpenCV 5.1.0, 4 OpenCV threads, 4 s measurement after
+0.5 s warm-up):
+
+| Scenario | Detect mean / p95 | Frame budget | Detect p95 / budget | Pipeline processed | Delivered / processed / skipped | Worker full-detect p95 | Preview p95 | Filtered p95 position / rotation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1280×720@120 | 3.10 / 3.35 ms | 8.33 ms | 0.402 | 119.94 FPS | 480 / 480 / 0 | 4.02 ms | 3.20 ms | 22.8 mm / 3.69° |
+| 1280×720@240 | 3.50 / 4.33 ms | 4.17 ms | 1.039 (info) | 237.91 FPS | 953 / 952 / 0 | 5.72 ms | 5.73 ms | 23.4 mm / 3.72° |
+| 1920×1080@60 | 7.43 / 7.83 ms | 16.67 ms | 0.470 | 59.98 FPS | 240 / 240 / 0 | 7.41 ms | 4.33 ms | 14.2 mm / 3.53° |
+
+All scenarios kept all three boards `TRACKING` for every sample, detected all
+three boards on 100% of frames, and passed the gates (processed FPS ≥ 95% of
+target, frame utilization ≥ 98%, preview p95 ≤ 25 ms, filtered p95 position
+≤ 75 mm and rotation ≤ 6°). For 720p120 and 1080p60 a serialized
+`BoardTracker.detect()` p95 ≤ 95% of the frame budget is also required. At
+240 FPS the serialized prepare+solve time (~5 ms) exceeds the 4.17 ms budget,
+so that ratio is reported for information only: the production tracker
+pipelines corner preparation and PnP/EKF solving on two threads and is gated on
+sustained throughput and frame utilization instead.
+
+The relevant hot-path changes are:
+
+- The inner tracking math is batched into an optional C extension
+  (`openvrcardboard._native`, built by `desktop/setup.py`: ~20× faster EKF
+  updates, ~7× faster prediction and ~5× faster board projection; see
+  [Native hot-path acceleration](#native-hot-path-acceleration)).
+- OpenCV threads are capped at `min(4, cpu_count)` to avoid oversubscribing
+  small runs; ArUco uses `adaptiveThreshWinSizeStep=20`. Full-frame
+  `detectMarkers` costs about 1.7–1.8 ms at 720p and 3.2–3.5 ms at 1080p.
+- `TrackingWorker` splits `BoardTracker.detect()` into `_prepare_detection()`
+  (grayscale conversion + ArUco corner detection, run on a dedicated capture
+  thread) and `_finish_detection()` (corner decoding, board PnP, EKF update and
+  state machines, run on the tracking thread), connected by a depth-1 queue.
+  OpenCV releases the GIL during detection, so the two stages overlap and each
+  fits inside the 4.17 ms 240 Hz budget. The synchronous `detect()` wrapper is
+  unchanged for scripts and tests.
+- Board PnP solves a cheap planar IPPE first, skips RANSAC when markers agree
+  within `ransac_threshold_px`, refines one candidate when a continuity prior
+  exists (two on acquisition/gap), and uses reduced Levenberg–Marquardt
+  iterations. Branch scoring uses the best-supported 60% of markers, then
+  refines the winning candidate on every marker that passed the per-marker
+  threshold instead of only that subset; this removes the subset corner-bias
+  trade-off without adding a second LM pass after outlier rejection. The EKF
+  skips zero-dt propagation, applies `F P F^T` with direct block row/column
+  updates instead of two dense 12×12 matmuls, uses a closed-form symmetric
+  3×3 max eigenvalue for sigma, Cholesky as a positive-definite fast path,
+  sliced `H P` and a single solve for innovation and gain, and the compact
+  `P - K(H P)` covariance update. Throwaway prediction copies skip redundant
+  covariance stabilisation.
+- Camera intrinsics/models are cached per actual frame size so resolution
+  fallbacks never rescale per board, and each tracker uses the frame's model.
+- Preview annotation and mirroring run on a dedicated latest-job worker, never
+  on the tracking thread. Its schedule advances from the previous tick so a
+  30 Hz camera still receives 30 preview updates/s instead of drifting down to
+  ~20, and it eases to ~10 Hz when the tracking preparation queue is under
+  backpressure so it cannot steal the CPU/GIL budget needed at 240 Hz.
+  Mirroring uses `cv2.flip` after annotation (0.13 ms at 720p and 0.46 ms at
+  1080p versus 4.7/10.6 ms for a NumPy slice copy). Driver previews are built
+  from the latest composed frame only on preview ticks. Local webcam capture
+  polls at 1 ms when idle instead of 2 ms, which avoids missing 120 Hz camera
+  ticks; phone capture wakes on a condition variable for each ordered frame.
+  Overlay text and stroke geometry scale from a 720p baseline by
+  `min(width, height) / 720` so labels stay readable at 1080p/4K; the debug
+  overlay projects all of a board's outline, axes and anchors in one scalar
+  pinhole pass (cached transforms, cached text metrics and a cached legend
+  patch for real `cv2`).
+
+### Phone-camera end-to-end proof: CUDA 1080p240+ and ffmpeg fallback
+
+`scripts/benchmark_phone_camera.py` exercises the real phone path rather than a
+paced in-process camera. It encodes a deterministic five-marker scene as
+low-latency Annex-B H.264, sends it over the real `/camera` WebSocket into
+`PhoneCameraReceiver`, decodes it with the production backend (CUDA/NVDEC +
+fused preprocessing kernel when available, ffmpeg `-threads 2` otherwise),
+passes every decoded frame through the bounded ordered FIFO and tracks it in
+the real `TrackingWorker`. `--width`/`--height` select the stream resolution,
+`--burst 4` sends four frames every 16.7 ms like MediaCodec/socket bursts, and
+`--require-cuda` makes the run fail unless the CUDA decoder produced the
+frames. The JSON report includes the selected decoder, CUDA flag, decoder frame
+latency and output-plane cadence.
+
+```bash
+cd desktop
+uv run python ../scripts/benchmark_phone_camera.py \
+  --width 1920 --height 1080 --fps 240 --duration 4 --burst 1 --require-cuda
+uv run python ../scripts/benchmark_phone_camera.py \
+  --width 1920 --height 1080 --fps 240 --duration 4 --burst 4 --require-cuda
+# CPU fallback comparison: OPENVRCARDBOARD_DISABLE_CUDA=1 ...
+```
+
+The pass gate requires worker FPS ≥ 95% of target, worker frame utilization
+≥ 95%, receiver dropped frames ≤ 1%, no send errors, all three boards
+`TRACKING` and preview updates. Reference results on the GTX 1650 4 GB /
+12-thread i7-9750H machine:
+
+| Resolution / target | Backend | Delivery | Receiver FPS | Worker FPS | Decoder frame | Skipped | Dropped | Worker full-detect p95 | Preview p95 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1280×720 @ 240 | ffmpeg fallback | burst 1 | 240.0 | 240.0 | 4.08 ms | 0 | 0 | 5.55 ms | 4.05 ms |
+| 1280×720 @ 240 | ffmpeg fallback | burst 4 | 245.0 | 245.0 | 3.83 ms | 4 | 0 | 5.35 ms | 14.84 ms |
+| 1920×1080 @ 240 | CUDA/NVDEC | burst 1 | 240.0 | 240.3 | 2.41 ms | 0 | 0 | 7.35 ms | 7.12 ms |
+| 1920×1080 @ 240 | CUDA/NVDEC | burst 4 | 240.0 | 240.0 | 2.37 ms | 0 | 0 | 5.15 ms | 5.31 ms |
+| 1920×1080 @ 300 | CUDA/NVDEC | burst 1 | 300.0 | 300.0 | 3.24 ms | 0 | 0 | 5.63 ms | 5.30 ms |
+| 1920×1080 @ 240 | ffmpeg fallback | burst 1 | 186.5 | 186.2 | 5.38 ms | 0 | 30 | 9.40 ms | 7.52 ms |
+
+Every CUDA run passed all gates with all three boards `TRACKING` and zero
+decoder/queue drops; the 1080p240 runs consumed the full target cadence and the
+300 FPS run shows additional decode/tracking headroom on the same GPU. The
+CPU fallback still passes 720p240 but drops below 240 FPS at 1080p240, which is
+the case CUDA acceleration is for. The reported receiver FPS comes from the
+sliding-window `FrameRateMeter` and reflects the source rate instead of spiking
+from bursty arrival intervals. Worker full-detect latency includes decode,
+queue wait, ArUco detection and PnP/EKF finish; the two-stage pipeline overlaps
+them and keeps every burst. Preview work runs on its own worker and slows
+itself under backpressure so rendering does not steal tracking throughput.
+
+The CUDA path decodes with libavcodec's `h264_cuvid` into device NV12 surfaces
+and launches one fused kernel per frame that produces full-resolution gray,
+area-downscaled detection gray, preview BGR, area-averaged MediaPipe RGB and
+brightness statistics. Outputs are staged into pinned host slots and exposed as
+zero-copy NumPy views. Only planes needed by the pipeline are computed and
+copied: BGR follows `ui.preview_fps` (30 Hz in the benchmark), and the
+MediaPipe RGB plane is disabled when hands/body tracking are off (the benchmark
+configuration); gray/detection/brightness remain full-rate. Compared with
+copying every plane every frame (~10.8 MB/frame at 1080p), the cadenced path
+moves about 3 MB/frame plus periodic BGR/RGB, while marker tracking still sees
+every decoded frame. Kernel output parity against ffmpeg/OpenCV references and
+BT.709 metadata is covered in `desktop/tests/test_cuda.py`.
+
+A physical M2012K11AG (alioth, Android 17) over `adb reverse` was also checked
+with the debug APK. Camera mode negotiated `1280×720@240` and the phone reported
+234–244 sent FPS; the desktop sliding-window meter reported about 235 FPS on
+average instead of a burst-inflated spike. With the screen powered off
+(`mWakefulness=Asleep`), `CameraService` remained foreground with type `camera`
+(`0x40`), the partial wake lock `OpenVRCardboard:camera` and high-performance
+Wi-Fi lock stayed held, and decoded frames continued at 219–247 FPS with zero
+frame-rate collapse. Stopping the stream from the app (Back) stopped the
+service, released both locks and closed the camera WebSocket.
+
+The synthetic frames still contain all three boards with five markers each,
+including the HMD at the 2 m design range. Raw detect rotation at 720p has the
+known fronto-parallel ambiguity in some frames (p95 8.4°); the EKF-filtered
+pipeline stays near 3.7° because the ambiguity is zero-mean frame to frame.
+
+### Native hot-path acceleration
+
+`desktop/setup.py` builds an optional CPython extension,
+`openvrcardboard._native`, from `desktop/openvrcardboard/_native.c`. It uses
+only the CPython buffer protocol and `libm` (no NumPy C API), so it builds
+against any supported Python with a C compiler. If compilation is unavailable
+or a caller passes an unsupported buffer shape, the code falls back to the
+pure-Python/OpenCV implementation with identical results. The extension
+batches whole operations into one Python→C call:
+
+- the complete EKF measurement update (propagation, residual, innovation
+  solve, gate inflation, correction, covariance update and acceleration
+  filtering) and standalone prediction/propagation;
+- position/orientation sigmas and symmetric 3×3 eigenvalue sigma;
+- board projection with OpenCV's plumb/rational distortion model;
+- candidate projection, per-marker scoring, outlier ranking and continuity
+  angle for initial PnP; projection diagnostics and RMS difference.
+
+Single-thread CPU microbenchmarks on the reference machine (Python 3.13.12,
+NumPy 2.5.5, OpenCV 5.1.0, 60-point board projection):
+
+| Operation | Pure Python / OpenCV | Native | Speedup |
+| --- | ---: | ---: | ---: |
+| EKF measurement update | 150–200 µs | 6–11 µs | ~20× |
+| EKF 10 ms prediction | ~30 µs | ~4.5 µs | ~6–7× |
+| Project 60 board points (5-coefficient distortion) | ~25 µs | ~5 µs | ~5× |
+
+`desktop/tests/test_native.py` checks the native and fallback paths against
+each other on multi-hundred-step EKF sequences (including rejected updates,
+gate inflation and covariance stabilisation), projection with none/4/5/8
+distortion coefficients and skewed camera matrices, candidate scoring with and
+without a continuity prior, diagnostics and sigmas.
+
+### Motion blur
+
+The detector is not changed for motion blur because a parameter sweep did not
+improve survival. On 720p crops with one synthetic blur axis, all tested
+detector variants decode 15 markers through 3 px blur; 5 px leaves 14, 7 px
+leaves 11 for the shipped configuration (a lower threshold-step / looser
+perimeter-and-polygon variant leaves 9), 9 px leaves 6, 11 px leaves 2 and
+13 px leaves none. Making the detector more permissive would only add false
+positives at the sizes where ArUco is still reliable.
+
+The physical mitigations instead reduce the exposure that creates the blur:
+
+- `auto_marker_control` shortens exposure whenever every marker is visible and
+  above a dark floor, increases gain first when light is missing, and backs off
+  immediately if marker coverage drops (see `docs/SETUP.md` for the V4L2
+  frame-rate and gain prerequisites).
+- `marker_exposure_s` feeds a motion-blur estimate into measurement
+  confidence; lower confidence scales the EKF measurement covariance so
+  blurred frames are trusted less without hiding the motion model.
+- The preview shows raw and driver poses separately, so exposure-induced blur
+  or lag is visible instead of silently blended into one overlay.
+
+## GPU ArUco marker pipeline
+
+The optional `openvrcardboard._cuda` extension runs the OpenCV-compatible ArUco
+pipeline on the GPU alongside its fused NV12 preprocessing kernel, so the phone
+camera path avoids a full-resolution CPU round-trip. The decoder takes the
+marker size and horizontal field of view (or an explicit focal length), starts
+from OpenCV's 3 and 23 px adaptive-threshold windows for exact standard parity,
+and extends them geometrically by odd ×3 steps up to eight windows for large
+close-range markers. At 8K with an 80 mm marker and 60° FOV the ladder is
+`[3, 23, 69, 207]`; at 640×480 it remains `[3, 23]`. Conflicting contours from
+different windows are kept as candidates, identified independently, and the
+lowest border error wins with a tie-break toward smaller source windows.
+Candidates under an extra (>23 px) window whose side is more than 3× smaller
+than that window are rejected as threshold artifacts, while the original
+3/23 px passes keep OpenCV's small/distant-marker behavior unchanged. Marker
+corners use the same IPP bilinear patch sampling and Gaussian-mask sub-pixel
+solver as OpenCV, and final results are sorted by ascending ID. Malformed or
+absent marker headers, downscaled detection, missing gray data, older native
+builds and `OPENVRCARDBOARD_DISABLE_CUDA=1` fall back to CPU OpenCV; the
+`TrackingWorker` path and decoder tests remain unchanged.
+
+For full-resolution detection the native decoder defaults to copying the
+33 MB gray plane (one byte per pixel at 8K) from device to host every frame. When
+the runtime enables `copy_gray=False` and the GPU marker header proves a valid
+full-resolution result, that copy is skipped and the header publishes a
+reserved bit so the wrapper can expose `gray=None`; the pipeline accepts those
+already-refined full-resolution markers directly. If detection was downscaled,
+if the header is malformed, or if another consumer needs pixels, the gray plane
+is still copied (and a host sync recovers it). `flush()` always copies the gray
+plane. The benchmark enables this opt-in path by default for full-resolution
+detection; `--copy-gray` forces the always-copy behavior for comparison.
+
+`scripts/benchmark_gpu_markers.py` compares the CUDA decode + marker path with
+an independent CPU OpenCV baseline on the same encoded frames. GPU time includes
+NVDEC decode, the GPU marker pipeline and host postprocessing. The CPU baseline
+decodes its own copy of the clip through OpenCV, converts BGR to gray, applies
+the configured downscale/refinement, runs the default 3/23 px ArUco detector
+using all logical CPU cores, and performs postprocessing; it never reuses the
+GPU gray plane. Its synthetic source defaults to a physically motivated camera
+model (`openvrcardboard/synthetic_camera.py`) rather than an ideal pinhole
+render: finite shutter exposure integration, rolling shutter, width-scaled lens
+PSF and vignetting, photon shot + read + row noise, PRNU, auto-exposure drift,
+100 Hz flicker, 12-bit quantisation and H.264 compression. `--camera-profile
+ideal` uses the deterministic renderer. `--exposure-ms`, `--shutter-samples`,
+`--rolling-shutter-fraction`, `--lens-blur`, `--vignette`, `--full-well`,
+`--read-noise`, `--prnu`, `--flicker-fraction`, `--noise-seed`, `--crf`,
+`--marker-size`, `--horizontal-fov` and `--cpu-threads` override the model and
+baseline settings. Raw Annex-B H.264 and HEVC clips (`.h264/.264/.hevc/.h265`)
+are accepted with `--width`, `--height` and `--frames`; HEVC selects
+`hevc_cuvid`. `--profile-gpu` enables optional CUDA-event stage profiling
+(disabled by default so clean timing pays no event overhead) and prints
+per-stage means.
+
+```bash
+cd desktop
+uv run python ../scripts/benchmark_gpu_markers.py \
+  --width 1920 --height 1080 --fps 240 --frames 30 --warmup 5
+uv run python ../scripts/benchmark_gpu_markers.py \
+  --width 1920 --height 1080 --fps 240 --frames 30 --camera-profile ideal
+uv run python ../scripts/benchmark_gpu_markers.py \
+  --width 4096 --height 2160 --fps 60 --frames 25 --warmup 5
+uv run python ../scripts/benchmark_gpu_markers.py \
+  --video clip.h264 --width 1920 --height 1080 --fps 160 --frames 115 --warmup 0
+uv run python ../scripts/benchmark_gpu_markers.py \
+  --video clip.hevc --width 7680 --height 4320 --fps 30 --frames 3 --warmup 0 \
+  --profile-gpu
+```
+
+Reference results on the same GTX 1650 4 GB / 12-thread i7-9750H machine
+(Python 3.13.12, OpenCV 5.1.0, NumPy 2.5.5, H.264 CRF 20 unless noted). "GPU"
+includes NVDEC decode plus GPU marker processing and host marker
+postprocessing; "CPU" includes independent CPU video decode, gray conversion,
+preprocessing, OpenCV `ArucoDetector` detection, any configured full-resolution
+refinement and postprocessing, so the comparison covers the complete pipeline.
+Each run was preceded by 0.3 s of CUDA burn-in because this GPU idles near
+300 MHz and boosts under load; shared system load still moves CPU timings by
+tens of percent.
+
+| Source | Resolution / target | GPU mean / p95 | CPU mean / p95 | Speedup | Accuracy / notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| synthetic realistic 1080p | 1920×1080 @ 240 FPS | 5.332 / 5.628 ms | 5.764 / 7.181 ms | 1.08× | GT recall 97.3% both, 0 FP; corner mean/max 0.091/2.03 px |
+| synthetic ideal 1080p | 1920×1080 @ 240 FPS | 4.077 / 4.165 ms | 6.337 / 7.344 ms | 1.55× | 100% exact IDs; corner mean/max 0.023/0.999 px |
+| synthetic realistic 4K | 4096×2160 @ 60 FPS | 16.938 / 17.364 ms | 21.211 / 25.434 ms | 1.25× | GPU GT recall 100%, CPU 89.7%, 0 FP; GPU recovers 31 CPU misses |
+| phone H.264 1080p | 1920×1080 @ 160 FPS | 5.140 / 6.341 ms | 7.599 / 8.973 ms | 1.48× | 1150 markers, exact ID sets 100%, corner max 0.205 px |
+| phone H.264 4K | 3840×2160 @ 60 FPS | 23.232 / 26.389 ms | 26.182 / 30.070 ms | 1.13× | GPU 474 vs CPU 461 markers; adaptive windows recover 13 CPU misses |
+| phone HEVC 8K | 7680×4320 @ 30 FPS | 52.563 / 60.317 ms | 147.242 / 221.908 ms | 2.80× | GPU finds all 10 IDs/frame (30 markers); default CPU full-res finds 0 |
+
+The synthetic runs stream frames through libx264 at the requested frame rate
+and CRF 20; the 8K phone clip is HEVC. No frame overflowed the 65536-component,
+1024-candidate or 128-result tables. On the real 4K phone clip the GPU's
+adaptive windows recover markers that the CPU's default 3/23 px detector misses
+during large motion/blur, which is why the frame-level ID sets differ in some
+frames even though both detect the same marker family; common-marker corner
+differences against the CPU default are not ground-truth errors and the larger
+window candidates match OpenCV when run with the corresponding 69 px window.
+The 8K phone HEVC clip is the case where the default full-resolution OpenCV
+3/23 px detector is outside its reliable range at this framing: the CPU full-res
+baseline decodes all three frames but detects zero markers, while the GPU
+adaptive full-resolution path finds all ten IDs in every frame. The older
+downscaled path (`--det-width 1920 --det-height 1080`) still detects markers on
+this clip (30 GPU / 29 CPU detections across three frames) but needs the full
+gray D2H copy and has larger corner errors than full resolution.
+
+Synthetic 8K distance validation at 0.5, 1, 2 and 3 m (80 mm central / 40 mm
+peripheral markers, 8K HEVC CRF 20) confirms the near/far behavior without any
+per-clip tuning:
+
+| Path | Recall | Corner mean / max vs truth |
+| --- | ---: | ---: |
+| GPU full-res adaptive (skip-gray enabled) | 35/35 | 2.354 / 2.898 px |
+| GPU 1080p downscale | 35/35 | 4.741 / 8.298 px |
+| CPU full-res default 3/23 px | 33/35 (misses 2 at 3 m) | 2.339 / 2.945 px on matched markers |
+| CPU 1080p downscale + corner refine | 35/35 | 4.695 / 8.298 px |
+
+The GPU full-resolution adaptive path therefore keeps all markers through 3 m
+while the CPU full-resolution default misses two, and its corners are about
+2× more accurate than the 1080p downscale at every distance. The full-res
+skip-gray path remains valid for all four frames; 8K validation uses HEVC on
+this GTX 1650 because its NVDEC rejects 8K H.264.
+
+Optional GPU profiling on the three-frame 8K HEVC clip (`--profile-gpu`, mean
+ms per frame unless noted): `host_total` ≈ 42.0 ms (excludes some NVDEC queue
+latency), `preprocess` 1.08, `primary.integral` 1.75, `primary.threshold` 3.77
+per invocation (3 invocations/frame ≈ 11.3 ms total), `primary.subpass_dark`
+2.54 per invocation (4/frame ≈ 10.2 ms), `primary.subpass_invert` 1.46 per
+invocation (4/frame ≈ 5.8 ms), `refine` 5.56, `primary.identify` 0.43,
+`primary.group_select` 0.27, `primary.hierarchy` 0.07 and `primary.conflicts`
+0.03. With skip-gray, per-frame `copy` p50 is 0.025 ms; the 3-frame mean is
+3.55 ms because the final flush always copies the full gray plane once.
+
 ## Limitations
 
-- These are synthetic results. The scene models perspective, marker edges,
-  sensor noise and motion, but not lens blur, rolling shutter, compression
-  artifacts, exposure changes or real webcam auto-exposure.
+- The synthetic camera results model perspective, finite exposure, rolling
+  shutter, lens blur, vignetting, sensor noise/PRNU/flicker, quantisation and
+  compression, but not every real ISP, autofocus or auto-exposure behavior; the
+  phone H.264/HEVC clips supplement them with real encoded footage.
 - The rasterizer still has the 0.3–0.7 px peripheral corner bias described
   above. It affects absolute board orientation most; jitter, detection,
   occlusion and reacquisition are measured with the same bias on both the board

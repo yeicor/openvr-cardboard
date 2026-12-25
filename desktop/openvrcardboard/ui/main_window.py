@@ -3,221 +3,522 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import threading
+import time
 from pathlib import Path
+from typing import Any, Callable, Optional
 
-import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QImage, QPixmap
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
     QDialog,
     QFileDialog,
-    QGridLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
+    QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import __version__
 from ..config import validate_config
+from ..discovery import PairRequest
 from ..runtime import Runtime
+from ..setup_guide import SetupReport
+from . import theme
+from .components import BrandMark, StatusPill
+from .diagnostics_page import DiagnosticsPage
+from .home_page import HomePage
+from .phone_page import PhonePage
 from .settings_dialog import SettingsDialog
+from .tools_page import ToolsPage
 
 LOGGER = logging.getLogger(__name__)
 
-STATUS_STYLE = {
-    "ok": "color: #7ee787;",
-    "warn": "color: #f0b72f;",
-    "bad": "color: #ff7b72;",
-    "muted": "color: #9aa4b2;",
+SETTINGS_SECTION_FOR_ACTION = {
+    "open_settings": None,
+    "settings_camera": "camera",
+    "settings_boards": "boards",
+    "settings_tracking": "tracking",
+    "settings_phone": "phone",
+    "settings_gamepad": "gamepad",
+    "settings_openxr": "openxr",
 }
 
 HELP_TEXT = """\
-Markers: print the five-marker boards with scripts/generate_markers.py at 100%
-scale and measure the black squares. Put board IDs 0-4 on the headset, 5-9 on
-the left controller and 10-14 on the right controller. The large marker is the
-central one; the four small markers must keep their printed spacing. Body
-tracking is MediaPipe-only and never claims marker IDs. Keep the whole board
-and its white border visible. If markers look tilted or distances are wrong,
-run Tools > Calibrate camera with the printed chessboard.
+Markers: print the marker boards at 100% scale and measure the black squares. \
+Put board IDs 0-4 on the headset, 5-9 on the left controller and 10-14 on the \
+right controller. Keep the whole board and its white border visible. If \
+markers look tilted or distances are wrong, calibrate the camera with the \
+printed chessboard.
 
-Hands/body: MediaPipe tracks bare hands and a sparse body skeleton. Enable them
-in Settings and allow a moment for the models to load. Inference runs on a
-downscaled copy of the camera frame, so 1080p60 capture stays practical.
+Hands/body: MediaPipe tracks bare hands and a sparse body skeleton. Enable them \
+in Settings and allow a moment for the models to load. Inference runs on a \
+downscaled copy of the camera frame, so high-frame-rate capture stays practical.
 
-Phone: install the Android app, enter the desktop IP shown in the status panel
-and use the same IMU/video ports. The phone sends IMU at sensor rate and
-receives stereo video over WebSocket. With an NVIDIA GPU the desktop encodes
-HEVC/AV1 with NVENC and the phone decodes it on its hardware decoder; without
-one the always-available JPEG path is used.
+Phone: install the Android app and keep the desktop app running. The phone \
+finds this desktop automatically over Wi‑Fi, Ethernet or USB (adb reverse). \
+First-time pairing shows the same 6-digit code on both screens for approval; \
+paired phones are remembered. Use manual host/ports on the phone for custom \
+networks such as Tailscale. The phone sends IMU and can either display stereo \
+video or stream its rear/front camera as the desktop tracking camera.
 
-OpenXR: leave "Start Monado service" enabled to run OpenXR applications through
-the bundled runtime. SteamVR games keep using the native OpenVR driver.
+OpenXR: leave the bundled OpenXR integration enabled to run OpenXR \
+applications through Monado on Linux. SteamVR games use the native OpenVR \
+driver installed from the Integration manager.
 """
+
+
+class PairingDialog(QDialog):
+    """Confirmation dialog for a new phone pairing request."""
+
+    def __init__(self, request: PairRequest, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        theme.ensure_theme()
+        self.accepted_by_user = False
+        self.request = request
+        self.setWindowTitle("Pair with phone")
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setMinimumWidth(470)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+
+        heading = QLabel("Phone wants to pair")
+        heading.setObjectName("pageTitle")
+        layout.addWidget(heading)
+
+        phone_name = str(request.phone_name or "Unknown phone")
+        address = str(request.address or "unknown address")
+        self.name_label = QLabel(phone_name)
+        self.name_label.setObjectName("phoneName")
+        layout.addWidget(self.name_label)
+        self.address_label = QLabel(address)
+        self.address_label.setObjectName("mutedLabel")
+        layout.addWidget(self.address_label)
+
+        message = QLabel(
+            "Compare this code with the one shown on the phone. Approve only "
+            "if both codes match — approving remembers this phone for "
+            "automatic reconnects."
+        )
+        message.setWordWrap(True)
+        message.setObjectName("mutedLabel")
+        layout.addWidget(message)
+
+        code = str(request.code or "")
+        grouped_code = " ".join(
+            code[index : index + 3] for index in range(0, len(code), 3)
+        )
+        self.code_label = QLabel(grouped_code)
+        self.code_label.setObjectName("pairCode")
+        self.code_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.code_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.code_label.setToolTip("Confirmation code shown on both devices")
+        layout.addWidget(self.code_label)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 6, 0, 0)
+        buttons.setSpacing(8)
+        buttons.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        self.pair_button = QPushButton("Pair")
+        self.pair_button.setProperty("variant", "primary")
+        self.pair_button.clicked.connect(self.accept)
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.pair_button)
+        layout.addLayout(buttons)
+        self.cancel_button.setDefault(True)
+        self.pair_button.setAutoDefault(False)
+
+    def accept(self) -> None:  # noqa: D401 - Qt override
+        self.accepted_by_user = True
+        super().accept()
+
+    def reject(self) -> None:  # noqa: D401 - Qt override
+        self.accepted_by_user = False
+        super().reject()
 
 
 class MainWindow(QMainWindow):
     # Emitted from a worker thread when a slow runtime action finishes. Qt
     # delivers it on the GUI thread through a queued connection.
     action_finished = Signal(object, object, object)
+    # Emitted when the phone requests pairing. The discovery server blocks
+    # its worker thread on holder["event"] until the dialog on the GUI thread
+    # records the approval decision.
+    pairing_requested = Signal(object, object)
+    pairing_dismissed = Signal(object)
 
     def __init__(self, runtime: Runtime, start_tracking: bool = True):
         super().__init__()
         self.runtime = runtime
-        self._last_preview_sequence = -1
-        self._last_notes: list[str] = []
-        self._start_tracking = start_tracking
+        self._start_tracking = bool(start_tracking)
         self._busy = False
         self._closing = False
+        self._action_finished_callback: Optional[
+            Callable[[list[str], str], None]
+        ] = None
+        self._pairing_holder: Optional[dict[str, Any]] = None
+        self._setup_report: Optional[SetupReport] = None
+        self._last_preview_sequence = -1
+        self._next_action = ""
+        self._theme_applied = False
 
+        self._apply_theme_for_config()
         self.setWindowTitle("OpenVR Cardboard")
-        self.resize(1100, 720)
+        self.resize(1240, 820)
+        self.setMinimumSize(960, 640)
         self._build_ui()
         self._build_menu()
 
         self.action_finished.connect(self._on_action_finished)
+        self.pairing_requested.connect(self._present_pair_request)
+        self.pairing_dismissed.connect(self._dismiss_pair_request)
+        self.runtime.set_pair_request_handler(self._approve_pair_request)
+
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(250)
+        self._setup_timer = QTimer(self)
+        self._setup_timer.timeout.connect(self._refresh_setup)
+        self._setup_timer.start(2000)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.timeout.connect(self._refresh_preview)
+        self._configure_preview_timer()
         QTimer.singleShot(0, self._initial_start)
+        QTimer.singleShot(0, self._refresh_setup)
+
+    # ------------------------------------------------------------------
+    # Theme
+    # ------------------------------------------------------------------
+    def _apply_theme_for_config(self) -> None:
+        dark = bool(getattr(self.runtime.config.ui, "dark_theme", True))
+        app = QApplication.instance()
+        if isinstance(app, QApplication) and (
+            not app.styleSheet() or theme.is_dark() != dark
+        ):
+            theme.apply_theme(app, dark)
+        else:
+            theme.ensure_theme(dark)
+        self._theme_applied = True
+
+    def _sync_theme_after_apply(self) -> None:
+        dark = bool(getattr(self.runtime.config.ui, "dark_theme", True))
+        if dark == theme.is_dark():
+            return
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply_theme(app, dark)
 
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         central = QWidget(self)
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(12, 12, 12, 12)
-        outer.setSpacing(10)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._build_top_bar())
 
-        header = QHBoxLayout()
-        title = QLabel("OpenVR Cardboard")
-        title.setStyleSheet("font-size: 20px; font-weight: 600;")
-        self.driver_badge = QLabel("driver: waiting")
-        self.driver_badge.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.driver_badge)
-        outer.addLayout(header)
-
-        content = QHBoxLayout()
-        content.setSpacing(12)
-
-        preview_group = QGroupBox("Camera preview")
-        preview_layout = QVBoxLayout(preview_group)
-        self.preview_label = QLabel("No camera frame")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(560, 315)
-        self.preview_label.setStyleSheet(
-            "background: #11151b; border: 1px solid #30363d; color: #8b949e;"
-        )
-        preview_layout.addWidget(self.preview_label, 1)
-
-        buttons = QHBoxLayout()
-        self.start_button = QPushButton("Start tracking")
-        self.stop_button = QPushButton("Stop tracking")
-        self.recenter_button = QPushButton("Recenter")
-        self.start_button.clicked.connect(self._start_clicked)
-        self.stop_button.clicked.connect(self._stop_clicked)
-        self.recenter_button.clicked.connect(self._recenter_clicked)
-        buttons.addWidget(self.start_button)
-        buttons.addWidget(self.stop_button)
-        buttons.addWidget(self.recenter_button)
-        buttons.addStretch(1)
-        preview_layout.addLayout(buttons)
-        content.addWidget(preview_group, 3)
-
-        status_group = QGroupBox("Status")
-        status_layout = QVBoxLayout(status_group)
-        grid = QGridLayout()
-        grid.setVerticalSpacing(6)
-        self.status_labels: dict[str, QLabel] = {}
-        rows = [
-            ("camera", "Camera"),
-            ("markers", "Markers"),
-            ("hands", "Hands"),
-            ("body", "Body"),
-            ("phone", "Phone IMU"),
-            ("gamepads", "Gamepads"),
-            ("video", "Phone video"),
-            ("driver", "SteamVR driver"),
-        ]
-        for row, (key, label) in enumerate(rows):
-            name = QLabel(label)
-            name.setStyleSheet("color: #9aa4b2;")
-            value = QLabel("—")
-            value.setWordWrap(True)
-            grid.addWidget(name, row, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(value, row, 1)
-            self.status_labels[key] = value
-        grid.setColumnStretch(1, 1)
-        status_layout.addLayout(grid)
-
-        video_buttons = QHBoxLayout()
-        self.video_button = QPushButton("Start phone video")
-        self.video_button.clicked.connect(self._toggle_video)
-        video_buttons.addWidget(self.video_button)
-        status_layout.addLayout(video_buttons)
-
-        status_layout.addStretch(1)
-        content.addWidget(status_group, 2)
-        outer.addLayout(content, 1)
-
-        notes_group = QGroupBox("Log")
-        notes_layout = QVBoxLayout(notes_group)
-        self.notes = QPlainTextEdit()
-        self.notes.setReadOnly(True)
-        self.notes.setMaximumBlockCount(200)
-        self.notes.setPlaceholderText("Startup notes and warnings appear here.")
-        notes_layout.addWidget(self.notes)
-        outer.addWidget(notes_group, 1)
-
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("pages")
+        self.home_page = HomePage()
+        self.phone_page = PhonePage()
+        self.diagnostics_page = DiagnosticsPage()
+        self.tools_page = ToolsPage()
+        self._page_widgets: dict[str, QWidget] = {
+            "overview": self.home_page,
+            "phone": self.phone_page,
+            "diagnostics": self.diagnostics_page,
+            "tools": self.tools_page,
+        }
+        for widget in self._page_widgets.values():
+            self.pages.addWidget(widget)
+        root.addWidget(self.pages, 1)
         self.setCentralWidget(central)
+
+        self._connect_page_signals()
+
+        # Compatibility aliases for code that inspects the overview widgets.
+        self.notes = self.diagnostics_page.notes
+        self.status_labels = self.diagnostics_page.status_labels
+        self.preview_widget = self.home_page.preview_widget
+        self.setup_summary = self.home_page.setup_summary
+        self.setup_next = self.home_page.setup_next
+        self.setup_next_title = self.home_page.setup_next_title
+        self.setup_fix_button = self.home_page.setup_fix_button
+        self.setup_progress = self.home_page.setup_progress
+        self._setup_rows = self.home_page.setup_rows
+
         self.statusBar().showMessage("Ready")
+        self.select_page("overview")
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame(self)
+        bar.setObjectName("topBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(20, 12, 20, 12)
+        layout.setSpacing(10)
+
+        brand = BrandMark()
+        layout.addWidget(brand, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand_label = QLabel("OpenVR Cardboard")
+        brand_label.setObjectName("brandTitle")
+        layout.addWidget(brand_label)
+        layout.addSpacing(12)
+
+        self.nav_buttons: dict[str, QPushButton] = {}
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        for key, label in (("overview", "Setup"), ("phone", "Phone")):
+            button = QPushButton(label)
+            button.setProperty("topTab", "true")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(
+                lambda _checked=False, page_key=key: self.select_page(page_key)
+            )
+            self._nav_group.addButton(button)
+            self.nav_buttons[key] = button
+            layout.addWidget(button)
+
+        layout.addStretch(1)
+        self.driver_pill = StatusPill("Checking SteamVR…", "muted")
+        self.driver_pill.setToolTip("SteamVR driver link status")
+        self.driver_badge = self.driver_pill
+        self.tracking_pill = StatusPill("Tracking paused", "muted")
+        self.tracking_pill.setToolTip("Camera and tracking pipeline status")
+        layout.addWidget(self.driver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.tracking_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.tracking_button = QPushButton("Start tracking")
+        self.tracking_button.setProperty("variant", "primary")
+        self.tracking_button.setToolTip("Start or stop camera tracking")
+        self.tracking_button.clicked.connect(self._toggle_tracking_clicked)
+        layout.addWidget(self.tracking_button)
+
+        self.settings_button = QPushButton("Settings")
+        self.settings_button.setToolTip("Configure cameras, tracking, phone and VR")
+        self.settings_button.clicked.connect(lambda: self._open_settings())
+        layout.addWidget(self.settings_button)
+
+        self.more_button = QToolButton()
+        self.more_button.setText("More")
+        self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self.more_button)
+        return bar
+
+    def _connect_page_signals(self) -> None:
+        self.home_page.setup_action.connect(self._run_setup_action)
+        self.home_page.recenter_requested.connect(self._recenter_clicked)
+        self.home_page.camera_settings_requested.connect(
+            lambda: self._open_settings("camera")
+        )
+
+        self.phone_page.video_toggle_requested.connect(self._toggle_video)
+        self.phone_page.recenter_requested.connect(self._recenter_clicked)
+        self.phone_page.calibrate_phone_requested.connect(
+            self._calibrate_phone_camera
+        )
+        self.phone_page.pairing_guide_requested.connect(
+            self._show_phone_pairing_guide
+        )
+        self.phone_page.forget_phones_requested.connect(
+            self._forget_paired_phones
+        )
+        self.phone_page.settings_requested.connect(
+            lambda: self._open_settings("phone")
+        )
+
+        self.diagnostics_page.video_toggle_requested.connect(self._toggle_video)
+        self.diagnostics_page.copy_requested.connect(self._copy_diagnostics)
+
+        self.tools_page.calibrate_camera_requested.connect(self._calibrate_camera)
+        self.tools_page.calibrate_phone_requested.connect(
+            self._calibrate_phone_camera
+        )
+        self.tools_page.generate_markers_requested.connect(
+            self._generate_marker_boards
+        )
+        self.tools_page.generate_calibration_board_requested.connect(
+            self._generate_calibration_board
+        )
+        self.tools_page.pairing_guide_requested.connect(
+            self._show_phone_pairing_guide
+        )
+        self.tools_page.forget_phones_requested.connect(
+            self._forget_paired_phones
+        )
+        self.tools_page.integration_requested.connect(self._open_integration)
 
     def _build_menu(self) -> None:
-        file_menu = self.menuBar().addMenu("&File")
-        save_action = QAction("&Save configuration", self)
+        menu = QMenu(self)
+        menu.setObjectName("moreMenu")
+        integration_action = QAction("SteamVR & OpenXR integration…", self)
+        integration_action.triggered.connect(self._open_integration)
+        integration_action.setEnabled(True)
+        menu.addAction(integration_action)
+
+        diagnostics_action = QAction("Diagnostics", self)
+        diagnostics_action.triggered.connect(lambda: self.select_page("diagnostics"))
+        menu.addAction(diagnostics_action)
+
+        tools_action = QAction("Tools", self)
+        tools_action.triggered.connect(lambda: self.select_page("tools"))
+        menu.addAction(tools_action)
+        menu.addSeparator()
+
+        save_action = QAction("Save configuration", self)
+        save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(self._save_config)
-        file_menu.addAction(save_action)
-        file_menu.addSeparator()
-        quit_action = QAction("&Quit", self)
-        quit_action.triggered.connect(self.close)
-        file_menu.addAction(quit_action)
+        menu.addAction(save_action)
 
-        tools_menu = self.menuBar().addMenu("&Tools")
-        settings_action = QAction("&Settings…", self)
-        settings_action.triggered.connect(self._open_settings)
-        tools_menu.addAction(settings_action)
-        recenter_action = QAction("&Recenter view", self)
-        recenter_action.triggered.connect(self._recenter_clicked)
-        tools_menu.addAction(recenter_action)
-        calibrate_action = QAction("&Calibrate camera…", self)
-        calibrate_action.triggered.connect(self._calibrate_camera)
-        tools_menu.addAction(calibrate_action)
-        calibrate_phone_action = QAction("Calibrate &phone camera…", self)
-        calibrate_phone_action.triggered.connect(self._calibrate_phone_camera)
-        tools_menu.addAction(calibrate_phone_action)
-        markers_action = QAction("Generate printable &marker boards…", self)
-        markers_action.triggered.connect(self._generate_marker_boards)
-        tools_menu.addAction(markers_action)
-        board_action = QAction("Generate printable &calibration board…", self)
-        board_action.triggered.connect(self._generate_calibration_board)
-        tools_menu.addAction(board_action)
-        video_action = QAction("Toggle phone &video", self)
-        video_action.triggered.connect(self._toggle_video)
-        tools_menu.addAction(video_action)
-
-        help_menu = self.menuBar().addMenu("&Help")
-        about_action = QAction("&About OpenVR Cardboard", self)
+        about_action = QAction("About OpenVR Cardboard", self)
         about_action.triggered.connect(self._about)
-        help_menu.addAction(about_action)
+        menu.addAction(about_action)
+        menu.addSeparator()
+
+        quit_action = QAction("Quit", self)
+        quit_action.setShortcut("Ctrl+Q")
+        quit_action.triggered.connect(self.close)
+        menu.addAction(quit_action)
+
+        self.addAction(save_action)
+        self.addAction(quit_action)
+        self.more_menu = menu
+        self.integration_action = integration_action
+        self._quit_action = quit_action
+        self._menu_actions = [
+            action
+            for action in menu.actions()
+            if action is not quit_action and not action.isSeparator()
+        ]
+        self.more_button.setMenu(menu)
+
+    # ------------------------------------------------------------------
+    # Navigation
+    # ------------------------------------------------------------------
+    def select_page(self, key: str) -> bool:
+        widget = self._page_widgets.get(key)
+        if widget is None:
+            return False
+        self.pages.setCurrentWidget(widget)
+        self._nav_group.setExclusive(False)
+        for page_key, button in self.nav_buttons.items():
+            button.setChecked(page_key == key)
+        self._nav_group.setExclusive(True)
+        if key == "overview" and hasattr(self, "_preview_timer"):
+            self._refresh_preview()
+        return True
+
+    @property
+    def current_page(self) -> str:
+        current = self.pages.currentWidget()
+        for key, widget in self._page_widgets.items():
+            if widget is current:
+                return key
+        return ""
+
+    # ------------------------------------------------------------------
+    # Setup checklist
+    # ------------------------------------------------------------------
+    def _refresh_setup(self, invalidate: bool = False) -> None:
+        if self._closing:
+            return
+        if invalidate:
+            invalidate_fn = getattr(self.runtime, "invalidate_setup", None)
+            if callable(invalidate_fn):
+                try:
+                    invalidate_fn()
+                except Exception:
+                    pass
+        try:
+            report = self.runtime.setup_report()
+        except Exception as exc:
+            self._show_setup_error(exc)
+            return
+        self._setup_report = report
+        next_item = report.next_item
+        self._next_action = next_item.action if next_item is not None else ""
+        self.home_page.set_setup_report(report)
+
+    def _show_setup_error(self, exc: Exception) -> None:
+        self._setup_report = None
+        self._next_action = ""
+        self.home_page.show_setup_error(exc)
+
+    def _run_next_setup_action(self) -> None:
+        action = getattr(self.home_page, "_next_action", self._next_action)
+        if action:
+            self._run_setup_action(action)
+
+    def _run_setup_action(self, action: str) -> None:
+        if action in SETTINGS_SECTION_FOR_ACTION:
+            self._open_settings(SETTINGS_SECTION_FOR_ACTION[action])
+        elif action == "calibrate_camera":
+            self._calibrate_camera()
+        elif action == "calibrate_phone_camera":
+            self._calibrate_phone_camera()
+        elif action == "generate_markers":
+            self._generate_marker_boards()
+        elif action == "generate_calibration_board":
+            self._generate_calibration_board()
+        elif action == "start_tracking":
+            self._start_clicked()
+        elif action == "toggle_video":
+            self._toggle_video()
+        elif action == "start_video":
+            self._start_video()
+        elif action == "open_integration":
+            self._open_integration()
+        elif action == "phone_help":
+            self._show_phone_pairing_guide()
+        elif action == "forget_phones":
+            self._forget_paired_phones()
+        else:
+            LOGGER.info("unknown setup action %r", action)
+
+    def _show_phone_pairing_guide(self) -> None:
+        if self._reject_if_busy():
+            return
+        paired = self.runtime.pairing_store.count()
+        paired_text = (
+            f"{paired} phone(s) are paired with this desktop."
+            if paired
+            else "No phones are paired yet."
+        )
+        QMessageBox.information(
+            self,
+            "Pair a phone",
+            "Connect the Android app in four steps:\n\n"
+            "1. Start this desktop app and keep it running. Phones can find it "
+            "automatically over the same Wi‑Fi/Ethernet network, or over USB "
+            "with USB debugging enabled and adb installed.\n"
+            "2. Open the OpenVR Cardboard app on the phone, choose Headset or "
+            "Camera, and tap Start.\n"
+            "3. On first connection both screens show the same 6-digit code. "
+            "Confirm only when the two codes match.\n"
+            "4. Paired phones are remembered; later sessions reconnect without "
+            "a new code. Use Manual mode on the phone only for custom networks "
+            "such as Tailscale.\n\n"
+            f"{paired_text} Manage or forget pairings in Settings → Phone or "
+            "under More → Tools.",
+        )
 
     # ------------------------------------------------------------------
     # Actions
@@ -226,6 +527,8 @@ class MainWindow(QMainWindow):
         # The driver, phone links and gamepads always come up with the window.
         # ``--no-start`` / ui.start_tracking_on_launch only leave the camera
         # and tracking worker stopped.
+        if self._closing:
+            return
         if self.runtime.running:
             if self._start_tracking:
                 self._run_async(
@@ -241,6 +544,16 @@ class MainWindow(QMainWindow):
                 "Tracking started" if self._start_tracking else "Runtime started",
                 "Starting tracking…" if self._start_tracking else "Starting services…",
             )
+
+    def _toggle_tracking_clicked(self) -> None:
+        try:
+            running = bool(self.runtime.tracking.running)
+        except Exception:
+            running = False
+        if running:
+            self._stop_clicked()
+        else:
+            self._start_clicked()
 
     def _start_clicked(self) -> None:
         if self.runtime.running:
@@ -259,19 +572,29 @@ class MainWindow(QMainWindow):
             self.runtime.stop_tracking, "Tracking stopped", "Stopping tracking…"
         )
 
-    def _run_async(self, action, success: str, busy_message: str) -> None:
+    def _run_async(
+        self,
+        action,
+        success: str,
+        busy_message: str,
+        on_finished: Optional[Callable[[list[str], str], None]] = None,
+    ) -> None:
         """Run a slow runtime action without blocking the Qt event loop.
 
         Opening the camera, initialising MediaPipe (which may download and
         load models) and starting the OpenXR service can take seconds. Running
         them on the GUI thread leaves the window painted but frozen, so they
-        go to a worker and report back through ``action_finished``.
+        go to a worker and report back through ``action_finished``. An optional
+        ``on_finished`` callback runs on the GUI thread after the busy state is
+        cleared, which keeps modal result dialogs off the worker thread.
         """
+        if self._closing:
+            return
         if self._busy:
             self.statusBar().showMessage("An operation is already running", 3000)
             return
-        self._busy = True
-        self._set_buttons_enabled(False)
+        self._action_finished_callback = on_finished
+        self._set_busy(True)
         self.statusBar().showMessage(busy_message)
 
         def worker() -> None:
@@ -300,16 +623,63 @@ class MainWindow(QMainWindow):
         ).start()
 
     def _on_action_finished(self, problems, message, notes) -> None:
-        self._busy = False
-        self._set_buttons_enabled(True)
+        if self._closing:
+            return
+        callback = self._action_finished_callback
+        self._action_finished_callback = None
+        problem_list = list(problems or [])
+        self._set_busy(False)
+        self._sync_theme_after_apply()
+        self._refresh_setup(invalidate=True)
         if notes:
-            self.notes.appendPlainText("\n".join(str(note) for note in notes))
-        self._report(list(problems or []), str(message))
+            self.diagnostics_page.append_log("\n".join(str(note) for note in notes))
+        self._report(problem_list, str(message))
+        self._configure_preview_timer()
         self._refresh()
+        if callback is not None:
+            try:
+                callback(problem_list, str(message))
+            except Exception:
+                # A UI callback failure must not escape a queued signal slot.
+                LOGGER.exception("post-action UI callback failed")
+
+    def _reject_if_busy(self) -> bool:
+        if not self._busy:
+            return False
+        self.statusBar().showMessage("An operation is already running", 3000)
+        return True
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self.home_page.set_busy(self._busy)
+        self.phone_page.set_busy(self._busy)
+        self.diagnostics_page.set_busy(self._busy)
+        self.tools_page.set_busy(self._busy)
+        for button in self.nav_buttons.values():
+            button.setEnabled(not self._busy)
+        self.settings_button.setEnabled(not self._busy)
+        self.more_button.setEnabled(not self._busy)
+        for action in getattr(self, "_menu_actions", []):
+            action.setEnabled(not self._busy)
+        self._set_top_buttons_enabled(not self._busy)
+
+    def _set_top_buttons_enabled(self, enabled: bool) -> None:
+        self.tracking_button.setEnabled(bool(enabled))
+        if not enabled:
+            return
+        try:
+            tracking_running = bool(self.runtime.tracking.running)
+        except Exception:
+            tracking_running = False
+        self.tracking_button.setText(
+            "Stop tracking" if tracking_running else "Start tracking"
+        )
 
     def _set_buttons_enabled(self, enabled: bool) -> None:
-        for button in (self.start_button, self.stop_button, self.video_button):
-            button.setEnabled(enabled)
+        self._set_top_buttons_enabled(enabled)
+        if enabled:
+            action = getattr(self.home_page, "_next_action", "")
+            self.setup_fix_button.setEnabled(bool(action) and not self._busy)
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:
@@ -319,35 +689,46 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(success, 3000)
 
     def _recenter_clicked(self) -> None:
+        if self._reject_if_busy():
+            return
         self.runtime.recenter()
         self.statusBar().showMessage("Recentered phone view", 2000)
 
     def _calibrate_camera(self) -> None:
+        if self._reject_if_busy():
+            return
         from .calibration_dialog import CalibrationDialog
 
         config = copy.deepcopy(self.runtime.config)
-        was_tracking = self.runtime.tracking.running
-        if was_tracking:
-            self.runtime.stop_tracking()
+        was_tracking = bool(self.runtime.tracking.running)
         rms: float | None = None
+        self._set_busy(True)
         try:
-            dialog = CalibrationDialog(
-                config.camera,
-                base_dir=self.runtime.base_dir,
-                output=config.camera.calibration_file or None,
-                parent=self,
-            )
-            if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.calibration_file:
+            if was_tracking:
+                self.runtime.stop_tracking()
+            try:
+                dialog = CalibrationDialog(
+                    config.camera,
+                    base_dir=self.runtime.base_dir,
+                    output=config.camera.calibration_file or None,
+                    parent=self,
+                )
+                if (
+                    dialog.exec() != QDialog.DialogCode.Accepted
+                    or not dialog.calibration_file
+                ):
+                    rms = None
+                else:
+                    config.camera.calibration_file = str(dialog.calibration_file)
+                    config.camera.calibration_board_cols = dialog.board_cols.value()
+                    config.camera.calibration_board_rows = dialog.board_rows.value()
+                    config.camera.calibration_square_mm = dialog.square_mm.value()
+                    rms = float(dialog.rms_error)
+            except Exception as exc:
+                QMessageBox.critical(self, "Calibrate camera", str(exc))
                 rms = None
-            else:
-                config.camera.calibration_file = str(dialog.calibration_file)
-                config.camera.calibration_board_cols = dialog.board_cols.value()
-                config.camera.calibration_board_rows = dialog.board_rows.value()
-                config.camera.calibration_square_mm = dialog.square_mm.value()
-                rms = float(dialog.rms_error)
-        except Exception as exc:
-            QMessageBox.critical(self, "Calibrate camera", str(exc))
-            rms = None
+        finally:
+            self._set_busy(False)
 
         if rms is None:
             if was_tracking:
@@ -373,19 +754,47 @@ class MainWindow(QMainWindow):
         self._run_async(action, "Camera calibrated", "Applying calibration…")
 
     def _calibrate_phone_camera(self) -> None:
+        if self._reject_if_busy():
+            return
         from .calibration_dialog import calibrate_phone_camera
 
-        rms = calibrate_phone_camera(self.runtime, self)
+        was_tracking = bool(self.runtime.tracking.running)
+        rms: float | None = None
+        self._set_busy(True)
+        try:
+            rms = calibrate_phone_camera(
+                self.runtime, self, restart_tracking=False
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Calibrate phone camera", str(exc))
+        finally:
+            self._set_busy(False)
+
         if rms is not None:
-            self.notes.appendPlainText(
+            self.diagnostics_page.append_log(
                 f"Phone camera calibration saved ({rms:.2f} px RMS)"
             )
             self.statusBar().showMessage(
                 f"Phone camera calibrated ({rms:.2f} px RMS)", 5000
             )
+        if was_tracking and not bool(self.runtime.tracking.running):
+            success = (
+                f"Phone camera calibrated ({rms:.2f} px RMS); tracking restarted"
+                if rms is not None
+                else "Tracking restarted"
+            )
+            self._run_async(
+                self.runtime.start_tracking,
+                success,
+                "Restarting tracking…",
+            )
+            return
         self._refresh()
+        self._refresh_setup(invalidate=True)
 
     def _generate_marker_boards(self) -> None:
+        if self._reject_if_busy():
+            return
         from ..boards import boards_from_config
         from ..printables import PrintableError, generate_boards
 
@@ -394,26 +803,47 @@ class MainWindow(QMainWindow):
         )
         if not directory:
             return
-        try:
-            boards = boards_from_config(self.runtime.config.tracking)
-            sheet = generate_boards(
-                Path(directory),
-                boards,
-                self.runtime.config.camera.dictionary,
+        config = self.runtime.config
+        boards = boards_from_config(config.tracking)
+        dictionary = config.camera.dictionary
+        result = {"sheet": ""}
+
+        def action():
+            try:
+                result["sheet"] = str(
+                    generate_boards(Path(directory), boards, dictionary)
+                )
+            except (PrintableError, OSError) as exc:
+                return [str(exc)], ""
+            return [], f"Marker boards written to {directory}"
+
+        def finished(problems, _message):
+            if problems:
+                QMessageBox.critical(self, "Marker boards", problems[0])
+                return
+            QMessageBox.information(
+                self,
+                "Marker boards",
+                f"Wrote {Path(result['sheet']).parent}:\n"
+                "  boards.pdf — preferred vector print (A4 portrait)\n"
+                "  boards.html — browser print (A4/Letter landscape)\n\n"
+                "Print at 100% / actual size and measure the 100 mm ruler "
+                "before cutting.",
             )
-        except (PrintableError, OSError) as exc:
-            QMessageBox.critical(self, "Marker boards", str(exc))
-            return
-        QMessageBox.information(
-            self,
-            "Marker boards",
-            f"Wrote {sheet}\n\nOpen it in a browser and print at 100% / actual "
-            "size on A4/Letter landscape. Measure the 100 mm ruler before "
-            "cutting.",
+            self.statusBar().showMessage(
+                f"Marker boards written to {directory}", 5000
+            )
+
+        self._run_async(
+            action,
+            f"Marker boards written to {directory}",
+            "Generating marker boards…",
+            on_finished=finished,
         )
-        self.statusBar().showMessage(f"Marker boards written to {directory}", 5000)
 
     def _generate_calibration_board(self) -> None:
+        if self._reject_if_busy():
+            return
         from ..printables import PrintableError, generate_calibration_board
 
         directory = QFileDialog.getExistingDirectory(
@@ -442,30 +872,192 @@ class MainWindow(QMainWindow):
             f"Calibration board written to {directory}", 5000
         )
 
+    def _start_video(self) -> None:
+        def action():
+            self.runtime.start_video()
+            return [], "Phone video started"
+
+        self._run_async(action, "Phone video started", "Starting phone video…")
+
     def _toggle_video(self) -> None:
+        video = self.runtime.video
+        stopping = bool(video is not None and getattr(video, "running", False))
+
         def action():
             running = self.runtime.toggle_video()
             return [], (
-                "Phone video started" if running else "Phone video stopped"
+                "Phone video stopped" if not running else "Phone video started"
             )
 
-        self._run_async(action, "Phone video updated", "Starting phone video…")
+        self._run_async(
+            action,
+            "Phone video updated",
+            "Stopping phone video…" if stopping else "Starting phone video…",
+        )
+
+    def _copy_diagnostics(self) -> None:
+        try:
+            snapshot = self.runtime.diagnostics()
+            text = json.dumps(snapshot, indent=2, sort_keys=True, default=str)
+        except Exception as exc:
+            text = f"Could not collect diagnostics: {type(exc).__name__}: {exc}"
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self.statusBar().showMessage("Diagnostics copied to clipboard", 3000)
+
+    def _open_integration(self) -> None:
+        if self._reject_if_busy():
+            return
+        from .integration_dialog import IntegrationDialog
+
+        self._set_busy(True)
+        try:
+            dialog = IntegrationDialog(
+                copy.deepcopy(self.runtime.config),
+                self.runtime.base_dir,
+                parent=self,
+            )
+            dialog.attach_runtime(self.runtime)
+            dialog.exec()
+        finally:
+            self._set_busy(False)
+        self._refresh_setup(invalidate=True)
+        self._refresh()
+
+    # ------------------------------------------------------------------
+    # Phone pairing approval
+    # ------------------------------------------------------------------
+    def _approve_pair_request(self, request: PairRequest) -> bool:
+        """Called on the discovery worker thread; block until the UI decides."""
+        if self._closing or self._pairing_holder is not None:
+            return False
+        holder: dict[str, Any] = {
+            "approved": False,
+            "event": threading.Event(),
+            "dialog": None,
+            "resolved": False,
+        }
+        self._pairing_holder = holder
+        if threading.current_thread() is threading.main_thread():
+            # Modal callers should not deadlock the GUI thread waiting on a
+            # dialog that needs that same thread to process input.
+            self._present_pair_request(request, holder)
+            application = QApplication.instance()
+            deadline = time.monotonic() + 180.0
+            while (
+                not holder["event"].is_set()
+                and time.monotonic() < deadline
+                and not self._closing
+            ):
+                if application is not None:
+                    application.processEvents()
+                holder["event"].wait(0.01)
+            if not holder["event"].is_set():
+                self._dismiss_pair_request(holder)
+                return False
+            return bool(holder["approved"])
+        self.pairing_requested.emit(request, holder)
+        if holder["event"].wait(timeout=180.0):
+            return bool(holder["approved"])
+        if not self._closing:
+            self.pairing_dismissed.emit(holder)
+        return False
+
+    def _present_pair_request(self, request: PairRequest, holder: dict) -> None:
+        if holder is not self._pairing_holder or self._closing:
+            self._resolve_pair_request(holder, False)
+            return
+        dialog = PairingDialog(request, self)
+        holder["dialog"] = dialog
+        dialog.finished.connect(
+            lambda _result, current=dialog, target=holder: (
+                self._resolve_pair_request(target, current.accepted_by_user)
+            )
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _resolve_pair_request(self, holder: dict, approved: bool) -> None:
+        if holder.get("resolved"):
+            return
+        holder["resolved"] = True
+        event = holder.get("event")
+        if event is not None and not event.is_set():
+            holder["approved"] = bool(approved)
+            event.set()
+        if self._pairing_holder is holder:
+            self._pairing_holder = None
+        dialog = holder.pop("dialog", None)
+        if dialog is not None:
+            try:
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _dismiss_pair_request(self, holder: dict) -> None:
+        if holder is not self._pairing_holder:
+            return
+        dialog = holder.get("dialog")
+        if dialog is not None:
+            try:
+                dialog.reject()
+            except RuntimeError:
+                pass
+        self._resolve_pair_request(holder, False)
+
+    def _forget_paired_phones(self) -> None:
+        if self._reject_if_busy():
+            return
+        count = self.runtime.pairing_store.count()
+        if count <= 0:
+            QMessageBox.information(
+                self, "Paired phones", "No phones are paired with this desktop."
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Forget paired phones",
+            f"Forget {count} paired phone(s)?\n\n"
+            "Each phone will need to confirm a new pairing code the next time "
+            "it connects.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        removed = self.runtime.clear_paired_phones()
+        self.diagnostics_page.append_log(f"Forgot {removed} paired phone(s)")
+        self.statusBar().showMessage(f"Forgot {removed} paired phone(s)", 5000)
+        self._refresh()
+        self._refresh_setup(invalidate=True)
 
     def _save_config(self) -> None:
+        if self._reject_if_busy():
+            return
         try:
             target = self.runtime.save()
             self.statusBar().showMessage(f"Saved {target}", 4000)
         except Exception as exc:
             QMessageBox.warning(self, "Save configuration", str(exc))
 
-    def _open_settings(self) -> None:
+    def _open_settings(self, initial_section: Optional[str] = None) -> None:
+        if self._reject_if_busy():
+            return
         dialog = SettingsDialog(
             copy.deepcopy(self.runtime.config),
             self,
             runtime=self.runtime,
             base_dir=self.runtime.base_dir,
+            initial_section=initial_section,
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        self._set_busy(True)
+        try:
+            result = dialog.exec()
+        finally:
+            self._set_busy(False)
+        if result != QDialog.DialogCode.Accepted:
             return
         try:
             config = dialog.result_config()
@@ -473,6 +1065,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Settings", str(exc))
             return
+
         def action():
             # apply_config restarts the runtime and, when tracking was active,
             # reopens the camera and reloads MediaPipe. Keep that off the GUI
@@ -487,15 +1080,17 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "About OpenVR Cardboard",
-            "Webcam tracking, gamepad controllers and phone HMD streaming for OpenVR.\n\n"
-            "Webcam marker/hand/body tracking, gamepad VR controllers, phone "
-            "video and IMU streaming.\n\n" + HELP_TEXT,
+            f"OpenVR Cardboard {__version__}\n\n"
+            "Webcam tracking, gamepad controllers and phone HMD streaming for "
+            "OpenVR and OpenXR.\n\n" + HELP_TEXT,
         )
 
     # ------------------------------------------------------------------
     # Periodic refresh
     # ------------------------------------------------------------------
     def _refresh(self) -> None:
+        if self._closing:
+            return
         try:
             status = self.runtime.status()
             tracking = self.runtime.tracking_status()
@@ -503,219 +1098,61 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Status error: {exc}", 5000)
             return
 
-        connected = status.driver_connected
-        self.driver_badge.setText(
-            "driver: connected" if connected else "driver: waiting for SteamVR"
-        )
-        self.driver_badge.setStyleSheet(
-            STATUS_STYLE["ok"] if connected else STATUS_STYLE["warn"]
-        )
-
-        camera = tracking["camera"]
-        if camera["error"]:
-            self._set_status("camera", camera["error"], "bad")
-        elif camera["opened"]:
-            source = camera.get("source") or "webcam"
-            detail = (
-                f"{source} · {camera['fps']:.1f} fps · "
-                f"{camera['width']}×{camera['height']} · {camera['frame_ms']:.1f} ms"
-            )
-            fourcc = camera.get("fourcc") or ""
-            if fourcc:
-                detail += f" · {fourcc}"
-            dropped = camera.get("dropped_frames", 0)
-            if dropped:
-                detail += f" · dropped {dropped}"
-            if not camera.get("mode_ok", True):
-                requested = (
-                    f"{camera.get('requested_width', '?')}×"
-                    f"{camera.get('requested_height', '?')}@"
-                    f"{camera.get('requested_fps', '?')}"
-                )
-                detail += f" (requested {requested}; camera chose a lower mode)"
-            inference = camera.get("inference_ms", 0.0)
-            if inference:
-                detail += f" · inference {inference:.1f} ms"
-            if camera.get("auto_control"):
-                exposure = camera.get("exposure", -1.0)
-                gain = camera.get("gain", -1.0)
-                detected = camera.get("detected_markers", 0)
-                visible = camera.get("visible_markers", 0)
-                detail += (
-                    f" · auto exp {exposure:.1f} gain {gain:.1f}"
-                    f" · markers {detected}/{max(visible, detected)}"
-                    f" · brightness {camera.get('brightness', 0.0) * 100:.0f}%"
-                )
-            self._set_status("camera", detail, "warn" if not camera.get("mode_ok", True) else "ok")
-        elif self.runtime.tracking.running:
-            self._set_status("camera", "waiting for camera", "warn")
+        if status.driver_connected:
+            self.driver_pill.set_status("SteamVR connected", "ok")
         else:
-            self._set_status("camera", "tracking stopped", "muted")
+            self.driver_pill.set_status("Waiting for SteamVR", "warn")
 
-        marker_count = status.marker_count
-        marker_info = tracking.get("marker_status") or {}
-        if marker_count:
-            detail = f"{marker_count}/3 boards visible"
-            if marker_info.get("detection_ms"):
-                detail += f" · {marker_info['detection_ms']:.1f} ms"
-            states = [
-                f"{board.get('name', '?')}:{board.get('state', '?')}"
-                for board in marker_info.get("boards", [])
-            ]
-            if states:
-                detail += " · " + ", ".join(states)
-            degraded = any(
-                board.get("state") != "TRACKING"
-                for board in marker_info.get("boards", [])
-            )
-            self._set_status("markers", detail, "warn" if degraded else "ok")
-        elif not tracking.get("markers"):
-            self._set_status("markers", "disabled", "muted")
-        elif marker_info.get("error"):
-            self._set_status("markers", marker_info["error"], "bad")
-        elif not self.runtime.tracking.running:
-            self._set_status("markers", "tracking stopped", "muted")
+        camera = tracking.get("camera") or {}
+        if tracking.get("running"):
+            if camera.get("error"):
+                self.tracking_pill.set_status("Camera error", "bad")
+            elif camera.get("opened"):
+                fps = float(camera.get("fps") or 0.0)
+                self.tracking_pill.set_status(f"Tracking · {fps:.0f} fps", "ok")
+            else:
+                self.tracking_pill.set_status("Starting camera", "warn")
         else:
-            self._set_status(
-                "markers", f"none visible · {marker_info.get('dictionary', 'ArUco')}", "muted"
-            )
+            self.tracking_pill.set_status("Tracking paused", "muted")
 
-        hands_info = tracking.get("hand_status") or {}
-        if status.hands_visible:
-            detail = "visible"
-            if hands_info.get("delegate"):
-                detail += f" · {hands_info['delegate'].upper()}"
-            if hands_info.get("inference_ms"):
-                detail += f" · {hands_info['inference_ms']:.1f} ms"
-            self._set_status("hands", detail, "ok")
-        elif not tracking.get("hands"):
-            self._set_status("hands", "disabled", "muted")
-        elif hands_info.get("error"):
-            self._set_status("hands", hands_info["error"], "bad")
-        else:
-            self._set_status("hands", "not visible", "muted")
+        self.home_page.update_status(status, tracking, self.runtime)
+        self.phone_page.update_status(status, tracking, self.runtime)
+        self.diagnostics_page.update_status(status, tracking, self.runtime)
+        self.tools_page.update_status(status, tracking, self.runtime)
 
-        body_info = tracking.get("body_status") or {}
-        if status.body_visible:
-            detail = "visible"
-            if body_info.get("model"):
-                detail += f" · {body_info['model']}"
-            if body_info.get("delegate"):
-                detail += f" · {body_info['delegate'].upper()}"
-            if body_info.get("inference_ms"):
-                detail += f" · {body_info['inference_ms']:.1f} ms"
-            self._set_status("body", detail, "ok")
-        elif not tracking.get("body"):
-            self._set_status("body", "disabled", "muted")
-        elif body_info.get("error"):
-            self._set_status("body", body_info["error"], "bad")
-        else:
-            self._set_status("body", "not visible", "muted")
-
-        if status.phone_address:
-            accuracy = "accurate" if status.phone_accurate else "low accuracy"
-            self._set_status(
-                "phone",
-                f"{status.phone_address} · {status.phone_rate_hz:.1f} Hz · {accuracy}",
-                "ok" if status.phone_rate_hz > 5 else "warn",
-            )
-        else:
-            self._set_status("phone", "waiting for phone", "muted")
-
-        gamepads = status.gamepads
-        self._set_status(
-            "gamepads",
-            " · ".join(gamepads) if gamepads else "none detected",
-            "ok" if gamepads else "warn",
-        )
-
-        if status.video_clients:
-            self._set_status(
-                "video",
-                f"{status.video_clients} client(s) · {status.video_fps:.1f} fps · "
-                f"{status.video_frames} frames",
-                "ok",
-            )
-        elif status.video_last_error:
-            self._set_status("video", status.video_last_error, "bad")
-        elif self.runtime.video is not None:
-            self._set_status("video", "stream running, no phone", "warn")
-        else:
-            self._set_status("video", "stopped", "muted")
-
-        link_status = status.driver_status or {}
-        if connected and link_status:
-            self._set_status(
-                "driver",
-                f"connected · {link_status.get('device_count', '?')} devices · "
-                f"{status.driver_packets} state packets",
-                "ok",
-            )
-        elif connected:
-            self._set_status("driver", "connected", "ok")
-        else:
-            self._set_status(
-                "driver",
-                f"waiting · {status.driver_packets} packets sent",
-                "warn",
-            )
-
-        self.video_button.setText(
-            "Stop phone video" if self.runtime.video is not None else "Start phone video"
-        )
-        self.start_button.setEnabled(not self.runtime.tracking.running)
-        self.stop_button.setEnabled(self.runtime.tracking.running)
-
-        if status.notes != self._last_notes:
-            self._last_notes = list(status.notes)
-            self.notes.setPlainText("\n".join(status.notes))
-
+        if not self._busy:
+            self._set_top_buttons_enabled(True)
         self._refresh_preview()
 
-    def _set_status(self, key: str, text: str, style: str) -> None:
-        label = self.status_labels.get(key)
-        if label is None:
-            return
-        label.setText(text)
-        label.setStyleSheet(STATUS_STYLE.get(style, ""))
+    def _configure_preview_timer(self) -> None:
+        ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
+        try:
+            fps = int(getattr(ui_config, "preview_fps", 30) or 30)
+        except (TypeError, ValueError):
+            fps = 30
+        fps = max(1, min(60, fps))
+        self._preview_timer.setInterval(max(16, int(round(1000.0 / fps))))
+        if not self._preview_timer.isActive():
+            self._preview_timer.start()
 
     def _refresh_preview(self) -> None:
+        if self._closing or self.pages.currentWidget() is not self.home_page:
+            return
         image, _, sequence = self.runtime.state.preview()
-        if image is None or sequence == self._last_preview_sequence:
-            return
-        self._last_preview_sequence = sequence
-        array = np.asarray(image)
-        if array.ndim == 3 and array.shape[2] == 3:
-            rgb = np.ascontiguousarray(array[:, :, ::-1])
-            height, width = rgb.shape[:2]
-            qt_image = QImage(
-                rgb.data,
-                width,
-                height,
-                rgb.strides[0],
-                QImage.Format.Format_RGB888,
-            ).copy()
-        elif array.ndim == 2:
-            height, width = array.shape[:2]
-            qt_image = QImage(
-                np.ascontiguousarray(array).data,
-                width,
-                height,
-                width,
-                QImage.Format.Format_Grayscale8,
-            ).copy()
-        else:
-            return
-        pixmap = QPixmap.fromImage(qt_image).scaled(
-            self.preview_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview_label.setPixmap(pixmap)
+        ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
+        try:
+            max_width = int(getattr(ui_config, "preview_width", 560) or 0)
+        except (TypeError, ValueError):
+            max_width = 0
+        self.home_page.update_preview(image, sequence, max_width=max_width or None)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True
+        if self._pairing_holder is not None:
+            self._dismiss_pair_request(self._pairing_holder)
         self._timer.stop()
+        self._setup_timer.stop()
+        self._preview_timer.stop()
         # run_gui() stops the runtime after the event loop exits. Do it here
         # as well, off the GUI thread, so links close promptly without making
         # the window wait on a slow camera or startup action.
@@ -725,3 +1162,6 @@ class MainWindow(QMainWindow):
             daemon=True,
         ).start()
         event.accept()
+
+
+__all__ = ["MainWindow", "PairingDialog"]

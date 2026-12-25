@@ -1,0 +1,515 @@
+"""Setup checklist model and runtime integration."""
+
+from __future__ import annotations
+
+import sys
+import time
+import types
+
+from openvrcardboard import integration
+from openvrcardboard.config import AppConfig
+from openvrcardboard.runtime import Runtime
+from openvrcardboard.setup_guide import (
+    SETUP_STATE_BAD,
+    SETUP_STATE_INFO,
+    SETUP_STATE_OK,
+    SETUP_STATE_WARN,
+    evaluate_setup,
+)
+
+
+def _quiet_config() -> AppConfig:
+    config = AppConfig()
+    config.camera.source = "synthetic"
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    config.phone.video_enabled = False
+    config.phone.camera_enabled = False
+    config.gamepad.enabled = False
+    config.openxr.enabled = False
+    return config
+
+
+class _Status:
+    def __init__(self, **values):
+        defaults = {
+            "phone_address": "",
+            "phone_last_seen": 0.0,
+            "phone_rate_hz": 0.0,
+            "phone_accurate": True,
+            "video_clients": 0,
+            "video_fps": 0.0,
+            "video_last_error": "",
+            "driver_connected": False,
+            "gamepads": [],
+        }
+        defaults.update(values)
+        self.__dict__.update(defaults)
+
+
+class _Store:
+    def __init__(self, entries: int = 0, calibrated: bool = True):
+        self.entries = entries
+        self.calibrated = calibrated
+
+    def count(self) -> int:
+        return self.entries
+
+    def get(self, key, width, height):
+        return object() if self.calibrated else None
+
+
+def test_evaluate_setup_orders_items_and_reports_next_step(tmp_path):
+    config = _quiet_config()
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+    )
+    ids = [item.id for item in report.items]
+    assert ids == [
+        "camera",
+        "calibration",
+        "boards",
+        "phone",
+        "phone_video",
+        "gamepads",
+    ]
+    by_id = {item.id: item for item in report.items}
+    assert by_id["camera"].state == SETUP_STATE_INFO
+    assert by_id["camera"].action == "settings_camera"
+    assert by_id["calibration"].state == SETUP_STATE_OK
+    assert "synthetic" in by_id["calibration"].summary
+    assert by_id["boards"].state == SETUP_STATE_INFO
+    assert by_id["phone"].state == SETUP_STATE_INFO
+    assert by_id["phone"].action == "phone_help"
+    assert by_id["phone_video"].state == SETUP_STATE_INFO
+    assert by_id["gamepads"].state == SETUP_STATE_INFO
+    assert report.action_count == 0
+    assert report.ok_count == 1
+    assert report.total_count == len(ids)
+    assert report.next_item is None
+
+    payload = report.to_dict()
+    assert payload["next_item"] is None
+    assert payload["total_count"] == len(ids)
+    assert payload["items"][1]["id"] == "calibration"
+    assert payload["summary"] == f"1/{len(ids)} checks ready"
+
+    config.tracking.markers_enabled = True
+    warned = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[
+            "board 'hmd' geometry is impossible or overlapping; using the default layout"
+        ],
+    )
+    by_id = {item.id: item for item in warned.items}
+    assert warned.items[0].id == "config"
+    assert by_id["config"].state == SETUP_STATE_WARN
+    assert by_id["boards"].state == SETUP_STATE_WARN
+    assert by_id["boards"].action == "settings_boards"
+    assert warned.next_item is not None
+    assert warned.next_item.id == "config"
+    assert warned.next_item.action == "open_settings"
+    assert warned.action_count == 2
+    assert "2 setup item(s) need attention" == warned.summary
+
+
+def test_evaluate_setup_marks_missing_camera_calibration(tmp_path):
+    config = _quiet_config()
+    config.camera.source = "webcam"
+    config.camera.calibration_file = "missing_calibration.json"
+    report = evaluate_setup(
+        config, base_dir=tmp_path, check_integration=False, validation_warnings=[]
+    )
+    item = report.item("calibration")
+    assert item is not None
+    assert item.state == SETUP_STATE_WARN
+    assert "missing_calibration.json" in item.summary
+    assert item.action == "calibrate_camera"
+    assert report.next_item is not None
+    assert report.next_item.id == "calibration"
+
+    # A readable calibration file clears the warning.
+    config.camera.calibration_file = "camera_calibration.json"
+    path = tmp_path / "camera_calibration.json"
+    path.write_text("{}", encoding="utf-8")
+    report = evaluate_setup(
+        config, base_dir=tmp_path, check_integration=False, validation_warnings=[]
+    )
+    assert report.item("calibration").state == SETUP_STATE_OK
+
+
+def test_evaluate_setup_integration_items_and_missing_registration(tmp_path):
+    steamvr = tmp_path / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin").mkdir()
+    driver = tmp_path / "installed_driver"
+    driver.mkdir()
+    (driver / "driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
+    active = tmp_path / "active_runtime.json"
+    active.write_text("{}", encoding="utf-8")
+    state_path = tmp_path / "integration.json"
+    integration.InstallState(
+        steamvr=str(steamvr),
+        driver=str(driver),
+        openxr_active_runtime=str(active),
+    ).save(state_path)
+
+    config = _quiet_config()
+    config.openxr.enabled = True
+    config.phone.discovery_enabled = False
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    driver_item = report.item("steamvr_driver")
+    openxr_item = report.item("openxr")
+    assert driver_item is not None and driver_item.state == SETUP_STATE_OK
+    assert driver_item.action == "open_integration"
+    assert openxr_item is not None and openxr_item.state == SETUP_STATE_OK
+    assert openxr_item.action == "open_integration"
+    # OpenXR was enabled and registered, so it must not be the blocking step.
+    assert report.next_item is not None
+    assert report.next_item.id == "phone"
+
+    # Without the integration check those rows are omitted entirely.
+    no_integration = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    assert no_integration.item("steamvr_driver") is None
+    assert no_integration.item("openxr") is None
+
+    # Missing installation files produce repair warnings.
+    active.unlink()
+    (driver / "driver.vrdrivermanifest").unlink()
+    broken = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    assert broken.item("steamvr_driver").state == SETUP_STATE_WARN
+    assert "missing" in broken.item("steamvr_driver").summary
+    assert broken.item("steamvr_driver").action == "open_integration"
+    assert broken.item("openxr").state == SETUP_STATE_WARN
+    assert broken.item("openxr").action == "open_integration"
+
+    # A directory at the registration path is not a valid runtime file either.
+    active.mkdir()
+    directory = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    assert directory.item("openxr").state == SETUP_STATE_WARN
+    assert "missing" in directory.item("openxr").summary
+    assert directory.item("openxr").action == "open_integration"
+
+
+def test_evaluate_setup_unregistered_openxr_points_at_integration(tmp_path):
+    steamvr = tmp_path / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin").mkdir()
+    config = _quiet_config()
+    config.openxr.enabled = True
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=tmp_path / "integration.json",
+        validation_warnings=[],
+        status=_Status(),
+        steamvr=steamvr,
+    )
+    openxr = report.item("openxr")
+    assert openxr is not None and openxr.state == SETUP_STATE_WARN
+    assert openxr.action == "open_integration"
+    driver = report.item("steamvr_driver")
+    assert driver is not None and driver.state == SETUP_STATE_WARN
+    assert "SteamVR found" in driver.summary
+
+
+def test_evaluate_setup_distinguishes_missing_openxr_runtime(tmp_path, monkeypatch):
+    config = _quiet_config()
+    config.openxr.enabled = True
+
+    # The runtime files exist but were never registered: point at the
+    # one-click registration action.
+    monkeypatch.setattr(
+        integration, "bundled_paths", lambda: (None, tmp_path / "openxr")
+    )
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=tmp_path / "integration.json",
+        validation_warnings=[],
+        status=_Status(),
+    )
+    openxr = report.item("openxr")
+    assert openxr is not None and openxr.state == SETUP_STATE_WARN
+    assert openxr.summary == "Bundled OpenXR runtime is not registered"
+    assert openxr.action == "open_integration"
+    assert openxr.action_label == "Register OpenXR runtime…"
+    assert "Register OpenXR runtime" in openxr.guidance
+
+    # Without the bundled runtime files the user needs build/package guidance
+    # instead of an impossible registration step.
+    monkeypatch.setattr(integration, "bundled_paths", lambda: (None, None))
+    monkeypatch.setattr(
+        integration,
+        "openxr_build_command",
+        lambda: "cd /src/ovrc && scripts/build-openxr.sh",
+    )
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=tmp_path / "integration.json",
+        validation_warnings=[],
+        status=_Status(),
+    )
+    openxr = report.item("openxr")
+    assert openxr is not None and openxr.state == SETUP_STATE_WARN
+    assert "missing" in openxr.summary
+    assert openxr.action == "open_integration"
+    assert "scripts/build-openxr.sh" in openxr.guidance
+    assert "portable" in openxr.guidance.lower()
+
+
+def test_evaluate_setup_phone_connection_and_phone_camera(tmp_path):
+    config = _quiet_config()
+    config.phone.camera_enabled = True
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=True,
+        pairing_store=_Store(1),
+        discovery=types.SimpleNamespace(running=True),
+        video=None,
+        phone_camera=types.SimpleNamespace(
+            status=lambda: {
+                "running": True,
+                "connected": True,
+                "error": "",
+            },
+            camera_key=lambda: "phone:Pixel:0",
+            camera_name=lambda: "Pixel rear",
+        ),
+        phone_calibrations=_Store(1, calibrated=True),
+        gamepads=None,
+    )
+    status = _Status(
+        phone_address="192.168.1.20",
+        phone_last_seen=time.monotonic(),
+        phone_rate_hz=120.0,
+    )
+    tracking = {
+        "running": True,
+        "camera": {
+            "error": "",
+            "opened": True,
+            "source": "webcam",
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+        },
+    }
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        check_integration=False,
+        validation_warnings=[],
+        status=status,
+        tracking=tracking,
+    )
+    phone = report.item("phone")
+    assert phone is not None and phone.state == SETUP_STATE_OK
+    assert "192.168.1.20" in phone.summary
+    assert "120 Hz" in phone.summary
+    camera = report.item("camera")
+    assert camera is not None and camera.state == SETUP_STATE_OK
+    assert "webcam" in camera.summary
+    phone_camera = report.item("phone_camera")
+    assert phone_camera is not None and phone_camera.state == SETUP_STATE_OK
+    assert "Pixel rear" in phone_camera.summary
+    assert phone_camera.action == "calibrate_phone_camera"
+    assert report.next_item is None
+
+    runtime.phone_calibrations = _Store(1, calibrated=False)
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        check_integration=False,
+        validation_warnings=[],
+        status=status,
+        tracking=tracking,
+    )
+    phone_camera = report.item("phone_camera")
+    assert phone_camera is not None and phone_camera.state == SETUP_STATE_WARN
+    assert "not calibrated" in phone_camera.summary
+    assert phone_camera.action == "calibrate_phone_camera"
+
+
+def test_evaluate_setup_reports_unavailable_tracking_engines(tmp_path, monkeypatch):
+    config = _quiet_config()
+    config.tracking.markers_enabled = True
+    config.tracking.hands_enabled = True
+    config.tracking.body_enabled = True
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace())
+    monkeypatch.setattr(
+        "openvrcardboard.setup_guide.importlib.util.find_spec",
+        lambda name: None,
+    )
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=False,
+    )
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+        tracking={"running": False, "camera": {}},
+    )
+    engines = report.item("tracking_engines")
+    assert engines is not None
+    assert engines.state == SETUP_STATE_BAD
+    assert "ArUco markers" in engines.summary
+    assert "MediaPipe hands" in engines.summary
+    assert "MediaPipe body" in engines.summary
+    assert engines.action == "settings_tracking"
+
+
+def test_runtime_setup_report_is_cached_and_invalidated(tmp_path, monkeypatch):
+    import openvrcardboard.runtime as runtime_module
+
+    calls = []
+    real_evaluate = runtime_module.evaluate_setup
+
+    def counting_evaluate(*args, **kwargs):
+        calls.append(kwargs.get("check_integration"))
+        return real_evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "evaluate_setup", counting_evaluate)
+
+    config = _quiet_config()
+    config.phone.discovery_enabled = False
+    config.phone.usb_bridge = False
+    config.ui.start_tracking_on_launch = False
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    try:
+        first = runtime.setup_report()
+        assert len(calls) == 1
+        assert calls[-1] is True
+        # A cached report is returned within the max age.
+        assert runtime.setup_report() is first
+        assert len(calls) == 1
+
+        # Asking for a live-only report first must not poison the cache for a
+        # caller that needs integration checks.
+        runtime.invalidate_setup()
+        live_only = runtime.setup_report(check_integration=False)
+        assert len(calls) == 2
+        assert calls[-1] is False
+        assert live_only.item("openxr") is None
+        with_integration = runtime.setup_report(check_integration=True)
+        assert len(calls) == 3
+        assert calls[-1] is True
+        assert with_integration.item("openxr") is not None
+
+        # Forgetting paired phones invalidates the cache.
+        runtime.pairing_store.add_peer("phone-1", "Test Phone", "paired-token")
+        runtime.invalidate_setup()
+        runtime.setup_report()
+        calls_before = len(calls)
+        assert runtime.clear_paired_phones() == 1
+        runtime.setup_report()
+        assert len(calls) == calls_before + 1
+
+        diagnostics = runtime.diagnostics()
+        assert diagnostics["setup"]["summary"] == runtime.setup_report().summary
+        assert "items" in diagnostics["setup"]
+    finally:
+        runtime.stop()
+
+
+def test_evaluate_setup_treats_calibration_directory_as_missing(tmp_path):
+    config = _quiet_config()
+    config.camera.source = "webcam"
+    config.camera.calibration_file = "calibration_folder"
+    (tmp_path / "calibration_folder").mkdir()
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+    )
+    item = report.item("calibration")
+    assert item is not None
+    assert item.state == SETUP_STATE_WARN
+    assert "Missing" in item.summary
+    assert item.action == "calibrate_camera"
+
+
+def test_evaluate_setup_connected_phone_ok_with_discovery_disabled(tmp_path):
+    config = _quiet_config()
+    config.phone.discovery_enabled = False
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=True,
+        pairing_store=_Store(0),
+        discovery=None,
+        video=None,
+        phone_camera=None,
+        phone_calibrations=None,
+        gamepads=None,
+    )
+    connected = _Status(
+        phone_address="192.168.1.7",
+        phone_last_seen=time.monotonic(),
+        phone_rate_hz=60.0,
+    )
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+        status=connected,
+    )
+    phone = report.item("phone")
+    assert phone is not None
+    assert phone.state == SETUP_STATE_OK
+    assert "192.168.1.7" in phone.summary
+    assert "connected and streaming" in phone.guidance
+    assert report.next_item is None
+
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    phone = report.item("phone")
+    assert phone is not None
+    assert phone.state == SETUP_STATE_WARN
+    assert "discovery is disabled" in phone.summary

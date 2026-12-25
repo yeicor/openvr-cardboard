@@ -16,15 +16,33 @@ from openvrcardboard.encoder import (
 from openvrcardboard.gpu import GpuCapabilities
 
 
-def _ts_packet(pid: int, payload: bytes, start: bool, counter: int) -> bytes:
-    header = bytes(
-        (
-            0x47,
-            (0x40 if start else 0x00) | ((pid >> 8) & 0x1F),
-            pid & 0xFF,
-            0x10 | (counter & 0x0F),
+def _ts_packet(
+    pid: int,
+    payload: bytes,
+    start: bool,
+    counter: int,
+    random_access: bool = False,
+) -> bytes:
+    if random_access:
+        header = bytes(
+            (
+                0x47,
+                (0x40 if start else 0x00) | ((pid >> 8) & 0x1F),
+                pid & 0xFF,
+                0x30 | (counter & 0x0F),
+                0x01,
+                0x40,
+            )
         )
-    )
+    else:
+        header = bytes(
+            (
+                0x47,
+                (0x40 if start else 0x00) | ((pid >> 8) & 0x1F),
+                pid & 0xFF,
+                0x10 | (counter & 0x0F),
+            )
+        )
     return (header + payload)[:188].ljust(188, b"\xFF")
 
 
@@ -62,10 +80,10 @@ def _pmt(video_pid: int = 0x0101) -> bytes:
     return _section(0x02, body + _crc32(b"\x02" + body))
 
 
-def _pes(keyframe: bool, payload: bytes) -> bytes:
+def _pes(payload: bytes, flags2: int = 0x00) -> bytes:
     return (
         b"\x00\x00\x01\xE0\x00\x00\x80"
-        + bytes((0x40 if keyframe else 0x00, 0x00))
+        + bytes((flags2, 0x00))
         + payload
     )
 
@@ -76,14 +94,103 @@ def test_ts_demuxer_returns_annex_b_units_and_keyframes():
     pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
     keyframe = b"\x00\x00\x00\x01\x26\x01\xAA"
     delta = b"\x00\x00\x00\x01\x02\x01\xBB"
-    first = _ts_packet(0x0101, _pes(True, keyframe), True, 0)
-    second = _ts_packet(0x0101, _pes(False, delta), True, 1)
+    first = _ts_packet(0x0101, _pes(keyframe), True, 0, random_access=True)
+    second = _ts_packet(0x0101, _pes(delta), True, 1)
     units = demuxer.feed(pat + pmt + first + second)
     assert len(units) == 1
     data, key = units[0]
     assert key is True
     assert data.startswith(b"\x00\x00\x00\x01\x26")
     assert demuxer.flush()[0][1] is False
+
+
+def test_ts_demuxer_does_not_treat_pes_pts_flag_as_keyframe():
+    demuxer = TsDemuxer()
+    pat = _ts_packet(0, b"\x00" + _pat(), True, 0)
+    pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
+    frame = b"\x00\x00\x00\x01\x02\x01\xBB"
+    packet = _ts_packet(0x0101, _pes(frame, flags2=0x40), True, 0)
+    units = demuxer.feed(pat + pmt + packet)
+    assert units == []
+    flushed = demuxer.flush()
+    assert len(flushed) == 1
+    assert flushed[0][0].startswith(frame)
+    assert flushed[0][1] is False
+
+
+def _ts_video_stream():
+    pat = _ts_packet(0, b"\x00" + _pat(), True, 0)
+    pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
+    keyframe = b"\x00\x00\x00\x01\x26\x01\xAA"
+    second_frame = b"\x00\x00\x00\x01\x02\x01\xBB"
+    third_frame = b"\x00\x00\x00\x01\x02\x01\xCC"
+    first = _ts_packet(0x0101, _pes(keyframe), True, 0, random_access=True)
+    second = _ts_packet(0x0101, _pes(second_frame), True, 1)
+    third = _ts_packet(0x0101, _pes(third_frame), True, 2)
+    return pat + pmt + first + second + third, keyframe, second_frame, third_frame
+
+
+def test_ts_demuxer_resynchronises_after_a_garbage_prefix():
+    stream, keyframe, second_frame, third_frame = _ts_video_stream()
+    demuxer = TsDemuxer()
+    units = demuxer.feed(b"\x00\x47\x11garbage-prefix\xFF" + stream)
+    assert len(units) == 2
+    assert units[0][0].startswith(keyframe)
+    assert units[1][0].startswith(second_frame)
+    assert [key for _data, key in units] == [True, False]
+    flushed = demuxer.flush()
+    assert len(flushed) == 1
+    assert flushed[0][0].startswith(third_frame)
+    assert flushed[0][1] is False
+
+
+def test_ts_demuxer_ignores_false_sync_bytes_in_garbage():
+    stream, keyframe, second_frame, third_frame = _ts_video_stream()
+    # A false 0x47 near the front does not line up with another sync byte 188
+    # bytes later, so it must be skipped in favour of the real packet start.
+    demuxer = TsDemuxer()
+    units = demuxer.feed(b"\x47\x00\x01\x02\x03" + stream)
+    assert len(units) == 2
+    assert units[0][0].startswith(keyframe)
+    assert units[1][0].startswith(second_frame)
+    flushed = demuxer.flush()
+    assert len(flushed) == 1
+    assert flushed[0][0].startswith(third_frame)
+
+
+def test_ts_demuxer_resynchronises_across_small_chunks():
+    stream, keyframe, second_frame, third_frame = _ts_video_stream()
+    payload = b"\x00\x01\x02" + stream
+    demuxer = TsDemuxer()
+    units = []
+    for index in range(0, len(payload), 7):
+        units.extend(demuxer.feed(payload[index : index + 7]))
+    assert len(units) == 2
+    assert units[0][0].startswith(keyframe)
+    assert units[1][0].startswith(second_frame)
+    flushed = demuxer.flush()
+    assert len(flushed) == 1
+    assert flushed[0][0].startswith(third_frame)
+
+
+def test_ts_demuxer_resynchronises_after_a_lost_byte():
+    pat = _ts_packet(0, b"\x00" + _pat(), True, 0)
+    pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
+    first_frame = b"\x00\x00\x00\x01\x26\x01\xAA"
+    second_frame = b"\x00\x00\x00\x01\x02\x01\xBB"
+    third_frame = b"\x00\x00\x00\x01\x02\x01\xCC"
+    first = _ts_packet(0x0101, _pes(first_frame), True, 0, random_access=True)
+    second = _ts_packet(0x0101, _pes(second_frame), True, 1)
+    third = _ts_packet(0x0101, _pes(third_frame), True, 2)
+    # Drop the sync byte of the second packet; the second access unit is lost
+    # but the following packet must resynchronise without reordering bytes.
+    demuxer = TsDemuxer()
+    units = demuxer.feed(pat + pmt + first + second[1:] + third)
+    assert len(units) == 1
+    assert units[0][0].startswith(first_frame)
+    flushed = demuxer.flush()
+    assert len(flushed) == 1
+    assert flushed[0][0].startswith(third_frame)
 
 
 def test_ivf_demuxer_handles_partial_frames():
@@ -193,6 +300,119 @@ def test_cpu_encoder_command_uses_libx264_realtime_options():
     assert "-rc" not in command
     assert "-x264-params" in command
     assert any("repeat-headers=1" in argument for argument in command)
+
+
+def test_encoder_start_and_close_are_serialized(monkeypatch):
+    import io
+    import threading
+
+    from openvrcardboard import encoder as encoder_module
+
+    started = []
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    def fake_popen(*args, **kwargs):
+        process = FakeProcess()
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(encoder_module.subprocess, "Popen", fake_popen)
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    barrier = threading.Barrier(4)
+    errors = []
+
+    def start():
+        try:
+            barrier.wait(timeout=2.0)
+            encoder.start()
+        except BaseException as exc:  # pragma: no cover - assertion aid
+            errors.append(exc)
+
+    threads = [threading.Thread(target=start) for _ in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2.0)
+        assert not errors
+        assert len(started) == 1
+    finally:
+        encoder.close()
+    assert started[0].stdin.closed
+
+
+def test_encoder_cleans_up_if_reader_thread_fails_to_start(monkeypatch):
+    import io
+
+    from openvrcardboard import encoder as encoder_module
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start reader")
+
+    process = FakeProcess()
+    monkeypatch.setattr(
+        encoder_module.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    monkeypatch.setattr(encoder_module.threading, "Thread", FailingThread)
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    with pytest.raises(RuntimeError, match="cannot start reader"):
+        encoder.start()
+    assert encoder._process is None
+    assert encoder._reader is None
+    assert process.stdin.closed
 
 
 def test_cpu_encoder_produces_annex_b_h264_access_units():

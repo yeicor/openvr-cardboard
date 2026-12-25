@@ -19,6 +19,8 @@ bool DriverLink::Start( uint16_t port, StateCallback callback, std::string *erro
 	callback_ = std::move( callback );
 	port_ = port;
 	hasSender_ = false;
+	haveStateSequence_ = false;
+	lastStateSequence_ = 0;
 	if ( !socket_.Bind( port, true, error ) ) {
 		Log( "driver link: unable to bind UDP port %u: %s", (unsigned)port, error ? error->c_str() : "unknown" );
 		return false;
@@ -100,30 +102,34 @@ void DriverLink::ReceiveLoop()
 					Log( "driver link: bad state packet: %s (%d bytes)", error.c_str(), received );
 				break;
 			}
+			// Reject duplicates and packets that arrive out of order.  The
+			// signed difference handles 32-bit sequence wraparound; a new
+			// sender, a large backward jump or a silence resets the comparison
+			// so a restarted desktop app is not mistaken for a stale stream.
+			const double arrival = MonotonicSeconds();
+			const bool sameSender = haveStateSequence_ &&
+				UdpSocket::SameEndpoint( sender, lastStateSender_ );
+			if ( sameSender &&
+				 !AcceptStateSequence(
+					 header.sequence, lastStateSequence_, arrival - lastStateTime_.load() ) ) {
+				droppedStatePackets_.fetch_add( 1 );
+				break;
+			}
+			if ( sameSender && static_cast<int32_t>( header.sequence - lastStateSequence_ ) <= 0 ) {
+				Log( "driver link: state sequence reset to %u from %s", (unsigned)header.sequence,
+					UdpSocket::EndpointToString( sender ).c_str() );
+			}
+			// Only a valid state packet may redirect haptics/status replies;
+			// a stray or stale datagram must not hijack the active sender.
 			{
 				std::lock_guard<std::mutex> lock( senderMutex_ );
 				lastSender_ = sender;
 				hasSender_ = true;
 			}
-			// Reject duplicates and packets that arrive out of order.  The
-			// signed difference handles 32-bit sequence wraparound; a new
-			// sender resets the comparison so a restarted desktop app is not
-			// mistaken for a stale stream.
-			const std::string senderKey = UdpSocket::EndpointToString( sender );
-			const std::string previousKey = haveStateSequence_
-				? UdpSocket::EndpointToString( lastStateSender_ )
-				: std::string();
-			if ( haveStateSequence_ && senderKey == previousKey ) {
-				const int32_t delta = static_cast<int32_t>( header.sequence - lastStateSequence_ );
-				if ( delta <= 0 ) {
-					droppedStatePackets_.fetch_add( 1 );
-					break;
-				}
-			}
 			lastStateSender_ = sender;
 			haveStateSequence_ = true;
 			lastStateSequence_ = header.sequence;
-			lastStateTime_ = MonotonicSeconds();
+			lastStateTime_ = arrival;
 			statePackets_.fetch_add( 1 );
 			if ( callback_ )
 				callback_( state );

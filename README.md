@@ -17,15 +17,28 @@ setup for SteamVR and OpenXR:
   inference when available and a CPU fallback.
 - **Gamepad controllers** — one Xbox-style pad per hand drives a virtual OpenVR
   controller with sticks, triggers, grip, face buttons, D-pad and rumble.
-- **Cardboard phone HMD** — an Android phone streams IMU orientation at sensor
-  rate and displays stereo video from the PC. The desktop fuses phone rotation
-  with board position for a 6DoF headset.
-- **Phone camera mode** — the same app can upload its rear camera as 1080p120
-  H.264, falling back through 720p120, 1080p90, 720p90 and down to whatever the
-  camera accepts. The desktop uses it as the tracking camera while connected,
-  releases the local webcam, and reopens it automatically after the phone
-  stops. Each phone camera gets its own persisted chessboard profile. USB
-  tethering is recommended for the cleanest link.
+- **Cardboard phone HMD** — an Android phone discovers the desktop over
+  Wi‑Fi/Ethernet or USB, pairs with a mutual six-digit confirmation, streams
+  IMU orientation at sensor rate and displays stereo video from the PC. USB
+  uses the desktop's automatic `adb reverse` bridge and TCP-framed IMU. The
+  desktop fuses phone rotation with board position for a 6DoF headset.
+- **Phone camera mode** — the same app uploads either its rear or front camera
+  as H.264 using a resolution and frame rate selected from the configurations
+  that camera and encoder support (best available by default, preferring
+  1080p240, then 720p240, 1080p120, 720p120, 1080p90, 720p90, 1080p60, 720p60,
+  1080p30 and 720p30 as fallback). A camera-mode foreground service keeps the upload
+  alive with the screen off or another app in front. On an NVIDIA GPU the
+  desktop decodes H.264 with NVDEC and runs one fused CUDA kernel per frame for
+  gray, optional detection-downscale gray, preview BGR, MediaPipe RGB and
+  brightness statistics, plus an OpenCV-compatible GPU ArUco
+  detection/subpixel-refinement pipeline that defaults to full resolution with
+  adaptive near/far window sizes and can skip the large gray copy when no
+  consumer needs it; a missing extension or GPU falls back to the ffmpeg
+  decoder and CPU OpenCV detection. The desktop uses the phone as the tracking camera while
+  connected, releases the local webcam, and reopens it automatically after the
+  phone stops. Each phone camera/lens gets its own persisted chessboard
+  profile. USB (`adb reverse` or tethering) is recommended for the cleanest
+  link.
 - **Native SteamVR driver and Monado OpenXR runtime** — the C++17 driver
   creates a virtual HMD, controllers and generic trackers on Linux and Windows.
   On Linux the app also registers a Monado-based OpenXR runtime, so OpenXR
@@ -45,10 +58,11 @@ fit together.
 | --- | --- |
 | OS | Windows 10/11 x64, or Linux x86_64 with X11 |
 | VR runtime | SteamVR for Steam games; Monado is bundled for OpenXR on Linux |
-| Webcam | 720p/30 up to 1080p120; the shared ladder falls back to the best supported mode |
+| Webcam | 720p/30 up to 1080p240 or 720p240; the shared ladder falls back to the best supported mode |
 | Python (source install) | 3.12 or newer |
 | Gamepads (optional) | Two Xbox-style pads for two-handed controller emulation |
-| Phone (optional) | Android 8.0+, rotation-vector sensor, same Wi-Fi or USB tethering |
+| Phone (optional) | Android 8.0+, rotation-vector sensor, same Wi‑Fi/Ethernet or USB (`adb reverse` or tethering) |
+| NVIDIA GPU (optional) | CUDA-capable GPU for NVDEC phone decoding and fused preprocessing; without it the phone camera uses the ffmpeg fallback |
 
 The desktop app is tested with Python 3.12–3.14, OpenCV 5, MediaPipe 1.2 Tasks,
 PySide6 6.10+ and pygame-ce 2.5.8. The Android app targets
@@ -90,7 +104,7 @@ Every push to `main` also produces an untagged CI artifact. Open the
 | `OpenVR-Cardboard-<version>-linux-x86_64.tar.gz` | Portable Linux folder + installer executable + bundled demo |
 | `OpenVR-Cardboard-<version>-linux-x86_64.AppImage` | Linux single-file app |
 | `OpenVR-Cardboard-<version>-android.apk` | Signed Android phone app |
-| `openvrcardboard-<version>-py3-none-any.whl` | Python wheel for source installs |
+| `openvrcardboard-<version>-<python>-<abi>-<platform>.whl` | Python wheel (includes the native C hot-path extension when built; the optional CUDA extension is built from source when a CUDA toolkit and ffmpeg development libraries are present; pure-Python/ffmpeg fallbacks still work) |
 | `openxr-simple-example-<version>-windows-x64.zip` | Free/open-source OpenXR demo for Windows |
 | `openvrcardboard-steamvr-driver-<version>-linux-x64.tar.gz` | Standalone SteamVR driver for Linux |
 | `openvrcardboard-steamvr-driver-<version>-windows-x64.zip` | Standalone SteamVR driver for Windows |
@@ -118,8 +132,10 @@ AppImage: ./openvrcardboard-*.AppImage install
 ```
 
 The portable installer backs up any previous `openvrcardboard` driver folder
-and restores it on uninstall. It only touches the SteamVR `drivers` folder and,
-on Linux, the user's OpenXR/Monado configuration.
+and restores it on uninstall. It only writes the SteamVR driver (plus its
+backup under the SteamVR directory), app-config files for integration state,
+the runtime manifest and backups, and, on Linux, the user's OpenXR/Monado
+configuration.
 
 ## Quick start with a free OpenXR demo
 
@@ -155,6 +171,13 @@ from the same CI build artifact and use SteamVR as the OpenXR runtime.
 The app opens a window with a camera preview and status badges. The driver
 badge turns green when SteamVR answers on `127.0.0.1:39100`.
 
+The window stays deliberately simple: **Setup** shows the preview, your next
+step and only checks that need attention; **Phone** holds pairing and video.
+The top bar has **Start/Stop tracking** and **Settings**, while **More** opens
+Tools, Diagnostics, SteamVR/OpenXR integration, save and About. Settings shows
+Camera, Tracking and Phone first; turn on **Advanced options** for tuning,
+boards, display, gamepad, driver, OpenXR and interface settings.
+
 ### 3. Print and mount the tracking boards
 
 Each tracked device carries one rigid five-marker board: an 80 mm central
@@ -171,19 +194,21 @@ There are exactly fifteen codes: five for the HMD and five for each hand. Body
 tracking uses MediaPipe and does not use marker IDs, so there are no body
 markers to print.
 
-Packaged builds ship a printable sheet at `markers/boards.html` inside the
-installed folder (Windows: `C:\Program Files\OpenVR Cardboard\markers`). In the
-app, use **Tools → Generate printable marker boards…** to write the sheet and
-the per-marker PNGs to a folder. From a source checkout you can also run:
+Packaged builds ship printable sheets at `markers/boards.pdf` and
+`markers/boards.html` inside the installed folder (Windows:
+`C:\Program Files\OpenVR Cardboard\markers`). In the app, use **Tools →
+Generate printable marker boards…** to write the sheets and the per-marker PNGs
+to a folder. From a source checkout you can also run:
 
 ```bash
 python scripts/generate_markers.py
 ```
 
-Print the HTML at **100% / actual size on A4/Letter landscape**, not “fit to
-page”, and check the printed 100 mm ruler with a real ruler. Cut along the
-dashed line and mount the board flat on the device. The generator also writes
-one PNG per marker and a `README.txt` with the exact geometry.
+Print `boards.pdf` (preferred vector PDF, A4 portrait) or `boards.html` (browser
+sheet, A4/Letter landscape) at **100% / actual size**, never “fit to page”, and
+check the printed 100 mm ruler with a real ruler. Cut along the dashed line and
+mount the board flat on the device. The generator also writes one PNG per marker
+and a `README.txt` with the exact geometry.
 
 | IDs | Device |
 | --- | --- |
@@ -194,15 +219,15 @@ one PNG per marker and a `README.txt` with the exact geometry.
 Mount the board rigidly and keep its white border visible. Put the HMD board
 above or below the lenses so it does not cover the phone screen. If a board is
 not at the device origin, enter its offset and rotation in **Settings →
-Tracking → Boards**; the app composes the object pose from the board pose.
+Boards**; the app composes the object pose from the board pose.
 
 ### 4. Calibrate the camera (recommended)
 
 1. Print a chessboard with **9×6 inner corners** and 25 mm squares. **Tools →
    Generate calibration board…** writes a printable HTML sheet on A4/Letter
    landscape at the configured size if you do not already have one.
-2. In the app choose **Tools → Calibrate camera…** (or **Settings → Camera &
-   markers → Calibrate camera…**).
+2. In the app choose **Tools → Calibrate camera…** (or **Settings → Camera →
+   Calibrate camera…**).
 3. Show the board at the centre, corners, close up and at an angle. The wizard
    captures automatically when the board is still and has moved to a new pose.
 4. Collect at least 12 views, then choose **Calibrate and save…**.
@@ -270,8 +295,8 @@ mode in the app and set the desktop's camera port (default `8766`).
 Any SteamVR title works on Windows and Linux once the driver badge is green.
 On Linux, any OpenXR application also works through the bundled Monado runtime.
 Start the application normally; use `openvrcardboard-openxr` (or
-`./openvrcardboard-*.AppImage openxr`) only when you want its rendered eyes
-streamed to the phone.
+`./openvrcardboard-*.AppImage openxr`) when you want its rendered eyes streamed
+to the phone.
 
 ## Markers and tracking
 
@@ -282,7 +307,7 @@ streamed to the phone.
   Predefined OpenCV dictionaries remain selectable for custom printed tags, but
   the selected dictionary must contain every configured ID.
 - **Board geometry** — width, height, central and peripheral marker sizes, and
-  peripheral offsets are editable in **Settings → Tracking → Boards**. The
+  peripheral offsets are editable in **Settings → Boards**. The
   default board is 200 × 112 mm with 80 mm and 40 mm markers at ±70/±26 mm. The
   printed board must match these values, otherwise depth and orientation are
   wrong.
@@ -361,7 +386,8 @@ Other settings that matter more than smoothing:
 
 ### Hands and body
 
-Enable **Settings → Tracking → Hands** or **Body**. The app downloads the
+Enable **MediaPipe hand tracking** or **MediaPipe body tracking** in
+**Settings → Tracking**. The app downloads the
 MediaPipe Tasks `.task` models into a per-user cache (or uses
 `tracking.model_dir`). Inference runs on a downscaled copy
 (`tracking.inference_width`, default 960) while markers keep the full frame.
@@ -371,10 +397,11 @@ work without markers; body tracking needs the player's full body in view.
 ### Camera placement
 
 - Camera near eye height, 0.8–2 m from the play area, whole area visible.
-- 1920×1080 is the reference tracking mode. The capture path starts at
-  1080p120 and walks down the shared 720p120, 1080p90, 720p90, 1080p60,
-  720p60, 1080p30 and 720p30 ladder; it requests the pixel format before the
-  resolution because many USB webcams only expose high rates in MJPG.
+- The default capture mode is 1920×1080 at 240 FPS. The capture path starts
+  at 1080p240, then 720p240, and walks down the shared 1080p120, 720p120,
+  1080p90, 720p90, 1080p60, 720p60, 1080p30 and 720p30 ladder; it requests the pixel format
+  before the resolution because many USB webcams only expose high rates in
+  MJPG.
 - Manual focus, exposure and white balance are more stable than automatic
   control once the scene is lit.
 - Mirroring is preview-only; tracking always uses the original frame.
@@ -387,8 +414,20 @@ stereo video. For a phone-only HMD:
 1. Mount the phone in a Cardboard-style holder and put the HMD board (IDs 0–4)
    on the holder facing the camera.
 2. Start the desktop app and the phone video server.
-3. Enter the desktop's LAN IP in the phone app and press **Start**.
+3. Open the Android app, choose **Headset** and press **Start**. It discovers
+   the desktop automatically over Wi‑Fi/Ethernet (UDP broadcast on `39103`) or
+   USB (loopback TCP through the desktop's `adb reverse` bridge, requiring
+   `adb` and USB debugging). On first connection confirm the same six-digit
+   code on the phone and desktop dialogs; the per-phone token is remembered
+   afterwards. **Manual host and ports** remains available for Tailscale,
+   routed networks or older desktops.
 4. Recenter after putting the headset on.
+
+**Settings → Phone** holds the discovery/USB-bridge toggles, paired-phone count
+and **Forget paired phones** action; **Tools → Forget paired phones…** does the
+same. Legacy `phone.token` is still accepted alongside paired tokens, and the
+manual mode fields match the desktop's **Advanced connection (manual /
+Tailscale)** section.
 
 Defaults are 1200×1080 per eye (2400×1080 side-by-side) at 90 FPS. On a machine
 with an NVIDIA GPU and ffmpeg, the desktop encodes HEVC (or AV1) with NVENC and
@@ -397,7 +436,7 @@ the phone decodes it in hardware; otherwise the always-available JPEG path
 `phone.encoder=x264` for Android hardware decoding over the CPU encoder. Lower
 the size or quality if the phone or Wi-Fi link cannot keep up.
 
-Settings → Phone video selects the codec, encoder backend, bitrate and keyframe
+Settings → Phone selects the codec, encoder backend, bitrate and keyframe
 interval. Settings → Lens & display carries the Cardboard lens separation,
 eye-screen distance, FOV, distortion and overscan sent to the phone.
 
@@ -406,21 +445,45 @@ used while the app supplies tracking and controllers.
 
 ### Phone camera mode
 
-Choose **Camera** in the Android app instead of **Headset**. The phone uploads
-its rear camera to `phone.camera_port` (default `8766`), targeting 1920×1080 at
-120 FPS by default. Both cameras use the same fallback ladder:
-1080p120, 720p120, 1080p90, 720p90, 1080p60, 720p60, 1080p30, 720p30, then
-whatever the camera accepts. A manually configured target is tried first and
-the ladder resumes at the closest supported entry. Only one camera is kept
-open: the desktop releases the local camera while fresh phone frames arrive
-and reopens it in the background after the phone stops, so expect a short gap
-on fallback. Both directions have independent quality settings:
-`phone.camera_bitrate_mbps` (default 40 Mbps) for the phone upload and
-`phone.bitrate_mbps` (default 40 Mbps) for the headset video. USB tethering
-with internet sharing is the recommended link; raise the camera bitrate to
-60–80 Mbps on USB. The app reports its device and Camera2 ID so
-**Tools → Calibrate phone camera…** can keep a separate intrinsics profile per
-phone lens.
+Choose **Camera** in the Android app instead of **Headset**, pick **Rear** or
+**Front** in the **CAMERA** selector, then press **Start** (automatic
+discovery/pairing or manual mode, same as Headset). The **Resolution** and
+**FPS** dropdowns list the camera modes the selected phone camera and H.264
+encoder actually support (standard Camera2 configurations, high-speed ranges,
+AE target frame-rate ranges and encoder capabilities); choosing Rear or Front
+loads that lens's own catalog and remembered selection, and changing the
+camera/resolution/FPS while streaming restarts the upload. The default is the
+best supported mode, preferring 1080p240, then 720p240, 1080p120, 720p120,
+1080p90, 720p90, 1080p60, 720p60, 1080p30 and 720p30. The phone uploads the selected
+camera to `phone.camera_port` (default `8766`). The selected target is tried
+first and the shared fallback ladder (the remaining entries no higher than the
+target) resumes at the closest supported entry, finally accepting whatever the
+camera supports. Camera mode runs a foreground service (with a persistent
+notification, partial wake lock and high-performance Wi-Fi lock) so streaming
+continues with the screen off or another app in front; stop the stream or
+switch back to **Headset** to release the camera. The desktop no longer sets
+phone-camera resolution, frame rate or lens; it only supplies the upload
+bitrate and fallback timeout, and legacy
+`phone.camera_width`/`camera_height`/`camera_fps` config keys are ignored.
+Only one camera is kept open: the desktop releases the local camera while
+fresh phone frames arrive and reopens it in the background after the phone
+stops, so expect a short gap on fallback. On a machine with the optional
+`openvrcardboard._cuda` extension and an NVIDIA GPU, decoding and preprocessing
+stay on the GPU: one fused kernel per decoded frame produces the gray image,
+an optional area-downscaled detection image, preview BGR, MediaPipe RGB and
+brightness stats; preview and inference planes are generated only at their
+configured cadence, and the full-resolution gray D2H copy is skipped on valid
+full-resolution marker frames when no consumer needs it (`ui.preview_fps`, and `tracking.mediapipe_max_fps` only while hands or
+body tracking is enabled). This sustains 1080p240 and has headroom beyond it;
+the ffmpeg CPU decoder remains the automatic fallback for phone streams, and
+local webcam capture is unchanged. Both directions have independent
+quality settings: `phone.camera_bitrate_mbps` (default 40 Mbps) for the phone
+upload and `phone.bitrate_mbps` (default 40 Mbps) for the headset video. USB
+is recommended via the automatic `adb reverse` bridge, or use USB tethering
+with internet sharing in manual mode; raise the camera bitrate to 60–80 Mbps
+on USB. The app reports its device, Camera2 ID and lens name so **Tools →
+Calibrate phone camera…** can keep a separate intrinsics profile per phone and
+rear/front lens.
 
 ## Controllers and input
 
@@ -530,7 +593,15 @@ The extras are `ui` (PySide6), `tracking` (OpenCV contrib + MediaPipe),
 `gamepad` (pygame-ce), `screen` (mss) and `video` (imageio-ffmpeg). `all`
 installs everything. Without MediaPipe the board and gamepad paths still work;
 without an NVIDIA GPU for encoding, the app falls back to JPEG or the CPU
-encoder.
+encoder. A C compiler builds the optional `openvrcardboard._native` hot-path
+extension. When `nvcc` and the `libavcodec`/`libavutil` development packages
+are present, `desktop/setup.py` also builds the optional
+`openvrcardboard._cuda` NVDEC + fused-kernel extension; if either build is
+unavailable the corresponding pure-Python/ffmpeg fallback is used
+automatically. Set `OPENVRCARDBOARD_REQUIRE_CUDA=1` to make a missing CUDA
+toolchain a build error, or
+`OPENVRCARDBOARD_DISABLE_CUDA=1`/`OPENVRCARDBOARD_DISABLE_GPU=1` to force the
+fallback at runtime.
 
 ### OpenXR demo
 
@@ -578,7 +649,7 @@ scripts/run-e2e.sh android testDebugUnitTest assembleDebug
 cd desktop
 uv sync --locked --all-extras           # exact versions from uv.lock
 uv run ruff check .                     # lint
-uv run mypy                             # typed core modules
+uv run mypy                             # type-check the desktop package
 uv run pytest -q --cov                  # unit suite + coverage floor
 ```
 ```bash
@@ -625,15 +696,17 @@ archive. Each successful run also publishes one consolidated
 | `driver: waiting` forever | SteamVR is not running, the driver failed to load, or UDP `39100` is blocked by a local firewall. |
 | No camera | Camera index, permissions, another app using it, `camera.backend`, MJPG support. |
 | Boards detected but jittery | Calibrate intrinsics, improve lighting, use a rigid flat mount, verify the printed board geometry, then inspect the debug overlay for outlier corners. |
-| Board distance is wrong | The printed board dimensions and marker sizes must match **Settings → Tracking → Boards**; measure the central marker and the 180 mm peripheral spacing. |
-| Controllers point backwards | Set the board's `object_rotation` in **Settings → Tracking → Boards** to a half-turn about Y. |
+| Board distance is wrong | The printed board dimensions and marker sizes must match **Settings → Boards**; measure the central marker and the 180 mm peripheral spacing. |
+| Controllers point backwards | Set the board's `object_rotation` in **Settings → Boards** to a half-turn about Y. |
 | Hands/body unavailable | MediaPipe needs Python 3.12+ and the `tracking` extra; check `openvrcardboard --self-test`. |
 | Gamepad not detected | pygame-ce installed? Correct index? `/dev/input` permissions? Reconnect the pad and wait 2 s. |
-| Phone IMU not seen | PC IP, UDP `39101`, firewall, AP isolation, phone on the same subnet. |
-| Phone video not seen | TCP `8765`, token mismatch, server started, capture source/test pattern. |
-| Phone camera not used | TCP `8766`, token mismatch, **Camera** mode selected, camera permission granted, firewall allows the link. |
-| Phone camera calibration unavailable | update the Android app and reconnect in **Camera** mode after frames start; older apps do not report a camera ID. |
-| Video lag | Use 5 GHz or USB tethering, lower `phone.fps`, `width`/`height` and JPEG quality. |
+| Phone reports `No desktop found` | Desktop app running with discovery enabled, same Wi‑Fi/Ethernet subnet, firewall allows UDP/TCP `39103`, router AP isolation off; for USB check `adb devices` and `adb reverse --list` include `tcp:39103`; or enable manual mode for Tailscale. |
+| Pairing prompt missing or fails | Check the desktop confirmation dialog (it may be behind the window), confirm the same 6-digit code on both screens, avoid a concurrent pairing (`pair_busy`); use **Tools → Forget paired phones…** if trust state is stale. |
+| Phone IMU not seen | LAN: PC IP, UDP `39101`, firewall, AP isolation, phone on the same subnet. USB: `adb reverse --list` includes `tcp:39101` (IMU uses TCP framing over USB) and the desktop USB bridge is active. |
+| Phone video not seen | TCP `8765` (or its USB reverse entry), token mismatch, server started, capture source/test pattern. |
+| Phone camera not used | TCP `8766` (or its USB reverse entry), token mismatch, **Camera** mode and the desired Rear/Front lens selected, camera permission granted, firewall allows the link. |
+| Phone camera calibration unavailable | update the Android app and reconnect in **Camera** mode after frames start; calibrate rear and front lenses separately; older apps do not report a camera ID. |
+| Video lag | Use 5 GHz or USB, lower `phone.fps`, `width`/`height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
@@ -654,7 +727,8 @@ Logs:
   USB tether. Set `phone.token` to authenticate the IMU/clock packets, the
   video WebSocket and the camera WebSocket, and use a trusted network. The
   Android app requests `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`,
-  `CAMERA`, `ACCESS_LOCAL_NETWORK` and `WAKE_LOCK`; camera permission is
+  `CAMERA`, `ACCESS_LOCAL_NETWORK`, `WAKE_LOCK`, `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_CAMERA` and `POST_NOTIFICATIONS`; camera permission is
   requested only when you start Camera mode, and Android 17+ asks for the
   **Nearby devices** permission before the first LAN stream. It does not request
   microphone, location or storage permissions.
