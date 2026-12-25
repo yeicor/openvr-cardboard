@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -306,3 +307,217 @@ def test_reinstall_driver_copy_failure_preserves_existing_installation(
         previous_driver / "driver.vrdrivermanifest"
     ).read_text(encoding="utf-8") == '{"name": "previous"}'
     assert not (previous_driver / "bin").exists()
+
+
+linux_only = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="Linux SteamVR compatibility"
+)
+
+
+def _make_steamvr_install(root: Path) -> Path:
+    steamvr = root / "Steam" / "steamapps" / "common" / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin" / "linux64").mkdir(parents=True)
+    (root / "Steam" / "config").mkdir(parents=True)
+    return steamvr
+
+
+@linux_only
+def test_linux_compat_patches_launcher_and_settings_and_restores(tmp_path):
+    steamvr = _make_steamvr_install(tmp_path)
+    launcher = steamvr / "bin" / "linux64" / "vrcompositor-launcher.sh"
+    original_launcher = (
+        "#!/bin/bash\n"
+        "export SDL_VIDEODRIVER=x11\n"
+        'log exec "$ROOT/vrcompositor-launcher" "$@"\n'
+    )
+    launcher.write_text(original_launcher, encoding="utf-8")
+    launcher.chmod(0o755)
+    settings = tmp_path / "Steam" / "config" / "steamvr.vrsettings"
+    original_settings = json.dumps(
+        {"steamvr": {"installID": "keep-me"}, "other": {"keep": True}},
+        indent=3,
+    ) + "\n"
+    settings.write_text(original_settings, encoding="utf-8")
+    state_path = tmp_path / "app" / "integration.json"
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    patched_launcher = launcher.read_text(encoding="utf-8")
+    marker = "unset GAMESCOPE_WAYLAND_DISPLAY WAYLAND_DISPLAY"
+    assert patched_launcher.count(marker) == 1
+    assert patched_launcher.index(marker) > patched_launcher.index(
+        "export SDL_VIDEODRIVER=x11"
+    )
+    assert launcher.stat().st_mode & 0o777 == 0o755
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload["direct_mode"]["enable"] is False
+    assert payload["steamvr"]["allowFallbackMirrorWindowLinux"] is True
+    assert "disableLinuxWaitForPresent" not in payload["steamvr"]
+    assert payload["steamvr"]["installID"] == "keep-me"
+    assert payload["other"] == {"keep": True}
+    assert state.steamvr_launcher == str(launcher)
+    assert Path(state.steamvr_launcher_backup).is_file()
+    assert state.steamvr_settings == str(settings)
+    assert Path(state.steamvr_settings_backup).read_text(
+        encoding="utf-8"
+    ) == original_settings
+    backup_dir = steamvr / ".openvrcardboard-backups"
+    assert Path(state.steamvr_launcher_backup).parent == backup_dir
+    assert Path(state.steamvr_settings_backup).parent == state_path.parent / "backups"
+
+    # Reinstalling is idempotent and keeps the original backups.
+    second = install(
+        driver_source=_make_driver(tmp_path, version="newer"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+    assert launcher.read_text(encoding="utf-8") == patched_launcher
+    assert second.steamvr_launcher_backup == state.steamvr_launcher_backup
+    assert second.steamvr_settings_backup == state.steamvr_settings_backup
+
+    uninstall(state_path=state_path)
+
+    assert launcher.read_text(encoding="utf-8") == original_launcher
+    assert launcher.stat().st_mode & 0o777 == 0o755
+    assert settings.read_text(encoding="utf-8") == original_settings
+    assert not Path(state.steamvr_launcher_backup).exists()
+    assert not Path(state.steamvr_settings_backup).exists()
+    assert not backup_dir.exists()
+    assert not (state_path.parent / "backups").exists()
+
+
+@linux_only
+def test_linux_compat_creates_settings_when_missing_and_removes_it(tmp_path):
+    steamvr = _make_steamvr_install(tmp_path)
+    settings = tmp_path / "Steam" / "config" / "steamvr.vrsettings"
+    state_path = tmp_path / "app" / "integration.json"
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    assert settings.is_file()
+    assert state.steamvr_settings == str(settings)
+    assert state.steamvr_settings_backup == ""
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload == {
+        "direct_mode": {"enable": False},
+        "steamvr": {"allowFallbackMirrorWindowLinux": True},
+    }
+
+    uninstall(state_path=state_path)
+    assert not settings.exists()
+
+
+@linux_only
+def test_linux_compat_patches_known_vrcompositor_and_restores_it(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from openvrcardboard import integration
+
+    steamvr = _make_steamvr_install(tmp_path)
+    compositor = steamvr / "bin" / "linux64" / "vrcompositor"
+    original = bytearray(0x1ECBC0)
+    patched = bytearray(original)
+    for offset, before, after in integration.VRCOMPOSITOR_PATCHES:
+        original[offset : offset + len(before)] = before
+        patched[offset : offset + len(before)] = after
+    original_bytes = bytes(original)
+    patched_bytes = bytes(patched)
+    monkeypatch.setattr(
+        integration,
+        "VRCOMPOSITOR_ORIGINAL_SHA256",
+        hashlib.sha256(original_bytes).hexdigest(),
+    )
+    monkeypatch.setattr(
+        integration,
+        "VRCOMPOSITOR_PATCHED_SHA256",
+        hashlib.sha256(patched_bytes).hexdigest(),
+    )
+    compositor.write_bytes(original_bytes)
+    compositor.chmod(0o755)
+    state_path = tmp_path / "app" / "integration.json"
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    assert compositor.read_bytes() == patched_bytes
+    assert compositor.stat().st_mode & 0o777 == 0o755
+    assert state.steamvr_compositor == str(compositor)
+    assert Path(state.steamvr_compositor_backup).read_bytes() == original_bytes
+
+    uninstall(state_path=state_path)
+
+    assert compositor.read_bytes() == original_bytes
+    assert compositor.stat().st_mode & 0o777 == 0o755
+    assert not Path(state.steamvr_compositor_backup).exists()
+    assert not (steamvr / ".openvrcardboard-backups").exists()
+
+
+@linux_only
+def test_linux_compat_leaves_unknown_vrcompositor_untouched(tmp_path, monkeypatch):
+    import hashlib
+
+    from openvrcardboard import integration
+
+    steamvr = _make_steamvr_install(tmp_path)
+    compositor = steamvr / "bin" / "linux64" / "vrcompositor"
+    unknown = b"future steamvr binary"
+    monkeypatch.setattr(
+        integration,
+        "VRCOMPOSITOR_ORIGINAL_SHA256",
+        hashlib.sha256(b"different original").hexdigest(),
+    )
+    monkeypatch.setattr(
+        integration,
+        "VRCOMPOSITOR_PATCHED_SHA256",
+        hashlib.sha256(b"different patched").hexdigest(),
+    )
+    compositor.write_bytes(unknown)
+    state_path = tmp_path / "app" / "integration.json"
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    assert compositor.read_bytes() == unknown
+    assert state.steamvr_compositor == ""
+    assert state.steamvr_compositor_backup == ""
+
+
+@linux_only
+def test_linux_compat_ignores_malformed_settings(tmp_path):
+    steamvr = _make_steamvr_install(tmp_path)
+    settings = tmp_path / "Steam" / "config" / "steamvr.vrsettings"
+    settings.write_text("{not json", encoding="utf-8")
+    state_path = tmp_path / "app" / "integration.json"
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    assert settings.read_text(encoding="utf-8") == "{not json"
+    assert state.steamvr_settings == ""
+    assert state.steamvr_settings_backup == ""

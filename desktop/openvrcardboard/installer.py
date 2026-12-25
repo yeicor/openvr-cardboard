@@ -1,9 +1,10 @@
 """Command-line installer for the portable OpenVR Cardboard build.
 
 ``openvrcardboard-install`` copies the SteamVR driver into the detected SteamVR
-installation and registers the bundled Monado runtime as the user's active
-OpenXR runtime. ``openvrcardboard-install uninstall`` restores every file that
-was replaced and removes everything the installer added.
+installation, applies the reversible Linux SteamVR desktop-mode compatibility
+fixes, and registers the bundled Monado runtime as the user's active OpenXR
+runtime. ``openvrcardboard-install uninstall`` restores every file that was
+replaced and removes everything the installer added.
 """
 
 from __future__ import annotations
@@ -136,7 +137,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("OpenVR Cardboard integration is not installed.")
                 return 0
             uninstall(state_path=state_path, force=args.force)
-            print("Removed the SteamVR driver and restored the OpenXR runtime.")
+            print(
+                "Removed the SteamVR driver and restored modified SteamVR "
+                "and OpenXR files."
+            )
             return 0
 
         driver_source: Optional[Path] = None
@@ -208,6 +212,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Installed the SteamVR driver in {state.driver}")
         if state.driver_backup:
             print(f"Previous driver backed up to {state.driver_backup}")
+    if (
+        state.steamvr_launcher
+        or state.steamvr_settings
+        or state.steamvr_compositor
+    ):
+        print(
+            "Applied Linux SteamVR desktop-mode compatibility fixes "
+            "(recorded for uninstall)."
+        )
     if state.openxr_active_runtime:
         print(f"Registered the OpenXR runtime at {state.openxr_active_runtime}")
     if state.driver or state.openxr_active_runtime:

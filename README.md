@@ -56,7 +56,7 @@ fit together.
 
 | Component | Requirement |
 | --- | --- |
-| OS | Windows 10/11 x64, or Linux x86_64 with X11 |
+| OS | Windows 10/11 x64, or Linux x86_64 with X11/XWayland |
 | VR runtime | SteamVR for Steam games; Monado is bundled for OpenXR on Linux |
 | Webcam | 720p/30 up to 1080p240 or 720p240; the shared ladder falls back to the best supported mode |
 | Python (source install) | 3.12 or newer |
@@ -132,10 +132,17 @@ AppImage: ./openvrcardboard-*.AppImage install
 ```
 
 The portable installer backs up any previous `openvrcardboard` driver folder
-and restores it on uninstall. It only writes the SteamVR driver (plus its
-backup under the SteamVR directory), app-config files for integration state,
-the runtime manifest and backups, and, on Linux, the user's OpenXR/Monado
-configuration.
+and restores it on uninstall. On Linux it also applies reversible SteamVR
+desktop-mode compatibility fixes for the virtual HMD: the compositor launcher
+runs through X11/XWayland, SteamVR is configured to allow its desktop mirror
+window fallback (`direct_mode.enable=false` and
+`allowFallbackMirrorWindowLinux=true`), and the exact known SteamVR 2.19.7
+`vrcompositor` build is patched to initialise its desktop swapchain frequency.
+Unrecognised `vrcompositor` builds are left untouched. The installer writes the
+SteamVR driver (plus backups under the SteamVR directory), those Linux SteamVR
+files and their backups, app-config files for integration state, the runtime
+manifest and backups, and the user's OpenXR/Monado configuration; uninstall
+restores every original file.
 
 ## Quick start with a free OpenXR demo
 
@@ -709,6 +716,7 @@ archive. Each successful run also publishes one consolidated
 | Video lag | Use 5 GHz or USB, lower `phone.fps`, `width`/`height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
+| `Failed to connect to headset display` or SteamVR exits during startup on Linux | Run `openvrcardboard-install` (or **Integration → Install / repair integration**) from an X11/XWayland session so the launcher, desktop-mirror settings and known SteamVR 2.19.7 compositor fix are applied; native Wayland direct mode is not supported by SteamVR 2.19.7. `openvrcardboard-install uninstall` restores the original files. |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
 | OpenXR app sees no tracking | Is the desktop app running with `openxr.enabled`? Check `openvrcardboard-install status` and `monado-service.log`. |
 | OpenXR app plays but the phone stays black | Launch it through `openvrcardboard-openxr`, set `phone.capture_source` to `openxr`, and check port `39102`. |

@@ -33,12 +33,23 @@ runtime and writes the Monado `remote` configuration. On Linux without
 SteamVR it skips the driver and still registers OpenXR, which is sufficient
 for OpenXR applications.
 `openvrcardboard-install status` shows what is installed.
-`openvrcardboard-install uninstall` restores the previous driver and OpenXR
-configuration and removes every file the installer added.
+`openvrcardboard-install uninstall` restores the previous driver, SteamVR and
+OpenXR configuration and removes every file the installer added.
 
-The installer only writes the SteamVR driver (and its backup under the
-SteamVR directory), app-config files for integration state, the runtime
-manifest and backups, and the user's OpenXR/Monado configuration. It does not
+On Linux the installer also applies reversible SteamVR desktop-mode
+compatibility fixes: `vrcompositor-launcher.sh` unsets `WAYLAND_DISPLAY` and
+`GAMESCOPE_WAYLAND_DISPLAY` so the compositor runs under X11/XWayland,
+`steamvr.vrsettings` enables the desktop mirror fallback
+(`direct_mode.enable=false`, `allowFallbackMirrorWindowLinux=true`), and the
+exact SHA-256-verified SteamVR 2.19.7 `vrcompositor` binary is patched to
+initialise its desktop-mode swapchain frequency. Unknown SteamVR builds are
+left untouched instead of patching guessed offsets. The installer backs up
+each modified file and restores it on uninstall.
+
+The installer writes the SteamVR driver (and its backup under the SteamVR
+directory), app-config files for integration state, the runtime manifest and
+backups, the user's OpenXR/Monado configuration, and on Linux those SteamVR
+compatibility files, their backups and `steamvr.vrsettings`. It does not
 modify registry keys, environment variables or system-wide directories.
 
 ## Checklist
@@ -58,7 +69,7 @@ If you use a portable package, skip steps 1–3 and continue with the markers.
 
 | Component | Requirement |
 | --- | --- |
-| SteamVR | Installed and able to start |
+| SteamVR | Installed and able to start; on Linux use an X11 or XWayland session (native Wayland direct mode is unsupported by SteamVR 2.19.7) |
 | Python | 3.12 or newer (tested through 3.14) |
 | Build tools | CMake 3.16+, a C++17 compiler, Ninja or Visual Studio 2022 (the same compiler builds the optional C tracking extension; without it the app uses the slower pure-Python fallback) |
 | Webcam | 720p/60 or better; 1080p240 or 720p240 when the camera exposes it |
@@ -864,6 +875,7 @@ manual.
 | Video lag | Use 5 GHz, lower `phone.fps`, `width/height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
+| `Failed to connect to headset display` or SteamVR exits during startup on Linux | Run `openvrcardboard-install` (or **Integration → Install / repair integration**) from an X11/XWayland session to apply the reversible launcher, desktop-mirror settings and SteamVR 2.19.7 compositor fix. Native Wayland direct mode is not supported by SteamVR 2.19.7; `openvrcardboard-install uninstall` restores the original files. |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
 | OpenXR app sees no tracking | Is the desktop app running with `openxr.enabled`? Check `openvrcardboard-install status` and the `monado-service.log` next to the app config. |
 | OpenXR app plays but the phone stays black | Launch it through `openvrcardboard-openxr`, set `phone.capture_source` to `openxr`, and check that port `39102` is free. |
