@@ -666,12 +666,20 @@ class VideoStreamServer:
             if self._encoder is not None:
                 try:
                     started = time.perf_counter()
-                    image = source.read_frame(
-                        self.layout,
-                        self.width,
-                        self.height,
-                        annotate_eyes=source.name == "test",
-                    )
+                    if hasattr(source, "read_frame_array"):
+                        image = source.read_frame_array(
+                            self.layout,
+                            self.width,
+                            self.height,
+                            annotate_eyes=source.name == "test",
+                        )
+                    else:
+                        image = source.read_frame(
+                            self.layout,
+                            self.width,
+                            self.height,
+                            annotate_eyes=source.name == "test",
+                        )
                 except Exception as exc:
                     self._last_error = str(exc)
                     LOGGER.warning("video capture failed: %s", exc)

@@ -126,6 +126,9 @@ void DeviceProvider::RunFrame()
 		}
 	}
 
+	if ( hmd_ )
+		hmd_->SetProximity( haveState && !stale );
+
 	if ( markLost ) {
 		Log( "desktop state timed out after %d ms", settings_.poseTimeoutMs );
 		for ( auto *device : devices_ )

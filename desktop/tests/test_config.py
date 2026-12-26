@@ -336,3 +336,14 @@ def test_validate_config_preserves_auto_gamepad_profile():
     assert warnings == []
     assert config.gamepad.controller_profile == "auto"
     assert config.driver.controller_profile == "knuckles"
+
+
+def test_steamvr_capture_source_keeps_stereo_layout():
+    config = AppConfig()
+    config.camera.source = "synthetic"
+    config.phone.capture_source = "steamvr"
+    config.phone.layout = "top_bottom"
+    warnings = validate_config(config)
+    assert config.phone.capture_source == "steamvr"
+    assert config.phone.layout == "top_bottom"
+    assert not any("capture source" in warning for warning in warnings)

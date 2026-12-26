@@ -56,7 +56,7 @@ fit together.
 
 | Component | Requirement |
 | --- | --- |
-| OS | Windows 10/11 x64, or Linux x86_64 with X11/XWayland |
+| OS | Windows 10/11 x64, or Linux x86_64 with X11 or KDE Wayland |
 | VR runtime | SteamVR for Steam games; Monado is bundled for OpenXR on Linux |
 | Webcam | 720p/30 up to 1080p240 or 720p240; the shared ladder falls back to the best supported mode |
 | Python (source install) | 3.12 or newer |
@@ -132,17 +132,10 @@ AppImage: ./openvrcardboard-*.AppImage install
 ```
 
 The portable installer backs up any previous `openvrcardboard` driver folder
-and restores it on uninstall. On Linux it also applies reversible SteamVR
-desktop-mode compatibility fixes for the virtual HMD: the compositor launcher
-runs through X11/XWayland, SteamVR is configured to allow its desktop mirror
-window fallback (`direct_mode.enable=false` and
-`allowFallbackMirrorWindowLinux=true`), and the exact known SteamVR 2.19.7
-`vrcompositor` build is patched to initialise its desktop swapchain frequency.
-Unrecognised `vrcompositor` builds are left untouched. The installer writes the
-SteamVR driver (plus backups under the SteamVR directory), those Linux SteamVR
-files and their backups, app-config files for integration state, the runtime
-manifest and backups, and the user's OpenXR/Monado configuration; uninstall
-restores every original file.
+and restores it on uninstall. It only writes the SteamVR driver (plus its
+backup under the SteamVR directory), app-config files for integration state,
+the runtime manifest and backups, and, on Linux, the user's OpenXR/Monado
+configuration.
 
 ## Quick start with a free OpenXR demo
 
@@ -447,6 +440,16 @@ Settings → Phone selects the codec, encoder backend, bitrate and keyframe
 interval. Settings → Lens & display carries the Cardboard lens separation,
 eye-screen distance, FOV, distortion and overscan sent to the phone.
 
+`phone.capture_source` selects what the phone sees: `test` (built-in animated
+card), `screen` (desktop capture), `camera` (webcam), `game` (built-in
+head-tracked stereo scene), `openxr` (another OpenXR app through the Monado
+capture shim), or `steamvr` (the actual left/right eyes rendered by SteamVR).
+The `steamvr` source reads the shared-memory ring exported by the Linux driver's
+direct-mode integration, so unmodified production SteamVR and any VR title can
+be streamed to the phone without a mirror window. Start SteamVR and the title
+first, then start phone video. On KDE Wayland, `screen` captures through KWin's
+native `ScreenShot2` D-Bus API (with `mss` as the X11/other-desktop fallback).
+
 The phone is optional. A normal monitor, a TV or another SteamVR headset can be
 used while the app supplies tracking and controllers.
 
@@ -597,7 +600,8 @@ openvrcardboard
 ```
 
 The extras are `ui` (PySide6), `tracking` (OpenCV contrib + MediaPipe),
-`gamepad` (pygame-ce), `screen` (mss) and `video` (imageio-ffmpeg). `all`
+`gamepad` (pygame-ce), `screen` (mss, plus jeepney for native KDE Wayland
+screen capture) and `video` (imageio-ffmpeg). `all`
 installs everything. Without MediaPipe the board and gamepad paths still work;
 without an NVIDIA GPU for encoding, the app falls back to JPEG or the CPU
 encoder. A C compiler builds the optional `openvrcardboard._native` hot-path
@@ -711,12 +715,13 @@ archive. Each successful run also publishes one consolidated
 | Pairing prompt missing or fails | Check the desktop confirmation dialog (it may be behind the window), confirm the same 6-digit code on both screens, avoid a concurrent pairing (`pair_busy`); use **Tools → Forget paired phones…** if trust state is stale. |
 | Phone IMU not seen | LAN: PC IP, UDP `39101`, firewall, AP isolation, phone on the same subnet. USB: `adb reverse --list` includes `tcp:39101` (IMU uses TCP framing over USB) and the desktop USB bridge is active. |
 | Phone video not seen | TCP `8765` (or its USB reverse entry), token mismatch, server started, capture source/test pattern. |
+| SteamVR app plays but phone stays black | Set `phone.capture_source` to `steamvr`, keep the desktop app running, start SteamVR and a VR app, and check that `/tmp/openvrcardboard-steamvr-frames-<uid>` exists. |
+| Wayland screen capture fails | KDE Wayland uses KWin `ScreenShot2` via `jeepney` (or `busctl`); on other compositors it falls back to `mss`. |
 | Phone camera not used | TCP `8766` (or its USB reverse entry), token mismatch, **Camera** mode and the desired Rear/Front lens selected, camera permission granted, firewall allows the link. |
 | Phone camera calibration unavailable | update the Android app and reconnect in **Camera** mode after frames start; calibrate rear and front lenses separately; older apps do not report a camera ID. |
 | Video lag | Use 5 GHz or USB, lower `phone.fps`, `width`/`height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
-| `Failed to connect to headset display` or SteamVR exits during startup on Linux | Run `openvrcardboard-install` (or **Integration → Install / repair integration**) from an X11/XWayland session so the launcher, desktop-mirror settings and known SteamVR 2.19.7 compositor fix are applied; native Wayland direct mode is not supported by SteamVR 2.19.7. `openvrcardboard-install uninstall` restores the original files. |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
 | OpenXR app sees no tracking | Is the desktop app running with `openxr.enabled`? Check `openvrcardboard-install status` and `monado-service.log`. |
 | OpenXR app plays but the phone stays black | Launch it through `openvrcardboard-openxr`, set `phone.capture_source` to `openxr`, and check port `39102`. |

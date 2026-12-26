@@ -343,7 +343,7 @@ class PhoneConfig:
     discovery_port: int = 39103
     usb_bridge: bool = True
     layout: str = "sbs"  # mono, sbs, top_bottom
-    capture_source: str = "test"  # test, screen, camera, game, openxr
+    capture_source: str = "test"  # test, screen, camera, game, openxr, steamvr
     capture_monitor: int = 1
     capture_region: list[int] = field(default_factory=list)  # x, y, w, h; empty = monitor
     # Per-eye dimensions for stereo layouts; full frame dimensions for mono.

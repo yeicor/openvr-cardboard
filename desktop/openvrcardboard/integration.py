@@ -6,13 +6,6 @@ things must live outside that folder for other applications to find them:
 * the SteamVR driver under ``<SteamVR>/drivers/openvrcardboard``;
 * the user-level OpenXR active runtime and Monado remote-driver configuration.
 
-On Linux it also applies the SteamVR desktop-mode compatibility fixes needed
-by the virtual HMD: the compositor launcher runs under X11/XWayland, SteamVR
-falls back to its desktop mirror window, and the known SteamVR 2.19.7
-``vrcompositor`` build is patched to initialise its desktop-mode swapchain
-frequency. The binary is only modified when its SHA-256 matches a known build;
-unknown builds are left untouched.
-
 Everything this module changes is recorded in ``integration.json`` next to the
 application configuration. Original files are backed up before they are
 replaced, and :func:`uninstall` restores them and removes the generated driver
@@ -22,7 +15,6 @@ modified.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -42,34 +34,6 @@ OPENXR_MANIFEST_NAME = "openvrcardboard_runtime.json"
 DEFAULT_OPENXR_VIEW_WIDTH = 2400
 DEFAULT_OPENXR_VIEW_HEIGHT = 1080
 DEFAULT_OPENXR_REMOTE_PORT = 4242
-
-# SteamVR 2.19.7 desktop fallback compatibility. The launcher fix is textual
-# and idempotent; the vrcompositor patch is accepted only for the exact
-# checksums of the known original/patched 2.19.7 Linux x86_64 build.
-LAUNCHER_X11_MARKER = "unset GAMESCOPE_WAYLAND_DISPLAY WAYLAND_DISPLAY"
-VRCOMPOSITOR_ORIGINAL_SHA256 = (
-    "d04f6b6c9254b89ff24a538f2eba36c6d9b0e6d529b022b55a089391735edd6f"
-)
-VRCOMPOSITOR_PATCHED_SHA256 = (
-    "8feeebeb6c6ae661bdc768e621b24771e62339e8d1d04cd7f465fb4604a679ee"
-)
-VRCOMPOSITOR_PATCHES: tuple[tuple[int, bytes, bytes], ...] = (
-    (
-        0x1ECA8C,
-        bytes.fromhex("b9 07 00 00 00"),
-        bytes.fromhex("b9 0a 00 00 00"),
-    ),
-    (
-        0x1ECAA8,
-        bytes.fromhex("49 8d bc 24 10 02 00 00"),
-        bytes.fromhex("49 8d bc 24 00 02 00 00"),
-    ),
-    (
-        0x1ECBAE,
-        bytes.fromhex("49 c7 84 24 48 02 00 00 00 00 00 00"),
-        bytes.fromhex("41 c7 84 24 08 02 00 00 00 00 b4 42"),
-    ),
-)
 
 
 class IntegrationError(RuntimeError):
@@ -141,12 +105,6 @@ class InstallState:
     openxr_active_backup: str = ""
     monado_config: str = ""
     monado_config_backup: str = ""
-    steamvr_launcher: str = ""
-    steamvr_launcher_backup: str = ""
-    steamvr_settings: str = ""
-    steamvr_settings_backup: str = ""
-    steamvr_compositor: str = ""
-    steamvr_compositor_backup: str = ""
     installed_at: str = ""
 
     @property
@@ -156,9 +114,6 @@ class InstallState:
             or self.openxr_manifest
             or self.openxr_active_runtime
             or self.monado_config
-            or self.steamvr_launcher
-            or self.steamvr_settings
-            or self.steamvr_compositor
         )
 
     def save(self, path: Path) -> None:
@@ -274,233 +229,6 @@ def find_steamvr(explicit: Optional[Path | str] = None) -> Optional[Path]:
             if (variant / "drivers").is_dir() and (variant / "bin").is_dir():
                 return variant
     return None
-
-
-# ---------------------------------------------------------------------------
-# SteamVR Linux desktop-mode compatibility
-# ---------------------------------------------------------------------------
-def _steam_root_for_steamvr(steamvr: Path) -> Optional[Path]:
-    if (
-        steamvr.name == "SteamVR"
-        and steamvr.parent.name == "common"
-        and steamvr.parent.parent.name == "steamapps"
-    ):
-        return steamvr.parents[2]
-    return None
-
-
-def _steamvr_settings_path(steamvr: Path) -> Optional[Path]:
-    root = _steam_root_for_steamvr(steamvr)
-    if root is None:
-        return None
-    config_dir = root / "config"
-    if not config_dir.is_dir():
-        return None
-    return config_dir / "steamvr.vrsettings"
-
-
-def _write_file_preserving_mode(path: Path, data: bytes) -> None:
-    mode: Optional[int] = None
-    try:
-        mode = path.stat().st_mode & 0o7777
-    except OSError:
-        pass
-    temporary = path.with_name(f".{path.name}.openvrcardboard-{os.getpid()}")
-    try:
-        temporary.write_bytes(data)
-        if mode is not None:
-            os.chmod(temporary, mode)
-        temporary.replace(path)
-    except BaseException:
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
-        raise
-
-
-def _backup_once(
-    path: Path, backup_root: Path, label: str, existing_backup: str
-) -> str:
-    if existing_backup and Path(existing_backup).is_file():
-        return existing_backup
-    return _backup_file(path, backup_root, label)
-
-
-def _patch_steamvr_launcher(
-    steamvr: Path,
-    state: InstallState,
-    state_file: Path,
-    backup_root: Path,
-) -> None:
-    path = steamvr / "bin" / "linux64" / "vrcompositor-launcher.sh"
-    if not path.is_file():
-        return
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    if LAUNCHER_X11_MARKER in text:
-        return
-    match = re.search(
-        r"(?m)^([ \t]*export[ \t]+SDL_VIDEODRIVER=x11[ \t]*)$", text
-    )
-    if match is None:
-        return
-    updated = (
-        text[: match.end()]
-        + f"\n{LAUNCHER_X11_MARKER}"
-        + text[match.end() :]
-    )
-    backup = _backup_once(
-        path,
-        backup_root,
-        "vrcompositor-launcher",
-        state.steamvr_launcher_backup,
-    )
-    state.steamvr_launcher = str(path)
-    state.steamvr_launcher_backup = backup
-    state.save(state_file)
-    _write_file_preserving_mode(path, updated.encode("utf-8"))
-
-
-def _patch_steamvr_settings(
-    steamvr: Path,
-    state: InstallState,
-    state_file: Path,
-    backup_root: Path,
-) -> None:
-    path = _steamvr_settings_path(steamvr)
-    if path is None:
-        return
-    payload: dict = {}
-    if path.is_file():
-        try:
-            existing_text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return
-        if existing_text.strip():
-            try:
-                loaded = json.loads(existing_text)
-            except ValueError:
-                return
-            if not isinstance(loaded, dict):
-                return
-            payload = loaded
-    direct = payload.get("direct_mode")
-    if not isinstance(direct, dict):
-        direct = {}
-    steamvr_section = payload.get("steamvr")
-    if not isinstance(steamvr_section, dict):
-        steamvr_section = {}
-    if (
-        direct.get("enable") is False
-        and steamvr_section.get("allowFallbackMirrorWindowLinux") is True
-    ):
-        return
-    direct["enable"] = False
-    steamvr_section["allowFallbackMirrorWindowLinux"] = True
-    payload["direct_mode"] = direct
-    payload["steamvr"] = steamvr_section
-    backup = ""
-    if path.is_file():
-        backup = _backup_once(
-            path,
-            backup_root,
-            "steamvr-vrsettings",
-            state.steamvr_settings_backup,
-        )
-    state.steamvr_settings = str(path)
-    state.steamvr_settings_backup = backup
-    state.save(state_file)
-    text = json.dumps(payload, indent=3) + "\n"
-    _write_file_preserving_mode(path, text.encode("utf-8"))
-
-
-def _patch_vrcompositor(
-    steamvr: Path,
-    state: InstallState,
-    state_file: Path,
-    backup_root: Path,
-) -> None:
-    path = steamvr / "bin" / "linux64" / "vrcompositor"
-    if not path.is_file():
-        return
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest == VRCOMPOSITOR_PATCHED_SHA256:
-        return
-    if digest != VRCOMPOSITOR_ORIGINAL_SHA256:
-        return
-    patched = bytearray(raw)
-    for offset, original, replacement in VRCOMPOSITOR_PATCHES:
-        end = offset + len(original)
-        if bytes(patched[offset:end]) != original:
-            return
-        patched[offset:end] = replacement
-    patched_bytes = bytes(patched)
-    if hashlib.sha256(patched_bytes).hexdigest() != VRCOMPOSITOR_PATCHED_SHA256:
-        return
-    backup = _backup_once(
-        path,
-        backup_root,
-        "vrcompositor",
-        state.steamvr_compositor_backup,
-    )
-    state.steamvr_compositor = str(path)
-    state.steamvr_compositor_backup = backup
-    state.save(state_file)
-    _write_file_preserving_mode(path, patched_bytes)
-
-
-def _install_steamvr_compat(
-    steamvr: Path,
-    state: InstallState,
-    state_file: Path,
-    state_backup_root: Path,
-) -> None:
-    if not sys.platform.startswith("linux"):
-        return
-    steamvr_backup_root = steamvr / BACKUP_DIRNAME
-    _patch_steamvr_launcher(
-        steamvr, state, state_file, steamvr_backup_root
-    )
-    _patch_vrcompositor(
-        steamvr, state, state_file, steamvr_backup_root
-    )
-    _patch_steamvr_settings(
-        steamvr, state, state_file, state_backup_root
-    )
-
-
-def _uninstall_steamvr_compat(state: InstallState) -> None:
-    if state.steamvr_launcher:
-        _restore_or_remove(
-            Path(state.steamvr_launcher),
-            state.steamvr_launcher_backup,
-        )
-    if state.steamvr_compositor:
-        _restore_or_remove(
-            Path(state.steamvr_compositor),
-            state.steamvr_compositor_backup,
-        )
-    if state.steamvr_settings:
-        _restore_or_remove(
-            Path(state.steamvr_settings),
-            state.steamvr_settings_backup,
-        )
-
-
-def _prune_empty_dir(path: Optional[Path]) -> None:
-    if path is None:
-        return
-    try:
-        path.rmdir()
-    except OSError:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -850,7 +578,6 @@ def install(
         state.driver = str(destination_path)
         state.driver_backup = backup
         state.save(state_file)
-        _install_steamvr_compat(steamvr_root, state, state_file, backup_root)
 
     if prefix is not None and xdg_config_home is not None:
         (
@@ -887,16 +614,16 @@ def uninstall(
         return state
     steamvr = Path(state.steamvr) if state.steamvr else None
     _uninstall_driver(state, steamvr, force)
-    _uninstall_steamvr_compat(state)
     _uninstall_openxr(state)
     try:
         state_file.unlink()
     except FileNotFoundError:
         pass
     backup_root = state_file.parent / "backups"
-    _prune_empty_dir(backup_root)
-    if steamvr is not None:
-        _prune_empty_dir(steamvr / BACKUP_DIRNAME)
+    try:
+        backup_root.rmdir()
+    except OSError:
+        pass
     return state
 
 

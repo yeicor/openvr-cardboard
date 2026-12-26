@@ -20,6 +20,7 @@ add_library(${DRIVER_NAME} SHARED
   src/controller_device.cpp
   src/device_base.cpp
   src/device_provider.cpp
+  src/frame_export.cpp
   src/driver_link.cpp
   src/hmd_device.cpp
   src/hmd_driver_factory.cpp
@@ -63,6 +64,10 @@ if(WIN32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(${DRIVER_NAME} PRIVATE Threads::Threads)
+  if(UNIX AND NOT APPLE)
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(${DRIVER_NAME} PRIVATE Vulkan::Vulkan)
+  endif()
   target_compile_options(${DRIVER_NAME} PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 

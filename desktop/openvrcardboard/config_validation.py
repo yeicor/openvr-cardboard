@@ -400,7 +400,7 @@ def validate_config(config: AppConfig) -> list[str]:
     if cfg.phone.capture_source == "openxr" and cfg.phone.layout != "sbs":
         warnings.append("OpenXR eye capture is side-by-side; forcing phone layout sbs")
         cfg.phone.layout = "sbs"
-    if cfg.phone.capture_source not in ("test", "screen", "camera", "game", "openxr"):
+    if cfg.phone.capture_source not in ("test", "screen", "camera", "game", "openxr", "steamvr"):
         warnings.append(f"unknown capture source {cfg.phone.capture_source!r}; using test")
         cfg.phone.capture_source = "test"
     if cfg.phone.capture_source == "openxr" and not cfg.openxr.enabled:

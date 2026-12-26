@@ -1716,7 +1716,7 @@ class SettingsDialog(QDialog):
             "Capture source",
             self._choice_field(
                 "phone.capture_source",
-                ["test", "screen", "camera", "game", "openxr"],
+                ["test", "screen", "camera", "game", "openxr", "steamvr"],
             ),
             advanced=True,
         )

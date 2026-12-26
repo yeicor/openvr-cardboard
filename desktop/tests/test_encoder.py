@@ -302,6 +302,34 @@ def test_cpu_encoder_command_uses_libx264_realtime_options():
     assert any("repeat-headers=1" in argument for argument in command)
 
 
+def test_encoder_prepare_buffer_handles_arrays_and_images():
+    import numpy as np
+    from PIL import Image
+
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        4,
+        2,
+        15,
+        bitrate_mbps=1,
+        ffmpeg="/bin/true",
+        encoder="libx264",
+    )
+    encoder._use_i420 = False
+    array = np.arange(4 * 2 * 3, dtype=np.uint8).reshape(2, 4, 3)
+    assert bytes(encoder._prepare_buffer(array)) == array.tobytes()
+    assert bytes(encoder._prepare_buffer(Image.fromarray(array, mode="RGB"))) == array.tobytes()
+    rgba = np.dstack([array, np.full((2, 4, 1), 255, dtype=np.uint8)])
+    assert bytes(encoder._prepare_buffer(rgba)) == array.tobytes()
+    gray = array[:, :, 0]
+    expected = np.repeat(gray[:, :, None], 3, axis=2)
+    assert bytes(encoder._prepare_buffer(gray)) == expected.tobytes()
+
+    cropped = np.full((3, 6, 3), 7, dtype=np.uint8)
+    prepared = np.frombuffer(encoder._prepare_buffer(cropped), dtype=np.uint8)
+    assert prepared.reshape(2, 4, 3).tolist() == cropped[:2, :4].tolist()
+
+
 def test_encoder_start_and_close_are_serialized(monkeypatch):
     import io
     import threading

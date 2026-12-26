@@ -15,9 +15,6 @@ class FakeState:
     driver: str = ""
     driver_backup: str = ""
     openxr_active_runtime: str = ""
-    steamvr_launcher: str = ""
-    steamvr_settings: str = ""
-    steamvr_compositor: str = ""
 
 
 def test_parser_defaults_to_install():
@@ -133,20 +130,3 @@ def test_missing_default_openxr_prefix_is_reported(monkeypatch, capsys):
     assert installer.main(["install", "--no-driver"]) == 0
     assert captured["register_openxr"] is False
     assert "No bundled OpenXR runtime" in capsys.readouterr().err
-
-
-def test_install_reports_linux_steamvr_compatibility_changes(monkeypatch, capsys):
-    def fake_install(**kwargs):
-        return FakeState(
-            True,
-            driver="/steamvr/driver",
-            steamvr_launcher="/steamvr/bin/linux64/vrcompositor-launcher.sh",
-            steamvr_settings="/steamvr/config/steamvr.vrsettings",
-            steamvr_compositor="/steamvr/bin/linux64/vrcompositor",
-        )
-
-    monkeypatch.setattr(installer, "install", fake_install)
-    assert installer.main(["install", "--no-openxr"]) == 0
-    output = capsys.readouterr().out
-    assert "desktop-mode compatibility fixes" in output
-    assert "uninstall" in output

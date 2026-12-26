@@ -583,17 +583,19 @@ class FfmpegVideoEncoder:
         except Exception:
             return ""
 
-    def _prepare(self, image) -> bytes:
-        if hasattr(image, "convert"):
-            image = image.convert("RGB")
+    def _prepare_buffer(self, image) -> memoryview:
+        if hasattr(image, "mode"):
+            if image.mode != "RGB":
+                image = image.convert("RGB")
             array = np.asarray(image, dtype=np.uint8)
         else:
-            array = np.asarray(image)
+            array = image if isinstance(image, np.ndarray) else np.asarray(image)
             if array.ndim == 2:
-                array = np.stack([array] * 3, axis=-1)
-            elif array.shape[2] == 4:
+                array = np.repeat(array[:, :, None], 3, axis=2)
+            elif array.ndim == 3 and array.shape[2] == 4:
                 array = array[:, :, :3]
-            array = np.ascontiguousarray(array, dtype=np.uint8)
+            if array.dtype != np.uint8 or not array.flags.c_contiguous:
+                array = np.ascontiguousarray(array, dtype=np.uint8)
         height, width = array.shape[:2]
         if (width, height) != (self.width, self.height):
             # Keep the stream stable if a source changes size. Crop is cheaper
@@ -607,8 +609,13 @@ class FfmpegVideoEncoder:
             import cv2
 
             yuv = cv2.cvtColor(array, cv2.COLOR_RGB2YUV_I420)
-            return np.ascontiguousarray(yuv).tobytes()
-        return array.tobytes()
+            if not yuv.flags.c_contiguous:
+                yuv = np.ascontiguousarray(yuv)
+            return memoryview(yuv).cast("B")
+        return memoryview(array).cast("B")
+
+    def _prepare(self, image) -> bytes:
+        return bytes(self._prepare_buffer(image))
 
     def encode(self, image, timeout: float = 0.25) -> list[EncodedPacket]:
         """Submit one frame and return the encoded packets that are ready."""
@@ -619,7 +626,7 @@ class FfmpegVideoEncoder:
         if process.poll() is not None:
             self._error = self._stderr or self._error or "ffmpeg exited"
             raise EncoderError(self._error)
-        payload = self._prepare(image)
+        payload = self._prepare_buffer(image)
         try:
             process.stdin.write(payload)
             process.stdin.flush()
