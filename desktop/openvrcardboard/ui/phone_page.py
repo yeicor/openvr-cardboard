@@ -24,7 +24,7 @@ class PhonePage(QWidget):
 
     video_toggle_requested = Signal()
     recenter_requested = Signal()
-    calibrate_phone_requested = Signal()
+    setup_requested = Signal()
     pairing_guide_requested = Signal()
     forget_phones_requested = Signal()
     settings_requested = Signal()
@@ -109,9 +109,13 @@ class PhonePage(QWidget):
         camera_card.add_widget(self.camera_detail)
         camera_actions = QHBoxLayout()
         camera_actions.setContentsMargins(0, 4, 0, 0)
-        self.calibrate_button = QPushButton("Calibrate phone camera…")
-        self.calibrate_button.clicked.connect(self.calibrate_phone_requested.emit)
-        camera_actions.addWidget(self.calibrate_button)
+        self.setup_calibration_button = QPushButton("Calibration on Setup…")
+        self.setup_calibration_button.setProperty("variant", "ghost")
+        self.setup_calibration_button.setToolTip(
+            "Phone camera calibration lives in the Setup hub."
+        )
+        self.setup_calibration_button.clicked.connect(self.setup_requested.emit)
+        camera_actions.addWidget(self.setup_calibration_button)
         camera_actions.addStretch(1)
         camera_card.add_layout(camera_actions)
         layout.addWidget(camera_card)
@@ -145,7 +149,7 @@ class PhonePage(QWidget):
         self.guide_button.setEnabled(not self._busy)
         self.video_button.setEnabled(not self._busy)
         self.recenter_button.setEnabled(not self._busy)
-        self.calibrate_button.setEnabled(not self._busy)
+        self.setup_calibration_button.setEnabled(not self._busy)
         self.forget_button.setEnabled(not self._busy and self._paired > 0)
 
     def update_status(self, status, tracking: dict, runtime) -> None:
@@ -260,7 +264,7 @@ class PhonePage(QWidget):
                 "releases its webcam while fresh phone frames arrive and reopens "
                 f"it after the phone stops. {calibration_count} saved calibration(s)."
             )
-        self.calibrate_button.setEnabled(not self._busy)
+        self.setup_calibration_button.setEnabled(not self._busy)
 
         # -- Paired phones ---------------------------------------------------
         paired = 0

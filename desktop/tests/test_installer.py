@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openvrcardboard import installer
-from openvrcardboard.integration import IntegrationError
+from openvrcardboard.integration import InstallState, IntegrationError
 
 
 @dataclass
@@ -26,14 +26,36 @@ def test_parser_defaults_to_install():
 
 
 def test_status_prints_a_short_message_when_not_installed(monkeypatch, capsys):
-    monkeypatch.setattr(installer, "status", lambda path: FakeState(False))
+    monkeypatch.setattr(installer, "status", lambda path, **kwargs: FakeState(False))
     assert installer.main(["status"]) == 0
     assert "not installed" in capsys.readouterr().out
 
 
+def test_status_reports_foreign_files_left_untouched(monkeypatch, capsys):
+    monkeypatch.setattr(
+        installer,
+        "status",
+        lambda path, **kwargs: InstallState(
+            foreign_driver="/steamvr/drivers/openvrcardboard",
+            foreign_openxr_runtime="/home/me/.config/openxr/1/active_runtime.json",
+        ),
+    )
+    assert installer.main(["status"]) == 0
+    output = capsys.readouterr().out
+    assert "not installed" in output
+    assert (
+        "Existing SteamVR driver left untouched: "
+        "/steamvr/drivers/openvrcardboard"
+    ) in output
+    assert (
+        "Existing OpenXR runtime registration left untouched: "
+        "/home/me/.config/openxr/1/active_runtime.json"
+    ) in output
+
+
 def test_status_prints_json_when_installed(monkeypatch, capsys):
     monkeypatch.setattr(
-        installer, "status", lambda path: FakeState(True, driver="/steamvr/driver")
+        installer, "status", lambda path, **kwargs: FakeState(True, driver="/steamvr/driver")
     )
     assert installer.main(["status", "--state", "/tmp/state.json"]) == 0
     output = capsys.readouterr().out
@@ -43,7 +65,7 @@ def test_status_prints_json_when_installed(monkeypatch, capsys):
 
 def test_uninstall_is_a_noop_when_not_installed(monkeypatch, capsys):
     calls = []
-    monkeypatch.setattr(installer, "status", lambda path: FakeState(False))
+    monkeypatch.setattr(installer, "status", lambda path, **kwargs: FakeState(False))
     monkeypatch.setattr(installer, "uninstall", lambda **kwargs: calls.append(kwargs))
     assert installer.main(["uninstall"]) == 0
     assert calls == []
@@ -52,13 +74,43 @@ def test_uninstall_is_a_noop_when_not_installed(monkeypatch, capsys):
 
 def test_uninstall_removes_an_installed_integration(monkeypatch, capsys):
     calls = []
-    monkeypatch.setattr(installer, "status", lambda path: FakeState(True))
+    monkeypatch.setattr(installer, "status", lambda path, **kwargs: FakeState(True))
     monkeypatch.setattr(installer, "uninstall", lambda **kwargs: calls.append(kwargs))
     assert installer.main(["uninstall", "--force", "--state", "/tmp/state.json"]) == 0
     assert calls == [
-        {"state_path": Path("/tmp/state.json"), "force": True}
+        {
+            "state_path": Path("/tmp/state.json"),
+            "force": True,
+            "steamvr": None,
+            "config_home": None,
+        }
     ]
     assert "Removed" in capsys.readouterr().out
+
+
+def test_uninstall_reports_remaining_conflicts_and_backups(
+    monkeypatch, capsys, tmp_path
+):
+    manifest = tmp_path / "openvrcardboard_runtime.json"
+    manifest.write_text(
+        '{"runtime": {"name": "OpenVR Cardboard Monado"}}', encoding="utf-8"
+    )
+    remaining = InstallState(openxr_manifest=str(manifest))
+    monkeypatch.setattr(
+        installer,
+        "status",
+        lambda path, **kwargs: InstallState(
+            openxr_manifest=str(manifest)
+        ),
+    )
+    monkeypatch.setattr(
+        installer, "uninstall", lambda **kwargs: remaining
+    )
+    assert installer.main(["uninstall"]) == 0
+    output = capsys.readouterr().out
+    assert "Conflicting files or backups remain" in output
+    assert '"cleanup_available": true' in output
+    assert "Removed the SteamVR driver" not in output
 
 
 def test_install_skips_steamvr_when_it_is_not_installed(monkeypatch, capsys, tmp_path):

@@ -118,7 +118,7 @@ The Android APK is signed with the project release key so updates install over
 each other; debug and release builds are not interchangeable.
 
 The installer registers the driver in the detected SteamVR installation and
-records every change so it can be undone:
+records every change so it can be fully undone:
 
 ```text
 Windows:  OpenVR-Cardboard-<version>-Setup.exe
@@ -128,14 +128,19 @@ Linux:    ./openvrcardboard-install
           ./openvrcardboard-install status
           ./openvrcardboard-demo
 AppImage: ./openvrcardboard-*.AppImage install
+          ./openvrcardboard-*.AppImage uninstall
           ./openvrcardboard-*.AppImage demo
 ```
 
-The portable installer backs up any previous `openvrcardboard` driver folder
-and restores it on uninstall. It only writes the SteamVR driver (plus its
-backup under the SteamVR directory), app-config files for integration state,
-the runtime manifest and backups, and, on Linux, the user's OpenXR/Monado
-configuration.
+The portable installer backs up any previous driver folder and existing
+OpenXR/Monado files before replacing them, and restores them on uninstall. A
+driver folder belonging to another application is left untouched unless you
+opt in with `--force` after checking what is there; the same install, repair
+and full clean uninstall actions are available in the desktop app under
+**Setup → SteamVR & OpenXR integration…**. The installer only writes the
+SteamVR driver (plus its backup under the SteamVR directory), app-config files
+for integration state, the runtime manifest and backups, and, on Linux, the
+user's OpenXR/Monado configuration.
 
 ## Quick start with a free OpenXR demo
 
@@ -172,11 +177,15 @@ The app opens a window with a camera preview and status badges. The driver
 badge turns green when SteamVR answers on `127.0.0.1:39100`.
 
 The window stays deliberately simple: **Setup** shows the preview, your next
-step and only checks that need attention; **Phone** holds pairing and video.
-The top bar has **Start/Stop tracking** and **Settings**, while **More** opens
-Tools, Diagnostics, SteamVR/OpenXR integration, save and About. Settings shows
-Camera, Tracking and Phone first; turn on **Advanced options** for tuning,
-boards, display, gamepad, driver, OpenXR and interface settings.
+step, only checks that need attention and the **Setup & integration** hub for
+calibration, printing, related settings and SteamVR/OpenXR management;
+**Phone** holds pairing, paired-phone management and video; **Diagnostics**
+shows live status and logs. The top bar also has **Start/Stop tracking** and
+**Settings**, while **More** contains save configuration, About and Quit.
+Settings shows Camera, Tracking and Phone first; turn on **Advanced options**
+for board, display, gamepad, driver, OpenXR and interface tuning. Related
+Settings pages link back to the canonical Setup hub or Phone page instead of
+duplicating actions.
 
 ### 3. Print and mount the tracking boards
 
@@ -196,9 +205,9 @@ markers to print.
 
 Packaged builds ship printable sheets at `markers/boards.pdf` and
 `markers/boards.html` inside the installed folder (Windows:
-`C:\Program Files\OpenVR Cardboard\markers`). In the app, use **Tools →
-Generate printable marker boards…** to write the sheets and the per-marker PNGs
-to a folder. From a source checkout you can also run:
+`C:\Program Files\OpenVR Cardboard\markers`). In the app, use **Setup → Print
+marker boards…** to write the sheets and the per-marker PNGs to a folder. From
+a source checkout you can also run:
 
 ```bash
 python scripts/generate_markers.py
@@ -223,11 +232,10 @@ Boards**; the app composes the object pose from the board pose.
 
 ### 4. Calibrate the camera (recommended)
 
-1. Print a chessboard with **9×6 inner corners** and 25 mm squares. **Tools →
-   Generate calibration board…** writes a printable HTML sheet on A4/Letter
+1. Print a chessboard with **9×6 inner corners** and 25 mm squares. **Setup →
+   Print calibration board…** writes a printable HTML sheet on A4/Letter
    landscape at the configured size if you do not already have one.
-2. In the app choose **Tools → Calibrate camera…** (or **Settings → Camera →
-   Calibrate camera…**).
+2. In the app choose **Setup → Calibrate camera…**.
 3. Show the board at the centre, corners, close up and at an angle. The wizard
    captures automatically when the board is still and has moved to a new pose.
 4. Collect at least 12 views, then choose **Calibrate and save…**.
@@ -235,7 +243,7 @@ Boards**; the app composes the object pose from the board pose.
 The result is written to `camera_calibration.json` in the app configuration
 directory and used immediately. Recalibrate whenever the camera moves, the
 focus changes or the resolution changes. With phone camera mode connected, use
-**Tools → Calibrate phone camera…** to store a separate profile keyed by the
+**Setup → Calibrate phone camera…** to store a separate profile keyed by the
 reported phone and Camera2 ID in `phone_calibrations.json`. A command-line
 workflow is also available:
 
@@ -423,10 +431,10 @@ stereo video. For a phone-only HMD:
    routed networks or blocked broadcasts.
 4. Recenter after putting the headset on.
 
-**Settings → Phone** holds the discovery/USB-bridge toggles, paired-phone count
-and **Forget paired phones** action; **Tools → Forget paired phones…** does the
-same. The manual mode fields match the desktop's **Advanced connection (manual /
-Tailscale)** section.
+The **Phone** page shows the paired-phone count and the **Forget paired phones**
+action. **Settings → Phone** holds the discovery/USB-bridge toggles and links
+to that page for paired-phone management. The manual mode fields match the
+desktop's **Advanced connection (manual / Tailscale)** section.
 
 Defaults are 1200×1080 per eye (2400×1080 side-by-side) at 120 FPS. On a machine
 with an NVIDIA GPU and ffmpeg, the desktop encodes HEVC (or AV1) with NVENC and
@@ -490,7 +498,7 @@ quality settings: `phone.camera_bitrate_mbps` (default 40 Mbps) for the phone
 upload and `phone.bitrate_mbps` (default 40 Mbps) for the headset video. USB
 is recommended via the automatic `adb reverse` bridge, or use USB tethering
 with internet sharing in manual mode; raise the camera bitrate to 60–80 Mbps
-on USB. The app reports its device, Camera2 ID and lens name so **Tools →
+on USB. The app reports its device, Camera2 ID and lens name so **Setup →
 Calibrate phone camera…** can keep a separate intrinsics profile per phone and
 rear/front lens.
 
@@ -711,7 +719,7 @@ archive. Each successful run also publishes one consolidated
 | Hands/body unavailable | MediaPipe needs Python 3.12+ and the `tracking` extra; check `openvrcardboard --self-test`. |
 | Gamepad not detected | pygame-ce installed? Correct index? `/dev/input` permissions? Reconnect the pad and wait 2 s. |
 | Phone reports `No desktop found` | Desktop app running with discovery enabled, same Wi‑Fi/Ethernet subnet, firewall allows UDP/TCP `39103`, router AP isolation off; for USB check `adb devices` and `adb reverse --list` include `tcp:39103`; or enable manual mode for Tailscale. |
-| Pairing prompt missing or fails | Check the desktop confirmation dialog (it may be behind the window), confirm the same 6-digit code on both screens, avoid a concurrent pairing (`pair_busy`); use **Tools → Forget paired phones…** if trust state is stale. |
+| Pairing prompt missing or fails | Check the desktop confirmation dialog (it may be behind the window), confirm the same 6-digit code on both screens, avoid a concurrent pairing (`pair_busy`); use **Phone → Forget paired phones** if trust state is stale. |
 | Phone IMU not seen | LAN: PC IP, UDP `39101`, firewall, AP isolation, phone on the same subnet. USB: `adb reverse --list` includes `tcp:39101` (IMU uses TCP framing over USB) and the desktop USB bridge is active. |
 | Phone video not seen | TCP `8765` (or its USB reverse entry), pairing mismatch, server started, capture source/test pattern. |
 | SteamVR app plays but phone stays black | Set `phone.capture_source` to `steamvr`, keep the desktop app running, start SteamVR and a VR app, and check that `/tmp/openvrcardboard-steamvr-frames-<uid>` exists. |

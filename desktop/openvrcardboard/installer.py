@@ -29,10 +29,34 @@ from .integration import (
 
 
 def _print_state(state) -> None:
-    if not state.installed:
+    cleanup = bool(getattr(state, "cleanup_available", state.installed))
+    if not state.installed and not cleanup:
         print("OpenVR Cardboard integration is not installed.")
+        for label, attribute in (
+            ("SteamVR driver", "foreign_driver"),
+            ("OpenXR runtime registration", "foreign_openxr_runtime"),
+            ("Monado configuration", "foreign_monado_config"),
+        ):
+            path = str(getattr(state, attribute, "") or "")
+            if path:
+                print(f"Existing {label} left untouched: {path}")
         return
-    print(json.dumps(asdict(state), indent=2, sort_keys=True))
+    payload = asdict(state)
+    payload["installed"] = bool(state.installed)
+    for name in (
+        "driver_present",
+        "openxr_registered",
+        "monado_configured",
+        "openxr_manifest_present",
+        "driver_backup_present",
+        "openxr_active_backup_present",
+        "monado_config_backup_present",
+        "cleanup_available",
+    ):
+        value = getattr(state, name, None)
+        if isinstance(value, bool):
+            payload[name] = value
+    print(json.dumps(payload, indent=2, sort_keys=True))
 
 
 def _default_driver_source() -> Optional[Path]:
@@ -128,15 +152,47 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         if args.command == "status":
-            _print_state(status(state_path))
+            _print_state(
+                status(
+                    state_path,
+                    steamvr=args.steamvr,
+                    config_home=config_home,
+                )
+            )
             return 0
         if args.command == "uninstall":
-            current = status(state_path)
-            if not current.installed:
-                print("OpenVR Cardboard integration is not installed.")
+            current = status(
+                state_path,
+                steamvr=args.steamvr,
+                config_home=config_home,
+            )
+            if not bool(
+                getattr(current, "cleanup_available", current.installed)
+            ):
+                _print_state(current)
                 return 0
-            uninstall(state_path=state_path, force=args.force)
-            print("Removed the SteamVR driver and restored the OpenXR runtime.")
+            remaining = uninstall(
+                state_path=state_path,
+                force=args.force,
+                steamvr=args.steamvr,
+                config_home=config_home,
+            )
+            if remaining is not None and bool(
+                getattr(
+                    remaining,
+                    "cleanup_available",
+                    remaining.installed,
+                )
+            ):
+                print(
+                    "Conflicting files or backups remain; re-run with --force "
+                    "to replace them and finish the clean uninstall."
+                )
+                _print_state(remaining)
+            else:
+                print(
+                    "Removed the SteamVR driver and restored the OpenXR runtime."
+                )
             return 0
 
         driver_source: Optional[Path] = None

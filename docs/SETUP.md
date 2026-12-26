@@ -28,13 +28,22 @@ Python and CMake steps below.
   then run the AppImage.
 
 The portable installer auto-detects SteamVR, copies the bundled driver, backs
-up any previous `openvrcardboard` driver folder, registers the bundled OpenXR
-runtime and writes the Monado `remote` configuration. On Linux without
-SteamVR it skips the driver and still registers OpenXR, which is sufficient
-for OpenXR applications.
-`openvrcardboard-install status` shows what is installed.
-`openvrcardboard-install uninstall` restores the previous driver and OpenXR
-configuration and removes every file the installer added.
+up any previous driver folder before replacing it, registers the bundled OpenXR
+runtime and writes the Monado `remote` configuration. On Linux without SteamVR
+it skips the driver and still registers OpenXR, which is sufficient for OpenXR
+applications. Existing OpenXR/Monado files are backed up before being updated.
+A driver folder at the destination that belongs to another application is left
+untouched during a normal install; pass `--force` only after checking what is
+there to back up and replace it.
+`openvrcardboard-install status` shows the recorded and actual on-disk state,
+including any foreign files left untouched.
+`openvrcardboard-install uninstall` performs a full clean uninstall: it removes
+the driver and generated files, restores the previous driver and OpenXR/Monado
+configuration from backups, and deletes empty backup folders. If conflicting
+files or backups remain it reports them; re-run with `--force` to replace those
+conflicts after checking them. The desktop app exposes the same install, repair
+and full clean uninstall actions under **Setup → SteamVR & OpenXR
+integration…**.
 
 The installer only writes the SteamVR driver (and its backup under the
 SteamVR directory), app-config files for integration state, the runtime
@@ -168,11 +177,15 @@ batches the EKF, projection and PnP scoring hot paths behind minimal Python
 calls. If no C compiler is available, installation still succeeds and the app
 uses the pure-Python/OpenCV fallback automatically.
 
-The desktop window has two tabs: **Setup** (camera preview, next step and only
-checks needing attention) and **Phone** (pairing and video). Start/Stop
-tracking and Settings sit in the top bar; **More** contains Tools, Diagnostics,
-SteamVR/OpenXR integration, save and About. Settings leads with Camera,
-Tracking and Phone, with the remaining sections under **Advanced options**.
+The desktop window has three tabs: **Setup** (camera preview, next step, only
+checks needing attention and the **Setup & integration** hub for calibration,
+printing, settings links and SteamVR/OpenXR management), **Phone** (pairing,
+paired-phone management and video) and **Diagnostics** (live status and logs).
+Start/Stop tracking and Settings sit in the top bar; **More** contains save
+configuration, About OpenVR Cardboard and Quit. Settings leads with Camera,
+Tracking and Phone, with the remaining sections under **Advanced options**;
+related settings link to the canonical Setup hub or Phone page rather than
+duplicating actions.
 
 On Linux/Windows it also attempts to build the optional
 `openvrcardboard._cuda` extension from `desktop/openvrcardboard/_cuda.cu` with
@@ -254,8 +267,10 @@ Use `openvrcardboard --print-config` to inspect the effective values and
 
 ### OpenXR integration
 
-The portable installer registers the bundled Monado runtime as the user's
-active OpenXR runtime and writes a Monado `remote` configuration. When
+The portable installer or **Setup → SteamVR & OpenXR integration…** registers
+the bundled Monado runtime as the user's active OpenXR runtime and writes a
+Monado `remote` configuration; the integration dialog backs up any existing
+runtime registration first and restores it on uninstall. When
 `openxr.enabled` is true — it is enabled automatically when
 `phone.capture_source` is `openxr` — the desktop app starts the bundled
 `monado-service` and stops it on exit. Other OpenXR applications launched while
@@ -297,8 +312,7 @@ and four 40 mm markers at ±70 mm horizontally and ±26 mm vertically, giving a
 project's custom 3×3 dictionary, whose larger modules survive distance and
 motion blur better than a 4×4 or 5×5 tag at the same physical size. Packaged
 builds include the same sheets in their `markers` folder. In the app, choose
-**Tools → Generate printable marker boards…**; for a source checkout or custom
-geometry:
+**Setup → Print marker boards…**; for a source checkout or custom geometry:
 
 ```bash
 python3 scripts/generate_markers.py
@@ -432,9 +446,9 @@ minute.
 1. Print a chessboard with **9×6 inner corners** (10×7 squares) and 25 mm
    squares on A4/Letter landscape. Any board works if you enter its real
    geometry.
-2. In the app choose **Tools → Calibrate camera…** or **Settings → Camera →
-   Calibrate camera…**. The wizard opens the configured camera and
-   shows a live preview.
+2. In the app choose **Setup → Calibrate camera…** (or use **Print calibration
+   board…** there first). The wizard opens the configured camera and shows a
+   live preview.
 3. Show the whole board at the centre, near the corners, close up and tilted.
    The wizard captures automatically when the board is still and has moved to a
    new pose. The progress bar shows accepted views.
@@ -465,7 +479,7 @@ Phone-camera intrinsics are stored per camera instead of in the local webcam
 file, so switching phones or lenses never overwrites another device's profile.
 Start the desktop with phone camera mode enabled, connect the Android app in
 **Camera** mode with the desired **Rear** or **Front** lens selected, then
-choose **Tools → Calibrate phone camera…** while the phone is streaming. The
+choose **Setup → Calibrate phone camera…** while the phone is streaming. The
 wizard uses the running phone receiver, reports the detected camera name, and
 stores the result under `phone:<device>:<camera_id>` in
 `camera.phone_calibration_file` (default `phone_calibrations.json` in the app
@@ -571,9 +585,9 @@ six-digit code: approve it with **Pair** on the phone dialog and with **Pair**
 in the desktop's **Pair with phone** dialog. Confirming on both sides issues a
 per-phone bearer token, remembered by the desktop in `phone_peers.json` and by
 the phone under that desktop's identity. Later starts authenticate silently
-without a code. The desktop's **Settings → Phone → Remembered phones** shows the
-count and has **Forget paired phones**; **Tools → Forget paired phones…** does
-the same. Only pair when the code matches on both screens.
+without a code. The desktop's **Phone** page shows the paired-phone count and
+has **Forget paired phones**; **Settings → Phone → Remembered phones** links
+there. Only pair when the code matches on both screens.
 
 `phone.capture_source` chooses the video shown by the phone: `test`, `screen`,
 `camera`, `game`, `openxr` or `steamvr`. On KDE Wayland, `screen` uses KWin's
@@ -638,7 +652,7 @@ port. Quality is the priority: `phone.camera_bitrate_mbps`
 (default 40 Mbps) controls the phone upload, and `phone.bitrate_mbps` (default
 40 Mbps) controls the desktop-to-phone headset stream. Raise either on USB or a
 clean 5 GHz link. The phone reports its horizontal FOV, Camera2 ID and camera
-name during the handshake; a **Tools → Calibrate phone camera…** profile takes
+name during the handshake; a **Setup → Calibrate phone camera…** profile takes
 precedence over the FOV estimate and is stored per lens, so rear and front each
 have their own calibration. Mount the phone close to where the webcam was,
 because the configured camera position and rotation still define the
@@ -683,7 +697,8 @@ custom 3×3 board dictionary and marker-aware camera control; an older
 `config.json` is ignored and the app starts from defaults rather than migrating
 older single-marker or body-marker settings. Paired phones are stored in
 `phone_peers.json` next to `config.json` (stable `desktop_id`, `desktop_name`
-and trusted peer tokens); **Forget paired phones** clears that file's peers.
+and trusted peer tokens); **Forget paired phones** on the Phone page clears
+that file's peers.
 Configuration validation warns and disables discovery if
 `phone.discovery_port` collides with `phone.imu_port`, `phone.video_port`,
 `phone.camera_port`, or (while OpenXR is enabled) `openxr.capture_port`.
@@ -867,7 +882,7 @@ manual.
 | Gamepad not detected | pygame installed? Correct index? `/dev/input` permissions? Reconnect pad and wait 2 s. |
 | Phone reports `No desktop found` | Desktop app running with **Allow phones to discover this desktop** enabled; phone and PC on the same Wi-Fi/Ethernet subnet; firewall allows UDP/TCP `39103`; router AP isolation off. For USB, `adb devices` shows `device` and `adb reverse --list` includes `tcp:39103`. Otherwise enable **Manual host and ports** for Tailscale/routed networks. |
 | Pairing prompt missing or times out | Desktop approval dialog may be behind another window; another phone is pairing (`pair_busy`); the request was cancelled; or Android 17 **Nearby devices** permission is denied. |
-| Pairing code/proof fails | Confirm the same six-digit code on both screens and retry. Use **Tools → Forget paired phones…** (or **Settings → Phone → Remembered phones → Forget paired phones**) if a stale trust entry is suspected; the phone then pairs again automatically. |
+| Pairing code/proof fails | Confirm the same six-digit code on both screens and retry. Use **Phone → Forget paired phones** if a stale trust entry is suspected; the phone then pairs again automatically. |
 | Phone IMU not seen | LAN: PC/phone IP, UDP `39101`, firewall, AP isolation, same subnet. USB: `adb reverse --list` must list `tcp:39101` and the desktop USB bridge must be enabled; USB uses TCP-framed IMU. |
 | Phone video not seen | TCP `8765` (or its USB reverse entry), pairing mismatch, server started, capture source/test pattern. |
 | SteamVR app plays but phone stays black | Set `phone.capture_source` to `steamvr`, keep the desktop app running, start SteamVR and a VR app, and check that `/tmp/openvrcardboard-steamvr-frames-<uid>` exists. |
@@ -877,7 +892,7 @@ manual.
 | Phone reports `USB TCP setup failed` | The `adb reverse` tunnel for `39101` is missing or USB debugging disconnected; enable the desktop USB bridge and check `adb reverse --list`. |
 | Video lag | Use 5 GHz, lower `phone.fps`, `width/height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
-| SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
+| SteamVR crashes after install | Use **Setup → SteamVR & OpenXR integration… → Remove integration** (or `openvrcardboard-install uninstall`) to restore the previous driver, and check that the driver architecture matches SteamVR (64-bit). |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
 | OpenXR app sees no tracking | Is the desktop app running with `openxr.enabled`? Check `openvrcardboard-install status` and the `monado-service.log` next to the app config. |
 | OpenXR app plays but the phone stays black | Launch it through `openvrcardboard-openxr`, set `phone.capture_source` to `openxr`, and check that port `39102` is free. |
@@ -891,7 +906,16 @@ Logs:
 
 ## 12. Uninstall
 
-Portable package:
+In the desktop app, open **Setup → SteamVR & OpenXR integration…** and press
+**Remove integration** for a full clean uninstall. It removes the SteamVR
+driver and OpenXR/Monado files added by OpenVR Cardboard, restores original
+files from backups, and deletes the integration state and empty backup folders.
+If unrelated files still conflict with the driver or OpenXR/Monado paths, they
+are left untouched first; enable **Replace conflicting files** only after
+checking them, then press **Remove integration** again to replace them from the
+saved backups or remove them.
+
+Portable package command line:
 
 ```bash
 ./openvrcardboard-install uninstall
@@ -902,7 +926,8 @@ openvrcardboard-install.exe uninstall        # Windows
 This removes `<SteamVR>/drivers/openvrcardboard`, restores a previous driver
 from `<SteamVR>/.openvrcardboard-backups/`, restores or deletes the active
 OpenXR runtime and Monado configuration, and removes the integration state.
-Restart SteamVR afterwards.
+Conflicting files or backups left untouched are reported; pass `--force` to
+replace them. Restart SteamVR afterwards.
 
 Source install:
 

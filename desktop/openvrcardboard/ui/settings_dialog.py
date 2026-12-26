@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -174,6 +174,8 @@ class _Section:
 class SettingsDialog(QDialog):
     """Edits every configuration section with a navigation rail and pages."""
 
+    navigation_requested = Signal(str)
+
     def __init__(
         self,
         config: AppConfig,
@@ -188,6 +190,7 @@ class SettingsDialog(QDialog):
         self.runtime = runtime
         self.base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
         self.initial_section = initial_section
+        self.navigation_target: Optional[str] = None
         self._bindings: dict[str, _Binding] = {}
         self._advanced_sections: list[QWidget] = []
         self._loading = True
@@ -231,7 +234,6 @@ class SettingsDialog(QDialog):
 
         self._load_bindings(self._base_config)
         self._sync_presets()
-        self._sync_paired_phones()
         self._loading = False
         self._refresh_camera_modes()
         self._apply_advanced_visibility(self.show_advanced.isChecked())
@@ -363,6 +365,12 @@ class SettingsDialog(QDialog):
         if 0 <= row < len(self.section_keys):
             return self.section_keys[row]
         return ""
+
+    def _navigate(self, target: str) -> None:
+        """Close Settings and open the canonical page or dialog *target*."""
+        self.navigation_target = target
+        self.navigation_requested.emit(target)
+        self.reject()
 
     # ------------------------------------------------------------------
     # Widget + binding helpers
@@ -602,7 +610,6 @@ class SettingsDialog(QDialog):
         finally:
             self._loading = False
         self._refresh_camera_modes()
-        self._sync_paired_phones()
         if current:
             self.select_section(current)
 
@@ -692,16 +699,18 @@ class SettingsDialog(QDialog):
 
         calibration = section(
             "Calibration & printed chessboard",
-            "Print the calibration chessboard at 100% / actual size, measure a "
-            "square, then collect views from varied angles in the wizard.",
+            "Print the calibration chessboard at 100% / actual size and measure "
+            "a square; run the wizard from the Setup hub.",
         )
-        self.calibrate_button = QPushButton("Calibrate camera…")
-        self.calibrate_button.clicked.connect(self._calibrate_clicked)
+        self.calibration_setup_button = QPushButton("Open calibration on Setup…")
+        self.calibration_setup_button.clicked.connect(
+            lambda: self._navigate("overview")
+        )
         calibration.row(
-            "Camera calibration wizard",
-            self.calibrate_button,
-            "Measures lens distortion and focal length. Recalibrate whenever "
-            "the camera, resolution or focus distance changes.",
+            "Camera calibration",
+            self.calibration_setup_button,
+            "Measures lens distortion and focal length on the Setup page. "
+            "Recalibrate whenever the camera, resolution or focus changes.",
         )
         self.camera_board_cols = self._int_field(
             "camera.calibration_board_cols", 3, 20, " cols"
@@ -991,45 +1000,6 @@ class SettingsDialog(QDialog):
             self._set_camera_custom_visible(True)
         finally:
             self._updating_camera_mode = False
-
-    def _calibrate_clicked(self) -> None:
-        if self.runtime is None:
-            QMessageBox.information(
-                self,
-                "Calibrate camera",
-                "Open Settings from the main window to run the camera "
-                "calibration wizard.",
-            )
-            return
-        from .calibration_dialog import CalibrationDialog
-
-        was_running = bool(self.runtime.tracking.running)
-        if was_running:
-            self.runtime.stop_tracking()
-        try:
-            try:
-                camera_config = self.result_config().camera
-            except Exception:
-                camera_config = copy.deepcopy(self._base_config.camera)
-            dialog = CalibrationDialog(
-                camera_config,
-                base_dir=self.base_dir,
-                output=self.field("camera.calibration_file").text().strip() or None,
-                parent=self,
-            )
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                if dialog.calibration_file:
-                    self.field("camera.calibration_file").setText(
-                        str(dialog.calibration_file)
-                    )
-                self.camera_board_cols.setValue(dialog.board_cols.value())
-                self.camera_board_rows.setValue(dialog.board_rows.value())
-                self.camera_board_square.setValue(dialog.square_mm.value())
-        except Exception as exc:
-            QMessageBox.critical(self, "Calibrate camera", str(exc))
-        finally:
-            if was_running and not self.runtime.tracking.running:
-                self.runtime.start_tracking()
 
     # ------------------------------------------------------------------
     # Boards page
@@ -1629,13 +1599,12 @@ class SettingsDialog(QDialog):
             self._bool_field("phone.usb_bridge"),
             "Requires adb from the Android SDK while a USB device is connected.",
         )
-        self.forget_phones_button = QPushButton("Forget paired phones")
-        self.forget_phones_button.setProperty("variant", "danger")
-        self.forget_phones_button.clicked.connect(self._forget_paired_phones)
+        self.manage_phones_button = QPushButton("Manage paired phones…")
+        self.manage_phones_button.clicked.connect(lambda: self._navigate("phone"))
         connection.row(
             "Remembered phones",
-            self.forget_phones_button,
-            "Each phone has its own token for automatic reconnects.",
+            self.manage_phones_button,
+            "Paired phones are listed and forgotten on the Phone page.",
         )
 
         camera = section(
@@ -1655,6 +1624,17 @@ class SettingsDialog(QDialog):
             "Local webcam fallback timeout",
             self._double_field("phone.camera_timeout_s", 0.1, 10.0, " s", 2),
             "How long without phone frames before reopening the local webcam.",
+        )
+        self.phone_calibration_setup_button = QPushButton(
+            "Open calibration on Setup…"
+        )
+        self.phone_calibration_setup_button.clicked.connect(
+            lambda: self._navigate("overview")
+        )
+        camera.row(
+            "Phone camera calibration",
+            self.phone_calibration_setup_button,
+            "Each phone lens keeps its own chessboard calibration in the Setup hub.",
         )
 
         stream = section(
@@ -1762,49 +1742,6 @@ class SettingsDialog(QDialog):
             "Phone camera WebSocket port",
             self._int_field("phone.camera_port", 1, 65535),
             advanced=True,
-        )
-
-    def _sync_paired_phones(self) -> None:
-        if not hasattr(self, "forget_phones_button"):
-            return
-        if self.runtime is None:
-            self.forget_phones_button.setText("Forget paired phones")
-            self.forget_phones_button.setEnabled(False)
-            self.forget_phones_button.setToolTip(
-                "Available while the desktop runtime is running."
-            )
-            return
-        try:
-            paired = int(self.runtime.pairing_store.count())
-        except Exception:
-            paired = 0
-        self.forget_phones_button.setText(f"Forget paired phones ({paired})")
-        self.forget_phones_button.setEnabled(paired > 0)
-        self.forget_phones_button.setToolTip("")
-
-    def _forget_paired_phones(self) -> None:
-        if self.runtime is None:
-            return
-        count = self.runtime.pairing_store.count()
-        if count <= 0:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Forget paired phones",
-            f"Forget {count} paired phone(s)?\n\n"
-            "Each phone will need to confirm a new 6-digit pairing code the "
-            "next time it connects.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        removed = self.runtime.clear_paired_phones()
-        self._sync_paired_phones()
-        QMessageBox.information(
-            self,
-            "Paired phones",
-            f"Forgot {removed} paired phone(s).",
         )
 
     # ------------------------------------------------------------------
@@ -1985,8 +1922,8 @@ class SettingsDialog(QDialog):
         _, section = self._page("driver")
         driver = section(
             "SteamVR driver",
-            "Poses are sent to the installed SteamVR driver. Install or remove "
-            "the driver on the Integration page of the main window.",
+            "Poses are sent to the installed SteamVR driver. Install, repair or "
+            "fully remove it from Setup & integration.",
         )
         driver.row(
             "Controller profile",
@@ -2002,6 +1939,15 @@ class SettingsDialog(QDialog):
         driver.row(
             "Generic tracker count",
             self._int_field("driver.tracker_count", 0, 16),
+        )
+        self.driver_integration_button = QPushButton("Open integration manager…")
+        self.driver_integration_button.clicked.connect(
+            lambda: self._navigate("integration")
+        )
+        driver.row(
+            "SteamVR integration",
+            self.driver_integration_button,
+            "Bundled driver installation, repair and full clean uninstall.",
         )
 
         transport = section(
@@ -2038,7 +1984,8 @@ class SettingsDialog(QDialog):
         runtime = section(
             "Bundled OpenXR runtime",
             "On Linux, OpenXR applications can use the bundled Monado runtime "
-            "alongside SteamVR games. Register it from the Integration page.",
+            "alongside SteamVR games. Register or remove it from Setup & "
+            "integration.",
         )
         runtime.row(
             "Run the bundled OpenXR runtime (Monado)",
@@ -2047,6 +1994,15 @@ class SettingsDialog(QDialog):
         runtime.row(
             "Start the Monado service with the desktop app",
             self._bool_field("openxr.manage_service"),
+        )
+        self.openxr_integration_button = QPushButton("Open integration manager…")
+        self.openxr_integration_button.clicked.connect(
+            lambda: self._navigate("integration")
+        )
+        runtime.row(
+            "OpenXR integration",
+            self.openxr_integration_button,
+            "Bundled runtime registration, repair and full clean uninstall.",
         )
 
         transport = section(

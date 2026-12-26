@@ -885,7 +885,7 @@ def evaluate_setup(
     if check_integration:
         state_file = _integration_state_path(base, integration_state_path)
         try:
-            install_state = integration.status(state_file)
+            install_state = integration.status(state_file, steamvr=steamvr)
         except Exception:
             install_state = integration.InstallState()
         try:
@@ -893,53 +893,66 @@ def evaluate_setup(
         except Exception:
             steamvr_root = None
 
-    if check_integration and install_state is not None and install_state.driver:
+    if check_integration and install_state is not None and install_state.driver_present:
         driver_path = Path(install_state.driver)
-        driver_present = driver_path.exists() and (
-            driver_path / "driver.vrdrivermanifest"
-        ).is_file()
-        if driver_present:
-            connected = bool(getattr(status, "driver_connected", False))
-            if connected:
-                summary = "Installed and connected to SteamVR"
-                guidance = "This SteamVR session is receiving tracked device poses."
-            else:
-                summary = f"Installed at {driver_path}"
-                guidance = "Start or restart SteamVR to load the driver; the "
-                "desktop will then show it as connected."
-            items.append(
-                SetupItem(
-                    id="steamvr_driver",
-                    title="SteamVR driver",
-                    state=SETUP_STATE_OK,
-                    summary=summary,
-                    guidance=guidance,
-                    action="open_integration",
-                    action_label="Integration…",
-                )
-            )
+        connected = bool(getattr(status, "driver_connected", False))
+        if connected:
+            summary = "Installed and connected to SteamVR"
+            guidance = "This SteamVR session is receiving tracked device poses."
         else:
-            items.append(
-                SetupItem(
-                    id="steamvr_driver",
-                    title="SteamVR driver",
-                    state=SETUP_STATE_WARN,
-                    summary=f"Installed path is missing: {driver_path}",
-                    guidance="Reinstall the bundled driver from the integration "
-                    "dialog, then restart SteamVR.",
-                    action="open_integration",
-                    action_label="Repair integration…",
-                )
+            summary = f"Installed at {driver_path}"
+            guidance = "Start or restart SteamVR to load the driver; the "
+            "desktop will then show it as connected."
+        items.append(
+            SetupItem(
+                id="steamvr_driver",
+                title="SteamVR driver",
+                state=SETUP_STATE_OK,
+                summary=summary,
+                guidance=guidance,
+                action="open_integration",
+                action_label="Integration…",
             )
-    elif check_integration and steamvr_root is not None:
+        )
+    elif check_integration and install_state is not None and install_state.driver:
+        driver_path = Path(install_state.driver)
         items.append(
             SetupItem(
                 id="steamvr_driver",
                 title="SteamVR driver",
                 state=SETUP_STATE_WARN,
-                summary=f"SteamVR found at {steamvr_root}, driver not installed",
-                guidance="Install the bundled driver into SteamVR from the "
-                "integration dialog (reversible), then restart SteamVR.",
+                summary=f"Installed path is missing: {driver_path}",
+                guidance="Reinstall the bundled driver from the integration "
+                "dialog, then restart SteamVR.",
+                action="open_integration",
+                action_label="Repair integration…",
+            )
+        )
+    elif check_integration and steamvr_root is not None:
+        foreign_driver = getattr(install_state, "foreign_driver", "") if install_state else ""
+        if foreign_driver:
+            summary = (
+                f"SteamVR found at {steamvr_root}, but "
+                f"{foreign_driver} belongs to another driver"
+            )
+            guidance = (
+                "Open the integration dialog to back up and replace the "
+                "existing driver folder (reversible), or keep your current "
+                "driver and skip OpenVR Cardboard's SteamVR driver."
+            )
+        else:
+            summary = f"SteamVR found at {steamvr_root}, driver not installed"
+            guidance = (
+                "Install the bundled driver into SteamVR from the integration "
+                "dialog (reversible), then restart SteamVR."
+            )
+        items.append(
+            SetupItem(
+                id="steamvr_driver",
+                title="SteamVR driver",
+                state=SETUP_STATE_WARN,
+                summary=summary,
+                guidance=guidance,
                 action="open_integration",
                 action_label="Set up integration…",
             )
@@ -974,51 +987,83 @@ def evaluate_setup(
                     action_label="OpenXR settings…",
                 )
             )
+        elif install_state.openxr_registered:
+            active = Path(install_state.openxr_active_runtime)
+            items.append(
+                SetupItem(
+                    id="openxr",
+                    title="OpenXR runtime",
+                    state=SETUP_STATE_OK,
+                    summary=f"Registered at {active}",
+                    guidance="OpenXR applications use the bundled Monado "
+                    "runtime while the desktop app is running.",
+                    action="open_integration",
+                    action_label="Integration…",
+                )
+            )
+        elif install_state.foreign_openxr_runtime:
+            active = Path(install_state.foreign_openxr_runtime)
+            on_windows = sys.platform.startswith("win")
+            bundled = None if on_windows else _bundled_openxr_prefix()
+            if on_windows:
+                guidance = (
+                    "On Windows, use SteamVR as the active OpenXR runtime or "
+                    "run the optional OpenXR demo package."
+                )
+                action_label = "Set up integration…"
+            elif bundled is not None:
+                guidance = (
+                    "Register the bundled Monado runtime to use OpenXR "
+                    "applications with this headset. The existing runtime "
+                    f"registration at {active} is backed up first and restored "
+                    "on uninstall."
+                )
+                action_label = "Register OpenXR runtime…"
+            else:
+                guidance = _missing_openxr_guidance()
+                action_label = "OpenXR setup…"
+            items.append(
+                SetupItem(
+                    id="openxr",
+                    title="OpenXR runtime",
+                    state=SETUP_STATE_WARN,
+                    summary=f"Another OpenXR runtime is registered at {active}",
+                    guidance=guidance,
+                    action="open_integration",
+                    action_label=action_label,
+                )
+            )
         elif install_state.openxr_active_runtime:
             active = Path(install_state.openxr_active_runtime)
-            if active.is_file():
-                items.append(
-                    SetupItem(
-                        id="openxr",
-                        title="OpenXR runtime",
-                        state=SETUP_STATE_OK,
-                        summary=f"Registered at {active}",
-                        guidance="OpenXR applications use the bundled Monado "
-                        "runtime while the desktop app is running.",
-                        action="open_integration",
-                        action_label="Integration…",
-                    )
+            on_windows = sys.platform.startswith("win")
+            bundled = None if on_windows else _bundled_openxr_prefix()
+            if on_windows:
+                guidance = (
+                    "On Windows, use SteamVR as the active OpenXR runtime "
+                    "or run the optional OpenXR demo package."
                 )
+                action_label = "Set up integration…"
+            elif bundled is not None:
+                guidance = (
+                    "The bundled Monado runtime is available. Open the "
+                    "integration dialog and press Repair OpenXR runtime to "
+                    "rewrite the registration (reversible)."
+                )
+                action_label = "Repair OpenXR runtime…"
             else:
-                on_windows = sys.platform.startswith("win")
-                bundled = None if on_windows else _bundled_openxr_prefix()
-                if on_windows:
-                    guidance = (
-                        "On Windows, use SteamVR as the active OpenXR runtime "
-                        "or run the optional OpenXR demo package."
-                    )
-                    action_label = "Set up integration…"
-                elif bundled is not None:
-                    guidance = (
-                        "The bundled Monado runtime is available. Open the "
-                        "integration dialog and press Repair OpenXR runtime to "
-                        "rewrite the registration (reversible)."
-                    )
-                    action_label = "Repair OpenXR runtime…"
-                else:
-                    guidance = _missing_openxr_guidance()
-                    action_label = "OpenXR setup…"
-                items.append(
-                    SetupItem(
-                        id="openxr",
-                        title="OpenXR runtime",
-                        state=SETUP_STATE_WARN,
-                        summary=f"Registration file is missing: {active}",
-                        guidance=guidance,
-                        action="open_integration",
-                        action_label=action_label,
-                    )
+                guidance = _missing_openxr_guidance()
+                action_label = "OpenXR setup…"
+            items.append(
+                SetupItem(
+                    id="openxr",
+                    title="OpenXR runtime",
+                    state=SETUP_STATE_WARN,
+                    summary=f"Registration file is missing: {active}",
+                    guidance=guidance,
+                    action="open_integration",
+                    action_label=action_label,
                 )
+            )
         else:
             on_windows = sys.platform.startswith("win")
             if on_windows:

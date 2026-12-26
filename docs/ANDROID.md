@@ -170,8 +170,8 @@ desktop automatically; no IP address or port entry is needed.
    screens show the same code.
 4. After both sides approve, the desktop issues a per-phone token and the phone
    stores it under that desktop's identity. Future starts reconnect without a
-   code. Use the desktop's **Settings → Phone → Remembered phones → Forget
-   paired phones** or **Tools → Forget paired phones…** to revoke this when needed.
+   code. Use the desktop's **Phone → Forget paired phones** action to revoke
+   this when needed (**Settings → Phone → Remembered phones** links there).
 5. The phone connects to the video WebSocket (paired token in the query
    string) and starts the IMU stream—UDP on LAN/Wi‑Fi, or length-prefixed TCP
    over USB because `adb reverse` does not forward UDP.
@@ -328,7 +328,7 @@ name in the handshake, next to an approximate horizontal FOV derived from the
 lens focal length and sensor size. The ID lets the desktop keep a separate
 chessboard calibration per phone camera in `camera.phone_calibration_file`
 (default `phone_calibrations.json`); a stored profile takes precedence over the
-reported FOV. Run **Tools → Calibrate phone camera…** on the desktop while the
+reported FOV. Run **Setup → Calibrate phone camera…** on the desktop while the
 phone is streaming in Camera mode. Keep the phone near the webcam's position
 and orientation; the configured `camera.position` and `camera.rotation` still
 define where the tracking camera sits in play space.
@@ -481,7 +481,7 @@ and the selected capture source.
 | --- | --- |
 | `No desktop found` | desktop app running with **Allow phones to discover this desktop** enabled, same Wi‑Fi/Ethernet subnet, router AP isolation off, firewall allows UDP/TCP `39103`; for USB confirm `adb devices` shows `device` and `adb reverse --list` lists `tcp:39103`; or use manual mode for Tailscale/custom networks |
 | Pairing prompt never appears or times out | desktop app's approval dialog is hidden behind another window, another phone is already pairing (`pair_busy`), desktop confirmation was cancelled, or Android 17 **Nearby devices** permission is missing |
-| `Pairing confirmation failed` | desktop identity changed or the response did not match the displayed code; retry, and use **Tools → Forget paired phones…** if the phone keeps offering a stale token |
+| `Pairing confirmation failed` | desktop identity changed or the response did not match the displayed code; retry, and use **Phone → Forget paired phones** if the phone keeps offering a stale token |
 | `No rotation-vector sensor on this phone` | phone lacks the sensor or it is disabled in a custom ROM |
 | `UDP setup failed` | malformed host/port or no network route |
 | `USB TCP setup failed` | manual host is loopback or USB mode was chosen but `adb reverse tcp:39101 tcp:39101` is missing; enable the desktop USB bridge, check USB debugging, and run `adb reverse --list` |

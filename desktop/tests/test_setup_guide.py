@@ -6,6 +6,8 @@ import sys
 import time
 import types
 
+import pytest
+
 from openvrcardboard import integration
 from openvrcardboard.config import AppConfig
 from openvrcardboard.runtime import Runtime
@@ -16,6 +18,12 @@ from openvrcardboard.setup_guide import (
     SETUP_STATE_WARN,
     evaluate_setup,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_xdg_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
 
 
 def _quiet_config() -> AppConfig:
@@ -175,7 +183,9 @@ def test_evaluate_setup_integration_items_and_missing_registration(tmp_path):
     driver.mkdir()
     (driver / "driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
     active = tmp_path / "active_runtime.json"
-    active.write_text("{}", encoding="utf-8")
+    active.write_text(
+        '{"runtime": {"name": "OpenVR Cardboard Monado"}}', encoding="utf-8"
+    )
     state_path = tmp_path / "integration.json"
     integration.InstallState(
         steamvr=str(steamvr),
@@ -243,6 +253,69 @@ def test_evaluate_setup_integration_items_and_missing_registration(tmp_path):
     assert directory.item("openxr").state == SETUP_STATE_WARN
     assert "missing" in directory.item("openxr").summary
     assert directory.item("openxr").action == "open_integration"
+
+
+def test_evaluate_setup_uses_actual_state_without_integration_record(tmp_path):
+    steamvr = tmp_path / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin").mkdir()
+    driver = steamvr / "drivers" / "openvrcardboard"
+    driver.mkdir()
+    (driver / "driver.vrdrivermanifest").write_text(
+        '{"name": "openvrcardboard"}', encoding="utf-8"
+    )
+    active = (
+        tmp_path
+        / "xdg-config"
+        / "openxr"
+        / "1"
+        / "active_runtime.json"
+    )
+    active.parent.mkdir(parents=True)
+    active.write_text(
+        '{"runtime": {"name": "OpenVR Cardboard Monado"}}', encoding="utf-8"
+    )
+    config = _quiet_config()
+    config.openxr.enabled = True
+    config.phone.discovery_enabled = False
+    state_path = tmp_path / "missing-integration.json"
+
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+        steamvr=steamvr,
+    )
+    driver_item = report.item("steamvr_driver")
+    openxr_item = report.item("openxr")
+    assert driver_item is not None and driver_item.state == SETUP_STATE_OK
+    assert driver_item.summary == f"Installed at {driver}"
+    assert openxr_item is not None and openxr_item.state == SETUP_STATE_OK
+    assert openxr_item.summary == f"Registered at {active}"
+
+    # Foreign files at the same paths are disclosed, not mistaken for ours.
+    (driver / "driver.vrdrivermanifest").write_text(
+        '{"name": "other-driver"}', encoding="utf-8"
+    )
+    active.write_text(
+        '{"runtime": {"name": "SteamVR"}}', encoding="utf-8"
+    )
+    foreign = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+        steamvr=steamvr,
+    )
+    driver_item = foreign.item("steamvr_driver")
+    openxr_item = foreign.item("openxr")
+    assert driver_item is not None and driver_item.state == SETUP_STATE_WARN
+    assert "belongs to another driver" in driver_item.summary
+    assert openxr_item is not None and openxr_item.state == SETUP_STATE_WARN
+    assert "Another OpenXR runtime is registered" in openxr_item.summary
 
 
 def test_evaluate_setup_unregistered_openxr_points_at_integration(tmp_path):
@@ -524,6 +597,9 @@ def test_runtime_setup_report_is_cached_and_invalidated(tmp_path, monkeypatch):
         diagnostics = runtime.diagnostics()
         assert diagnostics["setup"]["summary"] == runtime.setup_report().summary
         assert "items" in diagnostics["setup"]
+        assert diagnostics["integration"]["installed"] is False
+        assert diagnostics["integration"]["cleanup_available"] is False
+        assert "foreign_openxr_runtime" in diagnostics["integration"]
     finally:
         runtime.stop()
 

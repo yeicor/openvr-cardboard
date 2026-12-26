@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -80,7 +81,6 @@ class HomePage(QWidget):
 
     setup_action = Signal(str)
     recenter_requested = Signal()
-    camera_settings_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -90,6 +90,7 @@ class HomePage(QWidget):
         self._setup_order: list[str] = []
         self._setup_states: dict[str, str] = {}
         self.setup_rows: dict[str, ChecklistRow] = {}
+        self.hub_buttons: dict[str, QPushButton] = {}
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -115,11 +116,7 @@ class HomePage(QWidget):
         self.recenter_button = QPushButton("Recenter view")
         self.recenter_button.setToolTip("Re-zero the phone headset orientation")
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
-        self.camera_settings_button = QPushButton("Camera settings…")
-        self.camera_settings_button.setProperty("variant", "ghost")
-        self.camera_settings_button.clicked.connect(self.camera_settings_requested.emit)
         controls.addWidget(self.recenter_button)
-        controls.addWidget(self.camera_settings_button)
         controls.addStretch(1)
         preview_card.add_layout(controls)
         upper.addWidget(preview_card, 3)
@@ -184,6 +181,120 @@ class HomePage(QWidget):
         setup_card.add_widget(self.setup_scroll, 1)
         upper.addWidget(setup_card, 2)
         layout.addLayout(upper, 1)
+
+        # -- Setup & integration hub --------------------------------------
+        hub_card = SectionCard(
+            "Setup & integration",
+            "Single home for calibration, printing, settings and VR integration.",
+        )
+        hub_row = QHBoxLayout()
+        hub_row.setContentsMargins(0, 0, 0, 0)
+        hub_row.setSpacing(24)
+        hub_row.addLayout(
+            self._build_hub_column(
+                "Calibration & printing",
+                "Print at 100% scale. Calibration adapts to the active camera.",
+                (
+                    (
+                        "Calibrate camera…",
+                        "calibrate_camera",
+                        "Open the webcam chessboard calibration wizard.",
+                    ),
+                    (
+                        "Calibrate phone camera…",
+                        "calibrate_phone_camera",
+                        "Calibrate the connected phone lens in Camera mode.",
+                    ),
+                    (
+                        "Print marker boards…",
+                        "generate_markers",
+                        "Generate the printable HMD and controller marker sheets.",
+                    ),
+                    (
+                        "Print calibration board…",
+                        "generate_calibration_board",
+                        "Generate the chessboard matching Camera settings.",
+                    ),
+                ),
+            ),
+            1,
+        )
+        hub_row.addLayout(
+            self._build_hub_column(
+                "Settings & system integration",
+                "Change a related option or manage the SteamVR/OpenXR link.",
+                (
+                    (
+                        "Camera settings…",
+                        "settings_camera",
+                        "Capture device, calibration parameters and exposure.",
+                    ),
+                    (
+                        "Board settings…",
+                        "settings_boards",
+                        "Printed board sizes and marker geometry.",
+                    ),
+                    (
+                        "Tracking settings…",
+                        "settings_tracking",
+                        "Tracking sources, smoothing, hands and body.",
+                    ),
+                    (
+                        "Phone settings…",
+                        "settings_phone",
+                        "Phone video, camera mode and connection ports.",
+                    ),
+                    (
+                        "Driver settings…",
+                        "settings_driver",
+                        "SteamVR driver profile and transport.",
+                    ),
+                    (
+                        "OpenXR settings…",
+                        "settings_openxr",
+                        "Bundled Monado runtime and stereo view.",
+                    ),
+                    (
+                        "SteamVR & OpenXR integration…",
+                        "open_integration",
+                        "Install, repair or fully uninstall the driver and runtime.",
+                    ),
+                ),
+            ),
+            1,
+        )
+        hub_card.add_layout(hub_row)
+        layout.addWidget(hub_card)
+
+    def _build_hub_column(self, title: str, description: str, entries) -> QVBoxLayout:
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(6)
+        heading = QLabel(title)
+        heading.setObjectName("settingTitle")
+        column.addWidget(heading)
+        hint = QLabel(description)
+        hint.setObjectName("settingDescription")
+        hint.setWordWrap(True)
+        column.addWidget(hint)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        for index, (label, action, tooltip) in enumerate(entries):
+            button = QPushButton(label)
+            button.setToolTip(tooltip)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(
+                lambda _checked=False, a=action: self.setup_action.emit(a)
+            )
+            self.hub_buttons[action] = button
+            if action == "open_integration" and len(entries) % 2:
+                grid.addWidget(button, index // 2, 0, 1, 2)
+            else:
+                grid.addWidget(button, index // 2, index % 2)
+        column.addLayout(grid)
+        return column
 
     # ------------------------------------------------------------------
     # Setup checklist
@@ -273,8 +384,9 @@ class HomePage(QWidget):
         for row in self.setup_rows.values():
             row.set_enabled(not self._busy)
         self.recenter_button.setEnabled(not self._busy)
-        self.camera_settings_button.setEnabled(not self._busy)
         self.setup_all_button.setEnabled(not self._busy)
+        for button in self.hub_buttons.values():
+            button.setEnabled(not self._busy)
 
     def _run_next_action(self) -> None:
         if self._next_action and not self._busy:

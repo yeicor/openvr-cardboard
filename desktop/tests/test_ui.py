@@ -1,8 +1,9 @@
 """Desktop UI tests for the rebuilt interface.
 
 Coverage spans the navigation shell, declarative settings bindings, pairing
-flow, setup checklist, diagnostics, tools, integration manager and calibration
-wizard.  Every Qt test runs offscreen so it also works in headless CI.
+flow, setup checklist, diagnostics, setup hub, integration manager and
+calibration wizard.  Every Qt test runs offscreen so it also works in headless
+CI.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import shutil
 import socket
 import threading
 import time
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
     QFileDialog,
+    QLabel,
     QMessageBox,
     QScrollArea,
 )
@@ -615,15 +618,12 @@ def test_settings_presets_and_advanced_disclosure(app):
         dialog.close()
 
 
-def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
-    fake_runtime = _ForgetRuntime(0)
-    dialog = _dialog(app, runtime=fake_runtime)
+def test_settings_phone_controls(app):
+    dialog = _dialog(app)
     try:
         assert dialog.field("phone.discovery_enabled").isChecked() is True
         assert dialog.field("phone.usb_bridge").isChecked() is True
         assert dialog.field("phone.discovery_port").value() == 39103
-        assert not dialog.forget_phones_button.isEnabled()
-        assert "0" in dialog.forget_phones_button.text()
         dialog.field("phone.video_enabled").setChecked(False)
         dialog.field("phone.stream_on_launch").setChecked(True)
         dialog.field("phone.camera_enabled").setChecked(False)
@@ -646,44 +646,47 @@ def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
     finally:
         dialog.close()
 
-    no_runtime = _dialog(app)
+
+@pytest.mark.parametrize(
+    "section, button_name, target",
+    [
+        ("camera", "calibration_setup_button", "overview"),
+        ("phone", "manage_phones_button", "phone"),
+        ("phone", "phone_calibration_setup_button", "overview"),
+        ("driver", "driver_integration_button", "integration"),
+        ("openxr", "openxr_integration_button", "integration"),
+    ],
+)
+def test_settings_navigation_links_to_canonical_pages(
+    app, section, button_name, target
+):
+    dialog = _dialog(app, initial_section=section)
+    targets: list[str] = []
+    dialog.navigation_requested.connect(targets.append)
     try:
-        assert not no_runtime.forget_phones_button.isEnabled()
-        assert "Available while the desktop runtime is running." in (
-            no_runtime.forget_phones_button.toolTip()
-        )
+        assert dialog.navigation_target is None
+        button = getattr(dialog, button_name)
+        button.click()
+        app.processEvents()
+        assert dialog.navigation_target == target
+        assert targets == [target]
+        assert not dialog.isVisible()
     finally:
-        no_runtime.close()
+        dialog.close()
 
-    fake_runtime = _ForgetRuntime(2)
-    dialog = _dialog(app, runtime=fake_runtime)
-    info: list = []
-    questions: list[int] = []
-    answer = {"value": QMessageBox.StandardButton.No}
-    monkeypatch.setattr(QMessageBox, "information", _recorder(info))
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *args, **kwargs: (questions.append(1), answer["value"])[1],
-    )
+
+def test_settings_driver_and_openxr_copy_points_to_setup(app):
+    dialog = _dialog(app)
     try:
-        assert dialog.forget_phones_button.isEnabled()
-        assert "(2)" in dialog.forget_phones_button.text()
-        dialog.forget_phones_button.click()
-        app.processEvents()
-        assert fake_runtime.cleared == []
-        assert fake_runtime.pairing_store.count() == 2
-        assert dialog.forget_phones_button.isEnabled()
-
-        answer["value"] = QMessageBox.StandardButton.Yes
-        dialog.forget_phones_button.click()
-        app.processEvents()
-        assert fake_runtime.cleared == [2]
-        assert fake_runtime.pairing_store.count() == 0
-        assert "(0)" in dialog.forget_phones_button.text()
-        assert not dialog.forget_phones_button.isEnabled()
-        assert info and info[-1][0] == "Paired phones"
-        assert "Forgot 2 paired phone(s)." in info[-1][1]
+        labels = " ".join(
+            label.text() for label in dialog.findChildren(QLabel)
+        )
+        assert "Integration page" not in labels
+        assert (
+            "Install, repair or fully remove it from Setup & integration."
+            in labels
+        )
+        assert "Register or remove it from Setup & integration." in labels
     finally:
         dialog.close()
 
@@ -703,22 +706,40 @@ def _status(**overrides) -> RuntimeStatus:
 def test_main_window_shell_navigation_and_menus(app, make_window):
     runtime, window = make_window()
     assert window.windowTitle() == "OpenVR Cardboard"
-    assert window.nav_buttons and set(window.nav_buttons) == {"overview", "phone"}
+    assert window.nav_buttons and set(window.nav_buttons) == {
+        "overview",
+        "phone",
+        "diagnostics",
+    }
     assert window.nav_buttons["overview"].text() == "Setup"
     assert window.nav_buttons["phone"].text() == "Phone"
+    assert window.nav_buttons["diagnostics"].text() == "Diagnostics"
     assert window.current_page == "overview"
     assert window.nav_buttons["overview"].isChecked()
     assert not window.nav_buttons["phone"].isChecked()
+    assert not window.nav_buttons["diagnostics"].isChecked()
     assert window.settings_button.text() == "Settings"
     assert window.more_button.text() == "More"
-    assert window.integration_action.text() == "SteamVR & OpenXR integration…"
+    assert set(window.home_page.hub_buttons) >= {
+        "calibrate_camera",
+        "calibrate_phone_camera",
+        "generate_markers",
+        "generate_calibration_board",
+        "settings_camera",
+        "settings_boards",
+        "settings_tracking",
+        "settings_phone",
+        "settings_driver",
+        "settings_openxr",
+        "open_integration",
+    }
     assert window.diagnostics_page.notes
     assert window.home_page.preview_widget is not None
     assert window.home_page.setup_summary is not None
     assert window.home_page.setup_fix_button is not None
     assert window.home_page.setup_rows is not None
 
-    for key in ("phone", "diagnostics", "tools", "overview"):
+    for key in ("phone", "diagnostics", "overview"):
         assert window.select_page(key) is True
         app.processEvents()
         assert window.current_page == key
@@ -734,24 +755,17 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
         if not action.isSeparator()
     ]
     assert menu_texts == [
-        "SteamVR & OpenXR integration…",
-        "Diagnostics",
-        "Tools",
         "Save configuration",
         "About OpenVR Cardboard",
         "Quit",
     ]
-    actions = {
-        action.text(): action
-        for action in window.more_menu.actions()
-        if not action.isSeparator()
-    }
-    actions["Diagnostics"].trigger()
+    assert window.save_action.text() == "Save configuration"
+    assert window.about_action.text() == "About OpenVR Cardboard"
+    window.nav_buttons["diagnostics"].click()
     assert window.current_page == "diagnostics"
-    actions["Tools"].trigger()
-    assert window.current_page == "tools"
     window.nav_buttons["phone"].click()
     assert window.current_page == "phone"
+    assert window.select_page("tools") is False
 
     # The top bar reflects tracking state and busy gating.
     window._set_top_buttons_enabled(False)
@@ -763,6 +777,33 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
     window._set_top_buttons_enabled(True)
     assert window.tracking_button.text() == "Stop tracking"
     assert window.home_page.recenter_button.isEnabled()
+
+
+def test_phone_page_forgets_paired_phones(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    runtime.pairing_store.add_peer("phone-1", "Test Phone", "token-1")
+    window._refresh()
+    assert window.phone_page.forget_button.isEnabled()
+    assert "(1)" in window.phone_page.forget_button.text()
+    questions: list[tuple] = []
+    answer = {"value": QMessageBox.StandardButton.No}
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (questions.append(args), answer["value"])[1],
+    )
+    window.phone_page.forget_button.click()
+    app.processEvents()
+    assert runtime.pairing_store.count() == 1
+    assert window.phone_page.forget_button.isEnabled()
+
+    answer["value"] = QMessageBox.StandardButton.Yes
+    window.phone_page.forget_button.click()
+    app.processEvents()
+    assert runtime.pairing_store.count() == 0
+    assert not window.phone_page.forget_button.isEnabled()
+    assert questions
+    assert "Forgot 1 paired phone(s)" in window.statusBar().currentMessage()
 
 
 def test_home_page_preview_downscales_to_configured_width(app):
@@ -1061,13 +1102,6 @@ def test_main_window_refresh_updates_pages_and_status_pills(
     assert "service managed" in diagnostics.rows["openxr"].value_label.text()
     assert diagnostics.openxr_stat.value.text() == "Running"
     assert diagnostics.log_view.toPlainText() == "runtime ready\ncamera opened"
-    assert "Paired phones" in window.tools_page.paired_detail.text() or (
-        "1 phone" in window.tools_page.paired_detail.text()
-    )
-    assert window.tools_page.forget_button.isEnabled()
-    assert "1" in window.tools_page.forget_button.text()
-    assert "9 × 6" in window.tools_page.board_detail.text()
-    assert "Rear camera" in window.tools_page.phone_calibration_detail.text()
 
 
 def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
@@ -1120,7 +1154,6 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     window.home_page.set_busy(True)
     window.phone_page.set_busy(True)
     assert not window.home_page.recenter_button.isEnabled()
-    assert not window.home_page.camera_settings_button.isEnabled()
     assert not window.home_page.setup_all_button.isEnabled()
     assert not window.phone_page.recenter_button.isEnabled()
     window.home_page.update_status(status, tracking, runtime)
@@ -1130,7 +1163,6 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     window.home_page.set_busy(False)
     window.phone_page.set_busy(False)
     assert window.home_page.recenter_button.isEnabled()
-    assert window.home_page.camera_settings_button.isEnabled()
     assert window.home_page.setup_all_button.isEnabled()
     assert window.phone_page.recenter_button.isEnabled()
 
@@ -1250,60 +1282,65 @@ def test_page_signals_and_busy_states(app, make_window, monkeypatch):
         lambda: calls.append(("recenter", None)),
     )
 
-    window.home_page.camera_settings_button.click()
     window.home_page.recenter_button.click()
-    assert calls[-2:] == [
-        ("settings", "camera"),
-        ("recenter", None),
-    ]
+    assert calls[-1] == ("recenter", None)
 
     window.phone_page.settings_button.click()
     window.phone_page.guide_button.click()
-    window.phone_page.calibrate_button.click()
     window.phone_page.recenter_button.click()
-    assert calls[-4:] == [
+    assert calls[-3:] == [
         ("settings", "phone"),
         ("guide", None),
-        ("calibrate_phone_camera", None),
         ("recenter", None),
     ]
+    window.select_page("phone")
+    window.phone_page.setup_calibration_button.click()
+    assert window.current_page == "overview"
 
-    window.tools_page.calibrate_camera_button.click()
-    window.tools_page.calibrate_phone_button.click()
-    window.tools_page.guide_button.click()
-    window.tools_page.markers_button.click()
-    window.tools_page.board_button.click()
-    window.tools_page.integration_button.click()
-    assert calls[-6:] == [
-        ("calibrate_camera", None),
-        ("calibrate_phone_camera", None),
-        ("guide", None),
-        ("markers", None),
-        ("board", None),
-        ("integration", None),
-    ]
+    # The Setup hub is the single home for calibration, printing, settings
+    # links and the integration manager.
+    hub = window.home_page.hub_buttons
+    hub["calibrate_camera"].click()
+    assert calls[-1] == ("calibrate_camera", None)
+    hub["calibrate_phone_camera"].click()
+    assert calls[-1] == ("calibrate_phone_camera", None)
+    hub["generate_markers"].click()
+    assert calls[-1] == ("markers", None)
+    hub["generate_calibration_board"].click()
+    assert calls[-1] == ("board", None)
+    for action, section in (
+        ("settings_camera", "camera"),
+        ("settings_boards", "boards"),
+        ("settings_tracking", "tracking"),
+        ("settings_phone", "phone"),
+        ("settings_driver", "driver"),
+        ("settings_openxr", "openxr"),
+    ):
+        hub[action].click()
+        assert calls[-1] == ("settings", section)
+    hub["open_integration"].click()
+    assert calls[-1] == ("integration", None)
 
     # Busy state disables action buttons across pages.
     window.home_page.set_busy(True)
     window.phone_page.set_busy(True)
-    window.tools_page.set_busy(True)
     window.diagnostics_page.set_busy(True)
     assert not window.phone_page.video_button.isEnabled()
     assert not window.phone_page.settings_button.isEnabled()
     assert not window.phone_page.guide_button.isEnabled()
-    assert not window.tools_page.markers_button.isEnabled()
-    assert not window.tools_page.integration_button.isEnabled()
+    assert not window.phone_page.setup_calibration_button.isEnabled()
+    assert not window.home_page.hub_buttons["calibrate_camera"].isEnabled()
+    assert not window.home_page.hub_buttons["open_integration"].isEnabled()
     assert not window.diagnostics_page.video_button.isEnabled()
     assert not window.diagnostics_page.copy_button.isEnabled()
     assert not window.phone_page.forget_button.isEnabled()
-    assert not window.tools_page.forget_button.isEnabled()
+    window.home_page.set_busy(False)
     window.phone_page.set_busy(False)
-    window.tools_page.set_busy(False)
     window.diagnostics_page.set_busy(False)
     assert window.phone_page.video_button.isEnabled()
     assert window.phone_page.settings_button.isEnabled()
     assert window.phone_page.guide_button.isEnabled()
-    assert window.tools_page.markers_button.isEnabled()
+    assert window.home_page.hub_buttons["calibrate_camera"].isEnabled()
     assert window.diagnostics_page.video_button.isEnabled()
     assert window.diagnostics_page.copy_button.isEnabled()
 
@@ -1418,14 +1455,14 @@ def test_main_window_start_does_not_block_the_event_loop(
         assert not started.is_set()
         assert not window.tracking_button.isEnabled()
         assert not window.home_page.recenter_button.isEnabled()
-        assert not window.tools_page.integration_button.isEnabled()
+        assert not window.home_page.hub_buttons["open_integration"].isEnabled()
         assert not window.phone_page.video_button.isEnabled()
 
         assert _pump_until(app, started.is_set)
         assert _pump_until(app, lambda: not window._busy)
         assert window.tracking_button.isEnabled()
         assert window.home_page.recenter_button.isEnabled()
-        assert window.tools_page.integration_button.isEnabled()
+        assert window.home_page.hub_buttons["open_integration"].isEnabled()
     finally:
         window.close()
         app.processEvents()
@@ -1498,8 +1535,40 @@ def test_main_window_async_errors_are_reported(app, make_window, monkeypatch):
     assert window.tracking_button.isEnabled()
 
 
+def test_main_window_follows_settings_navigation_links(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    calls: list[str] = []
+
+    class NavDialog:
+        navigation_target = "integration"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(main_window_module, "SettingsDialog", NavDialog)
+    monkeypatch.setattr(
+        window, "_open_integration", lambda: calls.append("integration")
+    )
+    window._open_settings()
+    assert calls == ["integration"]
+    assert not window._busy
+
+    class PhoneDialog(NavDialog):
+        navigation_target = "phone"
+
+    monkeypatch.setattr(main_window_module, "SettingsDialog", PhoneDialog)
+    window._open_settings()
+    assert window.current_page == "phone"
+    assert not window._busy
+
+
 # ---------------------------------------------------------------------------
-# Tools page printable generation
+# Setup hub printable generation
 # ---------------------------------------------------------------------------
 
 
@@ -1814,7 +1883,7 @@ def test_integration_dialog_missing_bundle_and_failure(
         # Forcing replacement asks for confirmation and then installs.
         dialog.force_checkbox.setChecked(True)
         dialog.install_button.click()
-        assert questions and "Force mode" in questions[-1][2]
+        assert questions and "replaces an existing SteamVR driver folder" in questions[-1][2]
         assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
         assert dialog.summary_pill.text() == "Installed"
         assert not (foreign / "important.txt").exists()
@@ -1866,12 +1935,14 @@ def test_integration_dialog_treats_directory_runtime_as_missing_and_blocks_accep
     dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
     dialog.show()
     app.processEvents()
+    release = threading.Event()
     try:
         assert "file is missing" in dialog.openxr_status.text()
-        assert dialog.summary_pill.text() == "Installed"
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.summary_pill.tone() == "muted"
+        assert not dialog.uninstall_button.isEnabled()
 
         started = threading.Event()
-        release = threading.Event()
 
         def slow_install(**kwargs):
             started.set()
@@ -1904,6 +1975,288 @@ def test_integration_dialog_worker_emit_after_destroy_is_safe(
     _flush_deletes(app)
     # A worker finishing after the dialog was destroyed must not raise.
     emit(None, "", "late failure")
+
+
+_OUR_RUNTIME_MANIFEST = (
+    '{"runtime": {"name": "OpenVR Cardboard Monado", '
+    '"library_path": "/tmp/libopenxr_monado.so"}}\n'
+)
+_OUR_MONADO_CONFIG = (
+    '{"active": "remote", "remote": {"version": 0, "port": 4242, '
+    '"view_count": 2, "w_pixels": 2400, "h_pixels": 1080, '
+    '"w_meters": 0.13, "h_meters": 0.07}}\n'
+)
+
+
+def test_integration_dialog_detects_manual_install_without_record_and_cleans_up(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    driver = env.steamvr / "drivers" / "openvrcardboard"
+    binary = driver / "bin" / integration.platform_dir() / integration.library_name()
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"manual")
+    (driver / "driver.vrdrivermanifest").write_text(
+        '{"name": "openvrcardboard"}', encoding="utf-8"
+    )
+    env.active_runtime.parent.mkdir(parents=True)
+    env.active_runtime.write_text(_OUR_RUNTIME_MANIFEST, encoding="utf-8")
+    monado = env.xdg / "monado" / "config_v0.json"
+    monado.parent.mkdir(parents=True)
+    monado.write_text(_OUR_MONADO_CONFIG, encoding="utf-8")
+    assert not env.state_path.exists()
+
+    config = AppConfig()
+    config.openxr.enabled = True
+    dialog = IntegrationDialog(
+        config, env.base_dir, platform="linux", config_home=env.xdg
+    )
+    invalidated: list[bool] = []
+
+    class Runtime:
+        def status(self):
+            return _status()
+
+        def invalidate_setup(self):
+            invalidated.append(True)
+
+    dialog.show()
+    app.processEvents()
+    dialog.attach_runtime(Runtime())
+    critical: list[tuple] = []
+    prompts: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: critical.append(args)
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append(args),
+            QMessageBox.StandardButton.Yes,
+        )[1],
+    )
+    try:
+        assert dialog.summary_pill.text() == "Installed"
+        assert dialog.summary_pill.tone() == "ok"
+        assert dialog.driver_status.text() == f"Installed at {driver}"
+        assert dialog.openxr_status.text() == (
+            f"Registered at {env.active_runtime}"
+        )
+        assert dialog.monado_status.text() == f"Configured at {monado}"
+        assert "No original files were replaced" in dialog.backup_status.text()
+        assert dialog.uninstall_button.isEnabled()
+
+        dialog.uninstall_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not critical
+        assert prompts and "Full clean uninstall?" in prompts[-1][2]
+        assert invalidated == [True]
+        assert not env.state_path.exists()
+        assert not driver.exists()
+        assert not env.active_runtime.exists()
+        assert not monado.exists()
+        assert not dialog.uninstall_button.isEnabled()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert "backups cleaned up" in dialog.result_label.text()
+    finally:
+        dialog.close()
+
+
+def test_integration_dialog_foreign_files_and_optional_force_uninstall(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    driver = env.steamvr / "drivers" / "openvrcardboard"
+    driver.mkdir()
+    (driver / "driver.vrdrivermanifest").write_text(
+        '{"name": "other-driver"}', encoding="utf-8"
+    )
+    (driver / "keep.txt").write_text("original", encoding="utf-8")
+    env.active_runtime.parent.mkdir(parents=True)
+    env.active_runtime.write_text(
+        '{"runtime": {"name": "SteamVR"}}', encoding="utf-8"
+    )
+    monado = env.xdg / "monado" / "config_v0.json"
+    monado.parent.mkdir(parents=True)
+    monado.write_text('{"active": "other", "keep": true}', encoding="utf-8")
+
+    config = AppConfig()
+    config.openxr.enabled = True
+    dialog = IntegrationDialog(
+        config, env.base_dir, platform="linux", config_home=env.xdg
+    )
+    dialog.show()
+    app.processEvents()
+    critical: list[tuple] = []
+    prompts: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: critical.append(args)
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append(args),
+            QMessageBox.StandardButton.Yes,
+        )[1],
+    )
+    try:
+        assert dialog.summary_pill.text() == "Not installed"
+        assert "belongs to another driver" in dialog.driver_status.text()
+        assert "Replace conflicting files" in dialog.driver_status.text()
+        assert "Another OpenXR runtime is registered" in dialog.openxr_status.text()
+        assert "Existing configuration at" in dialog.monado_status.text()
+        assert dialog.backup_status.text() == "None"
+        assert not dialog.uninstall_button.isEnabled()
+
+        dialog.force_checkbox.setChecked(True)
+        dialog.install_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not critical
+        assert prompts and (
+            "replaces an existing SteamVR driver folder" in prompts[-1][2]
+        )
+        assert dialog.summary_pill.text() == "Installed"
+        assert "backups cleaned up" not in dialog.result_label.text()
+        assert (
+            "Original files backed up: SteamVR driver, OpenXR registration, "
+            "Monado configuration"
+        ) in dialog.backup_status.text()
+        state = integration.status(
+            env.state_path, steamvr=env.steamvr, config_home=env.xdg
+        )
+        assert state.driver_present and state.driver_backup
+        assert state.openxr_registered and state.openxr_active_backup
+        assert state.monado_configured and state.monado_config_backup
+
+        # Conflicting files appear again after installation. Without opting in
+        # to replacement, uninstall leaves them and keeps the saved backups.
+        shutil.rmtree(driver)
+        driver.mkdir()
+        (driver / "driver.vrdrivermanifest").write_text(
+            '{"name": "intruder"}', encoding="utf-8"
+        )
+        (driver / "keep.txt").write_text("intruder", encoding="utf-8")
+        env.active_runtime.write_text(
+            '{"runtime": {"name": "OtherRuntime"}}', encoding="utf-8"
+        )
+        monado.write_text('{"active": "other2"}', encoding="utf-8")
+        dialog.refresh_button.click()
+        app.processEvents()
+        assert dialog.summary_pill.text() == "Cleanup available"
+        assert dialog.summary_pill.tone() == "warn"
+
+        dialog.force_checkbox.setChecked(False)
+        dialog.uninstall_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not critical
+        assert "Full clean uninstall?" in prompts[-1][2]
+        assert (
+            "conflicting files or backups remain untouched"
+            in dialog.result_label.text()
+        )
+        assert dialog.summary_pill.text() == "Cleanup available"
+        assert (driver / "keep.txt").read_text(encoding="utf-8") == "intruder"
+        assert env.active_runtime.read_text(encoding="utf-8") == (
+            '{"runtime": {"name": "OtherRuntime"}}'
+        )
+        assert monado.read_text(encoding="utf-8") == '{"active": "other2"}'
+        assert dialog.uninstall_button.isEnabled()
+
+        dialog.force_checkbox.setChecked(True)
+        dialog.uninstall_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not critical
+        assert "Replace conflicting files during the full clean uninstall?" in (
+            prompts[-1][2]
+        )
+        assert "backups cleaned up" in dialog.result_label.text()
+        assert not env.state_path.exists()
+        assert (driver / "keep.txt").read_text(encoding="utf-8") == "original"
+        assert (driver / "driver.vrdrivermanifest").read_text(
+            encoding="utf-8"
+        ) == '{"name": "other-driver"}'
+        assert env.active_runtime.read_text(encoding="utf-8") == (
+            '{"runtime": {"name": "SteamVR"}}'
+        )
+        assert monado.read_text(encoding="utf-8") == (
+            '{"active": "other", "keep": true}'
+        )
+        assert not (env.steamvr / ".openvrcardboard-backups").exists()
+        assert not (env.base_dir / "backups").exists()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.backup_status.text() == "None"
+        assert not dialog.uninstall_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_integration_dialog_offers_cleanup_for_backup_only_state(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    previous = env.steamvr / "drivers" / "openvrcardboard"
+    previous.mkdir()
+    (previous / "driver.vrdrivermanifest").write_text(
+        '{"name": "previous-driver"}', encoding="utf-8"
+    )
+    integration.install(
+        driver_source=env.driver_source,
+        steamvr=env.steamvr,
+        install_driver=True,
+        register_openxr=False,
+        force=True,
+        state_path=env.state_path,
+        config_home=env.xdg,
+    )
+    installed = env.steamvr / "drivers" / "openvrcardboard"
+    shutil.rmtree(installed)
+    env.state_path.unlink()
+    assert not installed.exists()
+
+    dialog = IntegrationDialog(
+        AppConfig(), env.base_dir, platform="linux", config_home=env.xdg
+    )
+    dialog.show()
+    app.processEvents()
+    critical: list[tuple] = []
+    prompts: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "critical", lambda *args, **kwargs: critical.append(args)
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append(args),
+            QMessageBox.StandardButton.Yes,
+        )[1],
+    )
+    try:
+        assert dialog.summary_pill.text() == "Cleanup available"
+        assert dialog.summary_pill.tone() == "warn"
+        assert dialog.driver_status.text() == "Not installed"
+        assert "press Remove integration to finish cleaning up" in (
+            dialog.backup_status.text()
+        )
+        assert dialog.uninstall_button.isEnabled()
+
+        dialog.uninstall_button.click()
+        assert _pump_until(app, lambda: not dialog._busy, timeout=5.0)
+        assert not critical
+        assert prompts and "Full clean uninstall?" in prompts[-1][2]
+        assert (
+            previous / "driver.vrdrivermanifest"
+        ).read_text(encoding="utf-8") == '{"name": "previous-driver"}'
+        assert not (env.steamvr / ".openvrcardboard-backups").exists()
+        assert not env.state_path.exists()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.backup_status.text() == "None"
+        assert not dialog.uninstall_button.isEnabled()
+        assert "backups cleaned up" in dialog.result_label.text()
+    finally:
+        dialog.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2788,7 +3141,6 @@ def test_main_window_busy_gates_navigation_menus_and_actions(
     assert window._busy
     assert not window.settings_button.isEnabled()
     assert not window.more_button.isEnabled()
-    assert not window.integration_action.isEnabled()
     assert window._quit_action.isEnabled()
     for button in window.nav_buttons.values():
         assert not button.isEnabled()
@@ -2814,7 +3166,6 @@ def test_main_window_busy_gates_navigation_menus_and_actions(
     window._set_busy(False)
     assert window.settings_button.isEnabled()
     assert window.more_button.isEnabled()
-    assert window.integration_action.isEnabled()
     for button in window.nav_buttons.values():
         assert button.isEnabled()
     for action in window._menu_actions:

@@ -80,18 +80,130 @@ def _same_file_content(path: Path, text: str) -> bool:
         return False
 
 
+def _path_present(path: Path) -> bool:
+    """True for regular files, directories and dangling symlinks alike."""
+    return path.exists() or path.is_symlink()
+
+
 def _backup_file(path: Path, backup_root: Path, label: str) -> str:
-    """Copy *path* into *backup_root* and return the backup path."""
-    if not path.is_file():
+    """Copy *path* into *backup_root* and return the backup path.
+
+    Symlinks are backed up as symlinks. Writing through an existing symlink
+    (for example the user's OpenXR registration) would otherwise modify the
+    file the link points at, such as SteamVR's own runtime manifest.
+    """
+    if not _path_present(path):
         return ""
     backup_root.mkdir(parents=True, exist_ok=True)
     destination = backup_root / f"{label}-{_timestamp()}"
     counter = 1
-    while destination.exists():
+    while _path_present(destination):
         destination = backup_root / f"{label}-{_timestamp()}-{counter}"
         counter += 1
-    shutil.copy2(path, destination)
+    if path.is_symlink():
+        os.symlink(os.readlink(path), destination)
+    elif path.is_file():
+        shutil.copy2(path, destination)
+    else:
+        return ""
     return str(destination)
+
+
+def _write_replacing(path: Path, text: str) -> None:
+    """Write *text* to *path*, replacing symlinks instead of following them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        path.unlink()
+    path.write_text(text, encoding="utf-8")
+
+
+def _unlink_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        raise IntegrationError(f"{path} is not a file; refusing to remove it")
+
+
+def _matches_backup(path: Path, backup: Path) -> bool:
+    """True when *path* already has the same content as *backup*."""
+    if not _path_present(path) or not _path_present(backup):
+        return False
+    if path.is_symlink() or backup.is_symlink():
+        return (
+            path.is_symlink()
+            and backup.is_symlink()
+            and os.readlink(path) == os.readlink(backup)
+        )
+    if path.is_file() and backup.is_file():
+        try:
+            return path.read_bytes() == backup.read_bytes()
+        except OSError:
+            return False
+    return False
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _is_our_driver(path: Path) -> bool:
+    """True for a SteamVR driver folder installed by OpenVR Cardboard.
+
+    A manifest that explicitly names another driver is foreign even if it
+    sits at our usual destination, which matters after restoring a previous
+    folder from backup.  Missing or legacy manifests with no name are accepted
+    so older OpenVR Cardboard builds remain recognisable.
+    """
+    manifest = path / "driver.vrdrivermanifest"
+    if not path.is_dir() or not manifest.is_file():
+        return False
+    name = str(_read_json_object(manifest).get("name") or "").strip()
+    return not name or name == DRIVER_NAME
+
+
+OPENXR_RUNTIME_NAME = "OpenVR Cardboard Monado"
+
+
+def _is_our_runtime_manifest(path: Path) -> bool:
+    """Recognise the Monado runtime descriptor written by this app."""
+    if not path.is_file():
+        return False
+    payload = _read_json_object(path)
+    runtime = payload.get("runtime")
+    if not isinstance(runtime, dict):
+        return False
+    name = str(runtime.get("name") or "")
+    if name == OPENXR_RUNTIME_NAME:
+        return True
+    library = str(runtime.get("library_path") or "")
+    return "openvrcardboard" in library.lower()
+
+
+def _is_our_monado_config(path: Path) -> bool:
+    """Recognise the Monado remote configuration written by this app.
+
+    The check stays conservative so a pre-existing remote configuration for a
+    different service is never mistaken for an app-managed file when the
+    integration record is missing.
+    """
+    payload = _read_json_object(path)
+    if str(payload.get("active") or "") != "remote":
+        return False
+    remote = payload.get("remote")
+    if not isinstance(remote, dict):
+        return False
+    try:
+        return (
+            int(remote.get("view_count", 0)) == 2
+            and abs(float(remote.get("w_meters", 0.0)) - 0.13) < 1e-6
+            and abs(float(remote.get("h_meters", 0.0)) - 0.07) < 1e-6
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass
@@ -106,15 +218,105 @@ class InstallState:
     monado_config: str = ""
     monado_config_backup: str = ""
     installed_at: str = ""
+    # Paths of recognised files that belong to someone else.  They are
+    # reported for clarity and are never modified by a clean uninstall.
+    foreign_driver: str = ""
+    foreign_openxr_runtime: str = ""
+    foreign_monado_config: str = ""
 
     @property
     def installed(self) -> bool:
+        """True only when app-managed files are actually present on disk.
+
+        Recorded paths that disappeared are still available for repair
+        guidance, but do not make the integration count as installed.
+        """
+        return bool(
+            self.driver_present
+            or self.openxr_registered
+            or self.monado_configured
+        )
+
+    @property
+    def driver_present(self) -> bool:
         return bool(
             self.driver
-            or self.openxr_manifest
-            or self.openxr_active_runtime
-            or self.monado_config
+            and _is_our_driver(Path(self.driver).expanduser())
         )
+
+    @property
+    def openxr_registered(self) -> bool:
+        return bool(
+            self.openxr_active_runtime
+            and _is_our_runtime_manifest(
+                Path(self.openxr_active_runtime).expanduser()
+            )
+        )
+
+    @property
+    def monado_configured(self) -> bool:
+        return bool(
+            self.monado_config
+            and _is_our_monado_config(Path(self.monado_config).expanduser())
+        )
+
+    @property
+    def openxr_manifest_present(self) -> bool:
+        return bool(
+            self.openxr_manifest
+            and _is_our_runtime_manifest(
+                Path(self.openxr_manifest).expanduser()
+            )
+        )
+
+    @property
+    def driver_backup_present(self) -> bool:
+        return bool(
+            self.driver_backup
+            and _path_present(Path(self.driver_backup).expanduser())
+        )
+
+    @property
+    def openxr_active_backup_present(self) -> bool:
+        return bool(
+            self.openxr_active_backup
+            and _path_present(Path(self.openxr_active_backup).expanduser())
+        )
+
+    @property
+    def monado_config_backup_present(self) -> bool:
+        return bool(
+            self.monado_config_backup
+            and _path_present(Path(self.monado_config_backup).expanduser())
+        )
+
+    @property
+    def cleanup_available(self) -> bool:
+        """Whether there is anything an uninstall can safely remove/restore."""
+        return bool(
+            self.installed
+            or self.openxr_manifest_present
+            or self.driver_backup_present
+            or self.openxr_active_backup_present
+            or self.monado_config_backup_present
+        )
+
+    def to_dict(self) -> dict:
+        """JSON-safe snapshot with the actual-state flags included."""
+        payload = asdict(self)
+        for name in (
+            "installed",
+            "driver_present",
+            "openxr_registered",
+            "monado_configured",
+            "openxr_manifest_present",
+            "driver_backup_present",
+            "openxr_active_backup_present",
+            "monado_config_backup_present",
+            "cleanup_available",
+        ):
+            payload[name] = bool(getattr(self, name))
+        return payload
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,10 +445,6 @@ def validate_driver_source(source: Path) -> None:
         raise IntegrationError(f"missing {binary}; build the driver first")
 
 
-def _is_our_driver(path: Path) -> bool:
-    return (path / "driver.vrdrivermanifest").is_file()
-
-
 def _install_driver(
     source: Path,
     steamvr: Path,
@@ -278,7 +476,11 @@ def _install_driver(
     previous: Optional[Path] = None
     try:
         if destination.exists():
-            if not backup:
+            # Preserve any existing folder before replacing it unless an
+            # original backup is already recorded. A previous OpenVR Cardboard
+            # build is backed up too so uninstall can restore it exactly.
+            needs_backup = not backup
+            if needs_backup:
                 backup_root.mkdir(parents=True, exist_ok=True)
                 candidate = backup_root / f"driver-{_timestamp()}"
                 counter = 1
@@ -289,9 +491,9 @@ def _install_driver(
                 backup = str(candidate)
                 moved_original = True
             else:
-                # The original driver is already safe in the backup. Move our
-                # previous installation aside so a failed swap can be undone
-                # without losing the original backup.
+                # The original driver is already safe in the backup (or this
+                # is an earlier copy of our own driver). Move the previous
+                # installation aside so a failed swap can be undone.
                 previous = drivers_dir / f".{DRIVER_NAME}-previous-{os.getpid()}"
                 if previous.exists():
                     shutil.rmtree(previous)
@@ -312,34 +514,6 @@ def _install_driver(
     if previous is not None:
         shutil.rmtree(previous, ignore_errors=True)
     return destination, backup
-
-
-def _uninstall_driver(
-    state: InstallState, steamvr: Optional[Path], force: bool
-) -> None:
-    destination = Path(state.driver) if state.driver else None
-    if destination is None and steamvr is not None:
-        destination = steamvr / "drivers" / DRIVER_NAME
-    if destination is not None and destination.exists():
-        if not _is_our_driver(destination) and not force:
-            raise IntegrationError(
-                f"{destination} no longer looks like an OpenVR Cardboard driver; "
-                "use --force to remove it"
-            )
-        shutil.rmtree(destination)
-    backup = Path(state.driver_backup) if state.driver_backup else None
-    if backup is not None and backup.exists():
-        if destination is None:
-            raise IntegrationError("cannot restore the driver backup without a destination")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            shutil.rmtree(destination)
-        shutil.move(str(backup), str(destination))
-        backup_root = backup.parent
-        try:
-            backup_root.rmdir()
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -435,16 +609,19 @@ def _install_openxr(
 ) -> tuple[str, str, str, str, str]:
     if manifest_text is None:
         manifest_text = _runtime_manifest(prefix)
-    manifest_path = default_config_dir() / "openxr" / OPENXR_MANIFEST_NAME
+    # Keep the generated descriptor next to the integration record. In the
+    # app's default configuration this is the same user config directory as
+    # before, while custom state locations and tests stay self-contained.
+    manifest_path = state_file.parent / "openxr" / OPENXR_MANIFEST_NAME
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     state.openxr_manifest = str(manifest_path)
     state.save(state_file)
-    manifest_path.write_text(manifest_text, encoding="utf-8")
+    _write_replacing(manifest_path, manifest_text)
 
     active = config_home / "openxr" / "1" / "active_runtime.json"
     active.parent.mkdir(parents=True, exist_ok=True)
     active_backup = state.openxr_active_backup
-    if active.is_file() and not _same_file_content(active, manifest_text):
+    if _path_present(active) and not _same_file_content(active, manifest_text):
         if not active_backup:
             active_backup = _backup_file(
                 active, backup_root, "openxr-active-runtime"
@@ -452,7 +629,7 @@ def _install_openxr(
     state.openxr_active_runtime = str(active)
     state.openxr_active_backup = active_backup
     state.save(state_file)
-    active.write_text(manifest_text, encoding="utf-8")
+    _write_replacing(active, manifest_text)
 
     monado = config_home / "monado" / "config_v0.json"
     monado.parent.mkdir(parents=True, exist_ok=True)
@@ -469,13 +646,13 @@ def _install_openxr(
         remote_port=remote_port,
         existing_text=existing_text,
     )
-    if monado.is_file() and not _same_file_content(monado, monado_text):
+    if _path_present(monado) and not _same_file_content(monado, monado_text):
         if not monado_backup:
             monado_backup = _backup_file(monado, backup_root, "monado-config")
     state.monado_config = str(monado)
     state.monado_config_backup = monado_backup
     state.save(state_file)
-    monado.write_text(monado_text, encoding="utf-8")
+    _write_replacing(monado, monado_text)
     return (
         str(manifest_path),
         str(active),
@@ -485,31 +662,270 @@ def _install_openxr(
     )
 
 
-def _restore_or_remove(path: Path, backup: str) -> None:
-    backup_path = Path(backup) if backup else None
-    if backup_path is not None and backup_path.exists():
+def _restore_or_remove(path: Path, backup: str) -> bool:
+    """Restore *backup* over *path* (or remove our file when no backup).
+
+    Unknown backup types and unrelated directories are left untouched instead
+    of being clobbered.  Returns ``True`` when the target was changed.
+    """
+    backup_path = Path(backup).expanduser() if backup else None
+    backup_valid = bool(
+        backup_path is not None
+        and _path_present(backup_path)
+        and (backup_path.is_symlink() or backup_path.is_file())
+    )
+    if backup_path is not None and _path_present(backup_path) and not backup_valid:
+        return False
+    if backup_valid and backup_path is not None:
+        if _path_present(path) and path.is_dir() and not path.is_symlink():
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(backup_path, path)
-        backup_path.unlink()
-        return
+        if _path_present(path):
+            _unlink_path(path)
+        if backup_path.is_symlink():
+            os.symlink(os.readlink(backup_path), path)
+            backup_path.unlink()
+        else:
+            shutil.copy2(backup_path, path)
+            backup_path.unlink()
+        return True
+    if not _path_present(path):
+        return False
+    if path.is_dir() and not path.is_symlink():
+        return False
+    _unlink_path(path)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Actual-state detection
+# ---------------------------------------------------------------------------
+def _copy_state(state: InstallState) -> InstallState:
+    return InstallState(
+        **{item.name: getattr(state, item.name) for item in fields(state)}
+    )
+
+
+def _backup_entries(backup_root: Path, prefix: str) -> list[Path]:
     try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+        entries = [
+            entry
+            for entry in backup_root.iterdir()
+            if entry.name.startswith(prefix)
+        ]
+    except OSError:
+        return []
+    # Timestamped names sort oldest first; the earliest backup is the closest
+    # to the state before OpenVR Cardboard was first installed.
+    return sorted(entries, key=lambda entry: entry.name)
 
 
-def _uninstall_openxr(state: InstallState) -> None:
+def _steamvr_roots_for(
+    state: InstallState,
+    explicit: Optional[Path | str],
+    *,
+    allow_global: bool,
+) -> list[Path]:
+    roots: list[Path] = []
+    if state.steamvr:
+        recorded = Path(state.steamvr).expanduser()
+        if recorded.is_dir():
+            roots.append(recorded)
+    if explicit is not None:
+        found = find_steamvr(explicit)
+        if found is not None and found not in roots:
+            roots.append(found)
+    elif allow_global:
+        found = find_steamvr(None)
+        if found is not None and found not in roots:
+            roots.append(found)
+    return roots
+
+
+def _detect_managed_file(
+    candidates: list[Path], is_ours
+) -> tuple[Optional[Path], Optional[Path]]:
+    """Return the first app-managed candidate and the first foreign file."""
+    found: Optional[Path] = None
+    foreign: Optional[Path] = None
+    for candidate in candidates:
+        if not _path_present(candidate):
+            continue
+        if is_ours(candidate):
+            found = candidate
+            break
+        # A regular file (including a symlink to a file) is another app's
+        # file. A directory is invalid/missing, not foreign.
+        if candidate.is_file() and foreign is None:
+            foreign = candidate
+    return found, foreign
+
+
+def _detect_state(
+    state: InstallState,
+    state_file: Path,
+    *,
+    steamvr: Optional[Path | str] = None,
+    config_home: Optional[Path] = None,
+) -> InstallState:
+    """Merge the recorded state with what is actually present on disk.
+
+    This is the single actual-state detector used by setup guidance, the
+    integration dialog, the CLI and uninstall. It also works when
+    ``integration.json`` is missing entirely, for example after a manual
+    driver copy or when only a backup survived an older installation.
+    """
+    state = _copy_state(state)
+    state.foreign_driver = ""
+    state.foreign_openxr_runtime = ""
+    state.foreign_monado_config = ""
+
+    roots = _steamvr_roots_for(state, steamvr, allow_global=steamvr is None)
+    recorded_driver = Path(state.driver).expanduser() if state.driver else None
+    if recorded_driver is not None and recorded_driver.parent.name == "drivers":
+        candidate_root = recorded_driver.parent.parent
+        if candidate_root.is_dir() and candidate_root not in roots:
+            roots.append(candidate_root)
+
+    # -- SteamVR driver ---------------------------------------------------
+    found_driver: Optional[Path] = None
+    foreign_driver: Optional[Path] = None
+    missing_driver: Optional[Path] = None
+    if recorded_driver is not None and _path_present(recorded_driver):
+        if _is_our_driver(recorded_driver):
+            found_driver = recorded_driver
+        elif (
+            recorded_driver.is_dir()
+            and not recorded_driver.is_symlink()
+            and any(recorded_driver.iterdir())
+        ):
+            foreign_driver = recorded_driver
+        else:
+            # An empty or broken directory at a recorded path is an incomplete
+            # installation, not another application's driver.
+            missing_driver = recorded_driver
+    for root in roots:
+        destination = root / "drivers" / DRIVER_NAME
+        if found_driver is None and _is_our_driver(destination):
+            found_driver = destination
+            state.steamvr = str(root)
+        elif (
+            _path_present(destination)
+            and not _is_our_driver(destination)
+            and foreign_driver is None
+        ):
+            if destination.is_dir() and not destination.is_symlink() and any(
+                destination.iterdir()
+            ):
+                foreign_driver = destination
+            elif missing_driver is None:
+                missing_driver = destination
+    if found_driver is not None:
+        state.driver = str(found_driver)
+        if found_driver.parent.name == "drivers":
+            candidate_root = found_driver.parent.parent
+            if (candidate_root / "bin").is_dir():
+                state.steamvr = str(candidate_root)
+    elif foreign_driver is not None:
+        state.driver = ""
+    elif missing_driver is not None and not state.driver:
+        state.driver = str(missing_driver)
+    if foreign_driver is not None and foreign_driver != found_driver:
+        state.foreign_driver = str(foreign_driver)
+
+    # Locate driver backups even when the record was lost.
+    if state.driver_backup and not _path_present(
+        Path(state.driver_backup).expanduser()
+    ):
+        state.driver_backup = ""
+    if not state.driver_backup:
+        for root in roots:
+            entries = _backup_entries(root / BACKUP_DIRNAME, "driver-")
+            if entries:
+                state.driver_backup = str(entries[0])
+                break
+
+    # -- OpenXR registration --------------------------------------------
+    xdg_home = (
+        Path(config_home).expanduser()
+        if config_home is not None
+        else default_xdg_config_home()
+    )
+    default_active = xdg_home / "openxr" / "1" / "active_runtime.json"
+    active_candidates: list[Path] = []
     if state.openxr_active_runtime:
-        _restore_or_remove(
-            Path(state.openxr_active_runtime), state.openxr_active_backup
+        active_candidates.append(
+            Path(state.openxr_active_runtime).expanduser()
         )
+    if default_active not in active_candidates:
+        active_candidates.append(default_active)
+    found_active, foreign_active = _detect_managed_file(
+        active_candidates, _is_our_runtime_manifest
+    )
+    if found_active is not None:
+        state.openxr_active_runtime = str(found_active)
+    if foreign_active is not None:
+        state.foreign_openxr_runtime = str(foreign_active)
+
+    manifest_candidates: list[Path] = []
+    for value in (
+        state.openxr_manifest,
+        str(state_file.parent / "openxr" / OPENXR_MANIFEST_NAME),
+    ):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate not in manifest_candidates:
+                manifest_candidates.append(candidate)
+    try:
+        default_candidate = (
+            default_config_dir() / "openxr" / OPENXR_MANIFEST_NAME
+        )
+        if default_candidate not in manifest_candidates:
+            manifest_candidates.append(default_candidate)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    found_manifest, _ = _detect_managed_file(
+        manifest_candidates, _is_our_runtime_manifest
+    )
+    if found_manifest is not None:
+        state.openxr_manifest = str(found_manifest)
+
+    # -- Monado remote configuration ------------------------------------
+    default_monado = xdg_home / "monado" / "config_v0.json"
+    monado_candidates: list[Path] = []
     if state.monado_config:
-        _restore_or_remove(Path(state.monado_config), state.monado_config_backup)
-    if state.openxr_manifest:
-        try:
-            Path(state.openxr_manifest).unlink()
-        except FileNotFoundError:
-            pass
+        candidate = Path(state.monado_config).expanduser()
+        if candidate not in monado_candidates:
+            monado_candidates.append(candidate)
+    if default_monado not in monado_candidates:
+        monado_candidates.append(default_monado)
+    found_monado, foreign_monado = _detect_managed_file(
+        monado_candidates, _is_our_monado_config
+    )
+    if found_monado is not None:
+        state.monado_config = str(found_monado)
+    if foreign_monado is not None:
+        state.foreign_monado_config = str(foreign_monado)
+
+    # -- App-owned backups ------------------------------------------------
+    backup_root = state_file.parent / "backups"
+    if state.openxr_active_backup and not _path_present(
+        Path(state.openxr_active_backup).expanduser()
+    ):
+        state.openxr_active_backup = ""
+    if not state.openxr_active_backup:
+        entries = _backup_entries(backup_root, "openxr-active-runtime-")
+        if entries:
+            state.openxr_active_backup = str(entries[0])
+    if state.monado_config_backup and not _path_present(
+        Path(state.monado_config_backup).expanduser()
+    ):
+        state.monado_config_backup = ""
+    if not state.monado_config_backup:
+        entries = _backup_entries(backup_root, "monado-config-")
+        if entries:
+            state.monado_config_backup = str(entries[0])
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +947,17 @@ def install(
     """Install the driver and/or OpenXR runtime, recording every change."""
     state_file = Path(state_path).expanduser() if state_path else default_state_path()
     state = InstallState.load(state_file)
+    # Recover existing backups even when the integration record was lost so a
+    # reinstall never replaces an original backup with our own files.
+    detected = _detect_state(
+        _copy_state(state),
+        state_file,
+        steamvr=steamvr,
+        config_home=config_home,
+    )
+    state.driver_backup = detected.driver_backup
+    state.openxr_active_backup = detected.openxr_active_backup
+    state.monado_config_backup = detected.monado_config_backup
     backup_root = state_file.parent / "backups"
 
     driver_source_path: Optional[Path] = None
@@ -546,7 +973,11 @@ def install(
                 "could not find SteamVR; pass --steamvr PATH or --no-driver"
             )
         destination = steamvr_root / "drivers" / DRIVER_NAME
-        if destination.exists() and not _is_our_driver(destination) and not force:
+        if (
+            destination.exists()
+            and not _is_our_driver(destination)
+            and not force
+        ):
             raise IntegrationError(
                 f"{destination} exists but does not look like a driver; "
                 "use --force to replace it"
@@ -603,33 +1034,274 @@ def install(
     return state
 
 
+def _remove_driver_destination(destination: Path, force: bool) -> bool:
+    """Remove *destination* if it is ours (or force is set).
+
+    Returns ``True`` when the path is gone and can receive a restored backup,
+    ``False`` when a foreign folder was intentionally left untouched.
+    """
+    if not _path_present(destination):
+        return True
+    if not _is_our_driver(destination) and not force:
+        return False
+    if destination.is_dir() and not destination.is_symlink():
+        shutil.rmtree(destination)
+    else:
+        _unlink_path(destination)
+    return True
+
+
+def _driver_backup_for(
+    root: Path, state: InstallState, recorded: InstallState
+) -> Optional[Path]:
+    backup_root = root / BACKUP_DIRNAME
+    for value in (state.driver_backup, recorded.driver_backup):
+        if not value:
+            continue
+        candidate = Path(value).expanduser()
+        if candidate.parent == backup_root and _path_present(candidate):
+            return candidate
+    entries = _backup_entries(backup_root, "driver-")
+    return entries[0] if entries else None
+
+
 def uninstall(
     state_path: Optional[Path] = None,
     force: bool = False,
+    *,
+    steamvr: Optional[Path | str] = None,
+    config_home: Optional[Path] = None,
 ) -> InstallState:
-    """Undo everything :func:`install` changed and remove the state file."""
-    state_file = Path(state_path).expanduser() if state_path else default_state_path()
-    state = InstallState.load(state_file)
-    if not state.installed:
-        return state
-    steamvr = Path(state.steamvr) if state.steamvr else None
-    _uninstall_driver(state, steamvr, force)
-    _uninstall_openxr(state)
+    """Undo everything the integration added, restoring previous files.
+
+    Works both from the recorded ``integration.json`` and from the files
+    actually present on disk, so a manually installed driver or a lost record
+    can still be cleaned up completely. Files that do not belong to OpenVR
+    Cardboard are left untouched (and their backups preserved) unless *force*
+    is given. Returns the actual state remaining afterwards.
+    """
+    state_file = (
+        Path(state_path).expanduser() if state_path else default_state_path()
+    )
+    recorded = InstallState.load(state_file)
+    state = _detect_state(
+        _copy_state(recorded),
+        state_file,
+        steamvr=steamvr,
+        config_home=config_home,
+    )
+    if not state.cleanup_available:
+        try:
+            state_file.unlink()
+        except FileNotFoundError:
+            pass
+        return _detect_state(
+            InstallState(),
+            state_file,
+            steamvr=steamvr,
+            config_home=config_home,
+        )
+
+    # -- SteamVR driver ---------------------------------------------------
+    roots = _steamvr_roots_for(state, steamvr, allow_global=steamvr is None)
+    for value in (recorded.steamvr, state.steamvr):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+    for value in (recorded.driver, state.driver):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate.parent.name == "drivers":
+                root = candidate.parent.parent
+                if root.is_dir() and root not in roots:
+                    roots.append(root)
+
+    destinations: list[tuple[Path, Path]] = []
+
+    def add_destination(destination: Path, root: Path) -> None:
+        pair = (destination, root)
+        if pair not in destinations:
+            destinations.append(pair)
+
+    for value in (recorded.driver, state.driver):
+        if value:
+            candidate = Path(value).expanduser()
+            add_destination(candidate, candidate.parent.parent)
+    for root in roots:
+        destination = root / "drivers" / DRIVER_NAME
+        if _is_our_driver(destination) or _backup_entries(
+            root / BACKUP_DIRNAME, "driver-"
+        ):
+            add_destination(destination, root)
+
+    preserve_backup_dirs: set[Path] = set()
+    backup_dirs: set[Path] = set()
+    for destination, root in destinations:
+        backup_dir = root / BACKUP_DIRNAME
+        backup_dirs.add(backup_dir)
+        backup = _driver_backup_for(root, state, recorded)
+        if _path_present(destination):
+            if not _remove_driver_destination(destination, force):
+                preserve_backup_dirs.add(backup_dir)
+                continue
+        if backup is not None and _path_present(backup):
+            if _path_present(destination):
+                preserve_backup_dirs.add(backup_dir)
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(backup), str(destination))
+    for value in (recorded.driver_backup, state.driver_backup):
+        if value:
+            backup_dir = Path(value).expanduser().parent
+            if backup_dir.name == BACKUP_DIRNAME:
+                backup_dirs.add(backup_dir)
+    for backup_dir in backup_dirs:
+        if backup_dir in preserve_backup_dirs:
+            continue
+        if backup_dir.is_dir():
+            try:
+                backup_dir.rmdir()
+            except OSError:
+                pass
+
+    # -- OpenXR / Monado --------------------------------------------------
+    xdg_home = (
+        Path(config_home).expanduser()
+        if config_home is not None
+        else default_xdg_config_home()
+    )
+
+    def add_unique_entry(
+        entries: list[tuple[Path, str]], path_value: str, backup: str
+    ) -> None:
+        if not path_value:
+            return
+        path = Path(path_value).expanduser()
+        for index, (existing, existing_backup) in enumerate(entries):
+            if existing == path:
+                if not existing_backup and backup:
+                    entries[index] = (existing, backup)
+                return
+        entries.append((path, backup))
+
+    active_entries: list[tuple[Path, str]] = []
+    default_active = xdg_home / "openxr" / "1" / "active_runtime.json"
+    add_unique_entry(
+        active_entries,
+        recorded.openxr_active_runtime,
+        recorded.openxr_active_backup,
+    )
+    add_unique_entry(
+        active_entries,
+        state.openxr_active_runtime,
+        state.openxr_active_backup,
+    )
+    if not state.openxr_active_runtime and state.openxr_active_backup:
+        add_unique_entry(
+            active_entries, str(default_active), state.openxr_active_backup
+        )
+    add_unique_entry(active_entries, str(default_active), "")
+
+    def reconcile_file_entries(entries, is_managed) -> None:
+        for path, backup_value in entries:
+            backup_path = (
+                Path(backup_value).expanduser() if backup_value else None
+            )
+            if not _path_present(path):
+                if backup_path is not None and _path_present(backup_path):
+                    _restore_or_remove(path, backup_value)
+            elif is_managed(path) or force:
+                _restore_or_remove(path, backup_value)
+            elif (
+                backup_path is not None
+                and _matches_backup(path, backup_path)
+                and not backup_path.is_dir()
+            ):
+                # The path already holds the original file again (for example
+                # restored manually); only the duplicate backup remains.
+                backup_path.unlink()
+
+    reconcile_file_entries(active_entries, _is_our_runtime_manifest)
+
+    manifest_entries: list[Path] = []
+
+    def add_manifest(value: str) -> None:
+        if not value:
+            return
+        candidate = Path(value).expanduser()
+        if candidate not in manifest_entries:
+            manifest_entries.append(candidate)
+
+    add_manifest(recorded.openxr_manifest)
+    add_manifest(state.openxr_manifest)
+    add_manifest(str(state_file.parent / "openxr" / OPENXR_MANIFEST_NAME))
+    try:
+        add_manifest(
+            str(default_config_dir() / "openxr" / OPENXR_MANIFEST_NAME)
+        )
+    except Exception:  # pragma: no cover - defensive
+        pass
+    for path in manifest_entries:
+        if _path_present(path) and _is_our_runtime_manifest(path):
+            _unlink_path(path)
+
+    monado_entries: list[tuple[Path, str]] = []
+    default_monado = xdg_home / "monado" / "config_v0.json"
+    add_unique_entry(
+        monado_entries, recorded.monado_config, recorded.monado_config_backup
+    )
+    add_unique_entry(
+        monado_entries, state.monado_config, state.monado_config_backup
+    )
+    if not state.monado_config and state.monado_config_backup:
+        add_unique_entry(
+            monado_entries, str(default_monado), state.monado_config_backup
+        )
+    add_unique_entry(monado_entries, str(default_monado), "")
+    reconcile_file_entries(monado_entries, _is_our_monado_config)
+
+    # Remove the app-owned backup directory (only when empty after restores).
+    backups = state_file.parent / "backups"
+    if backups.is_dir():
+        try:
+            backups.rmdir()
+        except OSError:
+            pass
+    cleanup_dirs = {state_file.parent / "openxr"}
+    try:
+        cleanup_dirs.add(default_config_dir() / "openxr")
+    except Exception:  # pragma: no cover - defensive
+        pass
+    for directory in cleanup_dirs:
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
     try:
         state_file.unlink()
     except FileNotFoundError:
         pass
-    backup_root = state_file.parent / "backups"
-    try:
-        backup_root.rmdir()
-    except OSError:
-        pass
-    return state
+    return _detect_state(
+        InstallState(),
+        state_file,
+        steamvr=steamvr,
+        config_home=config_home,
+    )
 
 
-def status(state_path: Optional[Path] = None) -> InstallState:
+def status(
+    state_path: Optional[Path] = None,
+    *,
+    steamvr: Optional[Path | str] = None,
+    config_home: Optional[Path] = None,
+) -> InstallState:
+    """Return recorded state merged with the actual on-disk installation."""
     path = Path(state_path).expanduser() if state_path else default_state_path()
-    return InstallState.load(path)
+    state = InstallState.load(path)
+    return _detect_state(
+        state, path, steamvr=steamvr, config_home=config_home
+    )
 
 
 def openxr_build_command() -> str:

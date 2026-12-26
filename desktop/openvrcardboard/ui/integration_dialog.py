@@ -48,6 +48,7 @@ class IntegrationDialog(QDialog):
         config: AppConfig,
         base_dir: Path,
         platform: Optional[str] = None,
+        config_home: Optional[Path] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -55,8 +56,12 @@ class IntegrationDialog(QDialog):
         self.config = config
         self.base_dir = Path(base_dir)
         self.state_path = self.base_dir / "integration.json"
+        self._config_home = (
+            Path(config_home).expanduser() if config_home is not None else None
+        )
         self._platform = platform or sys.platform
         self._busy = False
+        self._runtime = None
         self._last_state: Optional[integration.InstallState] = None
         self._driver_source: Optional[Path] = None
         self._openxr_prefix: Optional[Path] = None
@@ -110,14 +115,18 @@ class IntegrationDialog(QDialog):
 
         status_card = SectionCard(
             "Detected components",
-            "What this machine currently has and where the app is installed.",
+            "What is actually present on this machine right now.",
         )
         self.steamvr_status = self._status_label("Checking…")
         self.driver_status = self._status_label("Checking…")
         self.openxr_status = self._status_label("Checking…")
+        self.monado_status = self._status_label("Checking…")
+        self.backup_status = self._status_label("Checking…")
         status_card.add_widget(self._status_row("SteamVR", self.steamvr_status))
         status_card.add_widget(self._status_row("SteamVR driver", self.driver_status))
         status_card.add_widget(self._status_row("OpenXR runtime", self.openxr_status))
+        status_card.add_widget(self._status_row("Monado config", self.monado_status))
+        status_card.add_widget(self._status_row("Backups", self.backup_status))
         self._openxr_action_mode = ""
         self._openxr_action_label = ""
         self.openxr_hint = self._status_label("")
@@ -171,15 +180,17 @@ class IntegrationDialog(QDialog):
         )
         self.force_checkbox = ToggleSwitch()
         self.force_checkbox.setToolTip(
-            "Normally the installer refuses to overwrite an existing driver "
-            "folder it does not recognise. Enable this only after checking "
-            "what is there."
+            "Normally files not created by this app are left untouched. Enable "
+            "only after checking what is there: installing backs up and "
+            "replaces a conflicting driver folder, while uninstalling replaces "
+            "conflicting files from the saved backups or removes them."
         )
         location_card.add_widget(
             self._labelled_row(
                 "Replace conflicting files",
-                "Allow replacing an existing driver folder that was not created "
-                "by this app. Use only after checking what is there.",
+                "Optional: back up and replace an existing SteamVR driver "
+                "folder when installing, or replace conflicting files during a "
+                "full clean uninstall. Use only after checking what is there.",
                 self.force_checkbox,
             )
         )
@@ -197,6 +208,10 @@ class IntegrationDialog(QDialog):
         self.install_button.clicked.connect(self._install_clicked)
         self.uninstall_button = QPushButton("Remove integration")
         self.uninstall_button.setProperty("variant", "danger")
+        self.uninstall_button.setToolTip(
+            "Full clean uninstall: removes everything this app added, restores "
+            "original files from backups and deletes the backup folders."
+        )
         self.uninstall_button.clicked.connect(self._uninstall_clicked)
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.setProperty("variant", "ghost")
@@ -278,7 +293,11 @@ class IntegrationDialog(QDialog):
 
     def _refresh(self) -> None:
         try:
-            state = integration.status(self.state_path)
+            state = integration.status(
+                self.state_path,
+                steamvr=self._steamvr_override(),
+                config_home=self._config_home,
+            )
         except Exception as exc:  # pragma: no cover - defensive
             state = integration.InstallState()
             self._show_result(f"Could not read integration state: {exc}", "warn")
@@ -295,6 +314,8 @@ class IntegrationDialog(QDialog):
         self._openxr_prefix = openxr_prefix
         if state.installed:
             self.summary_pill.set_status("Installed", "ok")
+        elif state.cleanup_available:
+            self.summary_pill.set_status("Cleanup available", "warn")
         else:
             self.summary_pill.set_status("Not installed", "muted")
 
@@ -306,12 +327,14 @@ class IntegrationDialog(QDialog):
                 "above if it is in a custom location."
             )
 
-        driver_present = bool(
-            state.driver
-            and Path(state.driver, "driver.vrdrivermanifest").is_file()
-        )
-        if driver_present:
+        if state.driver_present:
             self.driver_status.setText(f"Installed at {state.driver}")
+        elif state.foreign_driver:
+            self.driver_status.setText(
+                f"Existing folder at {state.foreign_driver} belongs to another "
+                "driver. Enable Replace conflicting files to back it up and "
+                "install OpenVR Cardboard's driver."
+            )
         elif state.driver:
             self.driver_status.setText(
                 f"Recorded at {state.driver}, but the files are missing — "
@@ -320,16 +343,38 @@ class IntegrationDialog(QDialog):
         else:
             self.driver_status.setText("Not installed")
 
-        openxr_present = bool(
-            state.openxr_active_runtime and Path(state.openxr_active_runtime).is_file()
-        )
         bundled_openxr = self._is_linux() and openxr_prefix is not None
         build_command = integration.openxr_build_command()
-        if openxr_present:
+        if state.openxr_registered:
             self.openxr_status.setText(
                 f"Registered at {state.openxr_active_runtime}"
             )
             self._set_openxr_guidance("", "", "")
+        elif state.foreign_openxr_runtime:
+            self.openxr_status.setText(
+                "Another OpenXR runtime is registered at "
+                f"{state.foreign_openxr_runtime}"
+            )
+            if bundled_openxr:
+                self._set_openxr_guidance(
+                    "Registering the bundled Monado runtime backs up the "
+                    "existing registration first and restores it on uninstall.",
+                    "register",
+                    "Register OpenXR runtime",
+                )
+            elif self._is_linux():
+                self._set_openxr_guidance(
+                    self._missing_openxr_message(build_command),
+                    "copy" if build_command else "",
+                    "Copy build command" if build_command else "",
+                )
+            else:
+                self._set_openxr_guidance(
+                    "On Windows, use SteamVR as the active OpenXR runtime; "
+                    "OpenXR registration is only available in the Linux package.",
+                    "",
+                    "",
+                )
         elif state.openxr_active_runtime:
             self.openxr_status.setText(
                 f"Recorded at {state.openxr_active_runtime}, but the file is "
@@ -383,6 +428,50 @@ class IntegrationDialog(QDialog):
                     "",
                     "",
                 )
+
+        if state.monado_configured:
+            self.monado_status.setText(f"Configured at {state.monado_config}")
+        elif state.foreign_monado_config:
+            self.monado_status.setText(
+                f"Existing configuration at {state.foreign_monado_config}; "
+                "installing backs it up first and restores it on uninstall."
+            )
+        elif state.monado_config:
+            self.monado_status.setText(
+                f"Recorded at {state.monado_config}, but the file is missing — "
+                "press Install / repair."
+            )
+        else:
+            self.monado_status.setText("Not configured")
+
+        backups: list[tuple[str, str]] = []
+        if state.driver_backup_present:
+            backups.append(("SteamVR driver", state.driver_backup))
+        if state.openxr_active_backup_present:
+            backups.append(("OpenXR registration", state.openxr_active_backup))
+        if state.monado_config_backup_present:
+            backups.append(("Monado configuration", state.monado_config_backup))
+        if backups:
+            backup_text = "Original files backed up: " + ", ".join(
+                label for label, _path in backups
+            )
+            if not state.installed:
+                backup_text += (
+                    " — press Remove integration to finish cleaning up."
+                )
+            self.backup_status.setText(backup_text)
+            self.backup_status.setToolTip(
+                "\n".join(f"{label}: {path}" for label, path in backups)
+            )
+        elif state.cleanup_available:
+            self.backup_status.setText(
+                "No original files were replaced; removal deletes the installed "
+                "pieces."
+            )
+            self.backup_status.setToolTip("")
+        else:
+            self.backup_status.setText("None")
+            self.backup_status.setToolTip("")
 
         driver_text = (
             "bundled driver available"
@@ -440,7 +529,7 @@ class IntegrationDialog(QDialog):
             self.connectivity_status.setText(
                 f"SteamVR driver connected · {devices} tracked device(s)"
             )
-        elif self._last_state is not None and self._last_state.driver:
+        elif self._last_state is not None and self._last_state.driver_present:
             self.connectivity_status.setText(
                 "Installed, but SteamVR has not connected yet — restart SteamVR."
             )
@@ -460,7 +549,19 @@ class IntegrationDialog(QDialog):
 
     def attach_runtime(self, runtime) -> None:
         """Show live driver state from *runtime* (called by MainWindow)."""
+        self._runtime = runtime
         self._refresh_connectivity(runtime)
+
+    def _invalidate_runtime_setup(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            return
+        invalidate = getattr(runtime, "invalidate_setup", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:
+                LOGGER.debug("runtime setup invalidation failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Actions
@@ -524,10 +625,15 @@ class IntegrationDialog(QDialog):
     def _update_action_buttons(self) -> None:
         has_bundled = bool(self._driver_source or self._openxr_prefix)
         self.install_button.setEnabled(not self._busy and has_bundled)
-        installed = bool(
-            self._last_state is not None and self._last_state.installed
+        cleanup_available = bool(
+            self._last_state is not None
+            and getattr(
+                self._last_state,
+                "cleanup_available",
+                self._last_state.installed,
+            )
         )
-        self.uninstall_button.setEnabled(not self._busy and installed)
+        self.uninstall_button.setEnabled(not self._busy and cleanup_available)
         self.openxr_button.setEnabled(
             not self._busy and bool(self._openxr_action_mode)
         )
@@ -592,13 +698,14 @@ class IntegrationDialog(QDialog):
                 + " See docs/SETUP.md for instructions.",
             )
             return
-        force = self.force_checkbox.isChecked()
+        force = self.force_checkbox.isChecked() if not openxr_only else False
         if force:
             answer = QMessageBox.question(
                 self,
                 "Replace conflicting files",
-                "Force mode will replace an existing SteamVR driver folder "
-                "even if it does not look like OpenVR Cardboard's. Continue?",
+                "This replaces an existing SteamVR driver folder that does not "
+                "look like OpenVR Cardboard's. The existing folder is backed up "
+                "first and restored on uninstall. Continue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -614,6 +721,7 @@ class IntegrationDialog(QDialog):
         self._set_busy(True)
         self._show_result(f"Installing {steer}…", "info")
         state_path = self.state_path
+        config_home = self._config_home
 
         def worker() -> None:
             try:
@@ -625,6 +733,7 @@ class IntegrationDialog(QDialog):
                     install_driver=install_driver,
                     force=force,
                     state_path=state_path,
+                    config_home=config_home,
                 )
                 skipped = []
                 if driver_source is not None and not install_driver:
@@ -651,29 +760,63 @@ class IntegrationDialog(QDialog):
     def _uninstall_clicked(self) -> None:
         if self._busy:
             return
-        if self._last_state is None or not self._last_state.installed:
+        if self._last_state is None or not getattr(
+            self._last_state,
+            "cleanup_available",
+            self._last_state.installed,
+        ):
             return
+        force = self.force_checkbox.isChecked()
+        if force:
+            prompt = (
+                "Replace conflicting files during the full clean uninstall?\n\n"
+                "Files from another application that conflict with the OpenVR "
+                "Cardboard driver or OpenXR configuration will be replaced by "
+                "any saved original backup or removed when there is no backup. "
+                "Use this only after checking what is there."
+            )
+        else:
+            prompt = (
+                "Full clean uninstall?\n\nThis removes the SteamVR driver and "
+                "OpenXR/Monado files added by OpenVR Cardboard, restores any "
+                "original files from backups and deletes empty backup folders. "
+                "Files belonging to other applications are left untouched."
+            )
         answer = QMessageBox.question(
             self,
             "Remove integration",
-            "Remove the SteamVR driver and restore the previous OpenXR "
-            "configuration?\n\nEvery file this app added is removed and the "
-            "originals it replaced are restored.",
+            prompt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._set_busy(True)
-        self._show_result("Removing integration…", "info")
+        self._show_result("Removing integration and restoring backups…", "info")
         state_path = self.state_path
+        steamvr_override = self._steamvr_override()
+        config_home = self._config_home
 
         def worker() -> None:
             try:
-                integration.uninstall(state_path=state_path)
-                self._emit_operation(
-                    None, "Integration removed and previous files restored.", ""
+                state = integration.uninstall(
+                    state_path=state_path,
+                    force=force,
+                    steamvr=steamvr_override,
+                    config_home=config_home,
                 )
+                remaining = bool(
+                    getattr(state, "cleanup_available", state.installed)
+                )
+                message = (
+                    "Integration removed, but conflicting files or backups "
+                    "remain untouched. Enable Replace conflicting files and "
+                    "press Remove integration again to finish."
+                    if remaining
+                    else "Integration removed, original files restored and "
+                    "backups cleaned up."
+                )
+                self._emit_operation(state, message, "")
             except Exception as exc:
                 LOGGER.info("integration uninstall failed: %s", exc)
                 self._emit_operation(None, "", str(exc))
@@ -682,14 +825,19 @@ class IntegrationDialog(QDialog):
             target=worker, name="openvrcardboard-integration-remove", daemon=True
         ).start()
 
-    def _on_operation_finished(self, _state, message: str, error: str) -> None:
+    def _on_operation_finished(self, state, message: str, error: str) -> None:
         self._set_busy(False)
+        self._invalidate_runtime_setup()
         if error:
             self._show_result(f"Could not complete: {error}", "bad")
             QMessageBox.critical(self, "SteamVR & OpenXR integration", error)
             self._refresh()
         else:
-            self._show_result(message, "ok")
+            remaining = bool(
+                state is not None
+                and getattr(state, "cleanup_available", state.installed)
+            )
+            self._show_result(message, "warn" if remaining else "ok")
             self._refresh()
         self._update_action_buttons()
 

@@ -41,7 +41,6 @@ from .diagnostics_page import DiagnosticsPage
 from .home_page import HomePage
 from .phone_page import PhonePage
 from .settings_dialog import SettingsDialog
-from .tools_page import ToolsPage
 
 LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +51,7 @@ SETTINGS_SECTION_FOR_ACTION = {
     "settings_tracking": "tracking",
     "settings_phone": "phone",
     "settings_gamepad": "gamepad",
+    "settings_driver": "driver",
     "settings_openxr": "openxr",
 }
 
@@ -75,7 +75,7 @@ video or stream its rear/front camera as the desktop tracking camera.
 
 OpenXR: leave the bundled OpenXR integration enabled to run OpenXR \
 applications through Monado on Linux. SteamVR games use the native OpenVR \
-driver installed from the Integration manager.
+driver installed or removed from Setup & integration.
 """
 
 
@@ -240,12 +240,10 @@ class MainWindow(QMainWindow):
         self.home_page = HomePage()
         self.phone_page = PhonePage()
         self.diagnostics_page = DiagnosticsPage()
-        self.tools_page = ToolsPage()
         self._page_widgets: dict[str, QWidget] = {
             "overview": self.home_page,
             "phone": self.phone_page,
             "diagnostics": self.diagnostics_page,
-            "tools": self.tools_page,
         }
         for widget in self._page_widgets.values():
             self.pages.addWidget(widget)
@@ -274,7 +272,11 @@ class MainWindow(QMainWindow):
         self.nav_buttons: dict[str, QPushButton] = {}
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
-        for key, label in (("overview", "Setup"), ("phone", "Phone")):
+        for key, label in (
+            ("overview", "Setup"),
+            ("phone", "Phone"),
+            ("diagnostics", "Diagnostics"),
+        ):
             button = QPushButton(label)
             button.setProperty("topTab", "true")
             button.setCheckable(True)
@@ -314,14 +316,11 @@ class MainWindow(QMainWindow):
     def _connect_page_signals(self) -> None:
         self.home_page.setup_action.connect(self._run_setup_action)
         self.home_page.recenter_requested.connect(self._recenter_clicked)
-        self.home_page.camera_settings_requested.connect(
-            lambda: self._open_settings("camera")
-        )
 
         self.phone_page.video_toggle_requested.connect(self._toggle_video)
         self.phone_page.recenter_requested.connect(self._recenter_clicked)
-        self.phone_page.calibrate_phone_requested.connect(
-            self._calibrate_phone_camera
+        self.phone_page.setup_requested.connect(
+            lambda: self.select_page("overview")
         )
         self.phone_page.pairing_guide_requested.connect(
             self._show_phone_pairing_guide
@@ -336,41 +335,9 @@ class MainWindow(QMainWindow):
         self.diagnostics_page.video_toggle_requested.connect(self._toggle_video)
         self.diagnostics_page.copy_requested.connect(self._copy_diagnostics)
 
-        self.tools_page.calibrate_camera_requested.connect(self._calibrate_camera)
-        self.tools_page.calibrate_phone_requested.connect(
-            self._calibrate_phone_camera
-        )
-        self.tools_page.generate_markers_requested.connect(
-            self._generate_marker_boards
-        )
-        self.tools_page.generate_calibration_board_requested.connect(
-            self._generate_calibration_board
-        )
-        self.tools_page.pairing_guide_requested.connect(
-            self._show_phone_pairing_guide
-        )
-        self.tools_page.forget_phones_requested.connect(
-            self._forget_paired_phones
-        )
-        self.tools_page.integration_requested.connect(self._open_integration)
-
     def _build_menu(self) -> None:
         menu = QMenu(self)
         menu.setObjectName("moreMenu")
-        integration_action = QAction("SteamVR & OpenXR integration…", self)
-        integration_action.triggered.connect(self._open_integration)
-        integration_action.setEnabled(True)
-        menu.addAction(integration_action)
-
-        diagnostics_action = QAction("Diagnostics", self)
-        diagnostics_action.triggered.connect(lambda: self.select_page("diagnostics"))
-        menu.addAction(diagnostics_action)
-
-        tools_action = QAction("Tools", self)
-        tools_action.triggered.connect(lambda: self.select_page("tools"))
-        menu.addAction(tools_action)
-        menu.addSeparator()
-
         save_action = QAction("Save configuration", self)
         save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(self._save_config)
@@ -389,13 +356,10 @@ class MainWindow(QMainWindow):
         self.addAction(save_action)
         self.addAction(quit_action)
         self.more_menu = menu
-        self.integration_action = integration_action
+        self.save_action = save_action
+        self.about_action = about_action
         self._quit_action = quit_action
-        self._menu_actions = [
-            action
-            for action in menu.actions()
-            if action is not quit_action and not action.isSeparator()
-        ]
+        self._menu_actions = [save_action, about_action]
         self.more_button.setMenu(menu)
 
     # ------------------------------------------------------------------
@@ -504,8 +468,7 @@ class MainWindow(QMainWindow):
             "4. Paired phones are remembered; later sessions reconnect without "
             "a new code. Use Manual mode on the phone only for custom networks "
             "such as Tailscale.\n\n"
-            f"{paired_text} Manage or forget pairings in Settings → Phone or "
-            "under More → Tools.",
+            f"{paired_text} Manage or forget pairings on the Phone page.",
         )
 
     # ------------------------------------------------------------------
@@ -642,7 +605,6 @@ class MainWindow(QMainWindow):
         self.home_page.set_busy(self._busy)
         self.phone_page.set_busy(self._busy)
         self.diagnostics_page.set_busy(self._busy)
-        self.tools_page.set_busy(self._busy)
         for button in self.nav_buttons.values():
             button.setEnabled(not self._busy)
         self.settings_button.setEnabled(not self._busy)
@@ -1047,6 +1009,10 @@ class MainWindow(QMainWindow):
             result = dialog.exec()
         finally:
             self._set_busy(False)
+        target = getattr(dialog, "navigation_target", None)
+        if target:
+            self._navigate_from_settings(target)
+            return
         if result != QDialog.DialogCode.Accepted:
             return
         try:
@@ -1065,6 +1031,14 @@ class MainWindow(QMainWindow):
             return [], "Settings applied", notes
 
         self._run_async(action, "Settings applied", "Applying settings…")
+
+    def _navigate_from_settings(self, target: str) -> None:
+        """Open the canonical page or dialog requested from Settings."""
+        if target == "integration":
+            self._open_integration()
+            return
+        if target in self._page_widgets:
+            self.select_page(target)
 
     def _about(self) -> None:
         QMessageBox.information(
@@ -1108,7 +1082,6 @@ class MainWindow(QMainWindow):
         self.home_page.update_status(status, tracking, self.runtime)
         self.phone_page.update_status(status, tracking, self.runtime)
         self.diagnostics_page.update_status(status, tracking, self.runtime)
-        self.tools_page.update_status(status, tracking, self.runtime)
 
         if not self._busy:
             self._set_top_buttons_enabled(True)

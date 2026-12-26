@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import integration
 from .adb_bridge import AdbBridge
 from .calibration import (
     CameraCalibrationStore,
@@ -764,6 +765,10 @@ class Runtime:
     def body_available(self) -> bool:
         return self.tracking.body is not None
 
+    def integration_state(self) -> integration.InstallState:
+        """Return the integration record merged with the actual disk state."""
+        return integration.status(self.base_dir / "integration.json")
+
     def diagnostics(self) -> dict:
         """JSON-safe snapshot used by ``--status-json`` and the E2E harness."""
         now = time.monotonic()
@@ -809,6 +814,10 @@ class Runtime:
                 "sources": dict(frame.sources),
             }
         capture_events = self.openxr.capture.events()
+        try:
+            integration_payload = self.integration_state().to_dict()
+        except Exception as exc:  # pragma: no cover - defensive
+            integration_payload = {"error": str(exc)}
         return {
             "time": time.time(),
             "monotonic": now,
@@ -821,6 +830,7 @@ class Runtime:
             "body": body,
             "gamepad_inputs": inputs,
             "composed": composed,
+            "integration": integration_payload,
             "setup": self.setup_report().to_dict(),
         }
 

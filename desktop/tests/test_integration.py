@@ -14,6 +14,14 @@ from openvrcardboard.integration import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("OPENVRCARDBOARD_CONFIG_DIR", str(tmp_path / "app-config"))
+    monkeypatch.delenv("OPENVRCARDBOARD_INTEGRATION_STATE", raising=False)
+
+
 def _make_driver(root: Path, version: str = "new") -> Path:
     driver = root / "driver"
     binary = driver / "bin" / platform_dir() / library_name()
@@ -46,7 +54,7 @@ def test_install_and_uninstall_restore_every_file(tmp_path):
     previous_driver = steamvr / "drivers" / "openvrcardboard"
     previous_driver.mkdir()
     (previous_driver / "driver.vrdrivermanifest").write_text(
-        '{"name": "previous"}', encoding="utf-8"
+        '{"name": "openvrcardboard", "version": "previous"}', encoding="utf-8"
     )
 
     config_home = tmp_path / "config"
@@ -67,6 +75,7 @@ def test_install_and_uninstall_restore_every_file(tmp_path):
         remote_port=4444,
         view_width=2000,
         view_height=1000,
+        force=True,
     )
 
     assert state.driver == str(steamvr / "drivers" / "openvrcardboard")
@@ -103,7 +112,7 @@ def test_install_and_uninstall_restore_every_file(tmp_path):
     assert not (
         previous_driver / "bin" / platform_dir() / library_name()
     ).exists()
-    assert (previous_driver / "driver.vrdrivermanifest").read_text() == '{"name": "previous"}'
+    assert (previous_driver / "driver.vrdrivermanifest").read_text() == '{"name": "openvrcardboard", "version": "previous"}'
     assert active.read_text(encoding="utf-8") == '{"runtime": "previous"}'
     assert monado.read_text(encoding="utf-8") == '{"active": "other", "keep": true}'
     assert not (state_path.parent / "backups").exists()
@@ -168,7 +177,7 @@ def test_install_preflights_openxr_before_touching_driver(tmp_path):
     previous_driver = steamvr / "drivers" / "openvrcardboard"
     previous_driver.mkdir()
     (previous_driver / "driver.vrdrivermanifest").write_text(
-        '{"name": "previous"}', encoding="utf-8"
+        '{"name": "openvrcardboard", "version": "previous"}', encoding="utf-8"
     )
     driver_source = _make_driver(tmp_path)
     state_path = tmp_path / "app" / "integration.json"
@@ -180,6 +189,7 @@ def test_install_preflights_openxr_before_touching_driver(tmp_path):
             openxr_prefix=tmp_path / "missing-openxr",
             state_path=state_path,
             config_home=tmp_path / "config",
+            force=True,
         )
 
     missing_library = tmp_path / "empty-openxr"
@@ -191,11 +201,12 @@ def test_install_preflights_openxr_before_touching_driver(tmp_path):
             openxr_prefix=missing_library,
             state_path=state_path,
             config_home=tmp_path / "config",
+            force=True,
         )
 
     assert (
         previous_driver / "driver.vrdrivermanifest"
-    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+    ).read_text(encoding="utf-8") == '{"name": "openvrcardboard", "version": "previous"}'
     assert not (steamvr / ".openvrcardboard-backups").exists()
     assert not state_path.exists()
 
@@ -207,7 +218,7 @@ def test_install_persists_progress_when_openxr_write_fails_and_uninstall_recover
     previous_driver = steamvr / "drivers" / "openvrcardboard"
     previous_driver.mkdir()
     (previous_driver / "driver.vrdrivermanifest").write_text(
-        '{"name": "previous"}', encoding="utf-8"
+        '{"name": "openvrcardboard", "version": "previous"}', encoding="utf-8"
     )
     config_home = tmp_path / "config"
     active = config_home / "openxr" / "1" / "active_runtime.json"
@@ -236,6 +247,7 @@ def test_install_persists_progress_when_openxr_write_fails_and_uninstall_recover
             openxr_prefix=openxr_prefix,
             state_path=state_path,
             config_home=config_home,
+            force=True,
         )
 
     recorded = status(state_path)
@@ -255,7 +267,7 @@ def test_install_persists_progress_when_openxr_write_fails_and_uninstall_recover
     assert not state_path.exists()
     assert (
         previous_driver / "driver.vrdrivermanifest"
-    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+    ).read_text(encoding="utf-8") == '{"name": "openvrcardboard", "version": "previous"}'
     assert not (previous_driver / "bin").exists()
     assert active.read_text(encoding="utf-8") == '{"runtime": "previous"}'
     assert monado.read_text(encoding="utf-8") == '{"active": "other", "keep": true}'
@@ -273,7 +285,7 @@ def test_reinstall_driver_copy_failure_preserves_existing_installation(
     previous_driver = steamvr / "drivers" / "openvrcardboard"
     previous_driver.mkdir()
     (previous_driver / "driver.vrdrivermanifest").write_text(
-        '{"name": "previous"}', encoding="utf-8"
+        '{"name": "openvrcardboard", "version": "previous"}', encoding="utf-8"
     )
     state_path = tmp_path / "app" / "integration.json"
     first = install(
@@ -281,6 +293,7 @@ def test_reinstall_driver_copy_failure_preserves_existing_installation(
         steamvr=steamvr,
         register_openxr=False,
         state_path=state_path,
+        force=True,
     )
     assert first.driver_backup
 
@@ -304,5 +317,326 @@ def test_reinstall_driver_copy_failure_preserves_existing_installation(
     uninstall(state_path=state_path)
     assert (
         previous_driver / "driver.vrdrivermanifest"
-    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+    ).read_text(encoding="utf-8") == '{"name": "openvrcardboard", "version": "previous"}'
     assert not (previous_driver / "bin").exists()
+
+
+def test_actual_state_detects_manual_install_and_cleans_up_without_record(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    driver = steamvr / "drivers" / "openvrcardboard"
+    (driver / "bin" / platform_dir()).mkdir(parents=True)
+    (driver / "bin" / platform_dir() / library_name()).write_bytes(b"manual")
+    (driver / "driver.vrdrivermanifest").write_text(
+        '{"name": "openvrcardboard"}', encoding="utf-8"
+    )
+    config_home = tmp_path / "config"
+    state_path = tmp_path / "state" / "integration.json"
+
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    with pytest.raises(IntegrationError):
+        install(
+            driver_source=None,
+            openxr_prefix=tmp_path / "missing",
+            install_driver=False,
+            register_openxr=True,
+            state_path=state_path,
+            config_home=config_home,
+        )
+    assert not active.exists()
+    from openvrcardboard import integration
+
+    manifest = state_path.parent / "openxr" / integration.OPENXR_MANIFEST_NAME
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        '{"runtime": {"name": "OpenVR Cardboard Monado", '
+        '"library_path": "/tmp/libopenxr_monado.so"}}',
+        encoding="utf-8",
+    )
+    active.parent.mkdir(parents=True, exist_ok=True)
+    active.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    monado = config_home / "monado" / "config_v0.json"
+    monado.parent.mkdir(parents=True, exist_ok=True)
+    monado.write_text(
+        '{"active": "remote", "remote": {"version": 0, "port": 4242, '
+        '"view_count": 2, "w_pixels": 2400, "h_pixels": 1080, '
+        '"w_meters": 0.13, "h_meters": 0.07}}',
+        encoding="utf-8",
+    )
+
+    state = status(state_path, steamvr=steamvr, config_home=config_home)
+    assert state.driver_present
+    assert state.driver == str(driver)
+    assert state.openxr_registered
+    assert state.monado_configured
+    assert state.installed
+    assert state.cleanup_available
+
+    remaining = uninstall(
+        state_path=state_path, steamvr=steamvr, config_home=config_home
+    )
+    assert not remaining.installed
+    assert not remaining.cleanup_available
+    assert not driver.exists()
+    assert not active.exists()
+    assert not manifest.exists()
+    assert not monado.exists()
+    assert not state_path.exists()
+
+
+def test_actual_state_detects_foreign_files_without_touching_them(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    foreign_driver = steamvr / "drivers" / "openvrcardboard"
+    foreign_driver.mkdir()
+    (foreign_driver / "keep.txt").write_text("driver", encoding="utf-8")
+    config_home = tmp_path / "config"
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    active.parent.mkdir(parents=True)
+    active.write_text('{"runtime": {"name": "SteamVR"}}', encoding="utf-8")
+    monado = config_home / "monado" / "config_v0.json"
+    monado.parent.mkdir(parents=True)
+    monado.write_text('{"active": "other"}', encoding="utf-8")
+    state_path = tmp_path / "state" / "integration.json"
+
+    state = status(state_path, steamvr=steamvr, config_home=config_home)
+    assert not state.installed
+    assert not state.cleanup_available
+    assert state.foreign_driver == str(foreign_driver)
+    assert state.foreign_openxr_runtime == str(active)
+    assert state.foreign_monado_config == str(monado)
+
+    remaining = uninstall(
+        state_path=state_path, steamvr=steamvr, config_home=config_home
+    )
+    assert not remaining.cleanup_available
+    assert (foreign_driver / "keep.txt").read_text(encoding="utf-8") == "driver"
+    assert active.read_text(encoding="utf-8") == '{"runtime": {"name": "SteamVR"}}'
+    assert monado.read_text(encoding="utf-8") == '{"active": "other"}'
+
+
+def test_backup_only_state_is_cleaned_up_and_restores_original(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    previous = steamvr / "drivers" / "openvrcardboard"
+    previous.mkdir()
+    (previous / "driver.vrdrivermanifest").write_text(
+        '{"name": "previous"}', encoding="utf-8"
+    )
+    state_path = tmp_path / "state" / "integration.json"
+    install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    # Simulate a lost record and an interrupted installation that only left the
+    # backup behind.
+    installed = steamvr / "drivers" / "openvrcardboard"
+    for child in sorted(installed.rglob("*"), reverse=True):
+        child.unlink() if child.is_file() else child.rmdir()
+    installed.rmdir()
+    state_path.unlink()
+
+    state = status(state_path, steamvr=steamvr)
+    assert not state.installed
+    assert state.driver_backup_present
+    assert state.cleanup_available
+
+    remaining = uninstall(state_path=state_path, steamvr=steamvr)
+    assert not remaining.cleanup_available
+    assert remaining.foreign_driver == str(previous)
+    assert (
+        previous / "driver.vrdrivermanifest"
+    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+    assert not (steamvr / ".openvrcardboard-backups").exists()
+
+
+def test_uninstall_preserves_foreign_conflict_then_force_restores_backup(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    previous = steamvr / "drivers" / "openvrcardboard"
+    previous.mkdir()
+    (previous / "driver.vrdrivermanifest").write_text(
+        '{"name": "previous"}', encoding="utf-8"
+    )
+    state_path = tmp_path / "state" / "integration.json"
+    install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    installed = steamvr / "drivers" / "openvrcardboard"
+    for child in sorted(installed.rglob("*"), reverse=True):
+        child.unlink() if child.is_file() else child.rmdir()
+    installed.rmdir()
+    installed.mkdir()
+    (installed / "keep.txt").write_text("other app", encoding="utf-8")
+
+    state = status(state_path, steamvr=steamvr)
+    assert state.foreign_driver == str(installed)
+    assert not state.installed
+    assert state.driver_backup_present
+    assert state.cleanup_available
+
+    remaining = uninstall(state_path=state_path, steamvr=steamvr)
+    assert remaining.cleanup_available
+    assert remaining.foreign_driver == str(installed)
+    assert (installed / "keep.txt").read_text(encoding="utf-8") == "other app"
+    assert remaining.driver_backup_present
+
+    remaining = uninstall(state_path=state_path, force=True, steamvr=steamvr)
+    assert not remaining.cleanup_available
+    assert not (installed / "keep.txt").exists()
+    assert remaining.foreign_driver == str(installed)
+    assert (
+        installed / "driver.vrdrivermanifest"
+    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+    assert not (steamvr / ".openvrcardboard-backups").exists()
+
+
+def test_openxr_symlink_registration_is_backed_up_and_restored(tmp_path):
+    config_home = tmp_path / "config"
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    active.parent.mkdir(parents=True)
+    target = tmp_path / "steamvr_runtime.json"
+    target.write_text('{"runtime": {"name": "SteamVR"}}', encoding="utf-8")
+    active.symlink_to(target)
+    state_path = tmp_path / "state" / "integration.json"
+
+    install(
+        driver_source=None,
+        openxr_prefix=_make_openxr(tmp_path),
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    assert active.is_file() and not active.is_symlink()
+    state = status(state_path, config_home=config_home)
+    assert state.openxr_registered
+    assert state.openxr_active_backup_present
+    backup = Path(state.openxr_active_backup)
+    assert backup.is_symlink()
+    assert backup.readlink() == target
+
+    uninstall(state_path=state_path, config_home=config_home)
+    assert active.is_symlink()
+    assert active.readlink() == target
+    assert target.read_text(encoding="utf-8") == '{"runtime": {"name": "SteamVR"}}'
+    assert not backup.exists()
+
+
+def test_reinstall_after_lost_record_keeps_original_backup(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    previous = steamvr / "drivers" / "openvrcardboard"
+    previous.mkdir()
+    (previous / "driver.vrdrivermanifest").write_text(
+        '{"name": "previous"}', encoding="utf-8"
+    )
+    state_path = tmp_path / "state" / "integration.json"
+    install(
+        driver_source=_make_driver(tmp_path, version="new"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    state_path.unlink()
+
+    install(
+        driver_source=_make_driver(tmp_path, version="newer"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+    backups = list((steamvr / ".openvrcardboard-backups").iterdir())
+    assert len(backups) == 1
+    state = status(state_path, steamvr=steamvr)
+    assert state.driver_backup == str(backups[0])
+
+    remaining = uninstall(state_path=state_path, steamvr=steamvr)
+    assert not remaining.cleanup_available
+    assert (
+        previous / "driver.vrdrivermanifest"
+    ).read_text(encoding="utf-8") == '{"name": "previous"}'
+
+
+def test_uninstall_force_replaces_conflicting_openxr_and_monado_files(tmp_path):
+    config_home = tmp_path / "config"
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    active.parent.mkdir(parents=True)
+    active.write_text('{"runtime": {"name": "SteamVR"}}', encoding="utf-8")
+    monado = config_home / "monado" / "config_v0.json"
+    monado.parent.mkdir(parents=True)
+    monado.write_text('{"active": "other", "keep": true}', encoding="utf-8")
+    state_path = tmp_path / "state" / "integration.json"
+
+    install(
+        driver_source=None,
+        openxr_prefix=_make_openxr(tmp_path),
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    active.write_text(
+        '{"runtime": {"name": "OtherRuntime"}}', encoding="utf-8"
+    )
+    monado.write_text('{"active": "other2"}', encoding="utf-8")
+
+    remaining = uninstall(state_path=state_path, config_home=config_home)
+    assert remaining.cleanup_available
+    assert remaining.foreign_openxr_runtime == str(active)
+    assert remaining.foreign_monado_config == str(monado)
+    assert active.read_text(encoding="utf-8") == (
+        '{"runtime": {"name": "OtherRuntime"}}'
+    )
+    assert monado.read_text(encoding="utf-8") == '{"active": "other2"}'
+    assert (state_path.parent / "backups").is_dir()
+
+    remaining = uninstall(
+        state_path=state_path, force=True, config_home=config_home
+    )
+    assert not remaining.cleanup_available
+    assert active.read_text(encoding="utf-8") == (
+        '{"runtime": {"name": "SteamVR"}}'
+    )
+    assert monado.read_text(encoding="utf-8") == (
+        '{"active": "other", "keep": true}'
+    )
+    assert not (state_path.parent / "backups").exists()
+
+
+def test_orphaned_openxr_manifest_is_detected_and_cleaned_up(tmp_path):
+    state_path = tmp_path / "state" / "integration.json"
+    manifest = (
+        state_path.parent / "openxr" / "openvrcardboard_runtime.json"
+    )
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        '{"runtime": {"name": "OpenVR Cardboard Monado"}}', encoding="utf-8"
+    )
+    config_home = tmp_path / "config"
+
+    state = status(state_path, config_home=config_home)
+    assert not state.installed
+    assert state.openxr_manifest_present
+    assert state.cleanup_available
+
+    remaining = uninstall(state_path=state_path, config_home=config_home)
+    assert not remaining.cleanup_available
+    assert not manifest.exists()
+
+
+def test_directory_at_runtime_path_is_missing_not_foreign(tmp_path):
+    config_home = tmp_path / "config"
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    active.mkdir(parents=True)
+    state_path = tmp_path / "state" / "integration.json"
+    state = status(state_path, config_home=config_home)
+    assert not state.openxr_registered
+    assert not state.foreign_openxr_runtime
+    assert not state.installed
+    assert not state.cleanup_available
+    uninstall(state_path=state_path, config_home=config_home)
+    assert active.is_dir()
