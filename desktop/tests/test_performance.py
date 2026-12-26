@@ -9,6 +9,7 @@ every CI runner.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
@@ -208,6 +209,10 @@ class _StubDriver:
         )
 
 
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="wall-clock pacing guard is calibrated for Linux runners",
+)
 @pytest.mark.parametrize("fps", [120.0, 240.0])
 def test_tracking_worker_keeps_up_with_paced_720p_and_mirrored_preview(
     fps: float,

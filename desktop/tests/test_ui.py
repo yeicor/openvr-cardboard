@@ -1668,7 +1668,7 @@ def test_main_window_generates_printable_boards_and_calibration_board(
     assert (marker_dir / "boards.html").is_file()
     assert (marker_dir / "boards.pdf").is_file()
     assert (marker_dir / "README.txt").is_file()
-    assert "boards.html" in (marker_dir / "README.txt").read_text()
+    assert "boards.html" in (marker_dir / "README.txt").read_text(encoding="utf-8")
     assert info[-1][1] == "Marker boards"
     assert "Wrote" in info[-1][2]
     assert "Marker boards written" in window.statusBar().currentMessage()
@@ -1676,7 +1676,7 @@ def test_main_window_generates_printable_boards_and_calibration_board(
     window._generate_calibration_board()
     assert (board_dir / "calibration-board.html").is_file()
     validate_config(runtime.config)
-    html = (board_dir / "calibration-board.html").read_text()
+    html = (board_dir / "calibration-board.html").read_text(encoding="utf-8")
     assert "9 × 6 inner corners" in html
     assert "25.0 mm squares" in html
     assert info[-1][1] == "Calibration board"

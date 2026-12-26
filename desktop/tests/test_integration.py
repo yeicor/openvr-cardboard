@@ -538,11 +538,11 @@ def test_openxr_symlink_registration_is_backed_up_and_restored(tmp_path):
     assert state.openxr_active_backup_present
     backup = Path(state.openxr_active_backup)
     assert backup.is_symlink()
-    assert backup.readlink() == target
+    assert backup.readlink().resolve() == target.resolve()
 
     uninstall(state_path=state_path, config_home=config_home)
     assert active.is_symlink()
-    assert active.readlink() == target
+    assert active.readlink().resolve() == target.resolve()
     assert target.read_text(encoding="utf-8") == '{"runtime": {"name": "SteamVR"}}'
     assert not backup.exists()
 

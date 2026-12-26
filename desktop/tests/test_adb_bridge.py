@@ -203,6 +203,7 @@ def test_bridge_start_does_not_clear_stop_while_old_thread_alive():
     bridge = AdbBridge(PhoneConfig(), interval=0.05)
     bridge._adb_checked = True
     bridge._adb_path = None
+    bridge._next_adb_check = float("inf")
 
     class StuckThread:
         def __init__(self):
@@ -282,6 +283,7 @@ def test_find_adb_finds_projects_sdk(tmp_path, monkeypatch):
     monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(adb_bridge.shutil, "which", lambda _name: None)
     platform_tools = tmp_path / "Projects" / "Android" / "Sdk" / "platform-tools"
     platform_tools.mkdir(parents=True)

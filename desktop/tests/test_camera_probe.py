@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 import openvrcardboard.camera_probe as probe
 from openvrcardboard.camera_modes import DEFAULT_CAMERA_MODES, CameraMode
@@ -41,6 +44,7 @@ def _fake_v4l2(monkeypatch):
     return mjpg, yuyv
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="V4L2 is Linux-only")
 def test_probe_v4l2_filters_configured_fourcc_and_sorts_modes(monkeypatch):
     _fake_v4l2(monkeypatch)
     modes = probe.probe_v4l2_modes(0, "mjpg")
@@ -53,6 +57,7 @@ def test_probe_v4l2_filters_configured_fourcc_and_sorts_modes(monkeypatch):
     ]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="V4L2 is Linux-only")
 def test_probe_v4l2_without_fourcc_unions_formats_without_duplicates(monkeypatch):
     _fake_v4l2(monkeypatch)
     modes = probe.probe_v4l2_modes(0, "")
@@ -96,6 +101,7 @@ def test_probe_camera_modes_falls_back_for_synthetic_and_missing_device():
     assert modes == list(DEFAULT_CAMERA_MODES)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="V4L2 is Linux-only")
 def test_probe_camera_modes_caches_successful_hardware_probe(monkeypatch):
     calls = []
 

@@ -646,7 +646,7 @@ def test_monado_service_environment_uses_matching_vulkan_icd(
     )
     with pytest.raises(MonadoServiceError, match="could not start"):
         service.start()
-    assert captured["VK_DRIVER_FILES"] == "/fake/nvidia_icd.json"
+    assert captured["VK_DRIVER_FILES"] == str(Path("/fake/nvidia_icd.json"))
     assert "VK_ICD_FILENAMES" not in captured
 
 

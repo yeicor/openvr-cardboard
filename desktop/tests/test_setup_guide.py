@@ -340,6 +340,10 @@ def test_evaluate_setup_unregistered_openxr_points_at_integration(tmp_path):
     assert "SteamVR found" in driver.summary
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="bundled OpenXR runtime is Linux-only",
+)
 def test_evaluate_setup_distinguishes_missing_openxr_runtime(tmp_path, monkeypatch):
     config = _quiet_config()
     config.openxr.enabled = True

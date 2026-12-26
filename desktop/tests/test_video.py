@@ -1206,7 +1206,8 @@ def _write_steamvr_ring_slot(
     ] = right
     if update_latest:
         struct.pack_into("<I", data, 24, slot)
-    path.write_bytes(data)
+    with path.open("r+b") as handle:
+        handle.write(data)
 
 
 def _solid_eye(
