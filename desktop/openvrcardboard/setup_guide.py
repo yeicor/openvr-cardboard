@@ -118,7 +118,49 @@ def _safe_status(runtime, status, tracking):
 
 
 def _camera_calibration_warning(warnings: list[str]) -> bool:
-    return any("could not load camera calibration" in warning for warning in warnings)
+    return any(
+        "could not load camera calibration" in warning
+        or ("camera calibration" in warning and "unusable" in warning)
+        for warning in warnings
+    )
+
+
+def _call_optional(obj, name: str, default=None):
+    getter = getattr(obj, name, None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            return default
+    return getattr(obj, name, default)
+
+
+def _phone_camera_fov(receiver, config: AppConfig) -> float:
+    try:
+        fov = float(_call_optional(receiver, "horizontal_fov", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        fov = 0.0
+    if 10.0 <= fov <= 150.0:
+        return fov
+    try:
+        configured = float(getattr(config.camera, "horizontal_fov_deg", 65.0))
+    except (TypeError, ValueError):
+        configured = 65.0
+    return configured if 10.0 <= configured <= 150.0 else 65.0
+
+
+def _phone_calibration_active(store, camera_key: str, width=1, height=1) -> bool:
+    if store is None or not camera_key:
+        return False
+    checker = getattr(store, "get", None)
+    if not callable(checker):
+        return False
+    try:
+        frame_width = max(1, int(width or 1))
+        frame_height = max(1, int(height or 1))
+        return checker(camera_key, frame_width, frame_height) is not None
+    except Exception:
+        return False
 
 
 def _phone_calibration_count(store) -> int:
@@ -288,6 +330,7 @@ def evaluate_setup(
     items.append(camera_item)
 
     # -- Camera calibration ----------------------------------------------
+    active_source = str(camera_info.get("source") or "")
     if cfg.camera.source == "synthetic":
         calibration_item = SetupItem(
             id="calibration",
@@ -297,17 +340,60 @@ def evaluate_setup(
             guidance="The synthetic camera already uses exact intrinsics, so no "
             "chessboard calibration is needed.",
         )
+    elif active_source == "phone":
+        receiver = getattr(runtime, "phone_camera", None)
+        store = getattr(runtime, "phone_calibrations", None)
+        camera_key = str(_call_optional(receiver, "camera_key", "") or "").strip()
+        phone_name = str(
+            _call_optional(receiver, "camera_name", "") or "Phone camera"
+        ).strip()
+        calibrated = _phone_calibration_active(
+            store,
+            camera_key,
+            camera_info.get("width", 1),
+            camera_info.get("height", 1),
+        )
+        if calibrated:
+            calibration_item = SetupItem(
+                id="calibration",
+                title="Camera calibration",
+                state=SETUP_STATE_OK,
+                summary=f"Using saved calibration for {phone_name}",
+                guidance="The phone's calibrated lens intrinsics are active for "
+                "tracking. Recalibrate if its focus, zoom or resolution changes.",
+                action="calibrate_phone_camera",
+                action_label="Recalibrate phone…",
+            )
+        else:
+            phone_fov = _phone_camera_fov(receiver, cfg)
+            calibration_item = SetupItem(
+                id="calibration",
+                title="Camera calibration",
+                state=SETUP_STATE_OK,
+                summary=(
+                    f"Default phone calibration active ({phone_fov:.1f}° FOV)"
+                ),
+                guidance="The uncalibrated phone uses centered default pinhole "
+                "intrinsics derived from its field of view. Run the chessboard "
+                "calibration later for the best depth accuracy.",
+                action="calibrate_phone_camera",
+                action_label="Calibrate phone…",
+            )
     else:
         calibration_path = resolve_relative(cfg.camera.calibration_file, base)
+        fov = float(cfg.camera.horizontal_fov_deg)
         if _camera_calibration_warning(runtime_warnings):
             calibration_item = SetupItem(
                 id="calibration",
                 title="Camera calibration",
-                state=SETUP_STATE_BAD,
-                summary=f"Could not load {calibration_path.name}",
-                guidance="The calibration file is unreadable or invalid; the "
-                "camera is using estimated intrinsics. Recalibrate or clear the "
-                "calibration file path in Settings.",
+                state=SETUP_STATE_OK,
+                summary=(
+                    f"Default camera calibration active ({fov:g}° FOV; "
+                    f"ignored {calibration_path.name})"
+                ),
+                guidance="The saved calibration file is not usable for this "
+                "camera, so the default centered pinhole intrinsics are active. "
+                "Recalibrate whenever convenient for more accurate depth.",
                 action="calibrate_camera",
                 action_label="Recalibrate…",
             )
@@ -326,11 +412,12 @@ def evaluate_setup(
             calibration_item = SetupItem(
                 id="calibration",
                 title="Camera calibration",
-                state=SETUP_STATE_WARN,
-                summary=f"Missing {calibration_path.name} — using estimated intrinsics",
-                guidance="Calibrate the camera with a printed chessboard for "
-                "accurate marker, hand and body poses. Estimate fallback assumes "
-                f"a {cfg.camera.horizontal_fov_deg:g}° horizontal field of view.",
+                state=SETUP_STATE_OK,
+                summary=f"Default camera calibration active ({fov:g}° FOV)",
+                guidance="No saved calibration is needed to start; the default "
+                "centered pinhole intrinsics remain active. Calibrate the camera "
+                "with a printed chessboard for the best marker, hand and body "
+                "poses.",
                 action="calibrate_camera",
                 action_label="Calibrate camera…",
             )
@@ -663,14 +750,12 @@ def evaluate_setup(
                     camera_name = ""
             label = camera_name or "Phone camera"
             if camera_key:
-                calibrated = False
-                if store is not None:
-                    checker = getattr(store, "get", None)
-                    if callable(checker):
-                        try:
-                            calibrated = checker(camera_key, 1, 1) is not None
-                        except Exception:
-                            calibrated = False
+                calibrated = _phone_calibration_active(
+                    store,
+                    camera_key,
+                    receiver_info.get("width", 1),
+                    receiver_info.get("height", 1),
+                )
                 if calibrated:
                     items.append(
                         SetupItem(
@@ -685,14 +770,20 @@ def evaluate_setup(
                         )
                     )
                 else:
+                    phone_fov = _phone_camera_fov(receiver, cfg)
                     items.append(
                         SetupItem(
                             id="phone_camera",
                             title="Phone as tracking camera",
-                            state=SETUP_STATE_WARN,
-                            summary=f"{label} connected — not calibrated",
-                            guidance="Calibrate the phone camera with a printed "
-                            "chessboard for accurate depth while streaming.",
+                            state=SETUP_STATE_OK,
+                            summary=(
+                                f"{label} connected · default calibration "
+                                f"({phone_fov:.1f}° FOV)"
+                            ),
+                            guidance="The phone is using centered default "
+                            "pinhole intrinsics derived from its reported field "
+                            "of view. Calibrate it later for the best depth "
+                            "accuracy while streaming.",
                             action="calibrate_phone_camera",
                             action_label="Calibrate phone…",
                         )

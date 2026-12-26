@@ -205,7 +205,7 @@ def test_load_rejects_implausible_intrinsics_and_falls_back(tmp_path):
     model, warnings = camera_model_for_config(config, tmp_path)
     assert model.fx == pytest.approx(640.0)
     assert model.fy == pytest.approx(640.0)
-    assert any("could not load camera calibration" in text for text in warnings)
+    assert any("unusable" in text and "default" in text for text in warnings)
 
 
 def test_store_get_rejects_implausible_calibration(tmp_path):

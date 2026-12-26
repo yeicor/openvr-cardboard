@@ -336,8 +336,9 @@ Occlusion strategy:
 1. **Camera intrinsics and distortion.** Use the built-in chessboard wizard or
    `scripts/calibrate_camera.py`. At least 12 varied views; recalibrate after
    moving the camera, changing focus/zoom or changing resolution. Without a
-   calibration the app falls back to a 60° pinhole model, which is usable but
-   less accurate in depth and at the frame edges.
+   calibration the app falls back to a centered 65° pinhole model (or the
+   configured `camera.horizontal_fov_deg`), which is usable but less accurate
+   in depth and at the frame edges.
 2. **Printed board geometry.** The configured width, height, marker sizes and
    peripheral offsets must match the printed board. Print at 100% and verify
    the generated 100 mm ruler. A scale error maps directly into distance error.

@@ -228,17 +228,19 @@ class PhonePage(QWidget):
                 detail_bits.append(f"{width}×{height}")
             if cam_fps:
                 detail_bits.append(f"{cam_fps:.0f} fps")
-            detail_bits.append("calibrated" if calibrated else "not calibrated")
+            detail_bits.append("calibrated" if calibrated else "default calibration")
             self.camera_pill.set_status(
                 "Calibrated" if calibrated else "Connected",
-                "ok" if calibrated else "warn",
+                "ok",
             )
             self.camera_detail.setText(
                 f"{name} is connected and streaming ({' · '.join(detail_bits)}). "
                 + (
                     "Its saved lens calibration is in use."
                     if calibrated
-                    else "Run the chessboard calibration for accurate depth."
+                    else "Default pinhole intrinsics from its field of view are "
+                    "in use; run the chessboard calibration later for the best depth "
+                    "accuracy."
                 )
                 + (" The desktop webcam is released while frames arrive." if width else "")
             )

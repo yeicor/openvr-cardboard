@@ -12,6 +12,7 @@ layouts; the encoded frame is twice as wide (side-by-side) or twice as tall
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import io
 import json
@@ -36,6 +37,9 @@ from .protocol import VideoLayout
 LOGGER = logging.getLogger(__name__)
 
 _CV2 = None
+_CUDA_RENDERER = None
+_CUDA_RENDER_CHECKED = False
+_CUDA_RENDER_FAILED = False
 
 
 def _cv2_encoder():
@@ -49,6 +53,27 @@ def _cv2_encoder():
         else:
             _CV2 = _module
     return _CV2 or None
+
+
+def _cuda_i420_renderer():
+    """Return the optional CUDA compositor callable, or ``None``."""
+    global _CUDA_RENDERER, _CUDA_RENDER_CHECKED, _CUDA_RENDER_FAILED
+    if _CUDA_RENDER_FAILED:
+        return None
+    if not _CUDA_RENDER_CHECKED:
+        _CUDA_RENDER_CHECKED = True
+        try:
+            from .gpu import cuda_extension_status
+
+            available, _reason = cuda_extension_status()
+            if available:
+                module = importlib.import_module("openvrcardboard._cuda")
+                renderer = getattr(module, "render_i420", None)
+                if callable(renderer):
+                    _CUDA_RENDERER = renderer
+        except Exception:
+            _CUDA_RENDERER = None
+    return _CUDA_RENDERER
 
 
 class VideoError(RuntimeError):
@@ -1449,6 +1474,157 @@ class SteamVRFrameSource(VideoSource):
                 cv2.LINE_AA,
             )
         return output
+
+    def _render_frame_i420_buffers(
+        self,
+        left_data: Any,
+        right_data: Any,
+        src_width: int,
+        src_height: int,
+        pixel_format: int,
+        layout: str,
+        eye_width: int,
+        eye_height: int,
+    ) -> np.ndarray:
+        out_width = eye_width * 2 if layout == "sbs" else eye_width
+        out_height = eye_height * 2 if layout == "top_bottom" else eye_height
+        out = np.empty(out_width * out_height * 3 // 2, dtype=np.uint8)
+        renderer = _cuda_i420_renderer()
+        if renderer is not None:
+            layout_code = 0 if layout == "mono" else (1 if layout == "sbs" else 2)
+            try:
+                renderer(
+                    left_data,
+                    right_data,
+                    src_width,
+                    src_height,
+                    pixel_format,
+                    layout_code,
+                    eye_width,
+                    eye_height,
+                    out,
+                )
+                return out
+            except Exception as exc:
+                global _CUDA_RENDER_FAILED
+                _CUDA_RENDER_FAILED = True
+                LOGGER.warning(
+                    "CUDA I420 compositor failed, using CPU fallback: %s", exc
+                )
+        cv2 = _cv2_encoder()
+        if cv2 is None:
+            raise VideoSourceError("OpenCV is required for array rendering")
+        frame = self._render_frame_buffers(
+            left_data,
+            right_data,
+            src_width,
+            src_height,
+            pixel_format,
+            layout,
+            eye_width,
+            eye_height,
+            False,
+        )
+        yuv = cv2.cvtColor(frame, cv2.COLOR_RGB2YUV_I420)
+        out[:] = np.ascontiguousarray(yuv).reshape(-1)
+        return out
+
+    def read_frame_i420(
+        self,
+        layout: str,
+        eye_width: int,
+        eye_height: int,
+        annotate_eyes: bool = False,
+    ) -> np.ndarray:
+        """Return the next ring frame as packed I420 bytes for the encoder.
+
+        The desktop stream pipeline requests this directly so the compositor
+        can resize, lay out both eyes and convert RGB to I420 on the GPU in
+        one pass.  The existing ``read_frame_array`` API remains the
+        pixel-exact CPU/PIL implementation used by previews and tests.
+        """
+        width = max(16, int(eye_width))
+        height = max(16, int(eye_height))
+        layout = "mono" if layout == "mono" else (
+            "sbs" if layout == "sbs" else "top_bottom"
+        )
+        out_width = width * 2 if layout == "sbs" else width
+        out_height = height * 2 if layout == "top_bottom" else height
+        if (
+            annotate_eyes
+            or (out_width & 1) != 0
+            or (out_height & 1) != 0
+            or _cuda_i420_renderer() is None
+        ):
+            frame = self.read_frame_array(
+                layout, width, height, annotate_eyes=annotate_eyes
+            )
+            cv2 = _cv2_encoder()
+            if cv2 is None:
+                raise VideoSourceError("OpenCV is required for array rendering")
+            yuv = cv2.cvtColor(frame, cv2.COLOR_RGB2YUV_I420)
+            return np.ascontiguousarray(yuv).reshape(-1)
+        if self._initial_raw is not None:
+            raw = self._initial_raw
+            self._initial_raw = None
+            self._last_frame_id = raw[5]
+            left_data, right_data, src_width, src_height, pixel_format, _ = raw
+            return self._render_frame_i420_buffers(
+                left_data,
+                right_data,
+                src_width,
+                src_height,
+                pixel_format,
+                layout,
+                width,
+                height,
+            )
+        mapping = self._mapping
+        if mapping is None:
+            raise VideoSourceError("SteamVR frame source is not open")
+        after_frame_id = self._last_frame_id
+        deadline = time.monotonic() + max(0.0, self.timeout)
+        while True:
+            snapshot = self._try_read_snapshot(after_frame_id)
+            if snapshot is not None:
+                (
+                    sequence,
+                    slot_offset,
+                    frame_id,
+                    src_width,
+                    src_height,
+                    pixel_format,
+                    eye_bytes,
+                    left_offset,
+                    right_offset,
+                ) = snapshot
+                view = memoryview(mapping)
+                try:
+                    result = self._render_frame_i420_buffers(
+                        view[left_offset : left_offset + eye_bytes],
+                        view[right_offset : right_offset + eye_bytes],
+                        src_width,
+                        src_height,
+                        pixel_format,
+                        layout,
+                        width,
+                        height,
+                    )
+                finally:
+                    view.release()
+                sequence_after = struct.unpack_from("<Q", mapping, slot_offset)[0]
+                if sequence_after == sequence and not (sequence_after & 1):
+                    self._last_frame_id = frame_id
+                    return result
+            if time.monotonic() >= deadline:
+                if after_frame_id is None:
+                    raise VideoSourceError(
+                        "SteamVR frame ring has no complete frame"
+                    )
+                raise VideoSourceError(
+                    "SteamVR frame ring stopped producing frames"
+                )
+            time.sleep(0.002)
 
     def _render_frame_pil(
         self,

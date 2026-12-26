@@ -9,6 +9,13 @@
 
 namespace ovrc {
 
+// Returns the SteamVR adapter identifier (the low 64 bits of the Vulkan
+// deviceUUID on Linux) of the GPU preferred for both rendering and frame
+// export, or 0 when unavailable. Publishing this as
+// Prop_GraphicsAdapterLuid_Uint64 makes the SteamVR compositor use the same
+// discrete GPU as the exporter instead of an integrated GPU.
+uint64_t PreferredGraphicsAdapterId();
+
 // One direct-mode swap texture set whose images SteamVR allocated through
 // IVRIPCResourceManagerClient. On Linux the exporter keeps a RefResource/
 // ReceiveSharedFd reference so a worker thread can import the dma-buf into its

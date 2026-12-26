@@ -737,10 +737,9 @@ class TrackingWorker:
 
         A phone can be calibrated per camera key, which is persisted by the
         desktop and takes precedence over the approximate FOV in its hello
-        message. Both paths build a model at the streamed resolution so marker
-        PnP and body scaling do not inherit the local webcam's calibration.
-        Without either we keep the configured model, which is already scaled
-        to the frame size by the trackers.
+        message. Uncalibrated phones use that reported FOV, or the configured
+        generic default when the handshake has none, so marker PnP and body
+        scaling never inherit the local webcam's calibration file.
         """
         if frame.source == "phone" and self.phone_camera is not None:
             camera_key = ""
@@ -776,20 +775,28 @@ class TrackingWorker:
                 fov = float(self.phone_camera.horizontal_fov())
             except (AttributeError, TypeError, ValueError):
                 fov = 0.0
-            if 10.0 <= fov <= 150.0:
-                cache_key = (
-                    "phone",
-                    int(frame.width),
-                    int(frame.height),
-                    round(fov, 3),
-                )
-                model = self._frame_models.get(cache_key)
-                if model is None:
-                    model = CameraModel.estimate(
-                        frame.width, frame.height, fov
+            if not 10.0 <= fov <= 150.0:
+                fov = float(
+                    getattr(
+                        getattr(self.config, "camera", None),
+                        "horizontal_fov_deg",
+                        65.0,
                     )
-                    self._frame_models[cache_key] = model
-                return model
+                    or 65.0
+                )
+            cache_key = (
+                "phone",
+                int(frame.width),
+                int(frame.height),
+                round(fov, 3),
+            )
+            model = self._frame_models.get(cache_key)
+            if model is None:
+                model = CameraModel.estimate(
+                    frame.width, frame.height, fov
+                )
+                self._frame_models[cache_key] = model
+            return model
         # The camera fallback ladder can negotiate a lower resolution than the
         # configured mode (for example 1280x720 instead of 1920x1080).  All
         # overlays and MediaPipe pixel coordinates must use intrinsics scaled

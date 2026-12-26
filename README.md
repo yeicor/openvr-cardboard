@@ -315,7 +315,7 @@ to the phone.
   `object_position` and `object_rotation`. The board origin is the centre of the
   large marker; it does not need to coincide with the device origin.
 - **Detection resolution** — ArUco detection runs on the full capture frame.
-  At 2 m and a 60° horizontal FOV the 40 mm peripheral markers are only about
+  At 2 m and a 65° horizontal FOV the 40 mm peripheral markers are only about
   33 px wide, so downscaling costs those markers and the long baseline they
   provide.
 - **Pose solve** — all detected corners from the board's markers go into one

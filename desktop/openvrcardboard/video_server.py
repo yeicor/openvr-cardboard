@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from queue import Empty, Full, Queue
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from urllib.parse import parse_qs, urlparse
 
 from .config import PhoneConfig
@@ -50,6 +50,112 @@ class _Client:
         default_factory=lambda: Queue(maxsize=32)
     )
     wake: threading.Event = field(default_factory=threading.Event)
+
+
+class _I420StreamPipeline:
+    """Bounded latest-frame render -> ffmpeg-feed pipeline.
+
+    Rendering and feeding ffmpeg run on separate threads so a blocking stdin
+    write never stops the capture loop from reading the next eye frame.  The
+    packet queue owned by :class:`FfmpegVideoEncoder` is drained continuously
+    and delivered to the server on the capture pipeline's behalf.
+    """
+
+    def __init__(self, encoder: Any, on_packet) -> None:
+        self.encoder = encoder
+        self._on_packet = on_packet
+        self._queue: Queue[Any] = Queue(maxsize=2)
+        self._stop = threading.Event()
+        self._error = ""
+        self._error_lock = threading.Lock()
+        self._writer = threading.Thread(
+            target=self._writer_loop,
+            name="openvrcardboard-encoder-writer",
+            daemon=True,
+        )
+        self._drainer = threading.Thread(
+            target=self._drainer_loop,
+            name="openvrcardboard-encoder-packets",
+            daemon=True,
+        )
+
+    @property
+    def error(self) -> str:
+        with self._error_lock:
+            return self._error
+
+    def _set_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if not self._error:
+                self._error = str(exc) or exc.__class__.__name__
+        self._stop.set()
+
+    def start(self) -> None:
+        try:
+            self._writer.start()
+            self._drainer.start()
+        except BaseException:
+            self.stop()
+            raise
+
+    def submit(self, payload: Any) -> None:
+        if self._stop.is_set():
+            return
+        try:
+            self._queue.put_nowait(payload)
+        except Full:
+            # Keep latency bounded to the newest frame if ffmpeg stalls.
+            try:
+                self._queue.get_nowait()
+            except Empty:
+                pass
+            try:
+                self._queue.put_nowait(payload)
+            except Full:
+                pass
+
+    def _writer_loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    payload = self._queue.get(timeout=0.02)
+                except Empty:
+                    continue
+                if self._stop.is_set():
+                    break
+                try:
+                    self.encoder.submit_payload(payload)
+                except Exception as exc:
+                    self._set_error(exc)
+                    break
+        except Exception as exc:  # pragma: no cover - thread guard
+            self._set_error(exc)
+
+    def _drainer_loop(self) -> None:
+        collect = getattr(self.encoder, "collect_packets", None)
+        if not callable(collect):
+            return
+        try:
+            while not self._stop.is_set():
+                try:
+                    packets = collect(timeout=0.05)
+                except Exception as exc:
+                    self._set_error(exc)
+                    break
+                for packet in packets:
+                    try:
+                        self._on_packet(packet)
+                    except Exception as exc:  # pragma: no cover - publish guard
+                        LOGGER.warning("failed to publish encoded packet: %s", exc)
+        except Exception as exc:  # pragma: no cover - thread guard
+            self._set_error(exc)
+
+    def stop(self, timeout: float = 0.5) -> None:
+        self._stop.set()
+        current = threading.current_thread()
+        for thread in (self._writer, self._drainer):
+            if thread is not current and thread.is_alive():
+                thread.join(timeout=timeout)
 
 
 class VideoStreamServer:
@@ -601,15 +707,65 @@ class VideoStreamServer:
         LOGGER.warning("%s", message)
         self._announce_format_if_needed()
 
+    @staticmethod
+    def _pipeline_eligible(
+        source: VideoSource,
+        encoder: Any,
+        layout: str,
+        width: int,
+        height: int,
+    ) -> bool:
+        if encoder is None or layout not in ("mono", "sbs", "top_bottom"):
+            return False
+        if getattr(source, "name", "") == "test":
+            return False
+        if not callable(getattr(source, "read_frame_i420", None)):
+            return False
+        # VideoSource defines a generic JPEG read_encoded(); only overrides
+        # (for example the OpenXR shim's pass-through capture) already yield
+        # encoded frames and must stay off the raw I420 pipeline.
+        read_encoded = getattr(type(source), "read_encoded", None)
+        if (
+            read_encoded is not None
+            and read_encoded is not VideoSource.read_encoded
+        ):
+            return False
+        if not bool(getattr(encoder, "_use_i420", False)):
+            return False
+        if not callable(getattr(encoder, "submit_payload", None)):
+            return False
+        if not callable(getattr(encoder, "collect_packets", None)):
+            return False
+        if (width & 1) != 0 or (height & 1) != 0:
+            return False
+        return (
+            getattr(encoder, "width", width) == width
+            and getattr(encoder, "height", height) == height
+        )
+
+    def _publish_encoded_packet(self, packet: Any) -> None:
+        self._publish_encoded(
+            packet.data,
+            packet.width,
+            packet.height,
+            packet.codec,
+            packet.keyframe,
+            packet.timestamp,
+        )
+
     def _capture_loop(self) -> None:
         source_config = self.config
         source: Optional[VideoSource] = None
+        pipeline: Optional[_I420StreamPipeline] = None
         retry_time = 0.0
         period = 1.0 / max(1, int(source_config.fps))
         next_frame = time.monotonic()
 
         while not self._stop.is_set():
             if self._fallback_requested and self._encoder is not None:
+                if pipeline is not None:
+                    pipeline.stop()
+                    pipeline = None
                 self._fallback_to_jpeg(
                     "phone requested JPEG fallback",
                     "phone video switched to JPEG on phone request",
@@ -663,7 +819,70 @@ class VideoStreamServer:
                 self._stop.wait(0.1)
                 continue
 
-            if self._encoder is not None:
+            if (
+                self._encoder is not None
+                and pipeline is None
+                and self._pipeline_eligible(
+                    source,
+                    self._encoder,
+                    self.layout,
+                    self.frame_width,
+                    self.frame_height,
+                )
+            ):
+                candidate_pipeline = _I420StreamPipeline(
+                    self._encoder, self._publish_encoded_packet
+                )
+                try:
+                    candidate_pipeline.start()
+                except Exception as exc:
+                    candidate_pipeline.stop()
+                    LOGGER.warning(
+                        "could not start pipelined encoder: %s", exc
+                    )
+                else:
+                    pipeline = candidate_pipeline
+
+            handled = False
+            if pipeline is not None:
+                handled = True
+                error = pipeline.error
+                if not error:
+                    started = time.perf_counter()
+                    try:
+                        frame = cast(Any, source).read_frame_i420(
+                            self.layout,
+                            self.width,
+                            self.height,
+                            annotate_eyes=source.name == "test",
+                        )
+                    except Exception as exc:
+                        self._last_error = str(exc)
+                        LOGGER.warning("video capture failed: %s", exc)
+                        try:
+                            source.close()
+                        except Exception:
+                            pass
+                        source = None
+                        self._source = None
+                        retry_time = time.monotonic() + 1.0
+                        continue
+                    finish = time.perf_counter()
+                    self._composed_frames += 1
+                    self._prepare_ms = 0.9 * self._prepare_ms + 0.1 * (
+                        (finish - started) * 1000.0
+                    )
+                    pipeline.submit(frame)
+                    error = pipeline.error
+                if error:
+                    pipeline.stop()
+                    pipeline = None
+                    self._fallback_to_jpeg(
+                        str(error),
+                        f"hardware stream failed, falling back to JPEG: {error}",
+                    )
+
+            if not handled and self._encoder is not None:
                 try:
                     started = time.perf_counter()
                     if hasattr(source, "read_frame_array"):
@@ -716,7 +935,7 @@ class VideoStreamServer:
                             packet.keyframe,
                             packet.timestamp,
                         )
-            else:
+            elif not handled:
                 try:
                     started = time.perf_counter()
                     if hasattr(source, "read_encoded"):
@@ -773,6 +992,9 @@ class VideoStreamServer:
             else:
                 next_frame = time.monotonic()
 
+        if pipeline is not None:
+            pipeline.stop(timeout=1.0)
+            pipeline = None
         if source is not None:
             source.close()
         self._source = None

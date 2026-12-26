@@ -2251,3 +2251,110 @@ def test_cuda_native_pipeline_overlaps_and_flushes(cuda_module, tmp_path):
             expected_inference = launch_call % 3 == 0
         assert has_color is expected_color
         assert has_inference is expected_inference
+
+
+def test_cuda_render_i420_compositor_layouts_and_pixel_formats(cuda_module):
+    width = 32
+    height = 32
+    eye_w = 16
+    eye_h = 16
+    red = np.zeros((height, width, 4), dtype=np.uint8)
+    red[:, :, 0] = 255
+    red[:, :, 3] = 255
+    green = np.zeros((height, width, 4), dtype=np.uint8)
+    green[:, :, 1] = 255
+    green[:, :, 3] = 255
+
+    def render(
+        left,
+        right,
+        layout,
+        out_w,
+        out_h,
+        pixel_format=0,
+        src_width=width,
+        src_height=height,
+    ):
+        out = np.empty(out_w * out_h * 3 // 2, dtype=np.uint8)
+        cuda_module.render_i420(
+            left,
+            right,
+            src_width,
+            src_height,
+            pixel_format,
+            layout,
+            eye_w,
+            eye_h,
+            out,
+        )
+        return out
+
+    mono = render(red, green, 0, eye_w, eye_h)
+    y_plane, uv = np.split(mono, [eye_w * eye_h])
+    u_plane, v_plane = np.split(uv, [uv.size // 2])
+    assert np.all(y_plane == 82)
+    assert np.all(u_plane == 90)
+    assert np.all(v_plane == 240)
+
+    sbs = render(red, green, 1, eye_w * 2, eye_h)
+    y_plane, uv = np.split(sbs, [eye_w * 2 * eye_h])
+    y_plane = y_plane.reshape(eye_h, eye_w * 2)
+    assert np.all(y_plane[:, :eye_w] == 82)
+    assert np.all(y_plane[:, eye_w:] == 144)
+    u_plane, v_plane = np.split(uv, [uv.size // 2])
+    u_plane = u_plane.reshape(eye_h // 2, eye_w)
+    v_plane = v_plane.reshape(eye_h // 2, eye_w)
+    assert np.all(u_plane[:, : eye_w // 2] == 90)
+    assert np.all(u_plane[:, eye_w // 2 :] == 54)
+    assert np.all(v_plane[:, : eye_w // 2] == 240)
+    assert np.all(v_plane[:, eye_w // 2 :] == 34)
+
+    top_bottom = render(red, green, 2, eye_w, eye_h * 2)
+    y_plane, uv = np.split(top_bottom, [eye_w * eye_h * 2])
+    y_plane = y_plane.reshape(eye_h * 2, eye_w)
+    assert np.all(y_plane[:eye_h] == 82)
+    assert np.all(y_plane[eye_h:] == 144)
+    u_plane, v_plane = np.split(uv, [uv.size // 2])
+    u_plane = u_plane.reshape(eye_h, eye_w // 2)
+    v_plane = v_plane.reshape(eye_h, eye_w // 2)
+    assert np.all(u_plane[: eye_h // 2] == 90)
+    assert np.all(u_plane[eye_h // 2 :] == 54)
+    assert np.all(v_plane[: eye_h // 2] == 240)
+    assert np.all(v_plane[eye_h // 2 :] == 34)
+
+    bgra_red = np.zeros((height, width, 4), dtype=np.uint8)
+    bgra_red[:, :, 2] = 255
+    bgra_red[:, :, 3] = 255
+    bgra = render(bgra_red, bgra_red, 0, eye_w, eye_h, pixel_format=1)
+    assert np.array_equal(bgra, mono)
+
+    letterbox_source = np.zeros((16, width, 4), dtype=np.uint8)
+    letterbox_source[:, :, 0] = 255
+    letterbox_source[:, :, 3] = 255
+    letterboxed = render(
+        letterbox_source,
+        letterbox_source,
+        0,
+        eye_w,
+        eye_h,
+        src_height=16,
+    )
+    y_plane, uv = np.split(letterboxed, [eye_w * eye_h])
+    y_plane = y_plane.reshape(eye_h, eye_w)
+    # 16x32 source aspect-fits into 16x8 rows centered in 16x16.
+    assert np.all(y_plane[:4] == 16)
+    assert np.all(y_plane[4:12] == 82)
+    assert np.all(y_plane[12:] == 16)
+    u_plane, v_plane = np.split(uv, [uv.size // 2])
+    u_plane = u_plane.reshape(eye_h // 2, eye_w // 2)
+    v_plane = v_plane.reshape(eye_h // 2, eye_w // 2)
+    assert np.all(u_plane[:2] == 128)
+    assert np.all(u_plane[2:6] == 90)
+    assert np.all(u_plane[6:] == 128)
+    assert np.all(v_plane[:2] == 128)
+    assert np.all(v_plane[2:6] == 240)
+    assert np.all(v_plane[6:] == 128)
+
+    with pytest.raises(ValueError, match="even"):
+        out = np.empty(15 * 16 * 3 // 2, dtype=np.uint8)
+        cuda_module.render_i420(red, red, width, height, 0, 0, 15, 16, out)

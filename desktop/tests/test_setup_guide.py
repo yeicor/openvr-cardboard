@@ -119,7 +119,7 @@ def test_evaluate_setup_orders_items_and_reports_next_step(tmp_path):
     assert "2 setup item(s) need attention" == warned.summary
 
 
-def test_evaluate_setup_marks_missing_camera_calibration(tmp_path):
+def test_evaluate_setup_uses_default_camera_calibration_until_calibrated(tmp_path):
     config = _quiet_config()
     config.camera.source = "webcam"
     config.camera.calibration_file = "missing_calibration.json"
@@ -128,13 +128,13 @@ def test_evaluate_setup_marks_missing_camera_calibration(tmp_path):
     )
     item = report.item("calibration")
     assert item is not None
-    assert item.state == SETUP_STATE_WARN
-    assert "missing_calibration.json" in item.summary
+    assert item.state == SETUP_STATE_OK
+    assert "Default camera calibration active" in item.summary
+    assert f"{config.camera.horizontal_fov_deg:g}°" in item.summary
     assert item.action == "calibrate_camera"
-    assert report.next_item is not None
-    assert report.next_item.id == "calibration"
+    assert report.next_item is None
 
-    # A readable calibration file clears the warning.
+    # A readable calibration file is preferred when present.
     config.camera.calibration_file = "camera_calibration.json"
     path = tmp_path / "camera_calibration.json"
     path.write_text("{}", encoding="utf-8")
@@ -142,6 +142,29 @@ def test_evaluate_setup_marks_missing_camera_calibration(tmp_path):
         config, base_dir=tmp_path, check_integration=False, validation_warnings=[]
     )
     assert report.item("calibration").state == SETUP_STATE_OK
+    assert "Using camera_calibration.json" == report.item("calibration").summary
+
+    # An unusable file for another lens degrades to the default, not a failure.
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+        runtime=types.SimpleNamespace(
+            base_dir=tmp_path,
+            warnings=[
+                "camera calibration camera_calibration.json unusable "
+                "(implausible focal length aspect ratio); using default 65° "
+                "pinhole calibration"
+            ],
+            running=False,
+        ),
+    )
+    item = report.item("calibration")
+    assert item is not None
+    assert item.state == SETUP_STATE_OK
+    assert "Default camera calibration active" in item.summary
+    assert "ignored camera_calibration.json" in item.summary
 
 
 def test_evaluate_setup_integration_items_and_missing_registration(tmp_path):
@@ -359,9 +382,65 @@ def test_evaluate_setup_phone_connection_and_phone_camera(tmp_path):
         tracking=tracking,
     )
     phone_camera = report.item("phone_camera")
-    assert phone_camera is not None and phone_camera.state == SETUP_STATE_WARN
-    assert "not calibrated" in phone_camera.summary
+    assert phone_camera is not None and phone_camera.state == SETUP_STATE_OK
+    assert "default calibration" in phone_camera.summary
     assert phone_camera.action == "calibrate_phone_camera"
+
+
+def test_evaluate_setup_uses_default_phone_calibration_when_uncalibrated(tmp_path):
+    config = _quiet_config()
+    config.camera.source = "webcam"
+    config.phone.camera_enabled = True
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=True,
+        pairing_store=_Store(0),
+        discovery=None,
+        video=None,
+        phone_camera=types.SimpleNamespace(
+            status=lambda: {
+                "running": True,
+                "connected": True,
+                "error": "",
+                "height": 1080,
+            },
+            camera_key=lambda: "phone:Xiaomi M2012K11AG:0",
+            camera_name=lambda: "Xiaomi M2012K11AG rear camera",
+            horizontal_fov=lambda: 68.4,
+        ),
+        phone_calibrations=_Store(0, calibrated=False),
+        gamepads=None,
+    )
+    tracking = {
+        "running": True,
+        "camera": {
+            "error": "",
+            "opened": True,
+            "source": "phone",
+            "width": 1920,
+            "height": 1080,
+            "fps": 200.0,
+        },
+    }
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+        tracking=tracking,
+    )
+    calibration = report.item("calibration")
+    assert calibration is not None
+    assert calibration.state == SETUP_STATE_OK
+    assert "Default phone calibration active" in calibration.summary
+    assert "68.4°" in calibration.summary
+    assert calibration.action == "calibrate_phone_camera"
+    phone_camera = report.item("phone_camera")
+    assert phone_camera is not None
+    assert phone_camera.state == SETUP_STATE_OK
+    assert "default calibration" in phone_camera.summary
 
 
 def test_evaluate_setup_reports_unavailable_tracking_engines(tmp_path, monkeypatch):
@@ -462,8 +541,8 @@ def test_evaluate_setup_treats_calibration_directory_as_missing(tmp_path):
     )
     item = report.item("calibration")
     assert item is not None
-    assert item.state == SETUP_STATE_WARN
-    assert "Missing" in item.summary
+    assert item.state == SETUP_STATE_OK
+    assert "Default camera calibration active" in item.summary
     assert item.action == "calibrate_camera"
 
 

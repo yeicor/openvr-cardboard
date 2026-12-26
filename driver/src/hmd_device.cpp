@@ -341,6 +341,11 @@ vr::EVRInitError HmdDevice::OnActivate( vr::PropertyContainerHandle_t container 
 	vr::VRProperties()->SetBoolProperty( container, vr::Prop_ContainsProximitySensor_Bool, true );
 #if !defined( _WIN32 ) && !defined( __APPLE__ )
 	vr::VRProperties()->SetBoolProperty( container, vr::Prop_Hmd_AllowsClientToControlTextureIndex, true );
+	const uint64_t adapterId = PreferredGraphicsAdapterId();
+	if ( adapterId != 0 ) {
+		vr::VRProperties()->SetUint64Property( container, vr::Prop_GraphicsAdapterLuid_Uint64, adapterId );
+		Log( "HMD graphics adapter LUID 0x%llx", (unsigned long long)adapterId );
+	}
 #endif
 	vr::VRProperties()->SetFloatProperty( container, vr::Prop_UserIpdMeters_Float, display_.ipdMeters );
 	vr::VRProperties()->SetFloatProperty( container, vr::Prop_DisplayFrequency_Float, display_.frequency );

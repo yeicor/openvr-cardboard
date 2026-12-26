@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -5567,6 +5568,352 @@ static PyTypeObject CudaDecoder_Type = {
  * The first CUDA runtime call in a process can block for a couple of seconds
  * while the driver loads; doing it on the phone-camera receiver's warmup
  * thread keeps the first WebSocket frames from stalling behind it. */
+/* GPU compositor for SteamVR eye exports.  The driver publishes raw RGBA/BGRA
+ * eyes in shared memory; this kernel resizes each eye into the phone layout,
+ * converts RGB to limited-range I420 and writes the packed Y/U/V planes. */
+struct RenderWorkspace {
+    void *input = nullptr;
+    void *output = nullptr;
+    size_t input_capacity = 0;
+    size_t output_capacity = 0;
+    size_t input_pitch = 0;
+    int input_width = 0;
+    int input_height = 0;
+    cudaTextureObject_t left_texture = 0;
+    cudaTextureObject_t right_texture = 0;
+    cudaStream_t stream = nullptr;
+};
+
+static std::mutex g_render_mutex;
+static RenderWorkspace g_render;
+
+static void destroy_render_textures()
+{
+    if (g_render.left_texture != 0) {
+        cudaDestroyTextureObject(g_render.left_texture);
+        g_render.left_texture = 0;
+    }
+    if (g_render.right_texture != 0) {
+        cudaDestroyTextureObject(g_render.right_texture);
+        g_render.right_texture = 0;
+    }
+}
+
+__device__ __forceinline__ void sample_render_eye_tex(
+    cudaTextureObject_t texture,
+    int src_w,
+    int src_h,
+    int pixel_format,
+    int new_w,
+    int new_h,
+    int offset_x,
+    int offset_y,
+    int local_x,
+    int local_y,
+    float &r,
+    float &g,
+    float &b)
+{
+    if (local_x < offset_x || local_y < offset_y ||
+        local_x >= offset_x + new_w || local_y >= offset_y + new_h) {
+        r = 0.0f;
+        g = 0.0f;
+        b = 0.0f;
+        return;
+    }
+    float sx = (static_cast<float>(local_x - offset_x) + 0.5f) *
+                   (static_cast<float>(src_w) / static_cast<float>(new_w)) -
+               0.5f;
+    float sy = (static_cast<float>(local_y - offset_y) + 0.5f) *
+                   (static_cast<float>(src_h) / static_cast<float>(new_h)) -
+               0.5f;
+    sx = sx < 0.0f ? 0.0f : (sx > static_cast<float>(src_w - 1) ? static_cast<float>(src_w - 1) : sx);
+    sy = sy < 0.0f ? 0.0f : (sy > static_cast<float>(src_h - 1) ? static_cast<float>(src_h - 1) : sy);
+    const float4 color = tex2D<float4>(texture, sx + 0.5f, sy + 0.5f);
+    if (pixel_format == 1) {
+        r = color.z * 255.0f;
+        g = color.y * 255.0f;
+        b = color.x * 255.0f;
+    } else {
+        r = color.x * 255.0f;
+        g = color.y * 255.0f;
+        b = color.z * 255.0f;
+    }
+}
+
+__global__ void render_i420_kernel(
+    cudaTextureObject_t left_texture,
+    cudaTextureObject_t right_texture,
+    int src_w,
+    int src_h,
+    int pixel_format,
+    int layout,
+    int eye_w,
+    int eye_h,
+    int new_w,
+    int new_h,
+    int offset_x,
+    int offset_y,
+    int out_w,
+    int out_h,
+    unsigned char *output)
+{
+    const int chroma_w = out_w / 2;
+    const int total = chroma_w * (out_h / 2);
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const int cx = index % chroma_w;
+    const int cy = index / chroma_w;
+    const int ox = cx * 2;
+    const int oy = cy * 2;
+    unsigned char *y_plane = output;
+    unsigned char *u_plane = output + static_cast<size_t>(out_w) * out_h;
+    unsigned char *v_plane = u_plane + static_cast<size_t>(chroma_w) * (out_h / 2);
+    int sum_u = 0;
+    int sum_v = 0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            const int gx = ox + dx;
+            const int gy = oy + dy;
+            bool right_eye = false;
+            int local_x = gx;
+            int local_y = gy;
+            if (layout == 1) {
+                if (gx >= eye_w) {
+                    right_eye = true;
+                    local_x -= eye_w;
+                }
+            } else if (layout == 2) {
+                if (gy >= eye_h) {
+                    right_eye = true;
+                    local_y -= eye_h;
+                }
+            }
+            float rf = 0.0f;
+            float gf = 0.0f;
+            float bf = 0.0f;
+            sample_render_eye_tex(
+                right_eye ? right_texture : left_texture, src_w, src_h,
+                pixel_format, new_w, new_h, offset_x, offset_y, local_x,
+                local_y, rf, gf, bf);
+            const int r = static_cast<int>(rf + 0.5f);
+            const int g = static_cast<int>(gf + 0.5f);
+            const int b = static_cast<int>(bf + 0.5f);
+            int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            y = y < 0 ? 0 : (y > 255 ? 255 : y);
+            u = u < 0 ? 0 : (u > 255 ? 255 : u);
+            v = v < 0 ? 0 : (v > 255 ? 255 : v);
+            y_plane[static_cast<size_t>(gy) * out_w + gx] = static_cast<unsigned char>(y);
+            sum_u += u;
+            sum_v += v;
+        }
+    }
+    u_plane[static_cast<size_t>(cy) * chroma_w + cx] = static_cast<unsigned char>((sum_u + 2) / 4);
+    v_plane[static_cast<size_t>(cy) * chroma_w + cx] = static_cast<unsigned char>((sum_v + 2) / 4);
+}
+
+static bool create_render_texture(
+    void *ptr, size_t pitch, int width, int height, cudaTextureObject_t &texture,
+    std::string &error)
+{
+    cudaResourceDesc resource {};
+    resource.resType = cudaResourceTypePitch2D;
+    resource.res.pitch2D.devPtr = ptr;
+    resource.res.pitch2D.desc = cudaCreateChannelDesc<uchar4>();
+    resource.res.pitch2D.width = width;
+    resource.res.pitch2D.height = height;
+    resource.res.pitch2D.pitchInBytes = pitch;
+    cudaTextureDesc descriptor {};
+    descriptor.addressMode[0] = cudaAddressModeClamp;
+    descriptor.addressMode[1] = cudaAddressModeClamp;
+    descriptor.filterMode = cudaFilterModeLinear;
+    descriptor.readMode = cudaReadModeNormalizedFloat;
+    descriptor.normalizedCoords = 0;
+    cudaError_t err = cudaCreateTextureObject(&texture, &resource, &descriptor, nullptr);
+    if (err != cudaSuccess) {
+        error = std::string("cudaCreateTextureObject failed: ") + cudaGetErrorString(err);
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_render_workspace(
+    int src_w, int src_h, size_t output_bytes, std::string &error)
+{
+    if (g_render.stream == nullptr) {
+        cudaError_t err = cudaStreamCreateWithFlags(&g_render.stream, cudaStreamNonBlocking);
+        if (err != cudaSuccess) {
+            error = std::string("cudaStreamCreateWithFlags failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+    }
+    if (g_render.input == nullptr || g_render.input_width != src_w ||
+        g_render.input_height != src_h) {
+        destroy_render_textures();
+        if (g_render.input) {
+            cudaFree(g_render.input);
+            g_render.input = nullptr;
+            g_render.input_capacity = 0;
+            g_render.input_pitch = 0;
+            g_render.input_width = 0;
+            g_render.input_height = 0;
+        }
+        size_t pitch = 0;
+        const size_t row_bytes = static_cast<size_t>(src_w) * 4;
+        cudaError_t err = cudaMallocPitch(
+            &g_render.input, &pitch, row_bytes, static_cast<size_t>(src_h) * 2);
+        if (err != cudaSuccess) {
+            error = std::string("cudaMallocPitch render input failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+        g_render.input_pitch = pitch;
+        g_render.input_capacity = pitch * static_cast<size_t>(src_h) * 2;
+        g_render.input_width = src_w;
+        g_render.input_height = src_h;
+        unsigned char *base = static_cast<unsigned char *>(g_render.input);
+        if (!create_render_texture(base, pitch, src_w, src_h, g_render.left_texture, error) ||
+            !create_render_texture(
+                base + pitch * static_cast<size_t>(src_h), pitch, src_w, src_h,
+                g_render.right_texture, error)) {
+            destroy_render_textures();
+            return false;
+        }
+    }
+    if (output_bytes > g_render.output_capacity) {
+        if (g_render.output) {
+            cudaFree(g_render.output);
+            g_render.output = nullptr;
+            g_render.output_capacity = 0;
+        }
+        cudaError_t err = cudaMalloc(&g_render.output, output_bytes);
+        if (err != cudaSuccess) {
+            error = std::string("cudaMalloc render output failed: ") + cudaGetErrorString(err);
+            return false;
+        }
+        g_render.output_capacity = output_bytes;
+    }
+    return true;
+}
+
+static PyObject *cuda_render_i420(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *left_obj = nullptr;
+    PyObject *right_obj = nullptr;
+    PyObject *out_obj = nullptr;
+    int src_width = 0;
+    int src_height = 0;
+    int pixel_format = 0;
+    int layout = 0;
+    int eye_width = 0;
+    int eye_height = 0;
+    if (!PyArg_ParseTuple(args, "OOiiiiiiO", &left_obj, &right_obj, &src_width, &src_height,
+            &pixel_format, &layout, &eye_width, &eye_height, &out_obj)) {
+        return nullptr;
+    }
+    if (src_width <= 0 || src_height <= 0 || eye_width <= 0 || eye_height <= 0) {
+        PyErr_SetString(PyExc_ValueError, "render_i420 dimensions must be positive");
+        return nullptr;
+    }
+    if (pixel_format < 0 || pixel_format > 1 || layout < 0 || layout > 2) {
+        PyErr_SetString(PyExc_ValueError, "render_i420 format or layout is invalid");
+        return nullptr;
+    }
+    const int out_w = layout == 1 ? eye_width * 2 : eye_width;
+    const int out_h = layout == 2 ? eye_height * 2 : eye_height;
+    if ((out_w & 1) != 0 || (out_h & 1) != 0) {
+        PyErr_SetString(PyExc_ValueError, "render_i420 output dimensions must be even");
+        return nullptr;
+    }
+    const size_t eye_bytes = static_cast<size_t>(src_width) * src_height * 4;
+    const size_t out_bytes = static_cast<size_t>(out_w) * out_h * 3 / 2;
+    Py_buffer left_buf {};
+    Py_buffer right_buf {};
+    Py_buffer out_buf {};
+    if (PyObject_GetBuffer(left_obj, &left_buf, PyBUF_SIMPLE) < 0)
+        return nullptr;
+    if (PyObject_GetBuffer(right_obj, &right_buf, PyBUF_SIMPLE) < 0) {
+        PyBuffer_Release(&left_buf);
+        return nullptr;
+    }
+    if (PyObject_GetBuffer(out_obj, &out_buf, PyBUF_WRITABLE | PyBUF_SIMPLE) < 0) {
+        PyBuffer_Release(&left_buf);
+        PyBuffer_Release(&right_buf);
+        return nullptr;
+    }
+    if (left_buf.len < static_cast<Py_ssize_t>(eye_bytes) ||
+        right_buf.len < static_cast<Py_ssize_t>(eye_bytes) ||
+        out_buf.len < static_cast<Py_ssize_t>(out_bytes)) {
+        PyBuffer_Release(&out_buf);
+        PyBuffer_Release(&right_buf);
+        PyBuffer_Release(&left_buf);
+        PyErr_SetString(PyExc_ValueError, "render_i420 buffer is too small");
+        return nullptr;
+    }
+    const double scale = std::min(static_cast<double>(eye_width) / src_width,
+        static_cast<double>(eye_height) / src_height);
+    const int new_width = std::min(eye_width,
+        std::max(1, static_cast<int>(std::nearbyint(src_width * scale))));
+    const int new_height = std::min(eye_height,
+        std::max(1, static_cast<int>(std::nearbyint(src_height * scale))));
+    const int offset_x = (eye_width - new_width) / 2;
+    const int offset_y = (eye_height - new_height) / 2;
+
+    std::string error;
+    bool success = true;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lock(g_render_mutex);
+    success = ensure_render_workspace(src_width, src_height, out_bytes, error);
+    if (success) {
+        unsigned char *device_left = static_cast<unsigned char *>(g_render.input);
+        unsigned char *device_right =
+            device_left + g_render.input_pitch * static_cast<size_t>(src_height);
+        unsigned char *device_out = static_cast<unsigned char *>(g_render.output);
+        const size_t row_bytes = static_cast<size_t>(src_width) * 4;
+        cudaError_t err = cudaMemcpy2DAsync(device_left, g_render.input_pitch,
+            left_buf.buf, row_bytes, row_bytes, src_height,
+            cudaMemcpyHostToDevice, g_render.stream);
+        if (err == cudaSuccess) {
+            err = cudaMemcpy2DAsync(device_right, g_render.input_pitch,
+                right_buf.buf, row_bytes, row_bytes, src_height,
+                cudaMemcpyHostToDevice, g_render.stream);
+        }
+        if (err == cudaSuccess) {
+            const int chroma_total = (out_w / 2) * (out_h / 2);
+            const int threads = 256;
+            const int blocks = (chroma_total + threads - 1) / threads;
+            render_i420_kernel<<<blocks, threads, 0, g_render.stream>>>(
+                g_render.left_texture, g_render.right_texture, src_width, src_height,
+                pixel_format, layout, eye_width, eye_height, new_width, new_height,
+                offset_x, offset_y, out_w, out_h, device_out);
+            err = cudaGetLastError();
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(out_buf.buf, device_out, out_bytes,
+                cudaMemcpyDeviceToHost, g_render.stream);
+        }
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(g_render.stream);
+        }
+        if (err != cudaSuccess) {
+            success = false;
+            error = std::string("render_i420 CUDA failure: ") + cudaGetErrorString(err);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&out_buf);
+    PyBuffer_Release(&right_buf);
+    PyBuffer_Release(&left_buf);
+    if (!success) {
+        PyErr_SetString(PyExc_RuntimeError, error.c_str());
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *cuda_warmup(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -5587,6 +5934,7 @@ static PyObject *cuda_warmup(PyObject *self, PyObject *args)
 
 static PyMethodDef cuda_module_methods[] = {
     {"warmup", reinterpret_cast<PyCFunction>(cuda_warmup), METH_NOARGS, nullptr},
+    {"render_i420", reinterpret_cast<PyCFunction>(cuda_render_i420), METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr},
 };
 

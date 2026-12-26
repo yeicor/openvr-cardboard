@@ -32,6 +32,12 @@ from .mathutil import (
 
 LOGGER = logging.getLogger(__name__)
 
+# Generic centered pinhole intrinsics used until a real lens calibration is
+# available. Most webcams and phone lenses sit near 60-70 degrees horizontal
+# FOV; square pixels and a zero-distortion model keep depth estimates usable
+# without inheriting another camera's calibration file.
+DEFAULT_HORIZONTAL_FOV_DEG = 65.0
+
 
 def _distortion_coefficients(distortion):
     """Return ``(k1, k2, p1, p2, k3, k4, k5, k6, rational)``.
@@ -249,8 +255,12 @@ class CameraModel:
 
     @classmethod
     def estimate(
-        cls, width: int, height: int, horizontal_fov_deg: float = 60.0
+        cls,
+        width: int,
+        height: int,
+        horizontal_fov_deg: float = DEFAULT_HORIZONTAL_FOV_DEG,
     ) -> "CameraModel":
+        """Build the default pinhole model for an uncalibrated camera."""
         width = max(1, int(width))
         height = max(1, int(height))
         fov = max(10.0, min(150.0, float(horizontal_fov_deg)))
@@ -604,11 +614,20 @@ def camera_model_for_config(
             LOGGER.info("loaded camera calibration from %s", path)
             return model, warnings
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            warnings.append(f"could not load camera calibration {path}: {exc}")
-            LOGGER.warning("could not load camera calibration %s: %s", path, exc)
+            warnings.append(
+                f"camera calibration {path} unusable ({exc}); using default "
+                f"{config.horizontal_fov_deg:g}° pinhole calibration"
+            )
+            LOGGER.info(
+                "camera calibration %s unusable (%s); using default "
+                f"{config.horizontal_fov_deg:g}° pinhole calibration",
+                path,
+                exc,
+            )
     else:
         warnings.append(
-            f"camera calibration {path} not found; using estimated intrinsics"
+            f"camera calibration {path} not found; using default "
+            f"{config.horizontal_fov_deg:g}° pinhole calibration"
         )
     model = CameraModel.estimate(
         config.width, config.height, config.horizontal_fov_deg

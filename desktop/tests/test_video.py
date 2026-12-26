@@ -23,6 +23,7 @@ from openvrcardboard.video import (
     ScreenSource,
     SteamVRFrameSource,
     TestPatternSource,
+    VideoSource,
     VideoSourceError,
     compose_image,
     create_source,
@@ -1428,6 +1429,395 @@ def test_steamvr_source_ignores_torn_sequence_and_validates_ring(tmp_path):
 
     with pytest.raises(VideoSourceError, match="waiting for SteamVR frames"):
         SteamVRFrameSource(path=str(tmp_path / "missing")).open()
+
+
+def test_steamvr_source_read_frame_i420_matches_cpu_and_waits(tmp_path, monkeypatch):
+    import cv2
+
+    from openvrcardboard import video as video_module
+
+    monkeypatch.setattr(video_module, "_cuda_i420_renderer", lambda: None)
+    path = tmp_path / "steamvr-ring"
+    _create_steamvr_ring(
+        path,
+        [[(10, 20, 30)] * 32 for _ in range(16)],
+        [[(40, 50, 60)] * 32 for _ in range(16)],
+        pixel_format=0,
+    )
+    source = SteamVRFrameSource(path=str(path), timeout=0.05)
+    source.open()
+    try:
+        raw = source._initial_raw
+        assert raw is not None
+        expected_rgb = source._render_frame_buffers(
+            raw[0], raw[1], raw[2], raw[3], raw[4], "sbs", 16, 16, False
+        )
+        expected = np.ascontiguousarray(
+            cv2.cvtColor(expected_rgb, cv2.COLOR_RGB2YUV_I420)
+        ).reshape(-1)
+        first = source.read_frame_i420("sbs", 16, 16)
+        assert first.dtype == np.uint8
+        assert first.shape == (32 * 16 * 3 // 2,)
+        assert np.array_equal(first, expected)
+
+        _write_steamvr_ring_slot(
+            path,
+            _solid_eye((0, 0, 255)),
+            _solid_eye((255, 255, 0)),
+            pixel_format=0,
+            frame_id=2,
+            slot=1,
+        )
+        second = source.read_frame_i420("sbs", 16, 16)
+        assert second.shape == first.shape
+        assert not np.array_equal(second, first)
+        with pytest.raises(VideoSourceError, match="stopped producing"):
+            source.read_frame_i420("sbs", 16, 16)
+    finally:
+        source.close()
+
+
+def test_steamvr_source_read_frame_i420_uses_cuda_and_falls_back(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard import video as video_module
+
+    path = tmp_path / "steamvr-ring"
+    _create_steamvr_ring(
+        path,
+        _solid_eye((10, 20, 30)),
+        _solid_eye((40, 50, 60)),
+        pixel_format=1,
+    )
+    calls = []
+
+    def fake_renderer(
+        left,
+        right,
+        src_width,
+        src_height,
+        pixel_format,
+        layout,
+        eye_width,
+        eye_height,
+        out,
+    ):
+        calls.append(
+            (src_width, src_height, pixel_format, layout, eye_width, eye_height)
+        )
+        out[:] = 0x5A
+
+    monkeypatch.setattr(video_module, "_CUDA_RENDER_FAILED", False)
+    monkeypatch.setattr(video_module, "_cuda_i420_renderer", lambda: fake_renderer)
+    source = SteamVRFrameSource(path=str(path), timeout=0.2)
+    source.open()
+    try:
+        first = source.read_frame_i420("sbs", 16, 16)
+        assert calls == [(16, 16, 1, 1, 16, 16)]
+        assert first.shape == (32 * 16 * 3 // 2,)
+        assert np.all(first == 0x5A)
+
+        def failing_renderer(*args):
+            raise RuntimeError("cuda failed")
+
+        monkeypatch.setattr(
+            video_module, "_cuda_i420_renderer", lambda: failing_renderer
+        )
+        _write_steamvr_ring_slot(
+            path,
+            _solid_eye((0, 0, 255)),
+            _solid_eye((255, 255, 0)),
+            pixel_format=1,
+            frame_id=2,
+            slot=1,
+        )
+        second = source.read_frame_i420("sbs", 16, 16)
+        assert not np.all(second == 0x5A)
+        assert video_module._CUDA_RENDER_FAILED is True
+    finally:
+        source.close()
+
+
+def test_i420_stream_pipeline_streams_packets_and_reports_errors():
+    import queue
+
+    from openvrcardboard.video_server import _I420StreamPipeline
+
+    class Encoder:
+        def __init__(self):
+            self.payloads = []
+            self.packets = queue.Queue()
+
+        def submit_payload(self, payload):
+            data = bytes(payload)
+            self.payloads.append(data)
+            self.packets.put(
+                SimpleNamespace(data=b"pkt:" + data, timestamp=time.monotonic())
+            )
+
+        def collect_packets(self, timeout=0.0):
+            packets = []
+            if timeout > 0.0:
+                try:
+                    packets.append(self.packets.get(timeout=timeout))
+                except queue.Empty:
+                    return packets
+            while True:
+                try:
+                    packets.append(self.packets.get_nowait())
+                except queue.Empty:
+                    return packets
+
+    encoder = Encoder()
+    published = []
+    pipeline = _I420StreamPipeline(encoder, published.append)
+    pipeline.start()
+    try:
+        for index in range(4):
+            pipeline.submit(f"frame-{index}".encode())
+            _wait_until(lambda index=index: len(published) >= index + 1)
+        assert pipeline.error == ""
+        assert [packet.data for packet in published] == [
+            b"pkt:frame-0",
+            b"pkt:frame-1",
+            b"pkt:frame-2",
+            b"pkt:frame-3",
+        ]
+    finally:
+        pipeline.stop()
+    assert not pipeline._writer.is_alive()
+    assert not pipeline._drainer.is_alive()
+
+    class FailingEncoder(Encoder):
+        def submit_payload(self, payload):
+            raise RuntimeError("submit failed")
+
+    pipeline = _I420StreamPipeline(FailingEncoder(), published.append)
+    pipeline.start()
+    try:
+        pipeline.submit(b"frame")
+        _wait_until(lambda: pipeline.error == "submit failed")
+    finally:
+        pipeline.stop()
+
+
+def test_i420_stream_pipeline_keeps_latest_frames_when_writer_is_slow():
+    from openvrcardboard.video_server import _I420StreamPipeline
+
+    started = threading.Event()
+    release = threading.Event()
+    payloads = []
+
+    class SlowEncoder:
+        def submit_payload(self, payload):
+            data = bytes(payload)
+            payloads.append(data)
+            if data == b"first":
+                started.set()
+                release.wait(2.0)
+
+        def collect_packets(self, timeout=0.0):
+            time.sleep(0.005)
+            return []
+
+    pipeline = _I420StreamPipeline(SlowEncoder(), lambda packet: None)
+    pipeline.start()
+    try:
+        pipeline.submit(b"first")
+        assert started.wait(1.0)
+        pipeline.submit(b"second")
+        pipeline.submit(b"third")
+        pipeline.submit(b"fourth")
+        release.set()
+        _wait_until(lambda: payloads and payloads[-1] == b"fourth")
+        assert payloads[0] == b"first"
+        assert b"second" not in payloads
+        assert len(payloads) <= 3
+    finally:
+        release.set()
+        pipeline.stop()
+
+
+def test_video_server_uses_i420_pipeline_for_cuda_source(monkeypatch):
+    import queue
+
+    from openvrcardboard import video_server
+
+    config = PhoneConfig(
+        video_enabled=True,
+        video_port=0,
+        layout="mono",
+        capture_source="test",
+        width=80,
+        height=60,
+        fps=50,
+    )
+    closed = 0
+    calls = []
+
+    class PipelineSource(VideoSource):
+        name = "array"
+
+        def open(self):
+            pass
+
+        def read_frame_i420(
+            self, layout, eye_width, eye_height, annotate_eyes=False
+        ):
+            calls.append((layout, eye_width, eye_height, annotate_eyes))
+            return np.zeros(eye_width * eye_height * 3 // 2, dtype=np.uint8)
+
+        def read_frame_array(self, *args, **kwargs):
+            raise AssertionError("CPU array renderer should not be used")
+
+        def close(self):
+            nonlocal closed
+            closed += 1
+
+    class PipelineEncoder:
+        codec = "hevc"
+        _use_i420 = True
+        width = 80
+        height = 60
+
+        def __init__(self):
+            self.payloads = []
+            self.packets = queue.Queue()
+            self.closed = 0
+
+        def submit_payload(self, payload):
+            self.payloads.append(bytes(payload))
+            self.packets.put(
+                SimpleNamespace(
+                    data=b"hevc-frame",
+                    width=80,
+                    height=60,
+                    codec="hevc",
+                    keyframe=True,
+                    timestamp=time.monotonic(),
+                )
+            )
+
+        def collect_packets(self, timeout=0.0):
+            packets = []
+            if timeout > 0.0:
+                try:
+                    packets.append(self.packets.get(timeout=timeout))
+                except queue.Empty:
+                    return packets
+            while True:
+                try:
+                    packets.append(self.packets.get_nowait())
+                except queue.Empty:
+                    return packets
+
+        def close(self):
+            self.closed += 1
+
+    source = PipelineSource()
+    encoder = PipelineEncoder()
+    monkeypatch.setattr(video_server, "create_source", lambda *args: source)
+    monkeypatch.setattr(
+        video_server, "create_stream_encoder", lambda *args: encoder
+    )
+    server = VideoStreamServer(config, host="127.0.0.1")
+    thread = threading.Thread(target=server._capture_loop, daemon=True)
+    thread.start()
+    try:
+        _wait_until(lambda: server.stats().frames >= 2)
+        assert calls
+        assert calls[0] == ("mono", 80, 60, False)
+        assert len(encoder.payloads[0]) == 80 * 60 * 3 // 2
+        assert server.stats().codec == "hevc"
+        assert server.stats().encoder_error == ""
+    finally:
+        server._stop.set()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert closed == 1
+    assert encoder.closed >= 1
+
+
+def test_video_server_pipeline_failure_falls_back_to_jpeg(monkeypatch):
+    from openvrcardboard import video_server
+
+    config = PhoneConfig(
+        video_enabled=True,
+        video_port=0,
+        layout="mono",
+        capture_source="test",
+        width=80,
+        height=60,
+        fps=50,
+    )
+
+    class PipelineSource:
+        name = "array"
+
+        def open(self):
+            pass
+
+        def read_frame_i420(
+            self, layout, eye_width, eye_height, annotate_eyes=False
+        ):
+            return np.zeros(eye_width * eye_height * 3 // 2, dtype=np.uint8)
+
+        def read(self):
+            return Image.new("RGB", (320, 240), (12, 34, 56))
+
+        def close(self):
+            pass
+
+    class FailingPipelineEncoder:
+        codec = "hevc"
+        _use_i420 = True
+        width = 80
+        height = 60
+
+        def __init__(self):
+            self.closed = 0
+
+        def submit_payload(self, payload):
+            raise RuntimeError("pipeline broke")
+
+        def collect_packets(self, timeout=0.0):
+            time.sleep(0.005)
+            return []
+
+        def close(self):
+            self.closed += 1
+
+    source = PipelineSource()
+    encoder = FailingPipelineEncoder()
+    monkeypatch.setattr(video_server, "create_source", lambda *args: source)
+    monkeypatch.setattr(
+        video_server, "create_stream_encoder", lambda *args: encoder
+    )
+    server = VideoStreamServer(config, host="127.0.0.1")
+    announcements = []
+    original_broadcast = server.broadcast_control
+
+    def record_broadcast(payload):
+        announcements.append(payload)
+        return original_broadcast(payload)
+
+    server.broadcast_control = record_broadcast
+    thread = threading.Thread(target=server._capture_loop, daemon=True)
+    thread.start()
+    try:
+        _wait_until(
+            lambda: any(
+                payload.get("codec") == "jpeg" for payload in announcements
+            )
+        )
+        _wait_until(lambda: server.stats().frames >= 1)
+        assert encoder.closed >= 1
+        assert server.stats().codec == "jpeg"
+        assert "pipeline broke" in server.stats().encoder_error
+    finally:
+        server._stop.set()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
 
 
 def test_steamvr_source_factory_and_ring_path(monkeypatch, tmp_path):

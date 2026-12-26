@@ -1,4 +1,6 @@
 
+from types import SimpleNamespace
+
 import pytest
 
 from openvrcardboard import gpu
@@ -328,6 +330,96 @@ def test_encoder_prepare_buffer_handles_arrays_and_images():
     cropped = np.full((3, 6, 3), 7, dtype=np.uint8)
     prepared = np.frombuffer(encoder._prepare_buffer(cropped), dtype=np.uint8)
     assert prepared.reshape(2, 4, 3).tolist() == cropped[:2, :4].tolist()
+
+
+def test_encoder_submit_payload_and_collect_packets(monkeypatch):
+    import io
+    import time
+
+    from openvrcardboard import encoder as encoder_module
+    from openvrcardboard.encoder import EncoderError
+
+    class FakeProcess:
+        def __init__(self, stdin):
+            self.stdin = stdin
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    stdin = io.BytesIO()
+    process = FakeProcess(stdin)
+    monkeypatch.setattr(
+        encoder_module.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    try:
+        encoder.start()
+        encoder.submit_payload(memoryview(b"raw-i420-frame"))
+        assert stdin.getvalue() == b"raw-i420-frame"
+        packet = SimpleNamespace(
+            data=b"encoded",
+            width=320,
+            height=180,
+            codec="h264",
+            keyframe=True,
+            timestamp=time.monotonic(),
+        )
+        encoder._queue.put_nowait(packet)
+        assert encoder.collect_packets(timeout=0.01) == [packet]
+        assert encoder.collect_packets(timeout=0.0) == []
+    finally:
+        encoder.close()
+    assert stdin.closed
+
+    class BrokenStdin:
+        closed = False
+
+        def write(self, payload):
+            raise BrokenPipeError("closed pipe")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    stdin = BrokenStdin()
+    process = FakeProcess(stdin)
+    monkeypatch.setattr(
+        encoder_module.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    try:
+        encoder.start()
+        with pytest.raises(EncoderError, match="ffmpeg input closed"):
+            encoder.submit_payload(b"payload")
+    finally:
+        encoder.close()
 
 
 def test_encoder_start_and_close_are_serialized(monkeypatch):

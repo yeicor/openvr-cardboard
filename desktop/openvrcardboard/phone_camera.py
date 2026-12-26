@@ -543,7 +543,7 @@ class _CudaH264Decoder:
         color_fps: float = 0.0,
         inference_fps: float = 0.0,
         marker_size: float = 0.08,
-        horizontal_fov_deg: float = 60.0,
+        horizontal_fov_deg: float = 65.0,
         focal_length_px: float = 0.0,
         copy_gray: bool = True,
     ):
@@ -1197,7 +1197,7 @@ class PhoneCameraReceiver:
         color_fps: float = 0.0,
         inference_fps: float = 0.0,
         marker_size: float = 0.08,
-        horizontal_fov_deg: float = 60.0,
+        horizontal_fov_deg: float = 65.0,
         copy_gray: bool = True,
     ):
         self.config = config

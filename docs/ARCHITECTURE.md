@@ -154,9 +154,11 @@ p_play = p_camera + R_camera · R_x(180°) · p_optical
 q_play = q_camera · q_x(180°) · q_optical
 ```
 
-A pinhole model with the configured `horizontal_fov_deg` is used when no
-`camera_calibration.json` exists. A real calibration (intrinsics + distortion)
-substantially improves marker depth and off-centre accuracy.
+A centered default pinhole model (65° horizontal FOV, square pixels, zero
+distortion unless `camera.horizontal_fov_deg` overrides it) is used when no
+usable `camera_calibration.json` exists. An unusable calibration from another
+camera is ignored without blocking tracking. A real calibration (intrinsics +
+distortion) substantially improves marker depth and off-centre accuracy.
 
 Phone frames use a separate, keyed calibration store. The Android handshake
 reports `device` and the Camera2 `camera_id`; `CameraCalibrationStore` persists
@@ -164,7 +166,8 @@ one model per `phone:<device>:<camera_id>` in
 `camera.phone_calibration_file`, merging entries atomically and moving a
 corrupt file aside before rewriting it. `TrackingWorker` resolves intrinsics in
 this order: stored phone calibration scaled to the streamed resolution,
-reported `hfov_deg`, then the local camera model. The calibration wizard writes
+reported `hfov_deg`, then the generic default model using
+`camera.horizontal_fov_deg` (never the local webcam calibration file). The calibration wizard writes
 through the runtime's shared store, so a new profile is picked up by the
 tracking worker (which also uses the store revision in its model cache key)
 without rebuilding the runtime.

@@ -366,7 +366,7 @@ orientation errors.
   Settings → Camera. Manual focus and exposure are more stable once
   the scene is lit.
 - ArUco detection always runs at capture resolution by default
-  (`camera.marker_detection_width = 0`). At 2 m and a 60° horizontal FOV the
+  (`camera.marker_detection_width = 0`). At 2 m and a 65° horizontal FOV the
   40 mm peripheral markers are only about 33 px wide; a reduced-width copy
   loses them and the long baseline they provide.
 - MediaPipe inference runs on a downscaled copy (`tracking.inference_width`,
@@ -425,7 +425,7 @@ even when no marker board is detected.
 
 ### Calibrate intrinsics
 
-The fallback assumes a 60° horizontal FOV. A real calibration makes marker
+The default fallback assumes a 65° horizontal FOV. A real calibration makes marker
 distance, controller scale and hand depth much more accurate, and only takes a
 minute.
 
@@ -472,10 +472,13 @@ stores the result under `phone:<device>:<camera_id>` in
 config directory). Tracking restarts automatically after the dialog closes and
 picks up the new calibration without rebuilding the runtime.
 
-A stored phone calibration takes precedence over the approximate horizontal
-FOV reported by the app. Calibrate each phone and each rear and front lens
-separately; the Android app reports the Camera2 ID so profiles remain distinct.
-Recalibrate after changing the phone's focus, zoom or streamed resolution.
+An uncalibrated phone uses a centered default pinhole model derived from the
+horizontal FOV reported by the app (falling back to
+`camera.horizontal_fov_deg`, default 65°), never the desktop webcam's
+calibration file. A stored phone calibration takes precedence over that
+default. Calibrate each phone and each rear and front lens separately; the
+Android app reports the Camera2 ID so profiles remain distinct. Recalibrate
+after changing the phone's focus, zoom or streamed resolution.
 
 ### Calibrate the board-to-object transform
 
@@ -696,7 +699,7 @@ Configuration validation warns and disables discovery if
 | | `autofocus true`, `auto_exposure true`, `auto_white_balance true` | Manual control when disabled |
 | | `auto_marker_control true`, `camera_aggressiveness 0.5`, `camera_target_brightness 0.52`, `camera_max_gain 64` | Marker-aware exposure/gain loop; disable for fully manual control |
 | | `camera_timestamp_source auto`, `camera_timestamp_offset_ms 0` | `POS_MSEC`/read timestamp source and exposure-start correction |
-| | `horizontal_fov_deg 60`, `calibration_file camera_calibration.json` | Local-camera intrinsics fallback/override |
+| | `horizontal_fov_deg 65`, `calibration_file camera_calibration.json` | Local-camera intrinsics fallback/override |
 | | `phone_calibration_file phone_calibrations.json` | Per-phone-camera profiles keyed by device and Camera2 ID |
 | | `position [0,1.5,-1.5]`, `rotation [0,1,0,0]` | Camera pose in play space |
 | | `dictionary DICT_3X3_15`, `marker_detection_width 0` | Board dictionary and full-resolution detection |

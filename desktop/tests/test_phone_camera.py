@@ -724,6 +724,43 @@ def test_tracking_worker_uses_reported_phone_intrinsics():
         worker.stop()
 
 
+def test_tracking_worker_uses_default_calibration_for_unreported_phone_fov():
+    from openvrcardboard.calibration import CameraModel
+
+    local = make_frame(10, "webcam")
+    phone_frame = CameraFrame(
+        image=np.zeros((720, 1280, 3), dtype=np.uint8),
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=1280,
+        height=720,
+        source="phone",
+    )
+    config = AppConfig()
+    config.camera.horizontal_fov_deg = 65.0
+    # A laptop calibration must never leak into an uncalibrated phone.
+    local_model = CameraModel.estimate(1920, 1080, 90.0)
+    phone_camera = FakePhoneCamera(make_frame(200, "phone"), fov=0.0)
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        local_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=FakeBaseCamera(local),
+        phone_camera=phone_camera,
+    )
+    try:
+        phone_model = worker._camera_model(phone_frame)
+        expected_fx = (1280 * 0.5) / np.tan(np.radians(65.0) * 0.5)
+        assert phone_model.fx == pytest.approx(expected_fx)
+        assert phone_model.fy == pytest.approx(expected_fx)
+        assert phone_model.cx == pytest.approx(640.0)
+        assert phone_model.cy == pytest.approx(360.0)
+    finally:
+        worker.stop()
+
+
 def test_tracking_worker_scales_local_intrinsics_to_fallback_resolution():
     from openvrcardboard.calibration import CameraModel
 

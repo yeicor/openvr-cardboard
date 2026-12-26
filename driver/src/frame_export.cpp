@@ -191,6 +191,110 @@ bool MapVkFormat( uint32_t vkFormat, uint32_t &ringFormat )
 	}
 }
 
+struct VulkanDeviceChoice {
+	VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+	uint32_t queueFamily = UINT32_MAX;
+	uint64_t adapterId = 0;
+	int score = -1;
+	std::string name;
+};
+
+uint64_t QueryDeviceAdapterId( VkInstance instance, VkPhysicalDevice device )
+{
+	auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+		vkGetInstanceProcAddr( instance, "vkGetPhysicalDeviceProperties2" ) );
+	if ( !getProperties2 ) {
+		getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+			vkGetInstanceProcAddr( instance, "vkGetPhysicalDeviceProperties2KHR" ) );
+	}
+	if ( !getProperties2 )
+		return 0;
+
+	VkPhysicalDeviceIDProperties idProperties {};
+	idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+	VkPhysicalDeviceProperties2 properties2 {};
+	properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+	properties2.pNext = &idProperties;
+	getProperties2( device, &properties2 );
+
+	uint64_t adapterId = 0;
+	static_assert( sizeof( adapterId ) <= VK_UUID_SIZE, "adapter ID must fit in deviceUUID" );
+	std::memcpy( &adapterId, idProperties.deviceUUID, sizeof( adapterId ) );
+	return adapterId;
+}
+
+int ScoreVulkanDeviceType( VkPhysicalDeviceType type )
+{
+	switch ( type ) {
+	case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+		return 300;
+	case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+		return 200;
+	case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+		return 100;
+	default:
+		return 0;
+	}
+}
+
+bool SelectPreferredVulkanDevice( VkInstance instance, VulkanDeviceChoice &best )
+{
+	best = VulkanDeviceChoice{};
+	uint32_t physicalCount = 0;
+	const VkResult result = vkEnumeratePhysicalDevices( instance, &physicalCount, nullptr );
+	if ( result != VK_SUCCESS || physicalCount == 0 )
+		return false;
+	std::vector<VkPhysicalDevice> physicalDevices( physicalCount );
+	if ( vkEnumeratePhysicalDevices( instance, &physicalCount, physicalDevices.data() ) != VK_SUCCESS )
+		return false;
+
+	for ( VkPhysicalDevice candidate : physicalDevices ) {
+		uint32_t extensionCount = 0;
+		vkEnumerateDeviceExtensionProperties( candidate, nullptr, &extensionCount, nullptr );
+		std::vector<VkExtensionProperties> extensions( extensionCount );
+		vkEnumerateDeviceExtensionProperties( candidate, nullptr, &extensionCount, extensions.data() );
+		bool hasExternalMemoryFd = false;
+		for ( const auto &extension : extensions ) {
+			if ( std::strcmp( extension.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME ) == 0 ) {
+				hasExternalMemoryFd = true;
+				break;
+			}
+		}
+		if ( !hasExternalMemoryFd )
+			continue;
+
+		uint32_t familyCount = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties( candidate, &familyCount, nullptr );
+		std::vector<VkQueueFamilyProperties> families( familyCount );
+		vkGetPhysicalDeviceQueueFamilyProperties( candidate, &familyCount, families.data() );
+		uint32_t selectedFamily = UINT32_MAX;
+		for ( uint32_t i = 0; i < familyCount; ++i ) {
+			if ( families[ i ].queueCount > 0
+				&& ( families[ i ].queueFlags & ( VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT ) ) != 0 ) {
+				selectedFamily = i;
+				break;
+			}
+		}
+		if ( selectedFamily == UINT32_MAX )
+			continue;
+
+		VkPhysicalDeviceProperties properties {};
+		vkGetPhysicalDeviceProperties( candidate, &properties );
+		const uint64_t adapterId = QueryDeviceAdapterId( instance, candidate );
+		if ( adapterId == 0 )
+			continue;
+		const int score = ScoreVulkanDeviceType( properties.deviceType );
+		if ( score > best.score ) {
+			best.physicalDevice = candidate;
+			best.queueFamily = selectedFamily;
+			best.adapterId = adapterId;
+			best.score = score;
+			best.name = properties.deviceName;
+		}
+	}
+	return best.physicalDevice != VK_NULL_HANDLE;
+}
+
 class RingWriter {
 public:
 	bool Initialize()
@@ -370,6 +474,7 @@ struct VulkanState {
 	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
 	void *stagingMapped = nullptr;
 	VkDeviceSize stagingSize = 0;
+	bool stagingCoherent = true;
 	bool ready = false;
 	bool failed = false;
 };
@@ -517,56 +622,15 @@ struct FrameExporter::Impl {
 			return false;
 		}
 
-		uint32_t physicalCount = 0;
-		result = vkEnumeratePhysicalDevices( vk.instance, &physicalCount, nullptr );
-		if ( result != VK_SUCCESS || physicalCount == 0 ) {
-			Log( "FrameExporter: no Vulkan physical devices" );
-			DestroyVulkan();
-			vk.failed = true;
-			return false;
-		}
-		std::vector<VkPhysicalDevice> physicalDevices( physicalCount );
-		vkEnumeratePhysicalDevices( vk.instance, &physicalCount, physicalDevices.data() );
-
-		for ( VkPhysicalDevice candidate : physicalDevices ) {
-			uint32_t extensionCount = 0;
-			vkEnumerateDeviceExtensionProperties( candidate, nullptr, &extensionCount, nullptr );
-			std::vector<VkExtensionProperties> extensions( extensionCount );
-			vkEnumerateDeviceExtensionProperties( candidate, nullptr, &extensionCount, extensions.data() );
-			bool hasExternalMemoryFd = false;
-			for ( const auto &extension : extensions ) {
-				if ( std::strcmp( extension.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME ) == 0 ) {
-					hasExternalMemoryFd = true;
-					break;
-				}
-			}
-			if ( !hasExternalMemoryFd )
-				continue;
-
-			uint32_t familyCount = 0;
-			vkGetPhysicalDeviceQueueFamilyProperties( candidate, &familyCount, nullptr );
-			std::vector<VkQueueFamilyProperties> families( familyCount );
-			vkGetPhysicalDeviceQueueFamilyProperties( candidate, &familyCount, families.data() );
-			uint32_t selectedFamily = UINT32_MAX;
-			for ( uint32_t i = 0; i < familyCount; ++i ) {
-				if ( families[ i ].queueCount > 0
-					&& ( families[ i ].queueFlags & ( VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT ) ) != 0 ) {
-					selectedFamily = i;
-					break;
-				}
-			}
-			if ( selectedFamily == UINT32_MAX )
-				continue;
-			vk.physicalDevice = candidate;
-			vk.queueFamily = selectedFamily;
-			break;
-		}
-		if ( vk.physicalDevice == VK_NULL_HANDLE ) {
+		VulkanDeviceChoice choice;
+		if ( !SelectPreferredVulkanDevice( vk.instance, choice ) ) {
 			Log( "FrameExporter: no Vulkan device with VK_KHR_external_memory_fd" );
 			DestroyVulkan();
 			vk.failed = true;
 			return false;
 		}
+		vk.physicalDevice = choice.physicalDevice;
+		vk.queueFamily = choice.queueFamily;
 
 		VkPhysicalDeviceProperties deviceProperties {};
 		vkGetPhysicalDeviceProperties( vk.physicalDevice, &deviceProperties );
@@ -625,7 +689,8 @@ struct FrameExporter::Impl {
 			return false;
 		}
 		vk.ready = true;
-		Log( "FrameExporter: Vulkan device %s", deviceProperties.deviceName );
+		Log( "FrameExporter: Vulkan device %s adapter=0x%llx", deviceProperties.deviceName,
+			(unsigned long long)choice.adapterId );
 		return true;
 	}
 
@@ -712,8 +777,34 @@ struct FrameExporter::Impl {
 		}
 		VkMemoryRequirements requirements {};
 		vkGetBufferMemoryRequirements( vk.device, vk.stagingBuffer, &requirements );
-		const uint32_t typeIndex = FindMemoryType( vk.physicalDevice, requirements.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		// Prefer host-cached memory: without it, discrete GPUs can hand back
+		// write-combined/uncached memory, making CPU reads of the staging
+		// buffer (the frame ring memcpy) an order of magnitude slower.
+		VkPhysicalDeviceMemoryProperties memoryProperties {};
+		vkGetPhysicalDeviceMemoryProperties( vk.physicalDevice, &memoryProperties );
+		const VkMemoryPropertyFlags candidateFlags[] = {
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+				| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+		};
+		uint32_t typeIndex = UINT32_MAX;
+		VkMemoryPropertyFlags typeFlags = 0;
+		for ( VkMemoryPropertyFlags wanted : candidateFlags ) {
+			for ( uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i ) {
+				if ( ( requirements.memoryTypeBits & ( 1u << i ) ) == 0 )
+					continue;
+				const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[ i ].propertyFlags;
+				if ( ( flags & wanted ) == wanted ) {
+					typeIndex = i;
+					typeFlags = flags;
+					break;
+				}
+			}
+			if ( typeIndex != UINT32_MAX )
+				break;
+		}
 		if ( typeIndex == UINT32_MAX ) {
 			LogErrorLimited( "no host-visible Vulkan memory type" );
 			DestroyStaging();
@@ -742,6 +833,9 @@ struct FrameExporter::Impl {
 			return false;
 		}
 		vk.stagingSize = requiredSize;
+		vk.stagingCoherent = ( typeFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ) != 0;
+		Log( "FrameExporter: staging memory type %u flags=0x%x", typeIndex,
+			static_cast<unsigned>( typeFlags ) );
 		return true;
 	}
 
@@ -1044,6 +1138,16 @@ struct FrameExporter::Impl {
 			vk.failed = true;
 			return;
 		}
+		if ( !vk.stagingCoherent ) {
+			VkMappedMemoryRange range {};
+			range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+			range.memory = vk.stagingMemory;
+			range.offset = 0;
+			range.size = VK_WHOLE_SIZE;
+			result = vkInvalidateMappedMemoryRanges( vk.device, 1, &range );
+			if ( result != VK_SUCCESS )
+				LogErrorLimited( "vkInvalidateMappedMemoryRanges failed" );
+		}
 		leftImage->transitioned = true;
 		rightImage->transitioned = true;
 
@@ -1068,6 +1172,41 @@ struct FrameExporter::Impl {
 				(unsigned long long)droppedFrames );
 	}
 };
+
+uint64_t PreferredGraphicsAdapterId()
+{
+	static std::mutex mutex;
+	static bool resolved = false;
+	static uint64_t adapterId = 0;
+	std::lock_guard<std::mutex> lock( mutex );
+	if ( resolved )
+		return adapterId;
+
+	VkApplicationInfo appInfo {};
+	appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	appInfo.pApplicationName = "openvrcardboard-adapter-probe";
+	appInfo.applicationVersion = 1;
+	appInfo.pEngineName = "openvrcardboard";
+	appInfo.engineVersion = 1;
+	appInfo.apiVersion = VK_API_VERSION_1_1;
+	VkInstanceCreateInfo instanceInfo {};
+	instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	instanceInfo.pApplicationInfo = &appInfo;
+	VkInstance instance = VK_NULL_HANDLE;
+	if ( vkCreateInstance( &instanceInfo, nullptr, &instance ) == VK_SUCCESS ) {
+		VulkanDeviceChoice choice;
+		if ( SelectPreferredVulkanDevice( instance, choice ) ) {
+			adapterId = choice.adapterId;
+			Log( "FrameExporter: preferred graphics adapter %s id=0x%llx", choice.name.c_str(),
+				(unsigned long long)adapterId );
+		} else {
+			Log( "FrameExporter: no preferred graphics adapter available" );
+		}
+		vkDestroyInstance( instance, nullptr );
+	}
+	resolved = true;
+	return adapterId;
+}
 
 FrameExporter::FrameExporter() : impl_( std::make_unique<Impl>() ) {}
 
@@ -1166,6 +1305,11 @@ void FrameExporter::QueueFrame( const std::shared_ptr<ExportedTextureSet> &leftS
 }
 
 #else
+
+uint64_t PreferredGraphicsAdapterId()
+{
+	return 0;
+}
 
 struct FrameExporter::Impl {
 	std::mutex mutex;

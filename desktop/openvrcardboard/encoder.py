@@ -617,6 +617,49 @@ class FfmpegVideoEncoder:
     def _prepare(self, image) -> bytes:
         return bytes(self._prepare_buffer(image))
 
+    def _write_payload(self, process: subprocess.Popen, payload) -> None:
+        stdin = process.stdin
+        if stdin is None:
+            raise EncoderError("encoder process is not running")
+        try:
+            stdin.write(payload)
+            stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            self._error = self._stderr or str(exc)
+            raise EncoderError(f"ffmpeg input closed: {self._error}") from exc
+
+    def submit_payload(self, payload) -> None:
+        """Write one already-prepared raw frame (for pipelined encoding)."""
+        self.start()
+        process = self._process
+        if process is None or process.stdin is None:
+            raise EncoderError("encoder process is not running")
+        if process.poll() is not None:
+            self._error = self._stderr or self._error or "ffmpeg exited"
+            raise EncoderError(self._error)
+        self._write_payload(process, payload)
+
+    def collect_packets(self, timeout: float = 0.0) -> list[EncodedPacket]:
+        """Return encoded packets that are ready, waiting up to ``timeout``."""
+        packets: list[EncodedPacket] = []
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if timeout > 0.0:
+            try:
+                packets.append(
+                    self._queue.get(timeout=max(0.001, deadline - time.monotonic()))
+                )
+            except queue.Empty:
+                return packets
+        while True:
+            try:
+                packets.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        for packet in packets:
+            self._packets += 1
+            self._bytes += len(packet.data)
+        return packets
+
     def encode(self, image, timeout: float = 0.25) -> list[EncodedPacket]:
         """Submit one frame and return the encoded packets that are ready."""
         self.start()
@@ -627,28 +670,8 @@ class FfmpegVideoEncoder:
             self._error = self._stderr or self._error or "ffmpeg exited"
             raise EncoderError(self._error)
         payload = self._prepare_buffer(image)
-        try:
-            process.stdin.write(payload)
-            process.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self._error = self._stderr or str(exc)
-            raise EncoderError(f"ffmpeg input closed: {self._error}") from exc
-
-        deadline = time.monotonic() + max(0.001, float(timeout))
-        packets: list[EncodedPacket] = []
-        try:
-            packets.append(self._queue.get(timeout=max(0.001, deadline - time.monotonic())))
-        except queue.Empty:
-            pass
-        while True:
-            try:
-                packets.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
-        for packet in packets:
-            self._packets += 1
-            self._bytes += len(packet.data)
-        return packets
+        self._write_payload(process, payload)
+        return self.collect_packets(timeout=max(0.001, float(timeout)))
 
     def wait_ready(self, timeout: float = 5.0) -> None:
         """Verify that ffmpeg did not fail during startup."""
