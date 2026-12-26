@@ -45,6 +45,13 @@ jobs:
             scripts/build-openxr-docker.sh --jobs 4
           fi
 
+      - name: Install host graphics libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libopengl0 libgl1 libglx0 libglvnd0 libgles2 \
+            libdrm2 libgbm1
+
       - name: Verify portable runtime
         run: |
           test -x out/openxr/bin/monado-service
