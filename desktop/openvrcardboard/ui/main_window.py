@@ -1088,14 +1088,28 @@ class MainWindow(QMainWindow):
             return
         state = self.runtime.state
         image, _, sequence = state.preview()
+        get_display = getattr(state, "preview_display", None)
+        display_image = image
+
+        def matching_display() -> None:
+            nonlocal display_image
+            if not callable(get_display) or image is None:
+                return
+            display_value, display_sequence = get_display()
+            if display_sequence == sequence and display_value is not None:
+                display_image = display_value
+
+        matching_display()
         scene = None
         get_scene = getattr(state, "preview_scene", None)
         if callable(get_scene) and image is not None:
             scene_value, scene_sequence = get_scene()
             if scene_sequence != sequence:
-                # A new frame was published between the two reads; re-read
-                # once so the overlay scene matches the image it belongs to.
+                # A new frame was published between the reads; re-read once
+                # so the overlay scene matches the image it belongs to.
                 image, _, sequence = state.preview()
+                display_image = image
+                matching_display()
                 scene_value, scene_sequence = get_scene()
             scene = scene_value if scene_sequence == sequence else None
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
@@ -1104,7 +1118,7 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             max_width = 0
         self.home_page.update_preview(
-            image,
+            display_image,
             sequence,
             max_width=max_width or None,
             scene=scene,

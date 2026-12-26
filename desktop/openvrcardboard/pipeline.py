@@ -30,7 +30,7 @@ from .fusion import (
     build_driver_previews,
 )
 from .markers import BoardTracker
-from .overlay import OverlayScene, SceneCv2
+from .overlay import LabelLayout, OverlayScene, SceneCv2
 from .pose_geometry import BodyObservation
 from .pose_tracking import (
     BodyTracker,
@@ -41,6 +41,41 @@ from .protocol import DeviceId
 from .state import SharedState
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _downscale_preview(cv2, image, target_width: int, target_height: int):
+    """Return a smooth, inexpensive preview-sized copy of ``image``.
+
+    A direct ``INTER_AREA`` resize from 1080p to the ~560 px preview surface
+    takes several milliseconds in software.  Repeated exact halving with
+    ``INTER_AREA`` (releasing the GIL) followed by one bilinear pass keeps the
+    anti-aliased quality while cutting the cost to well under a millisecond.
+    """
+    height, width = image.shape[:2]
+    current = image
+    current_width = int(width)
+    current_height = int(height)
+    while current_width >= target_width * 2:
+        next_width = current_width // 2
+        if next_width < target_width:
+            break
+        next_height = max(
+            target_height,
+            int(round(current_height * next_width / max(1, current_width))),
+        )
+        if next_width <= 0 or next_height <= 0:
+            break
+        current = cv2.resize(
+            current,
+            (next_width, next_height),
+            interpolation=cv2.INTER_AREA,
+        )
+        current_width, current_height = next_width, next_height
+    return cv2.resize(
+        current,
+        (int(target_width), int(target_height)),
+        interpolation=cv2.INTER_LINEAR,
+    )
 
 
 def gpu_artifact_rates(config: AppConfig) -> tuple[float, float]:
@@ -445,6 +480,10 @@ class TrackingWorker:
             int(config.tracking.left_marker_id): int(DeviceId.LEFT),
             int(config.tracking.right_marker_id): int(DeviceId.RIGHT),
         }
+        # Shared per-frame text layout keeps overlay labels stable and avoids
+        # overlaps across marker, hand and body annotations without changing
+        # any marker or skeleton geometry.
+        self._label_layout = LabelLayout()
 
         self.markers: Optional[BoardTracker] = None
         self.hands: Optional[HandTracker] = None
@@ -506,6 +545,7 @@ class TrackingWorker:
         self._stop.clear()
         self._init_errors.clear()
         self._frame_models.clear()
+        self._label_layout.clear()
         try:
             set_rates = getattr(self.phone_camera, "set_artifact_rates", None)
             if callable(set_rates):
@@ -882,6 +922,7 @@ class TrackingWorker:
             image_height, image_width = job.image.shape[:2]
         except Exception:
             image_width, image_height = 1280, 720
+        self._label_layout.begin_frame(now, image_width, image_height)
         scene = OverlayScene(
             width=int(image_width),
             height=int(image_height),
@@ -898,6 +939,7 @@ class TrackingWorker:
                     marker_devices=self._marker_devices,
                     cv2_module=canvas,
                     model=job.model,
+                    label_layout=self._label_layout,
                 )
             except Exception:
                 pass
@@ -908,6 +950,8 @@ class TrackingWorker:
                     job.hands,
                     cv2_module=canvas,
                     model=job.inference_model or job.model,
+                    now=now,
+                    label_layout=self._label_layout,
                 )
             except Exception:
                 pass
@@ -918,6 +962,8 @@ class TrackingWorker:
                     job.body,
                     cv2_module=canvas,
                     model=job.inference_model or job.model,
+                    now=now,
+                    label_layout=self._label_layout,
                 )
             except Exception:
                 pass
@@ -935,10 +981,47 @@ class TrackingWorker:
                 preview_image = np.ascontiguousarray(job.image[:, ::-1])
         else:
             preview_image = job.image.copy()
+        # The UI setting caps the displayed preview size.  Scaling here with
+        # cv2 (which releases the GIL and runs off the GUI thread) avoids a
+        # full-resolution Qt image scale on every preview update, which used
+        # to starve the tracking loop and cause visible pose hitching.
+        preview_width = 0
+        try:
+            ui_config = getattr(self.config, "ui", None)
+            preview_width = int(
+                getattr(ui_config, "preview_width", 0) or 0
+            )
+        except (TypeError, ValueError):
+            preview_width = 0
+        display_image = None
+        if preview_width > 0 and image_width > preview_width:
+            if real_cv2 is not None:
+                try:
+                    target_width = int(preview_width)
+                    target_height = max(
+                        1,
+                        int(
+                            round(
+                                image_height
+                                * target_width
+                                / max(1, image_width)
+                            )
+                        ),
+                    )
+                    # ``preview_image`` already has the requested mirroring.
+                    display_image = _downscale_preview(
+                        real_cv2,
+                        preview_image,
+                        target_width,
+                        target_height,
+                    )
+                except Exception:
+                    display_image = None
         self.state.set_preview(
             preview_image,
             job.timestamp,
             scene=scene if scene.ops else None,
+            display_image=display_image,
         )
         elapsed_ms = (time.perf_counter() - preview_started) * 1000.0
         with self._preview_timing_lock:

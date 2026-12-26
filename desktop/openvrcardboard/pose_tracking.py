@@ -33,7 +33,7 @@ from .mediapipe_models import (
     pose_model_spec,
     resolve_model,
 )
-from .overlay import OverlayStyle, put_text
+from .overlay import LabelLayout, OverlayStyle, put_text
 from .pose_geometry import (
     HAND_CONNECTIONS,
     HAND_WRIST,
@@ -208,6 +208,7 @@ class HandTracker:
         self._last_result: dict[str, HandObservation] = {}
         self._landmark_filters: dict[str, LandmarkSmoother] = {}
         self._last_seen: dict[str, float] = {}
+        self._label_layout = LabelLayout()
         self._inference_ms = 0.0
         self._inferences = 0
         self._error = ""
@@ -405,6 +406,9 @@ class HandTracker:
         observations: dict[str, HandObservation],
         cv2_module=None,
         model: Optional[CameraModel] = None,
+        *,
+        now: Optional[float] = None,
+        label_layout: Optional[LabelLayout] = None,
     ):
         if not observations:
             return frame_bgr
@@ -419,6 +423,13 @@ class HandTracker:
         # preview frame; the model, axes and detected landmark overlay all
         # share this camera transform.
         style = OverlayStyle.for_frame(frame_bgr)
+        if label_layout is None:
+            label_layout = self._label_layout
+            label_layout.begin_frame(
+                time.monotonic() if now is None else float(now),
+                style.width,
+                style.height,
+            )
         skeleton_thickness = style.px(2)
         joint_radius = max(1, style.px(3))
         dot_radius = max(1, style.px(1))
@@ -584,11 +595,21 @@ class HandTracker:
                 f"{side} pin {observation.pinch:.2f} "
                 f"grip {observation.grip:.2f} d={observation.depth:.2f}m"
             )
+            origin = label_layout.place_text(
+                ("hand", str(side)),
+                (float(label_anchor[0]), float(label_anchor[1])),
+                label,
+                cv2,
+                style,
+                font_scale=style.font(0.65),
+                thickness=label_thickness,
+                now=now,
+            )
             put_text(
                 cv2,
                 frame_bgr,
                 label,
-                tuple(label_anchor),
+                origin,
                 (255, 255, 255),
                 font_scale=style.font(0.65),
                 thickness=label_thickness,
@@ -692,6 +713,7 @@ class BodyTracker:
         self._inference_ms = 0.0
         self._inferences = 0
         self._error = ""
+        self._label_layout = LabelLayout()
         self._depth_filter = OneEuroFilter(
             min_cutoff=max(1.0, self.landmark_cutoff * 0.4),
             beta=max(0.0, self.landmark_beta * 0.5),
@@ -894,6 +916,9 @@ class BodyTracker:
         observation: Optional[BodyObservation],
         cv2_module=None,
         model: Optional[CameraModel] = None,
+        *,
+        now: Optional[float] = None,
+        label_layout: Optional[LabelLayout] = None,
     ):
         if observation is None:
             return frame_bgr
@@ -905,6 +930,13 @@ class BodyTracker:
         else:
             cv2 = cv2_module
         style = OverlayStyle.for_frame(frame_bgr)
+        if label_layout is None:
+            label_layout = self._label_layout
+            label_layout.begin_frame(
+                time.monotonic() if now is None else float(now),
+                style.width,
+                style.height,
+            )
         pixel_model = self.model if model is None else model
         points = np.asarray(observation.landmarks, dtype=np.float64)
         if points.ndim != 2 or points.shape[1] < 2:
@@ -954,10 +986,21 @@ class BodyTracker:
             style.px(8),
             max(style.px(18), style.height - style.px(12)),
         )
+        label = f"body depth {observation.depth:.2f} m"
+        origin = label_layout.place_text(
+            ("body",),
+            (float(origin[0]), float(origin[1])),
+            label,
+            cv2,
+            style,
+            font_scale=style.font(0.65),
+            thickness=max(2, style.px(2)),
+            now=now,
+        )
         put_text(
             cv2,
             frame_bgr,
-            f"body depth {observation.depth:.2f} m",
+            label,
             origin,
             (220, 255, 220),
             font_scale=style.font(0.65),

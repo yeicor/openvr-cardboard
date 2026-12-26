@@ -59,6 +59,7 @@ class SharedState:
         self._gamepad_names: dict[int, str] = {}
         self._gamepad_time = 0.0
         self._preview: Optional[np.ndarray] = None
+        self._preview_display: Optional[np.ndarray] = None
         self._preview_scene = None
         self._preview_time = 0.0
         self._preview_sequence = 0
@@ -190,10 +191,12 @@ class SharedState:
         timestamp: Optional[float] = None,
         *,
         scene=None,
+        display_image: Optional[np.ndarray] = None,
     ) -> None:
         stamp = time.monotonic() if timestamp is None else float(timestamp)
         with self._lock:
             self._preview = image
+            self._preview_display = display_image if image is not None else None
             self._preview_scene = scene if image is not None else None
             self._preview_time = stamp
             self._preview_sequence += 1
@@ -288,6 +291,17 @@ class SharedState:
     def preview(self) -> tuple[Optional[np.ndarray], float, int]:
         with self._lock:
             return self._preview, self._preview_time, self._preview_sequence
+
+    def preview_display(self):
+        """Return ``(display_image, sequence)`` for the UI preview surface.
+
+        The published ``preview`` image remains the full-resolution frame for
+        recordings and API callers. ``display_image`` is an optional
+        pre-downscaled copy produced off the GUI thread so the preview widget
+        does not have to scale a 1080p frame on every update.
+        """
+        with self._lock:
+            return self._preview_display, self._preview_sequence
 
     def preview_scene(self):
         """Return ``(scene, sequence)`` for the published preview frame."""

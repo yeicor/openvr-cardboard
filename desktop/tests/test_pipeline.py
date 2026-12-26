@@ -372,6 +372,60 @@ def test_tracking_worker_stop_defers_tracker_close_when_inference_lingers():
     assert worker.hands is None
 
 
+def test_tracking_preview_publishes_downscaled_mirrored_display_image():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    image[:, :3] = 20
+    image[:, 3:] = 200
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.camera.mirror_preview = True
+    config.ui.preview_width = 3
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    worker = TrackingWorker(
+        state,
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.start()
+    try:
+        preview = None
+        display = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            preview, _, sequence = state.preview()
+            display, display_sequence = state.preview_display()
+            if (
+                preview is not None
+                and display is not None
+                and sequence > 0
+                and display_sequence == sequence
+            ):
+                break
+            time.sleep(0.01)
+        assert preview is not None
+        assert display is not None
+        assert np.array_equal(preview, image[:, ::-1])
+        assert display.shape == (2, 3, 3)
+        # Mirrored and downscaled: the bright original right side is now left.
+        assert display[0, 0, 0] > 150
+        assert display[0, 2, 0] < 70
+    finally:
+        worker.stop()
+
+
 def test_tracking_preview_mirrors_the_base_frame_and_keeps_camera_unmodified():
     image = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
     frame = CameraFrame(
@@ -582,14 +636,28 @@ def test_tracking_preview_passes_inference_model_to_hand_and_body_overlays():
     class FakeHands:
         model = CameraModel.estimate(640, 480, 60.0)
 
-        def draw(self, frame_bgr, observations, cv2_module=None, model=None):
+        def draw(
+            self,
+            frame_bgr,
+            observations,
+            cv2_module=None,
+            model=None,
+            **kwargs,
+        ):
             calls.append(("hands", model))
             return frame_bgr
 
     class FakeBody:
         model = CameraModel.estimate(640, 480, 60.0)
 
-        def draw(self, frame_bgr, observation, cv2_module=None, model=None):
+        def draw(
+            self,
+            frame_bgr,
+            observation,
+            cv2_module=None,
+            model=None,
+            **kwargs,
+        ):
             calls.append(("body", model))
             return frame_bgr
 

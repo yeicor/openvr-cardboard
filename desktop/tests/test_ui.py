@@ -47,6 +47,7 @@ from openvrcardboard.config import (  # noqa: E402
     validate_config,
 )
 from openvrcardboard.discovery import PairRequest  # noqa: E402
+from openvrcardboard.overlay import OverlayScene  # noqa: E402
 from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupItem, SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
@@ -840,6 +841,40 @@ def test_main_window_preview_timer_follows_preview_config(
         window.select_page("preview")
         assert calls
         assert calls[-1] == ((4, 6, 3), 3, 240)
+    finally:
+        window.close()
+
+
+def test_main_window_preview_uses_prescaled_display_image(
+    app, make_window, monkeypatch
+):
+    config = AppConfig()
+    config.ui.preview_width = 240
+    runtime, window = make_window(config=config)
+    try:
+        full = np.zeros((120, 160, 3), dtype=np.uint8)
+        display = np.zeros((60, 80, 3), dtype=np.uint8)
+        scene = OverlayScene(width=160, height=120)
+        runtime.state.set_preview(full, 1.0, scene=scene, display_image=display)
+        calls: list[tuple] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append(
+                (image_arg, sequence, kwargs.get("max_width"), kwargs.get("scene"))
+            )
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        window.select_page("preview")
+        calls.clear()
+        window._refresh_preview()
+        assert len(calls) == 1
+        image_arg, sequence, max_width, scene_arg = calls[-1]
+        assert image_arg is display
+        assert sequence == runtime.state.preview()[2]
+        assert max_width == 240
+        assert scene_arg is scene
     finally:
         window.close()
 

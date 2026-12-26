@@ -11,6 +11,7 @@ the camera runs at 720p, 1080p or 4K.
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
@@ -30,17 +31,31 @@ FONT_FAMILY = "DejaVu Sans"
 ARROW_ANGLE_RAD = 0.45
 
 
+@lru_cache(maxsize=128)
 def _qcolor(color: tuple[int, int, int]) -> QColor:
     """Convert an OpenCV BGR triple to an RGB ``QColor``."""
     return QColor(int(color[2]), int(color[1]), int(color[0]))
 
 
-def _pen(color: QColor, width: float) -> QPen:
-    pen = QPen(color)
+@lru_cache(maxsize=256)
+def _pen(color: tuple[int, int, int], width: float) -> QPen:
+    # QPen/QColor are copy-on-write in Qt; the painter copies the pen state,
+    # so caching avoids allocating Python/Qt objects for every vector op on
+    # every 30 Hz repaint.
+    pen = QPen(_qcolor(color))
     pen.setWidthF(max(1.0, float(width)))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
+
+
+@lru_cache(maxsize=64)
+def _font(pixel_size: int, family: str) -> QFont:
+    font = QFont(family)
+    font.setPixelSize(int(pixel_size))
+    font.setWeight(QFont.Weight.DemiBold)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return font
 
 
 def paint_overlay_scene(
@@ -103,9 +118,8 @@ def paint_overlay_scene(
 
 
 def _paint_line(painter: QPainter, op: LineOp, map_point, scale: float) -> None:
-    color = _qcolor(op.color)
     width = max(1.0, float(op.thickness) * scale)
-    painter.setPen(_pen(color, width))
+    painter.setPen(_pen(op.color, width))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     start = map_point(op.start)
     end = map_point(op.end)
@@ -132,8 +146,7 @@ def _paint_polyline(
 ) -> None:
     if len(op.points) < 2:
         return
-    color = _qcolor(op.color)
-    painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+    painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     polygon = QPolygonF([map_point(point) for point in op.points])
     if op.closed:
@@ -154,7 +167,7 @@ def _paint_circle(
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
     else:
-        painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+        painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawEllipse(rect)
 
@@ -177,7 +190,7 @@ def _paint_rect(
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
     else:
-        painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+        painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawRect(rect)
 
@@ -193,11 +206,7 @@ def _paint_text(
     font_family: str,
 ) -> None:
     pixel_size = max(1, int(round(float(op.font_scale) * FONT_PIXELS_PER_SCALE * sy)))
-    font = QFont(font_family)
-    font.setPixelSize(pixel_size)
-    font.setWeight(QFont.Weight.DemiBold)
-    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
-    painter.setFont(font)
+    painter.setFont(_font(pixel_size, font_family))
     color = _qcolor(op.color)
     painter.setPen(color)
     if mirrored:

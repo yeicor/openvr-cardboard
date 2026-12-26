@@ -30,6 +30,7 @@ from openvrcardboard.markers import (
 )
 from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize
 from openvrcardboard.overlay import (
+    LabelLayout,
     MirroredTextCv2,
     OverlayStyle,
     overlay_scale,
@@ -424,6 +425,102 @@ def test_draw_empty_preview_map_does_not_draw_legend():
     frame = scene.render(0.0).copy()
     recorder = _recording_draw(tracker, frame, {}, {}, marker_devices)
     assert recorder.calls == []
+
+
+class _TextMetrics:
+    FONT_HERSHEY_SIMPLEX = 0
+    __version__ = ""
+
+    def getTextSize(self, text, font, scale, thickness):
+        return (max(1, len(str(text)) * 10), 14, 4)
+
+
+def _label_rect(origin, text):
+    width = max(1, len(text) * 10)
+    return (origin[0], origin[1] - 14, origin[0] + width, origin[1] + 4)
+
+
+def _rects_overlap(a, b):
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def test_label_layout_avoids_overlaps_and_respects_reserved_areas():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    layout = LabelLayout()
+    layout.begin_frame(1.0, 800, 600)
+    text = "BOARD HMD TRACKING"
+    first = layout.place_text(("a",), (300, 300), text, metrics, style, font_scale=1.0, thickness=2, now=1.0)
+    second = layout.place_text(("b",), (302, 302), text, metrics, style, font_scale=1.0, thickness=2, now=1.0)
+    assert first == (300, 300)
+    assert second != first
+    assert not _rects_overlap(_label_rect(first, text), _label_rect(second, text))
+
+    layout.begin_frame(2.0, 800, 600)
+    legend = (20, 20, 220, 100)
+    layout.reserve(*legend)
+    placed = layout.place_text(("c",), (30, 60), text, metrics, style, font_scale=1.0, thickness=2, now=2.0)
+    assert not _rects_overlap(_label_rect(placed, text), legend)
+
+
+def test_label_layout_smooths_fast_anchor_changes_and_settles():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    layout = LabelLayout()
+    text = "BOARD HMD"
+    layout.begin_frame(1.0, 800, 600)
+    start = layout.place_text(("board",), (100, 100), text, metrics, style, font_scale=0.8, thickness=2, now=1.0)
+    assert start == (100, 100)
+
+    dt = 1.0 / 30.0
+    stamp = 1.0 + dt
+    layout.begin_frame(stamp, 800, 600)
+    moved = layout.place_text(("board",), (700, 500), text, metrics, style, font_scale=0.8, thickness=2, now=stamp)
+    dx = moved[0] - start[0]
+    dy = moved[1] - start[1]
+    assert 0 < dx < 60 and 0 < dy < 60
+    assert moved[0] < 300 and moved[1] < 300
+
+    # Repeated frames at the new position converge without overshooting.
+    origin = moved
+    for _ in range(120):
+        stamp += dt
+        layout.begin_frame(stamp, 800, 600)
+        origin = layout.place_text(("board",), (700, 500), text, metrics, style, font_scale=0.8, thickness=2, now=stamp)
+    assert origin[0] == pytest.approx(700, abs=3)
+    assert origin[1] == pytest.approx(500, abs=3)
+
+
+def test_label_layout_keeps_its_slot_stable_across_nearby_frames():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    layout = LabelLayout()
+    text = "DRIVER HMD markers +35ms"
+    first_frame = None
+    side = 0
+    for index in range(8):
+        stamp = 1.0 + index / 30.0
+        layout.begin_frame(stamp, 800, 600)
+        first = layout.place_text(("a",), (300, 300), text, metrics, style, font_scale=0.8, thickness=2, now=stamp)
+        jitter = 2.0 if index % 2 == 0 else -2.0
+        second = layout.place_text(
+            ("b",),
+            (301 + jitter, 301 - jitter),
+            text,
+            metrics,
+            style,
+            font_scale=0.8,
+            thickness=2,
+            now=stamp,
+        )
+        assert not _rects_overlap(_label_rect(first, text), _label_rect(second, text))
+        if side == 0:
+            side = 1 if second[1] > first[1] else -1
+        assert (second[1] - first[1]) * side > 10
+        if first_frame is not None:
+            assert abs(second[1] - first_frame[1]) <= 8
+            assert abs(second[0] - first_frame[0]) <= 8
+        first_frame = second
 
 
 def test_overlay_scale_is_resolution_aware_and_text_stays_in_bounds():

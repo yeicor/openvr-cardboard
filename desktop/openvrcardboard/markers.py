@@ -56,7 +56,7 @@ from .mathutil import (
     rotate,
     to_matrix,
 )
-from .overlay import OverlayStyle, put_text, text_size
+from .overlay import LabelLayout, LabelLine, OverlayStyle, put_text, text_size
 from .protocol import DeviceId
 from .tracking_state import ObjectMeasurement, ObjectPose, TrackedObject, TrackingState
 
@@ -270,6 +270,23 @@ class _PreparedDetection:
     backend: str = "opencv-cpu"
 
 
+@dataclass(frozen=True, slots=True)
+class _LegendLayout:
+    left: int
+    top: int
+    width: int
+    height: int
+    samples: tuple[tuple[tuple[int, int, int], str], ...]
+    font_scale: float
+    thickness: int
+    padding: int
+    swatch: int
+    gap: int
+    line_height: int
+    text_height: int
+    line_width: int
+
+
 class BoardTracker:
     """Detects five-marker boards and tracks three independent 6DOF objects."""
 
@@ -387,6 +404,7 @@ class BoardTracker:
         self._last_previous_times: dict[str, float] = {}
         self._last_update_times: dict[str, float] = {}
         self._legend_cache: dict[tuple, np.ndarray] = {}
+        self._label_layout = LabelLayout()
 
         self.objects: dict[int, TrackedObject] = {}
         self.object_names: dict[str, TrackedObject] = {}
@@ -1491,6 +1509,7 @@ class BoardTracker:
         marker_devices: Optional[dict[int, int]] = None,
         cv2_module=None,
         model: Optional[CameraModel] = None,
+        label_layout: Optional[LabelLayout] = None,
     ):
         """Draw current detections and the poses actually sent to the driver.
 
@@ -1505,6 +1524,18 @@ class BoardTracker:
         cv2 = self._load_cv2() if cv2_module is None else cv2_module
         stamp = time.monotonic() if now is None else float(now)
         style = OverlayStyle.for_frame(frame_bgr)
+        if label_layout is None:
+            label_layout = self._label_layout
+            label_layout.begin_frame(stamp, style.width, style.height)
+        label_blocks: list[
+            tuple[
+                int,
+                str,
+                tuple,
+                tuple[float, float],
+                tuple[LabelLine, ...],
+            ]
+        ] = []
         thin = style.px(1)
         medium = style.px(2)
         bold = style.px(3)
@@ -1773,42 +1804,47 @@ class BoardTracker:
                 f"n={detection.marker_count} err={detection.reprojection_error:.1f}px "
                 f"conf={detection.confidence:.2f}"
             )
-            put_text(
-                cv2,
-                frame_bgr,
-                label,
-                (x, y),
-                (255, 240, 180),
-                font_scale=font_label,
-                thickness=text_thickness,
-                style=style,
-            )
             detail = (
                 f"d={detection.distance:.2f}m "
                 f"sp={detection.position_sigma * 1000:.1f}mm "
                 f"sq={math.degrees(detection.orientation_sigma):.2f}deg"
             )
-            put_text(
-                cv2,
-                frame_bgr,
-                detail,
-                (x, y + detail_dy),
-                (220, 220, 220),
-                font_scale=font_detail,
-                thickness=text_thickness,
-                style=style,
-            )
+            board_lines = [
+                LabelLine(
+                    label,
+                    font_label,
+                    text_thickness,
+                    (255, 240, 180),
+                    0.0,
+                ),
+                LabelLine(
+                    detail,
+                    font_detail,
+                    text_thickness,
+                    (220, 220, 220),
+                    float(detail_dy),
+                ),
+            ]
             if driver_line:
-                put_text(
-                    cv2,
-                    frame_bgr,
-                    driver_line,
-                    (x, y + driver_dy),
-                    driver_color,
-                    font_scale=font_driver,
-                    thickness=text_thickness,
-                    style=style,
+                board_lines.append(
+                    LabelLine(
+                        driver_line,
+                        font_driver,
+                        text_thickness,
+                        driver_color,
+                        float(driver_dy),
+                    )
                 )
+            board_name = str(detection.board)
+            label_blocks.append(
+                (
+                    0,
+                    f"{board_name}:{marker_id}",
+                    ("board", board_name, int(marker_id)),
+                    (float(x), float(y)),
+                    tuple(board_lines),
+                )
+            )
 
         # Show driver devices that are not tied to a freshly detected board:
         # hands/body/phone sources, predicted boards between detections, body
@@ -1841,15 +1877,26 @@ class BoardTracker:
                             style.px(2),
                             cv2.LINE_AA,
                         )
-                        put_text(
-                            cv2,
-                            frame_bgr,
-                            f"DRIVER {_device_name(device_id)} {source} LOST",
-                            (px + style.px(8), py - style.px(6)),
-                            DRIVER_LOST_COLOR,
-                            font_scale=style.font(0.70),
-                            thickness=text_thickness,
-                            style=style,
+                        label_blocks.append(
+                            (
+                                1,
+                                f"driver:{int(device_id)}:lost",
+                                ("driver", int(device_id)),
+                                (
+                                    float(px + style.px(8)),
+                                    float(py - style.px(6)),
+                                ),
+                                (
+                                    LabelLine(
+                                        f"DRIVER {_device_name(device_id)} "
+                                        f"{source} LOST",
+                                        style.font(0.70),
+                                        text_thickness,
+                                        DRIVER_LOST_COLOR,
+                                        0.0,
+                                    ),
+                                ),
+                            )
                         )
                     continue
                 color = DRIVER_STALE_COLOR if preview.stale else DRIVER_AXIS_COLOR
@@ -1885,24 +1932,64 @@ class BoardTracker:
                         label += " STALE"
                     if pose.orientation_only:
                         label += " ORIENT"
-                    put_text(
-                        cv2,
-                        frame_bgr,
-                        label,
-                        (point[0] + style.px(8), point[1] - style.px(6)),
-                        color,
-                        font_scale=style.font(0.70),
-                        thickness=text_thickness,
-                        style=style,
+                    label_blocks.append(
+                        (
+                            1,
+                            f"driver:{int(device_id)}",
+                            ("driver", int(device_id)),
+                            (
+                                float(point[0] + style.px(8)),
+                                float(point[1] - style.px(6)),
+                            ),
+                            (
+                                LabelLine(
+                                    label,
+                                    style.font(0.70),
+                                    text_thickness,
+                                    color,
+                                    0.0,
+                                ),
+                            ),
+                        )
                     )
-            if previews:
-                prediction_ms = 0.0
-                for preview in previews.values():
-                    prediction_ms = preview.prediction_ms
-                    break
-                self._draw_legend(
-                    cv2, frame_bgr, prediction_ms, style=style
+        prediction_ms = 0.0
+        if previews:
+            for preview in previews.values():
+                prediction_ms = preview.prediction_ms
+                break
+            try:
+                legend = self._legend_layout(cv2, style, prediction_ms)
+                if (
+                    legend.width > legend.padding * 2 + legend.swatch
+                    and legend.height < style.height
+                ):
+                    label_layout.reserve(
+                        legend.left,
+                        legend.top,
+                        legend.left + legend.width + 1,
+                        legend.top + legend.height + 1,
+                    )
+            except Exception:
+                pass
+        for _priority, _sort_key, key, anchor, lines in sorted(
+            label_blocks, key=lambda item: (item[0], item[1])
+        ):
+            origins = label_layout.place_block(
+                key, anchor, lines, cv2, style, now=stamp
+            )
+            for line, origin in zip(lines, origins):
+                put_text(
+                    cv2,
+                    frame_bgr,
+                    line.text,
+                    origin,
+                    line.color,
+                    font_scale=line.font_scale,
+                    thickness=line.thickness,
+                    style=style,
                 )
+        if previews:
+            self._draw_legend(cv2, frame_bgr, prediction_ms, style=style)
         return frame_bgr
 
     def _draw_pose_axes(
@@ -1951,6 +2038,64 @@ class BoardTracker:
         except Exception:
             return None
 
+    def _legend_layout(
+        self,
+        cv2,
+        style: OverlayStyle,
+        prediction_ms: float,
+    ) -> _LegendLayout:
+        lines = (
+            (RAW_AXIS_COLOR, "RAW current detection"),
+            (
+                DRIVER_AXIS_COLOR,
+                f"DRIVER smooth+predict +{prediction_ms:.0f} ms",
+            ),
+            (
+                STRONG_DIFF_COLOR,
+                f"STRONG diff >= {STRONG_DIFF_POSITION_M * 1000:.0f} mm / "
+                f"{math.degrees(STRONG_DIFF_ANGLE_RAD):.1f} deg",
+            ),
+        )
+        font_scale = style.font(0.72)
+        thickness = max(2, style.px(2))
+        size_margin = style.px(2)
+        padding = style.px(7)
+        swatch = style.px(18)
+        gap = style.px(7)
+        line_height = style.px(26)
+        samples = []
+        text_height = 0
+        baseline = 0
+        text_width = 0
+        for color, text in lines:
+            width, height, depth = text_size(
+                cv2, text, font_scale, thickness
+            )
+            samples.append((color, text))
+            text_height = max(text_height, height)
+            baseline = max(baseline, depth)
+            text_width = max(text_width, width)
+        width = min(
+            max(1, style.width - size_margin * 2),
+            padding * 2 + swatch + gap + text_width,
+        )
+        height = padding * 2 + line_height * len(lines)
+        return _LegendLayout(
+            left=size_margin,
+            top=size_margin,
+            width=width,
+            height=height,
+            samples=tuple(samples),
+            font_scale=font_scale,
+            thickness=thickness,
+            padding=padding,
+            swatch=swatch,
+            gap=gap,
+            line_height=line_height,
+            text_height=text_height,
+            line_width=max(2, style.px(2)),
+        )
+
     def _draw_legend(
         self,
         cv2,
@@ -1961,47 +2106,22 @@ class BoardTracker:
         try:
             if style is None:
                 style = OverlayStyle.for_frame(frame)
-            lines = (
-                (RAW_AXIS_COLOR, "RAW current detection"),
-                (
-                    DRIVER_AXIS_COLOR,
-                    f"DRIVER smooth+predict +{prediction_ms:.0f} ms",
-                ),
-                (
-                    STRONG_DIFF_COLOR,
-                    f"STRONG diff >= {STRONG_DIFF_POSITION_M * 1000:.0f} mm / "
-                    f"{math.degrees(STRONG_DIFF_ANGLE_RAD):.1f} deg",
-                ),
-            )
-            font_scale = style.font(0.72)
-            thickness = max(2, style.px(2))
-            size_margin = style.px(2)
-            padding = style.px(7)
-            swatch = style.px(18)
-            gap = style.px(7)
-            line_height = style.px(26)
-            samples = []
-            text_height = 0
-            baseline = 0
-            text_width = 0
-            for color, text in lines:
-                width, height, depth = text_size(
-                    cv2, text, font_scale, thickness
-                )
-                samples.append((color, text))
-                text_height = max(text_height, height)
-                baseline = max(baseline, depth)
-                text_width = max(text_width, width)
-            width = min(
-                max(1, style.width - size_margin * 2),
-                padding * 2 + swatch + gap + text_width,
-            )
-            height = padding * 2 + line_height * len(lines)
+            legend = self._legend_layout(cv2, style, prediction_ms)
+            font_scale = legend.font_scale
+            thickness = legend.thickness
+            padding = legend.padding
+            swatch = legend.swatch
+            gap = legend.gap
+            line_height = legend.line_height
+            text_height = legend.text_height
+            line_width = legend.line_width
+            samples = legend.samples
+            width = legend.width
+            height = legend.height
             if width <= padding * 2 + swatch or height >= style.height:
                 return
-            left = size_margin
-            top = size_margin
-            line_width = max(2, style.px(2))
+            left = legend.left
+            top = legend.top
             mirrored = bool(getattr(cv2, "mirrors_preview", False))
             if isinstance(cv2, types.ModuleType) or mirrored:
                 # The legend text is static for a given resolution and

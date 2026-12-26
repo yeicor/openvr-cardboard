@@ -12,6 +12,9 @@ bounds so labels near an edge remain readable.  The OpenCV helpers and
 
 from __future__ import annotations
 
+import math
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -24,8 +27,8 @@ MAX_OVERLAY_SCALE = 3.0
 # keyed by text/font/scale/thickness; static legend and helper strings hit on
 # every frame while dynamic labels still avoid repeated measurement within the
 # same frame (layout + draw).
-_TEXT_SIZE_CACHE: dict[tuple, tuple[int, int, int]] = {}
-_TEXT_SIZE_CACHE_MAX = 512
+_TEXT_SIZE_CACHE: "OrderedDict[tuple, tuple[int, int, int]]" = OrderedDict()
+_TEXT_SIZE_CACHE_MAX = 1024
 
 
 @lru_cache(maxsize=32)
@@ -91,6 +94,7 @@ def text_size(
     )
     cached = _TEXT_SIZE_CACHE.get(key)
     if cached is not None:
+        _TEXT_SIZE_CACHE.move_to_end(key)
         return cached
     try:
         size, baseline = cv2.getTextSize(
@@ -107,7 +111,7 @@ def text_size(
         width = max(1, int(round(len(str(text)) * float(font_scale) * 12.0)))
         result = (width, height, max(2, height // 4))
     if len(_TEXT_SIZE_CACHE) >= _TEXT_SIZE_CACHE_MAX:
-        _TEXT_SIZE_CACHE.clear()
+        _TEXT_SIZE_CACHE.popitem(last=False)
     _TEXT_SIZE_CACHE[key] = result
     return result
 
@@ -152,6 +156,270 @@ def put_text(
         line_type,
     )
     return ix, iy
+
+
+@dataclass(frozen=True, slots=True)
+class LabelLine:
+    """One text row of an overlay label block."""
+
+    text: str
+    font_scale: float
+    thickness: int
+    color: tuple[int, int, int]
+    dy: float = 0.0
+
+
+@dataclass(slots=True)
+class _LabelState:
+    anchor: tuple[float, float]
+    timestamp: float
+    offset: tuple[float, float]
+
+
+class LabelLayout:
+    """Temporally stable, overlap-avoiding placement for overlay text.
+
+    Labels are anchored in image coordinates and the marker/skeleton geometry
+    is drawn independently.  This helper only places the text boxes: it
+    low-pass filters each label's anchor so fast tracking changes move the
+    text smoothly instead of teleporting, then tries a small set of nearby
+    slots and keeps the previous slot unless another avoids an overlap.  The
+    occupation list is reset once per preview frame by :meth:`begin_frame`;
+    smoothed anchors and previous slots persist across frames by label key.
+    """
+
+    SMOOTHING_S = 0.18
+    MAX_SPEED_PX = 900.0
+
+    def __init__(self) -> None:
+        self._states: dict[tuple, _LabelState] = {}
+        self._occupied: list[tuple[float, float, float, float]] = []
+        self._now = 0.0
+        self._width = 0
+        self._height = 0
+
+    def clear(self) -> None:
+        self._states.clear()
+        self._occupied.clear()
+        self._width = 0
+        self._height = 0
+
+    def begin_frame(
+        self,
+        now: float | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        stamp = time.monotonic() if now is None else float(now)
+        if not math.isfinite(stamp):
+            stamp = time.monotonic()
+        if width is not None and height is not None:
+            new_width, new_height = int(width), int(height)
+            if new_width > 0 and new_height > 0:
+                if (
+                    self._width > 0
+                    and self._height > 0
+                    and (new_width != self._width or new_height != self._height)
+                ):
+                    self._states.clear()
+                self._width, self._height = new_width, new_height
+        self._now = stamp
+        self._occupied.clear()
+
+    def reserve(self, left: float, top: float, right: float, bottom: float) -> None:
+        self._occupied.append(
+            (float(left), float(top), float(right), float(bottom))
+        )
+
+    def place_text(
+        self,
+        key: tuple,
+        anchor: tuple[float, float],
+        text: str,
+        cv2,
+        style: OverlayStyle,
+        *,
+        font_scale: float,
+        thickness: int,
+        now: float | None = None,
+        gap: float | None = None,
+    ) -> tuple[int, int]:
+        """Place a single-line label and return its baseline origin."""
+        origins = self.place_block(
+            key,
+            anchor,
+            (LabelLine(str(text), float(font_scale), int(thickness), (0, 0, 0)),),
+            cv2,
+            style,
+            now=now,
+            gap=gap,
+        )
+        return origins[0]
+
+    def place_block(
+        self,
+        key: tuple,
+        anchor: tuple[float, float],
+        lines: tuple[LabelLine, ...] | list[LabelLine],
+        cv2,
+        style: OverlayStyle,
+        *,
+        now: float | None = None,
+        gap: float | None = None,
+    ) -> list[tuple[int, int]]:
+        """Place a group of text rows sharing one left edge and return origins.
+
+        ``anchor`` is the requested left-baseline origin of the first row.
+        All rows are shifted together when avoiding another label or the
+        frame edge.  The returned origins are in the same order as ``lines``.
+        """
+        if not lines:
+            return []
+        stamp = self._now if now is None else float(now)
+        if not math.isfinite(stamp):
+            stamp = self._now
+        width = self._width or int(style.width)
+        height = self._height or int(style.height)
+        margin = max(1.0, float(style.px(1)))
+        pad = max(1.0, float(style.px(2)))
+        spacing = (
+            max(pad, float(style.px(4))) if gap is None else max(0.0, float(gap))
+        )
+        sizes: list[tuple[int, int, int]] = []
+        for line in lines:
+            sizes.append(
+                text_size(cv2, line.text, line.font_scale, line.thickness)
+            )
+        box_width = max(size[0] for size in sizes)
+        box_top = min(
+            line.dy - size[1] for line, size in zip(lines, sizes)
+        )
+        box_bottom = max(
+            line.dy + size[2] for line, size in zip(lines, sizes)
+        )
+        box_height = max(1.0, float(box_bottom - box_top))
+
+        raw_x = float(anchor[0])
+        raw_y = float(anchor[1])
+        state = self._states.get(key)
+        if state is None:
+            smooth_x, smooth_y = raw_x, raw_y
+            previous_offset = (0.0, 0.0)
+            state_stamp = stamp
+        else:
+            dt = stamp - state.timestamp
+            if not math.isfinite(dt) or dt <= 0.0:
+                smooth_x, smooth_y = state.anchor
+                state_stamp = state.timestamp
+            else:
+                # Exponential smoothing plus a speed cap: small jitter is
+                # damped while a large tracking jump is traversed gradually
+                # instead of making the label jump across the image.
+                dt_eff = min(dt, 0.25)
+                alpha = 1.0 - math.exp(-dt_eff / self.SMOOTHING_S)
+                target_x = state.anchor[0] + (raw_x - state.anchor[0]) * alpha
+                target_y = state.anchor[1] + (raw_y - state.anchor[1]) * alpha
+                step_x = target_x - state.anchor[0]
+                step_y = target_y - state.anchor[1]
+                step_length = math.hypot(step_x, step_y)
+                max_step = (
+                    self.MAX_SPEED_PX * max(0.25, float(style.scale)) * dt_eff
+                )
+                if step_length > max_step > 0.0:
+                    factor = max_step / step_length
+                    step_x *= factor
+                    step_y *= factor
+                smooth_x = state.anchor[0] + step_x
+                smooth_y = state.anchor[1] + step_y
+                state_stamp = stamp
+            previous_offset = state.offset
+
+        max_left = max(margin, width - box_width - margin)
+        max_top = max(margin, height - box_height - margin)
+        base_left = min(max(margin, smooth_x), max_left)
+        base_top = min(max(margin, smooth_y + box_top), max_top)
+
+        horizontal = max(1.0, box_width + spacing)
+        vertical = max(1.0, box_height + spacing)
+        offsets: list[tuple[float, float]] = []
+        seen: set[tuple[int, int]] = set()
+
+        def add_offset(ox: float, oy: float) -> None:
+            # Quantise only for duplicate removal; positions stay float.
+            marker_key = (int(round(ox * 4.0)), int(round(oy * 4.0)))
+            if marker_key in seen:
+                return
+            seen.add(marker_key)
+            offsets.append((float(ox), float(oy)))
+
+        add_offset(*previous_offset)
+        add_offset(0.0, 0.0)
+        # Search a small neighbourhood around the smoothed anchor.  Candidate
+        # offsets are expressed in whole label boxes so the chosen slot is
+        # stable from frame to frame instead of drifting continuously.
+        for ring in range(1, 3):
+            for i in range(-ring, ring + 1):
+                for j in range(-ring, ring + 1):
+                    if max(abs(i), abs(j)) != ring:
+                        continue
+                    add_offset(i * horizontal, j * vertical)
+        # Extra half-height nudges help when two blocks of different heights
+        # overlap vertically without being a whole box apart.
+        small_step = max(spacing * 2.0, box_height * 0.5)
+        for oy in (small_step, -small_step, 2.0 * small_step, -2.0 * small_step):
+            add_offset(0.0, oy)
+
+        switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
+            float(box_width), 260.0 * max(0.25, float(style.scale))
+        )
+        best_score = float("inf")
+        best_offset = previous_offset
+        best_left = base_left
+        best_top = base_top
+        best_rect = None
+        for ox, oy in offsets:
+            left = min(max(margin, base_left + ox), max_left)
+            top = min(max(margin, base_top + oy), max_top)
+            right = left + box_width
+            bottom = top + box_height
+            overlap = 0.0
+            for occ_left, occ_top, occ_right, occ_bottom in self._occupied:
+                ix = min(right, occ_right + pad) - max(left, occ_left - pad)
+                iy = min(bottom, occ_bottom + pad) - max(top, occ_top - pad)
+                if ix > 0.0 and iy > 0.0:
+                    overlap += ix * iy
+            distance = math.hypot(left - base_left, top - base_top)
+            switched = abs(ox - previous_offset[0]) > 0.25 or abs(
+                oy - previous_offset[1]
+            ) > 0.25
+            score = (
+                overlap * 1_000_000.0
+                + distance
+                + (switch_penalty if switched else 0.0)
+            )
+            if score < best_score - 1e-6:
+                best_score = score
+                best_offset = (ox, oy)
+                best_left = left
+                best_top = top
+                best_rect = (left, top, right, bottom)
+
+        assert best_rect is not None
+        self._occupied.append(best_rect)
+        self._states[key] = _LabelState(
+            (smooth_x, smooth_y),
+            state_stamp,
+            (float(best_offset[0]), float(best_offset[1])),
+        )
+        origin_y = best_top - box_top
+        origin_x = best_left
+        return [
+            (
+                int(round(origin_x)),
+                int(round(origin_y + line.dy)),
+            )
+            for line in lines
+        ]
 
 
 class MirroredTextCv2:
@@ -564,6 +832,8 @@ __all__ = [
     "MAX_OVERLAY_SCALE",
     "MIN_OVERLAY_SCALE",
     "CircleOp",
+    "LabelLayout",
+    "LabelLine",
     "LineOp",
     "MirroredTextCv2",
     "OverlayOp",
