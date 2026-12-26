@@ -75,7 +75,7 @@ video or stream its rear/front camera as the desktop tracking camera.
 
 OpenXR: leave the bundled OpenXR integration enabled to run OpenXR \
 applications through Monado on Linux. SteamVR games use the native OpenVR \
-driver installed or removed from Setup & integration.
+driver installed or removed from the integration manager in Settings.
 """
 
 
@@ -176,7 +176,6 @@ class MainWindow(QMainWindow):
         self._pairing_holder: Optional[dict[str, Any]] = None
         self._setup_report: Optional[SetupReport] = None
         self._last_preview_sequence = -1
-        self._next_action = ""
         self._theme_applied = False
 
         self._apply_theme_for_config()
@@ -241,7 +240,7 @@ class MainWindow(QMainWindow):
         self.phone_page = PhonePage()
         self.diagnostics_page = DiagnosticsPage()
         self._page_widgets: dict[str, QWidget] = {
-            "overview": self.home_page,
+            "preview": self.home_page,
             "phone": self.phone_page,
             "diagnostics": self.diagnostics_page,
         }
@@ -253,7 +252,7 @@ class MainWindow(QMainWindow):
         self._connect_page_signals()
 
         self.statusBar().showMessage("Ready")
-        self.select_page("overview")
+        self.select_page("preview")
 
     def _build_top_bar(self) -> QFrame:
         bar = QFrame(self)
@@ -273,7 +272,7 @@ class MainWindow(QMainWindow):
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         for key, label in (
-            ("overview", "Setup"),
+            ("preview", "Preview"),
             ("phone", "Phone"),
             ("diagnostics", "Diagnostics"),
         ):
@@ -319,9 +318,6 @@ class MainWindow(QMainWindow):
 
         self.phone_page.video_toggle_requested.connect(self._toggle_video)
         self.phone_page.recenter_requested.connect(self._recenter_clicked)
-        self.phone_page.setup_requested.connect(
-            lambda: self.select_page("overview")
-        )
         self.phone_page.pairing_guide_requested.connect(
             self._show_phone_pairing_guide
         )
@@ -374,7 +370,7 @@ class MainWindow(QMainWindow):
         for page_key, button in self.nav_buttons.items():
             button.setChecked(page_key == key)
         self._nav_group.setExclusive(True)
-        if key == "overview" and hasattr(self, "_preview_timer"):
+        if key == "preview" and hasattr(self, "_preview_timer"):
             self._refresh_preview()
         return True
 
@@ -387,7 +383,7 @@ class MainWindow(QMainWindow):
         return ""
 
     # ------------------------------------------------------------------
-    # Setup checklist
+    # Setup status
     # ------------------------------------------------------------------
     def _refresh_setup(self, invalidate: bool = False) -> None:
         if self._closing:
@@ -405,19 +401,11 @@ class MainWindow(QMainWindow):
             self._show_setup_error(exc)
             return
         self._setup_report = report
-        next_item = report.next_item
-        self._next_action = next_item.action if next_item is not None else ""
         self.home_page.set_setup_report(report)
 
     def _show_setup_error(self, exc: Exception) -> None:
         self._setup_report = None
-        self._next_action = ""
         self.home_page.show_setup_error(exc)
-
-    def _run_next_setup_action(self) -> None:
-        action = getattr(self.home_page, "_next_action", self._next_action)
-        if action:
-            self._run_setup_action(action)
 
     def _run_setup_action(self, action: str) -> None:
         if action in SETTINGS_SECTION_FOR_ACTION:
@@ -624,14 +612,6 @@ class MainWindow(QMainWindow):
         self.tracking_button.setText(
             "Stop tracking" if tracking_running else "Start tracking"
         )
-
-    def _set_buttons_enabled(self, enabled: bool) -> None:
-        self._set_top_buttons_enabled(enabled)
-        if enabled:
-            action = getattr(self.home_page, "_next_action", "")
-            self.home_page.setup_fix_button.setEnabled(
-                bool(action) and not self._busy
-            )
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:
@@ -1033,12 +1013,17 @@ class MainWindow(QMainWindow):
         self._run_async(action, "Settings applied", "Applying settings…")
 
     def _navigate_from_settings(self, target: str) -> None:
-        """Open the canonical page or dialog requested from Settings."""
-        if target == "integration":
-            self._open_integration()
-            return
+        """Open the canonical page, dialog or action requested from Settings."""
         if target in self._page_widgets:
             self.select_page(target)
+            return
+        if target == "integration":
+            self._run_setup_action("open_integration")
+            return
+        if target in SETTINGS_SECTION_FOR_ACTION:
+            self._open_settings(SETTINGS_SECTION_FOR_ACTION[target])
+            return
+        self._run_setup_action(target)
 
     def _about(self) -> None:
         QMessageBox.information(

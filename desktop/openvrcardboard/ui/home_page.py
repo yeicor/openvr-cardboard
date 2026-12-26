@@ -1,4 +1,4 @@
-"""Setup page: live camera preview and the next action to take."""
+"""Preview page: live camera view with warning/error overlays."""
 
 from __future__ import annotations
 
@@ -9,23 +9,13 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QProgressBar,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from ..setup_guide import SETUP_STATE_BAD, SETUP_STATE_WARN, SetupReport
-from .components import (
-    ChecklistRow,
-    PreviewWidget,
-    SectionCard,
-    StatusPill,
-)
+from .components import IssueRow, PreviewWidget
 
 
 def _numpy_to_qimage(
@@ -77,7 +67,7 @@ def _numpy_to_qimage(
 
 
 class HomePage(QWidget):
-    """First screen: camera preview, guided setup and status summaries."""
+    """Camera preview with compact overlays for warnings and quick actions."""
 
     setup_action = Signal(str)
     recenter_requested = Signal()
@@ -86,11 +76,7 @@ class HomePage(QWidget):
         super().__init__(parent)
         self._last_preview_sequence = -1
         self._busy = False
-        self._next_action = ""
-        self._setup_order: list[str] = []
-        self._setup_states: dict[str, str] = {}
-        self.setup_rows: dict[str, ChecklistRow] = {}
-        self.hub_buttons: dict[str, QPushButton] = {}
+        self.issue_rows: dict[str, IssueRow] = {}
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -98,299 +84,118 @@ class HomePage(QWidget):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(16)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(0)
 
-        upper = QHBoxLayout()
-        upper.setSpacing(16)
-
-        # -- Camera preview ------------------------------------------------
-        preview_card = SectionCard("Camera", "Live annotated preview")
-        preview_card.setMinimumWidth(380)
         self.preview_widget = PreviewWidget()
-        preview_card.add_widget(self.preview_widget, 1)
+        layout.addWidget(self.preview_widget, 1)
 
-        controls = QHBoxLayout()
-        controls.setContentsMargins(0, 0, 0, 0)
-        controls.setSpacing(8)
+        self.issue_overlay = QFrame()
+        self.issue_overlay.setObjectName("previewIssues")
+        self.issue_overlay.setMaximumWidth(760)
+        self.issue_overlay.setProperty("tone", "warn")
+        self._issue_layout = QVBoxLayout(self.issue_overlay)
+        self._issue_layout.setContentsMargins(6, 6, 6, 6)
+        self._issue_layout.setSpacing(2)
+        self.issue_overlay.hide()
+        self.preview_widget.add_overlay(
+            self.issue_overlay,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+        )
+
         self.recenter_button = QPushButton("Recenter view")
+        self.recenter_button.setProperty("compact", "true")
+        self.recenter_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.recenter_button.setToolTip("Re-zero the phone headset orientation")
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
-        controls.addWidget(self.recenter_button)
-        controls.addStretch(1)
-        preview_card.add_layout(controls)
-        upper.addWidget(preview_card, 3)
-
-        # -- Setup ---------------------------------------------------------
-        setup_card = SectionCard(
-            "Setup",
-            "Your next step, plus anything else that needs attention",
+        self.preview_widget.add_overlay(
+            self.recenter_button,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
         )
-        setup_card.setMinimumWidth(300)
-        self.setup_summary = StatusPill("Checking setup…", "muted")
-        setup_card.header_extra.addWidget(self.setup_summary)
-        self.setup_progress = QProgressBar()
-        self.setup_progress.setRange(0, 1)
-        self.setup_progress.setValue(0)
-        self.setup_progress.setTextVisible(False)
-        setup_card.add_widget(self.setup_progress)
-
-        self.next_step_frame = QFrame()
-        self.next_step_frame.setObjectName("nextStep")
-        next_layout = QVBoxLayout(self.next_step_frame)
-        next_layout.setContentsMargins(14, 12, 14, 12)
-        next_layout.setSpacing(6)
-        self.setup_next_title = QLabel("NEXT STEP")
-        self.setup_next_title.setObjectName("eyebrowLabel")
-        next_layout.addWidget(self.setup_next_title)
-        next_row = QHBoxLayout()
-        next_row.setContentsMargins(0, 0, 0, 0)
-        next_row.setSpacing(10)
-        self.setup_next = QLabel("Checking what your setup needs…")
-        self.setup_next.setWordWrap(True)
-        next_row.addWidget(self.setup_next, 1)
-        self.setup_fix_button = QPushButton("Fix next step")
-        self.setup_fix_button.setProperty("variant", "primary")
-        self.setup_fix_button.clicked.connect(self._run_next_action)
-        self.setup_fix_button.setEnabled(False)
-        next_row.addWidget(self.setup_fix_button, 0, Qt.AlignmentFlag.AlignTop)
-        next_layout.addLayout(next_row)
-        setup_card.add_widget(self.next_step_frame)
-
-        self.setup_all_button = QPushButton("Show all checks")
-        self.setup_all_button.setProperty("variant", "ghost")
-        self.setup_all_button.setProperty("compact", "true")
-        self.setup_all_button.setCheckable(True)
-        self.setup_all_button.toggled.connect(self._apply_setup_filter)
-        self.setup_all_button.setVisible(False)
-        setup_card.add_widget(self.setup_all_button)
-
-        self.setup_scroll = QScrollArea()
-        self.setup_scroll.setWidgetResizable(True)
-        self.setup_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.setup_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        rows_container = QWidget()
-        self._setup_rows_layout = QVBoxLayout(rows_container)
-        self._setup_rows_layout.setContentsMargins(0, 0, 4, 0)
-        self._setup_rows_layout.setSpacing(2)
-        self._setup_rows_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.setup_scroll.setWidget(rows_container)
-        self.setup_scroll.setVisible(False)
-        setup_card.add_widget(self.setup_scroll, 1)
-        upper.addWidget(setup_card, 2)
-        layout.addLayout(upper, 1)
-
-        # -- Setup & integration hub --------------------------------------
-        hub_card = SectionCard(
-            "Setup & integration",
-            "Single home for calibration, printing, settings and VR integration.",
-        )
-        hub_row = QHBoxLayout()
-        hub_row.setContentsMargins(0, 0, 0, 0)
-        hub_row.setSpacing(24)
-        hub_row.addLayout(
-            self._build_hub_column(
-                "Calibration & printing",
-                "Print at 100% scale. Calibration adapts to the active camera.",
-                (
-                    (
-                        "Calibrate camera…",
-                        "calibrate_camera",
-                        "Open the webcam chessboard calibration wizard.",
-                    ),
-                    (
-                        "Calibrate phone camera…",
-                        "calibrate_phone_camera",
-                        "Calibrate the connected phone lens in Camera mode.",
-                    ),
-                    (
-                        "Print marker boards…",
-                        "generate_markers",
-                        "Generate the printable HMD and controller marker sheets.",
-                    ),
-                    (
-                        "Print calibration board…",
-                        "generate_calibration_board",
-                        "Generate the chessboard matching Camera settings.",
-                    ),
-                ),
-            ),
-            1,
-        )
-        hub_row.addLayout(
-            self._build_hub_column(
-                "Settings & system integration",
-                "Change a related option or manage the SteamVR/OpenXR link.",
-                (
-                    (
-                        "Camera settings…",
-                        "settings_camera",
-                        "Capture device, calibration parameters and exposure.",
-                    ),
-                    (
-                        "Board settings…",
-                        "settings_boards",
-                        "Printed board sizes and marker geometry.",
-                    ),
-                    (
-                        "Tracking settings…",
-                        "settings_tracking",
-                        "Tracking sources, smoothing, hands and body.",
-                    ),
-                    (
-                        "Phone settings…",
-                        "settings_phone",
-                        "Phone video, camera mode and connection ports.",
-                    ),
-                    (
-                        "Driver settings…",
-                        "settings_driver",
-                        "SteamVR driver profile and transport.",
-                    ),
-                    (
-                        "OpenXR settings…",
-                        "settings_openxr",
-                        "Bundled Monado runtime and stereo view.",
-                    ),
-                    (
-                        "SteamVR & OpenXR integration…",
-                        "open_integration",
-                        "Install, repair or fully uninstall the driver and runtime.",
-                    ),
-                ),
-            ),
-            1,
-        )
-        hub_card.add_layout(hub_row)
-        layout.addWidget(hub_card)
-
-    def _build_hub_column(self, title: str, description: str, entries) -> QVBoxLayout:
-        column = QVBoxLayout()
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(6)
-        heading = QLabel(title)
-        heading.setObjectName("settingTitle")
-        column.addWidget(heading)
-        hint = QLabel(description)
-        hint.setObjectName("settingDescription")
-        hint.setWordWrap(True)
-        column.addWidget(hint)
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 2, 0, 0)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
-        for index, (label, action, tooltip) in enumerate(entries):
-            button = QPushButton(label)
-            button.setToolTip(tooltip)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(
-                lambda _checked=False, a=action: self.setup_action.emit(a)
-            )
-            self.hub_buttons[action] = button
-            if action == "open_integration" and len(entries) % 2:
-                grid.addWidget(button, index // 2, 0, 1, 2)
-            else:
-                grid.addWidget(button, index // 2, index % 2)
-        column.addLayout(grid)
-        return column
 
     # ------------------------------------------------------------------
-    # Setup checklist
+    # Warning/error overlays
     # ------------------------------------------------------------------
     def set_setup_report(self, report: SetupReport) -> None:
-        needs_action = report.action_count > 0
-        self.setup_summary.set_status(
-            report.summary, "warn" if needs_action else "ok"
-        )
-        self.setup_progress.setRange(0, max(1, report.total_count))
-        self.setup_progress.setValue(report.ok_count)
-
-        next_item = report.next_item
-        if next_item is not None:
-            self.setup_next_title.setText(f"NEXT STEP · {next_item.title.upper()}")
-            self.setup_next.setText(next_item.guidance or next_item.summary)
-            self.setup_fix_button.setText(next_item.action_label or "Fix next step")
-            self.setup_fix_button.setVisible(bool(next_item.action))
-            self.setup_fix_button.setEnabled(bool(next_item.action) and not self._busy)
-            self._next_action = next_item.action or ""
-        else:
-            self.setup_next_title.setText("ALL SET")
-            self.setup_next.setText(
-                "Every check passed. Start tracking, then launch SteamVR or an "
-                "OpenXR application."
-            )
-            self.setup_fix_button.setVisible(False)
-            self.setup_fix_button.setEnabled(False)
-            self._next_action = ""
-
-        new_order = [item.id for item in report.items]
-        if new_order != self._setup_order:
-            for row in self.setup_rows.values():
-                row.setVisible(False)
-                self._setup_rows_layout.removeWidget(row)
-            for item_id in new_order:
-                row = self._ensure_row(item_id)
-                self._setup_rows_layout.addWidget(row)
-            self._setup_order = new_order
-        self._setup_states = {item.id: item.state for item in report.items}
-        for item in report.items:
-            row = self._ensure_row(item.id)
-            row.update_item(item)
-            row.set_enabled(not self._busy)
-        self.setup_all_button.setVisible(bool(report.items))
-        self._apply_setup_filter()
-        if next_item is not None:
-            self.setup_fix_button.setEnabled(bool(next_item.action) and not self._busy)
-
-    def _apply_setup_filter(self, *_args) -> None:
-        show_all = self.setup_all_button.isChecked()
-        visible = 0
-        for item_id, row in self.setup_rows.items():
-            state = self._setup_states.get(item_id, SETUP_STATE_WARN)
-            keep = show_all or state in (SETUP_STATE_BAD, SETUP_STATE_WARN)
-            row.setVisible(keep)
-            if keep:
-                visible += 1
-        total = len(self._setup_states)
-        self.setup_all_button.setText(
-            "Show only issues" if show_all else f"Show all checks ({total})"
-        )
-        self.setup_all_button.setVisible(total > 0 and (show_all or visible < total))
-        self.setup_scroll.setVisible(visible > 0)
+        issues = [
+            item
+            for item in report.items
+            if item.state in (SETUP_STATE_BAD, SETUP_STATE_WARN)
+        ]
+        self._show_issues(issues)
 
     def show_setup_error(self, exc: Exception) -> None:
-        self.setup_summary.set_status("Setup check failed", "bad")
-        self.setup_next_title.setText("SETUP CHECK FAILED")
-        self.setup_next.setText(f"{type(exc).__name__}: {exc}")
-        self.setup_fix_button.setVisible(False)
-        self.setup_fix_button.setEnabled(False)
-        self.setup_all_button.setVisible(False)
-        self.setup_scroll.setVisible(False)
-        self._next_action = ""
+        row = self._ensure_issue_row("setup_check")
+        row.set_content(
+            "Setup check failed",
+            f"{type(exc).__name__}: {exc}",
+            tone="bad",
+        )
+        row.set_enabled(False)
+        self._show_issue_rows([row], tone="bad")
 
-    def _ensure_row(self, item_id: str) -> ChecklistRow:
-        row = self.setup_rows.get(item_id)
+    def _show_issues(self, issues) -> None:
+        rows: list[IssueRow] = []
+        for item in issues:
+            row = self._ensure_issue_row(item.id)
+            row.update_item(item)
+            row.set_enabled(not self._busy)
+            rows.append(row)
+        tone = (
+            "bad"
+            if any(item.state == SETUP_STATE_BAD for item in issues)
+            else "warn"
+        )
+        if not issues:
+            self.issue_overlay.hide()
+            for row in self.issue_rows.values():
+                self._issue_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            self.issue_rows.clear()
+            self.preview_widget.layout_overlays()
+            return
+        self._show_issue_rows(rows, tone=tone)
+
+    def _show_issue_rows(self, rows: list[IssueRow], *, tone: str) -> None:
+        active_ids = {row.item_id for row in rows}
+        for item_id, row in list(self.issue_rows.items()):
+            if item_id in active_ids:
+                continue
+            self._issue_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+            del self.issue_rows[item_id]
+        while self._issue_layout.count():
+            item = self._issue_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setParent(None)
+        for row in rows:
+            self._issue_layout.addWidget(row)
+            row.show()
+        self.issue_overlay.setProperty("tone", tone)
+        style = self.issue_overlay.style()
+        if style is not None:
+            style.unpolish(self.issue_overlay)
+            style.polish(self.issue_overlay)
+        self.issue_overlay.update()
+        self.issue_overlay.show()
+        self.preview_widget.layout_overlays()
+
+    def _ensure_issue_row(self, item_id: str) -> IssueRow:
+        row = self.issue_rows.get(item_id)
         if row is None:
-            row = ChecklistRow(item_id)
+            row = IssueRow(item_id)
             row.action_clicked.connect(self.setup_action.emit)
-            self.setup_rows[item_id] = row
+            self.issue_rows[item_id] = row
         return row
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        self.setup_fix_button.setEnabled(bool(self._next_action) and not self._busy)
-        for row in self.setup_rows.values():
+        for row in self.issue_rows.values():
             row.set_enabled(not self._busy)
         self.recenter_button.setEnabled(not self._busy)
-        self.setup_all_button.setEnabled(not self._busy)
-        for button in self.hub_buttons.values():
-            button.setEnabled(not self._busy)
-
-    def _run_next_action(self) -> None:
-        if self._next_action and not self._busy:
-            self.setup_action.emit(self._next_action)
 
     # ------------------------------------------------------------------
     # Live status

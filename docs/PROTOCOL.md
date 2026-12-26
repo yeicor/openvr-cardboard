@@ -488,7 +488,7 @@ Phone intrinsics are resolved in this order: a stored calibration for the
 reported `phone:<device>:<camera_id>` key (scaled to the streamed resolution),
 then the reported `hfov_deg`, then the local camera model. Stored calibrations
 live in `camera.phone_calibration_file` (default `phone_calibrations.json`) and
-are written by **Setup → Calibrate phone camera…**.
+are written by **Settings → Phone → Calibrate phone camera…**.
 
 ## 10. Discovery and pairing
 

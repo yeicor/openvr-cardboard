@@ -137,7 +137,8 @@ OpenXR/Monado files before replacing them, and restores them on uninstall. A
 driver folder belonging to another application is left untouched unless you
 opt in with `--force` after checking what is there; the same install, repair
 and full clean uninstall actions are available in the desktop app under
-**Setup → SteamVR & OpenXR integration…**. The installer only writes the
+**Settings → Driver** (or **OpenXR**) **→ Open integration manager…**. The
+installer only writes the
 SteamVR driver (plus its backup under the SteamVR directory), app-config files
 for integration state, the runtime manifest and backups, and, on Linux, the
 user's OpenXR/Monado configuration.
@@ -176,16 +177,15 @@ from the same CI build artifact and use SteamVR as the OpenXR runtime.
 The app opens a window with a camera preview and status badges. The driver
 badge turns green when SteamVR answers on `127.0.0.1:39100`.
 
-The window stays deliberately simple: **Setup** shows the preview, your next
-step, only checks that need attention and the **Setup & integration** hub for
-calibration, printing, related settings and SteamVR/OpenXR management;
-**Phone** holds pairing, paired-phone management and video; **Diagnostics**
-shows live status and logs. The top bar also has **Start/Stop tracking** and
-**Settings**, while **More** contains save configuration, About and Quit.
-Settings shows Camera, Tracking and Phone first; turn on **Advanced options**
-for board, display, gamepad, driver, OpenXR and interface tuning. Related
-Settings pages link back to the canonical Setup hub or Phone page instead of
-duplicating actions.
+The window stays deliberately simple: **Preview** is the live camera view,
+with any warnings or errors overlaid as compact rows with one-click solutions;
+everything else is in **Settings**. **Phone** holds pairing, paired-phone
+management and video; **Diagnostics** shows live status and logs. The top bar
+also has **Start/Stop tracking** and **Settings**, while **More** contains save
+configuration, About and Quit. Settings shows Camera, Tracking and Phone first;
+turn on **Advanced tuning** for board, display, gamepad, driver, OpenXR and
+interface tuning. Calibration, board printing and the SteamVR/OpenXR
+integration manager live in their related Settings pages.
 
 ### 3. Print and mount the tracking boards
 
@@ -205,9 +205,9 @@ markers to print.
 
 Packaged builds ship printable sheets at `markers/boards.pdf` and
 `markers/boards.html` inside the installed folder (Windows:
-`C:\Program Files\OpenVR Cardboard\markers`). In the app, use **Setup → Print
-marker boards…** to write the sheets and the per-marker PNGs to a folder. From
-a source checkout you can also run:
+`C:\Program Files\OpenVR Cardboard\markers`). In the app, use **Settings →
+Boards → Print marker boards…** to write the sheets and the per-marker PNGs to
+a folder. From a source checkout you can also run:
 
 ```bash
 python scripts/generate_markers.py
@@ -232,10 +232,10 @@ Boards**; the app composes the object pose from the board pose.
 
 ### 4. Calibrate the camera (recommended)
 
-1. Print a chessboard with **9×6 inner corners** and 25 mm squares. **Setup →
-   Print calibration board…** writes a printable HTML sheet on A4/Letter
-   landscape at the configured size if you do not already have one.
-2. In the app choose **Setup → Calibrate camera…**.
+1. Print a chessboard with **9×6 inner corners** and 25 mm squares. **Settings
+   → Camera → Print calibration board…** writes a printable HTML sheet on
+   A4/Letter landscape at the configured size if you do not already have one.
+2. In the app choose **Settings → Camera → Calibrate camera…**.
 3. Show the board at the centre, corners, close up and at an angle. The wizard
    captures automatically when the board is still and has moved to a new pose.
 4. Collect at least 12 views, then choose **Calibrate and save…**.
@@ -243,8 +243,9 @@ Boards**; the app composes the object pose from the board pose.
 The result is written to `camera_calibration.json` in the app configuration
 directory and used immediately. Recalibrate whenever the camera moves, the
 focus changes or the resolution changes. With phone camera mode connected, use
-**Setup → Calibrate phone camera…** to store a separate profile keyed by the
-reported phone and Camera2 ID in `phone_calibrations.json`. A command-line
+**Settings → Phone → Calibrate phone camera…** to store a separate profile
+keyed by the reported phone and Camera2 ID in `phone_calibrations.json`. A
+command-line
 workflow is also available:
 
 ```bash
@@ -498,9 +499,9 @@ quality settings: `phone.camera_bitrate_mbps` (default 40 Mbps) for the phone
 upload and `phone.bitrate_mbps` (default 40 Mbps) for the headset video. USB
 is recommended via the automatic `adb reverse` bridge, or use USB tethering
 with internet sharing in manual mode; raise the camera bitrate to 60–80 Mbps
-on USB. The app reports its device, Camera2 ID and lens name so **Setup →
-Calibrate phone camera…** can keep a separate intrinsics profile per phone and
-rear/front lens.
+on USB. The app reports its device, Camera2 ID and lens name so **Settings →
+Phone → Calibrate phone camera…** can keep a separate intrinsics profile per
+phone and rear/front lens.
 
 ## Controllers and input
 

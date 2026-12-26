@@ -3,8 +3,8 @@
 The wizard opens the configured webcam (or an injected source such as the
 phone camera receiver), detects a printed chessboard, collects views from
 different angles and solves the pinhole intrinsics with OpenCV.  Both camera
-and phone calibration launch from the Setup hub so recalibrating after moving
-or refocusing a camera stays one click away.
+and phone calibration launch from Settings so recalibrating after moving or
+refocusing a camera stays one click away.
 
 All calibration maths lives in :mod:`openvrcardboard.calibration`; this module
 only adds the Qt workflow and camera loop.

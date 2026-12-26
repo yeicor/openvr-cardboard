@@ -700,17 +700,26 @@ class SettingsDialog(QDialog):
         calibration = section(
             "Calibration & printed chessboard",
             "Print the calibration chessboard at 100% / actual size and measure "
-            "a square; run the wizard from the Setup hub.",
+            "a square; then run the wizard here.",
         )
-        self.calibration_setup_button = QPushButton("Open calibration on Setup…")
-        self.calibration_setup_button.clicked.connect(
-            lambda: self._navigate("overview")
+        self.calibrate_camera_button = QPushButton("Calibrate camera…")
+        self.calibrate_camera_button.clicked.connect(
+            lambda: self._navigate("calibrate_camera")
+        )
+        self.print_calibration_board_button = QPushButton(
+            "Print calibration board…"
+        )
+        self.print_calibration_board_button.clicked.connect(
+            lambda: self._navigate("generate_calibration_board")
         )
         calibration.row(
             "Camera calibration",
-            self.calibration_setup_button,
-            "Measures lens distortion and focal length on the Setup page. "
-            "Recalibrate whenever the camera, resolution or focus changes.",
+            self._button_container(
+                self.calibrate_camera_button,
+                self.print_calibration_board_button,
+            ),
+            "Measures lens distortion and focal length. Recalibrate whenever "
+            "the camera, resolution or focus changes.",
         )
         self.camera_board_cols = self._int_field(
             "camera.calibration_board_cols", 3, 20, " cols"
@@ -1012,7 +1021,16 @@ class SettingsDialog(QDialog):
             "scale and measure the 100 mm ruler before cutting. Marker IDs are "
             "set in Tracking.",
         )
-        del intro
+        self.print_marker_boards_button = QPushButton("Print marker boards…")
+        self.print_marker_boards_button.clicked.connect(
+            lambda: self._navigate("generate_markers")
+        )
+        intro.row(
+            "Printable sheets",
+            self.print_marker_boards_button,
+            "Write the HMD and controller boards (PDF, HTML and marker PNGs) "
+            "to a folder.",
+        )
         for name, label, base in (
             ("hmd", "HMD", 0),
             ("left", "Left controller", 5),
@@ -1625,16 +1643,15 @@ class SettingsDialog(QDialog):
             self._double_field("phone.camera_timeout_s", 0.1, 10.0, " s", 2),
             "How long without phone frames before reopening the local webcam.",
         )
-        self.phone_calibration_setup_button = QPushButton(
-            "Open calibration on Setup…"
-        )
-        self.phone_calibration_setup_button.clicked.connect(
-            lambda: self._navigate("overview")
+        self.phone_calibration_button = QPushButton("Calibrate phone camera…")
+        self.phone_calibration_button.clicked.connect(
+            lambda: self._navigate("calibrate_phone_camera")
         )
         camera.row(
             "Phone camera calibration",
-            self.phone_calibration_setup_button,
-            "Each phone lens keeps its own chessboard calibration in the Setup hub.",
+            self.phone_calibration_button,
+            "Uses the connected phone lens and stores a separate chessboard "
+            "calibration per camera.",
         )
 
         stream = section(
@@ -1923,7 +1940,7 @@ class SettingsDialog(QDialog):
         driver = section(
             "SteamVR driver",
             "Poses are sent to the installed SteamVR driver. Install, repair or "
-            "fully remove it from Setup & integration.",
+            "fully remove it with the integration manager.",
         )
         driver.row(
             "Controller profile",
@@ -1984,8 +2001,8 @@ class SettingsDialog(QDialog):
         runtime = section(
             "Bundled OpenXR runtime",
             "On Linux, OpenXR applications can use the bundled Monado runtime "
-            "alongside SteamVR games. Register or remove it from Setup & "
-            "integration.",
+            "alongside SteamVR games. Register or remove it with the "
+            "integration manager.",
         )
         runtime.row(
             "Run the bundled OpenXR runtime (Monado)",

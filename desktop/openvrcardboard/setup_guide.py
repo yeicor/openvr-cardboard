@@ -2,8 +2,9 @@
 
 The runtime already exposes low-level counters (camera frame rate, phone rate,
 driver connection, ...).  This module turns the configuration and live runtime
-state into a short, ordered checklist that the desktop UI can show directly:
-what is ready, what needs attention, and which one-click action fixes it.
+state into a short, ordered report: what is ready, what needs attention, and
+which one-click action fixes it.  The preview page overlays only the warnings
+and errors; diagnostics and the CLI can inspect the full report.
 
 It is deliberately Qt-free so it can be exercised from the CLI, diagnostics
 JSON and unit tests without a display server.

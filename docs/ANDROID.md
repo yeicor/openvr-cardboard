@@ -328,8 +328,8 @@ name in the handshake, next to an approximate horizontal FOV derived from the
 lens focal length and sensor size. The ID lets the desktop keep a separate
 chessboard calibration per phone camera in `camera.phone_calibration_file`
 (default `phone_calibrations.json`); a stored profile takes precedence over the
-reported FOV. Run **Setup → Calibrate phone camera…** on the desktop while the
-phone is streaming in Camera mode. Keep the phone near the webcam's position
+reported FOV. Run **Settings → Phone → Calibrate phone camera…** on the desktop
+while the phone is streaming in Camera mode. Keep the phone near the webcam's position
 and orientation; the configured `camera.position` and `camera.rotation` still
 define where the tracking camera sits in play space.
 

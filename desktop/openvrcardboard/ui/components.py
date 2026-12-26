@@ -216,7 +216,7 @@ class SectionCard(Card):
 
 
 class StatCard(QFrame):
-    """Glanceable metric tile used on the overview page."""
+    """Glanceable metric tile used on the diagnostics page."""
 
     def __init__(self, label: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -255,7 +255,7 @@ class StatCard(QFrame):
 
 
 class PreviewWidget(QFrame):
-    """Camera viewport with placeholder, live badge and frame info chip."""
+    """Camera viewport with placeholder, live badge and overlay widgets."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -289,8 +289,24 @@ class PreviewWidget(QFrame):
         self._placeholder_subtitle.setWordWrap(True)
         self._placeholder_subtitle.setObjectName("previewSubtitle")
         self._source_pixmap: Optional[QPixmap] = None
+        self._custom_overlays: list[tuple[QWidget, Qt.AlignmentFlag, int]] = []
 
     # -- API -----------------------------------------------------------
+    def add_overlay(
+        self,
+        widget: QWidget,
+        alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignRight
+        | Qt.AlignmentFlag.AlignBottom,
+        margin: int = 12,
+    ) -> None:
+        """Place *widget* above the preview image at a corner."""
+        widget.setParent(self._image)
+        self._custom_overlays.append((widget, alignment, int(margin)))
+        self._layout_overlays()
+
+    def layout_overlays(self) -> None:
+        self._layout_overlays()
+
     def set_frame(self, image: QImage) -> None:
         self._source_pixmap = QPixmap.fromImage(image)
         self._placeholder_title.hide()
@@ -370,6 +386,70 @@ class PreviewWidget(QFrame):
             self._placeholder_title.raise_()
             self._placeholder_subtitle.raise_()
 
+        bottom_right: list[QWidget] = []
+        bottom_left: list[tuple[QWidget, int]] = []
+        for widget, alignment, widget_margin in self._custom_overlays:
+            if widget.isHidden():
+                continue
+            if alignment & Qt.AlignmentFlag.AlignBottom:
+                if alignment & Qt.AlignmentFlag.AlignRight:
+                    bottom_right.append(widget)
+                else:
+                    bottom_left.append((widget, widget_margin))
+
+        reserved_right = 0
+        for widget in bottom_right:
+            widget.adjustSize()
+            w = widget.width()
+            h = widget.height()
+            x = max(margin, width - w - margin)
+            y = max(margin, height - h - margin)
+            widget.move(x, y)
+            widget.raise_()
+            reserved_right = max(
+                reserved_right, width - x + margin
+            )
+
+        for widget, widget_margin in bottom_left:
+            available = max(
+                120,
+                width - widget_margin - reserved_right - widget_margin,
+            )
+            available = min(available, widget.maximumWidth())
+            if widget.hasHeightForWidth():
+                h = widget.heightForWidth(available)
+            else:
+                h = widget.sizeHint().height()
+            if h <= 0:
+                h = widget.sizeHint().height()
+            h = max(1, min(h, max(1, height - widget_margin - margin)))
+            y = max(margin, height - h - widget_margin)
+            widget.setGeometry(widget_margin, y, available, h)
+            widget.raise_()
+
+        for widget, alignment, widget_margin in self._custom_overlays:
+            if widget.isHidden():
+                continue
+            if alignment & Qt.AlignmentFlag.AlignBottom:
+                continue
+            widget.adjustSize()
+            w = widget.width()
+            h = widget.height()
+            if alignment & Qt.AlignmentFlag.AlignRight:
+                x = max(margin, width - w - widget_margin)
+            elif alignment & Qt.AlignmentFlag.AlignHCenter:
+                x = max(margin, (width - w) // 2)
+            else:
+                x = widget_margin
+            if alignment & Qt.AlignmentFlag.AlignVCenter:
+                y = max(margin, (height - h) // 2)
+            elif alignment & Qt.AlignmentFlag.AlignBottom:
+                y = max(margin, height - h - widget_margin)
+            else:
+                y = widget_margin
+            widget.move(x, y)
+            widget.raise_()
+
 
 class AlertBanner(QFrame):
     """Inline dismissible notification bar."""
@@ -417,8 +497,8 @@ class AlertBanner(QFrame):
             self._hide_timer.start(int(timeout_ms))
 
 
-class ChecklistRow(QFrame):
-    """One setup/health checklist item with an optional one-click action."""
+class IssueRow(QFrame):
+    """One warning/error with an optional one-click solution."""
 
     action_clicked = Signal(str)
 
@@ -426,10 +506,10 @@ class ChecklistRow(QFrame):
         super().__init__(parent)
         self.item_id = item_id
         self._action = ""
-        self.setObjectName("setupRow")
+        self.setObjectName("issueRow")
         self.setProperty("setup_id", item_id)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(8, 7, 8, 7)
         layout.setSpacing(10)
         self.dot = QLabel("●")
         self.dot.setFixedWidth(12)
@@ -447,7 +527,6 @@ class ChecklistRow(QFrame):
         text_column.addWidget(self.summary_label)
         layout.addLayout(text_column, 1)
         self.button = QPushButton("Open")
-        self.button.setProperty("variant", "ghost")
         self.button.setProperty("compact", "true")
         self.button.clicked.connect(self._clicked)
         layout.addWidget(self.button, 0, Qt.AlignmentFlag.AlignTop)
@@ -459,23 +538,45 @@ class ChecklistRow(QFrame):
     def set_enabled(self, enabled: bool) -> None:
         self.button.setEnabled(bool(enabled) and bool(self._action))
 
-    def update_item(self, item) -> None:
-        tone = SETUP_TONES.get(getattr(item, "state", "info"), "muted")
+    def set_content(
+        self,
+        title: str,
+        summary: str,
+        *,
+        tone: str = "warn",
+        action: str = "",
+        action_label: str = "Open",
+        tooltip: str = "",
+    ) -> None:
+        tone = TONE_ALIASES.get(tone, "warn")
         self.dot.setStyleSheet(f"color: {theme.color(tone)}; font-size: 13px;")
-        self.title_label.setText(item.title)
-        self.summary_label.setText(item.summary)
-        self.setToolTip(item.guidance or item.summary)
-        self._action = item.action or ""
-        self.button.setText(item.action_label or "Open")
-        self.button.setVisible(bool(self._action))
-        self.button.setEnabled(bool(self._action))
+        self.title_label.setText(title)
+        self.summary_label.setText(summary)
+        self.setToolTip(tooltip or summary)
+        self._action = action
+        self.button.setText(action_label)
+        self.button.setVisible(bool(action))
+        self.button.setEnabled(bool(action))
+
+    def update_item(self, item) -> None:
+        parts = [item.summary]
+        if item.guidance:
+            parts.append(item.guidance)
+        self.set_content(
+            item.title,
+            " — ".join(part for part in parts if part),
+            tone=getattr(item, "state", "warn"),
+            action=item.action or "",
+            action_label=item.action_label or "Open",
+            tooltip=item.guidance or item.summary,
+        )
 
 
 __all__ = [
     "AlertBanner",
     "BrandMark",
     "Card",
-    "ChecklistRow",
+    "IssueRow",
     "PreviewWidget",
     "SectionCard",
     "StatCard",

@@ -1,9 +1,9 @@
 """Desktop UI tests for the rebuilt interface.
 
 Coverage spans the navigation shell, declarative settings bindings, pairing
-flow, setup checklist, diagnostics, setup hub, integration manager and
-calibration wizard.  Every Qt test runs offscreen so it also works in headless
-CI.
+flow, preview overlays, diagnostics, settings navigation, integration manager
+and calibration wizard.  Every Qt test runs offscreen so it also works in
+headless CI.
 """
 
 from __future__ import annotations
@@ -650,9 +650,11 @@ def test_settings_phone_controls(app):
 @pytest.mark.parametrize(
     "section, button_name, target",
     [
-        ("camera", "calibration_setup_button", "overview"),
+        ("camera", "calibrate_camera_button", "calibrate_camera"),
+        ("camera", "print_calibration_board_button", "generate_calibration_board"),
+        ("boards", "print_marker_boards_button", "generate_markers"),
         ("phone", "manage_phones_button", "phone"),
-        ("phone", "phone_calibration_setup_button", "overview"),
+        ("phone", "phone_calibration_button", "calibrate_phone_camera"),
         ("driver", "driver_integration_button", "integration"),
         ("openxr", "openxr_integration_button", "integration"),
     ],
@@ -675,18 +677,23 @@ def test_settings_navigation_links_to_canonical_pages(
         dialog.close()
 
 
-def test_settings_driver_and_openxr_copy_points_to_setup(app):
+def test_settings_driver_and_openxr_copy_points_to_integration(app):
     dialog = _dialog(app)
     try:
         labels = " ".join(
             label.text() for label in dialog.findChildren(QLabel)
         )
         assert "Integration page" not in labels
+        assert "Setup & integration" not in labels
+        assert "Setup hub" not in labels
+        assert "with the integration manager." in labels
         assert (
-            "Install, repair or fully remove it from Setup & integration."
+            "Install, repair or fully remove it with the integration manager."
             in labels
         )
-        assert "Register or remove it from Setup & integration." in labels
+        assert (
+            "Register or remove it with the integration manager." in labels
+        )
     finally:
         dialog.close()
 
@@ -707,39 +714,25 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
     runtime, window = make_window()
     assert window.windowTitle() == "OpenVR Cardboard"
     assert window.nav_buttons and set(window.nav_buttons) == {
-        "overview",
+        "preview",
         "phone",
         "diagnostics",
     }
-    assert window.nav_buttons["overview"].text() == "Setup"
+    assert window.nav_buttons["preview"].text() == "Preview"
     assert window.nav_buttons["phone"].text() == "Phone"
     assert window.nav_buttons["diagnostics"].text() == "Diagnostics"
-    assert window.current_page == "overview"
-    assert window.nav_buttons["overview"].isChecked()
+    assert window.current_page == "preview"
+    assert window.nav_buttons["preview"].isChecked()
     assert not window.nav_buttons["phone"].isChecked()
     assert not window.nav_buttons["diagnostics"].isChecked()
     assert window.settings_button.text() == "Settings"
     assert window.more_button.text() == "More"
-    assert set(window.home_page.hub_buttons) >= {
-        "calibrate_camera",
-        "calibrate_phone_camera",
-        "generate_markers",
-        "generate_calibration_board",
-        "settings_camera",
-        "settings_boards",
-        "settings_tracking",
-        "settings_phone",
-        "settings_driver",
-        "settings_openxr",
-        "open_integration",
-    }
     assert window.diagnostics_page.notes
     assert window.home_page.preview_widget is not None
-    assert window.home_page.setup_summary is not None
-    assert window.home_page.setup_fix_button is not None
-    assert window.home_page.setup_rows is not None
+    assert window.home_page.issue_overlay is not None
+    assert window.home_page.issue_rows == {}
 
-    for key in ("phone", "diagnostics", "overview"):
+    for key in ("phone", "diagnostics", "preview"):
         assert window.select_page(key) is True
         app.processEvents()
         assert window.current_page == key
@@ -747,7 +740,7 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
         if key in window.nav_buttons:
             assert window.nav_buttons[key].isChecked()
     assert window.select_page("nope") is False
-    assert window.current_page == "overview"
+    assert window.current_page == "preview"
 
     menu_texts = [
         action.text()
@@ -766,6 +759,7 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
     window.nav_buttons["phone"].click()
     assert window.current_page == "phone"
     assert window.select_page("tools") is False
+    assert window.select_page("overview") is False
 
     # The top bar reflects tracking state and busy gating.
     window._set_top_buttons_enabled(False)
@@ -843,14 +837,14 @@ def test_main_window_preview_timer_follows_preview_config(
         window.select_page("phone")
         window._refresh_preview()
         assert calls == []
-        window.select_page("overview")
+        window.select_page("preview")
         assert calls
         assert calls[-1] == ((4, 6, 3), 3, 240)
     finally:
         window.close()
 
 
-def test_main_window_renders_setup_report_and_dispatches_actions(
+def test_main_window_preview_overlays_warnings_and_dispatches_actions(
     app, make_window, monkeypatch
 ):
     items = (
@@ -874,57 +868,61 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
         SetupItem(
             id="integration",
             title="SteamVR integration",
-            state="ok",
-            summary="Driver installed",
+            state="warn",
+            summary="Driver not installed",
+            guidance="Open the integration manager to install it.",
+            action="open_integration",
+            action_label="Set up integration…",
         ),
     )
     report = SetupReport(items=items, next_item=items[0])
     runtime, window = make_window(setup_report=report)
     assert window._setup_report is report
-    assert window._next_action == "settings_camera"
-    assert window.home_page.setup_summary.text() == report.summary
-    assert window.home_page.setup_summary.tone() == "warn"
-    assert window.home_page.setup_progress.maximum() == 3
-    assert window.home_page.setup_progress.value() == 2
-    assert "CAMERA" in window.home_page.setup_next_title.text()
-    assert window.home_page.setup_next.text() == "Check the cable or pick another device."
-    assert window.home_page.setup_fix_button.text() == "Camera settings…"
-    assert window.home_page.setup_fix_button.isVisibleTo(window)
-    assert window.home_page.setup_fix_button.isEnabled()
-    assert set(window.home_page.setup_rows) == {"camera", "calibration", "integration"}
-    camera_row = window.home_page.setup_rows["camera"]
+    home = window.home_page
+    assert home.issue_overlay.isVisibleTo(window)
+    assert home.issue_overlay.property("tone") == "bad"
+    assert set(home.issue_rows) == {"camera", "integration"}
+    camera_row = home.issue_rows["camera"]
     assert camera_row.title_label.text() == "Camera"
-    assert camera_row.summary_label.text() == "No camera detected"
+    assert "No camera detected" in camera_row.summary_label.text()
+    assert "Check the cable" in camera_row.summary_label.text()
     assert camera_row.button.text() == "Camera settings…"
     assert camera_row.button.isEnabled()
-    assert window.home_page.setup_rows["integration"].button.isHidden()
-    # Only items needing attention are shown by default; the rest stay one
-    # click away.
-    assert not camera_row.isHidden()
-    assert window.home_page.setup_rows["calibration"].isHidden()
-    assert window.home_page.setup_all_button.isVisibleTo(window)
-    assert "3" in window.home_page.setup_all_button.text()
-    window.home_page.setup_all_button.click()
+    integration_row = home.issue_rows["integration"]
+    assert integration_row.title_label.text() == "SteamVR integration"
+    assert integration_row.button.text() == "Set up integration…"
+    assert integration_row.button.isEnabled()
+
+    # A report with only warnings uses warning styling, and a healthy report
+    # leaves the preview unobstructed.
+    home.set_setup_report(
+        SetupReport(items=(items[2],), next_item=items[2])
+    )
     app.processEvents()
-    assert not window.home_page.setup_rows["calibration"].isHidden()
-    assert "only issues" in window.home_page.setup_all_button.text().lower()
-    window.home_page.setup_all_button.click()
+    assert home.issue_overlay.isVisibleTo(window)
+    assert home.issue_overlay.property("tone") == "warn"
+    assert set(home.issue_rows) == {"integration"}
+    home.set_setup_report(SetupReport(items=(items[1],), next_item=None))
     app.processEvents()
-    assert window.home_page.setup_rows["calibration"].isHidden()
+    assert not home.issue_overlay.isVisibleTo(window)
+    assert home.issue_rows == {}
+
+    home.set_setup_report(report)
+    app.processEvents()
+    camera_row = home.issue_rows["camera"]
+    integration_row = home.issue_rows["integration"]
 
     calls: list[tuple[str, object]] = []
     monkeypatch.setattr(
         window, "_open_settings", lambda section=None: calls.append(("settings", section))
     )
     monkeypatch.setattr(
-        window, "_calibrate_camera", lambda: calls.append(("calibrate_camera", None))
+        window, "_open_integration", lambda: calls.append(("integration", None))
     )
-    window.home_page.setup_fix_button.click()
-    assert calls[-1] == ("settings", "camera")
     camera_row.button.click()
     assert calls[-1] == ("settings", "camera")
-    window.home_page.setup_rows["calibration"].button.click()
-    assert calls[-1] == ("calibrate_camera", None)
+    integration_row.button.click()
+    assert calls[-1] == ("integration", None)
 
     # Every action id maps to the intended handler.
     handlers = {
@@ -956,20 +954,23 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
     window._run_setup_action("something-new")
     assert calls[-1] == (method_name, None)
 
-    # Busy gating disables the checklist and the main action.
-    window.home_page.set_busy(True)
-    assert not window.home_page.setup_fix_button.isEnabled()
+    # Busy gating disables the overlay actions and recenter control.
+    home.set_busy(True)
+    assert not home.recenter_button.isEnabled()
     assert not camera_row.button.isEnabled()
-    window.home_page.set_busy(False)
+    assert not integration_row.button.isEnabled()
+    home.set_busy(False)
+    assert home.recenter_button.isEnabled()
     assert camera_row.button.isEnabled()
+    assert integration_row.button.isEnabled()
 
 
-def test_main_window_setup_error_and_all_ready_state(app, make_window, monkeypatch):
+def test_main_window_setup_error_and_healthy_preview(app, make_window, monkeypatch):
     runtime, window = make_window()
-    window.home_page.set_setup_report(SetupReport(items=(), next_item=None))
-    assert window.home_page.setup_next_title.text() == "ALL SET"
-    assert window.home_page.setup_fix_button.isHidden()
-    assert not window.home_page.setup_fix_button.isEnabled()
+    home = window.home_page
+    home.set_setup_report(SetupReport(items=(), next_item=None))
+    assert not home.issue_overlay.isVisibleTo(window)
+    assert home.issue_rows == {}
 
     def broken_report(*args, **kwargs):
         raise RuntimeError("setup exploded")
@@ -977,13 +978,13 @@ def test_main_window_setup_error_and_all_ready_state(app, make_window, monkeypat
     monkeypatch.setattr(runtime, "setup_report", broken_report)
     window._refresh_setup()
     assert window._setup_report is None
-    assert window._next_action == ""
-    assert window.home_page.setup_summary.text() == "Setup check failed"
-    assert window.home_page.setup_summary.tone() == "bad"
-    assert window.home_page.setup_next_title.text() == "SETUP CHECK FAILED"
-    assert "RuntimeError: setup exploded" in window.home_page.setup_next.text()
-    assert window.home_page.setup_fix_button.isHidden()
-    assert not window.home_page.setup_fix_button.isEnabled()
+    assert home.issue_overlay.isVisibleTo(window)
+    assert home.issue_overlay.property("tone") == "bad"
+    row = home.issue_rows["setup_check"]
+    assert row.title_label.text() == "Setup check failed"
+    assert "RuntimeError: setup exploded" in row.summary_label.text()
+    assert row.button.isHidden()
+    assert not row.button.isEnabled()
 
 
 # ---------------------------------------------------------------------------
@@ -1154,7 +1155,6 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     window.home_page.set_busy(True)
     window.phone_page.set_busy(True)
     assert not window.home_page.recenter_button.isEnabled()
-    assert not window.home_page.setup_all_button.isEnabled()
     assert not window.phone_page.recenter_button.isEnabled()
     window.home_page.update_status(status, tracking, runtime)
     window.phone_page.update_status(status, tracking, runtime)
@@ -1163,7 +1163,6 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     window.home_page.set_busy(False)
     window.phone_page.set_busy(False)
     assert window.home_page.recenter_button.isEnabled()
-    assert window.home_page.setup_all_button.isEnabled()
     assert window.phone_page.recenter_button.isEnabled()
 
 
@@ -1293,33 +1292,6 @@ def test_page_signals_and_busy_states(app, make_window, monkeypatch):
         ("guide", None),
         ("recenter", None),
     ]
-    window.select_page("phone")
-    window.phone_page.setup_calibration_button.click()
-    assert window.current_page == "overview"
-
-    # The Setup hub is the single home for calibration, printing, settings
-    # links and the integration manager.
-    hub = window.home_page.hub_buttons
-    hub["calibrate_camera"].click()
-    assert calls[-1] == ("calibrate_camera", None)
-    hub["calibrate_phone_camera"].click()
-    assert calls[-1] == ("calibrate_phone_camera", None)
-    hub["generate_markers"].click()
-    assert calls[-1] == ("markers", None)
-    hub["generate_calibration_board"].click()
-    assert calls[-1] == ("board", None)
-    for action, section in (
-        ("settings_camera", "camera"),
-        ("settings_boards", "boards"),
-        ("settings_tracking", "tracking"),
-        ("settings_phone", "phone"),
-        ("settings_driver", "driver"),
-        ("settings_openxr", "openxr"),
-    ):
-        hub[action].click()
-        assert calls[-1] == ("settings", section)
-    hub["open_integration"].click()
-    assert calls[-1] == ("integration", None)
 
     # Busy state disables action buttons across pages.
     window.home_page.set_busy(True)
@@ -1328,9 +1300,7 @@ def test_page_signals_and_busy_states(app, make_window, monkeypatch):
     assert not window.phone_page.video_button.isEnabled()
     assert not window.phone_page.settings_button.isEnabled()
     assert not window.phone_page.guide_button.isEnabled()
-    assert not window.phone_page.setup_calibration_button.isEnabled()
-    assert not window.home_page.hub_buttons["calibrate_camera"].isEnabled()
-    assert not window.home_page.hub_buttons["open_integration"].isEnabled()
+    assert not window.home_page.recenter_button.isEnabled()
     assert not window.diagnostics_page.video_button.isEnabled()
     assert not window.diagnostics_page.copy_button.isEnabled()
     assert not window.phone_page.forget_button.isEnabled()
@@ -1340,7 +1310,7 @@ def test_page_signals_and_busy_states(app, make_window, monkeypatch):
     assert window.phone_page.video_button.isEnabled()
     assert window.phone_page.settings_button.isEnabled()
     assert window.phone_page.guide_button.isEnabled()
-    assert window.home_page.hub_buttons["calibrate_camera"].isEnabled()
+    assert window.home_page.recenter_button.isEnabled()
     assert window.diagnostics_page.video_button.isEnabled()
     assert window.diagnostics_page.copy_button.isEnabled()
 
@@ -1455,14 +1425,12 @@ def test_main_window_start_does_not_block_the_event_loop(
         assert not started.is_set()
         assert not window.tracking_button.isEnabled()
         assert not window.home_page.recenter_button.isEnabled()
-        assert not window.home_page.hub_buttons["open_integration"].isEnabled()
         assert not window.phone_page.video_button.isEnabled()
 
         assert _pump_until(app, started.is_set)
         assert _pump_until(app, lambda: not window._busy)
         assert window.tracking_button.isEnabled()
         assert window.home_page.recenter_button.isEnabled()
-        assert window.home_page.hub_buttons["open_integration"].isEnabled()
     finally:
         window.close()
         app.processEvents()
@@ -1566,9 +1534,28 @@ def test_main_window_follows_settings_navigation_links(
     assert window.current_page == "phone"
     assert not window._busy
 
+    class CalibrateDialog(NavDialog):
+        navigation_target = "calibrate_camera"
+
+    monkeypatch.setattr(
+        window, "_calibrate_camera", lambda: calls.append("calibrate_camera")
+    )
+    monkeypatch.setattr(main_window_module, "SettingsDialog", CalibrateDialog)
+    window._open_settings()
+    assert calls == ["integration", "calibrate_camera"]
+    assert not window._busy
+
+    class PreviewDialog(NavDialog):
+        navigation_target = "preview"
+
+    monkeypatch.setattr(main_window_module, "SettingsDialog", PreviewDialog)
+    window._open_settings()
+    assert window.current_page == "preview"
+    assert not window._busy
+
 
 # ---------------------------------------------------------------------------
-# Setup hub printable generation
+# Printable generation actions
 # ---------------------------------------------------------------------------
 
 

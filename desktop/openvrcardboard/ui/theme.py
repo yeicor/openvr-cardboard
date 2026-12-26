@@ -361,21 +361,27 @@ def stylesheet(dark: bool = True) -> str:
         border: 1px solid {p['border']};
         border-radius: 12px;
     }}
-    QFrame#nextStep {{
-        background: {p['accent_soft']};
-        border: 1px solid {p['accent_border']};
-        border-radius: 11px;
+    QFrame#previewIssues {{
+        background: {p['surface']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
     }}
-    QFrame#setupRow, QFrame#settingRow {{
+    QFrame#previewIssues[tone="warn"] {{
+        border-color: {p['warning_border']};
+    }}
+    QFrame#previewIssues[tone="bad"] {{
+        border-color: {p['danger_border']};
+    }}
+    QFrame#issueRow, QFrame#settingRow {{
         background: transparent;
         border: none;
         border-bottom: 1px solid {p['border']};
     }}
-    QFrame#setupRow {{
+    QFrame#issueRow {{
         border-bottom: 1px solid transparent;
         border-radius: 8px;
     }}
-    QFrame#setupRow:hover {{
+    QFrame#issueRow:hover {{
         background: {p['surface_alt']};
     }}
     QFrame#alertBanner {{
