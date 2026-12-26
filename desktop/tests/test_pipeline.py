@@ -627,6 +627,49 @@ def test_tracking_worker_start_clears_init_errors_and_model_cache():
         worker.stop()
 
 
+def test_preview_backpressure_requires_sustained_prepared_queue_wait():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    for _ in range(40):
+        worker._observe_prepared_wait(0.0005)
+    assert worker._pipeline_backpressure is False
+
+    # A healthy hand-off plus one scheduling spike must not throttle preview.
+    worker._observe_prepared_wait(0.03)
+    for _ in range(10):
+        worker._observe_prepared_wait(0.0005)
+    assert worker._pipeline_backpressure is False
+
+    # Sustained wait means the tracking thread is behind: throttle preview.
+    for _ in range(20):
+        worker._observe_prepared_wait(0.02)
+    assert worker._pipeline_backpressure is True
+
+    # Recover promptly when tracking catches up instead of holding a timeout.
+    for _ in range(20):
+        worker._observe_prepared_wait(0.0005)
+    assert worker._pipeline_backpressure is False
+
+
 def test_tracking_preview_passes_inference_model_to_hand_and_body_overlays():
     image = np.zeros((4, 6, 3), dtype=np.uint8)
     frame_model = CameraModel.estimate(1280, 720, 65.0)

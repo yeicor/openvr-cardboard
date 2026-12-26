@@ -42,6 +42,16 @@ from .state import SharedState
 
 LOGGER = logging.getLogger(__name__)
 
+# The preparation queue is a one-frame hand-off, so a healthy tracking thread
+# briefly blocks ``put`` on many frames.  Smooth the wait and only treat a
+# sustained wait above the frame budget as load: fast preview rendering must
+# not be throttled by ordinary hand-offs or single scheduling spikes.
+_BACKPRESSURE_WAIT_EMA_ALPHA = 0.1
+_BACKPRESSURE_ENTER_WAIT_S = 0.008
+_BACKPRESSURE_RELEASE_WAIT_S = 0.004
+# While tracking is genuinely behind, keep the preview alive but at most 10 Hz.
+_BACKPRESSURE_PREVIEW_INTERVAL_S = 0.1
+
 
 def _downscale_preview(cv2, image, target_width: int, target_height: int):
     """Return a smooth, inexpensive preview-sized copy of ``image``.
@@ -466,11 +476,14 @@ class TrackingWorker:
         self._preview_stop = threading.Event()
         self._preview_job: Optional[_PreviewJob] = None
         self._preview_thread: Optional[threading.Thread] = None
-        # Timestamp until which tracking is under load (the preparation queue
-        # filled up).  The preview worker slows to a few updates per second
-        # while this is active so overlay recording and mirroring cannot steal
-        # the CPU and GIL budget that the 240 Hz tracking pipeline needs.
-        self._pipeline_backpressure_until = 0.0
+        # True while tracking is genuinely under load (the preparation queue
+        # wait stays high).  The preview worker then slows to a few updates per
+        # second so overlay recording and mirroring cannot steal the CPU and
+        # GIL budget that the tracking pipeline needs.  Queue wait is smoothed
+        # so a normal hand-off or a single scheduling spike never throttles
+        # preview.
+        self._pipeline_backpressure = False
+        self._queue_wait_ema = 0.0
         self._last_preview_render = 0.0
         self._frame_models: dict[tuple, CameraModel] = {}
         # Board primary marker ID -> OpenVR device ID whose composed pose is
@@ -578,7 +591,8 @@ class TrackingWorker:
             self._prepared_queue = queue.Queue(maxsize=1)
             self._preview_stop.clear()
             self._preview_ready.clear()
-            self._pipeline_backpressure_until = 0.0
+            self._pipeline_backpressure = False
+            self._queue_wait_ema = 0.0
             self._last_preview_render = 0.0
             with self._preview_lock:
                 self._preview_job = None
@@ -883,9 +897,9 @@ class TrackingWorker:
             if job is None:
                 continue
             now = time.monotonic()
-            if (
-                now < self._pipeline_backpressure_until
-                and now - self._last_preview_render < 0.1
+            if self._pipeline_backpressure and (
+                now - self._last_preview_render
+                < _BACKPRESSURE_PREVIEW_INTERVAL_S
             ):
                 # Keep the UI alive during sustained tracking load, but let
                 # the tracking pipeline win the CPU/GIL most of the time.
@@ -1098,14 +1112,35 @@ class TrackingWorker:
                 put_started = time.monotonic()
                 try:
                     output.put(item, timeout=0.05)
-                    if time.monotonic() - put_started > 0.001:
-                        # The tracking thread is behind: ease off preview
-                        # work until the queue drains again.
-                        self._pipeline_backpressure_until = put_started + 0.5
+                    self._observe_prepared_wait(time.monotonic() - put_started)
                     break
                 except queue.Full:
-                    self._pipeline_backpressure_until = time.monotonic() + 0.5
+                    self._enter_backpressure()
                     continue
+
+    def _observe_prepared_wait(self, wait_s: float) -> None:
+        """Track preparation-queue wait and throttle preview only under load.
+
+        The preparation queue intentionally holds one frame, so a healthy
+        tracking thread blocks ``put`` briefly on almost every hand-off.  Only
+        a sustained wait (an exponential moving average above the frame
+        budget) means the tracking thread is actually falling behind; single
+        jitter spikes must not cut the preview to a few frames per second.
+        """
+        wait = max(0.0, float(wait_s))
+        self._queue_wait_ema += (
+            wait - self._queue_wait_ema
+        ) * _BACKPRESSURE_WAIT_EMA_ALPHA
+        if self._queue_wait_ema > _BACKPRESSURE_ENTER_WAIT_S:
+            self._pipeline_backpressure = True
+        elif self._queue_wait_ema < _BACKPRESSURE_RELEASE_WAIT_S:
+            self._pipeline_backpressure = False
+
+    def _enter_backpressure(self) -> None:
+        self._pipeline_backpressure = True
+        self._queue_wait_ema = max(
+            self._queue_wait_ema, _BACKPRESSURE_ENTER_WAIT_S
+        )
 
     def _loop(self) -> None:
         input_queue = self._prepared_queue
@@ -1187,14 +1222,14 @@ class TrackingWorker:
             # advancing the schedule (which would lose the next colored frame).
             if image is not None:
                 now = time.monotonic()
-                if now + preview_interval * 0.25 >= next_preview:
+                if now + preview_interval * 0.5 >= next_preview:
                     # Advance the schedule from the previous tick instead of
                     # from ``now``.  Resetting to ``now + interval`` after
                     # preview work lets a few milliseconds of detection latency
                     # drift past the next 30 Hz camera frame whenever the
                     # source also runs at 30 Hz, cutting the real preview rate
                     # to ~20 updates/s.  The early window absorbs sub-frame
-                    # jitter from the decoder cadence.
+                    # jitter from the decoder cadence and detection hand-off.
                     next_preview += preview_interval
                     if next_preview <= now:
                         next_preview = now + preview_interval
