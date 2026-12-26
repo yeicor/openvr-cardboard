@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 
@@ -16,7 +17,7 @@ from openvrcardboard.markers import (
     MarkerDetection,
 )
 from openvrcardboard.mathutil import OPTICAL_TO_VIEW, rotate
-from openvrcardboard.overlay import OverlayStyle, put_text, text_size
+from openvrcardboard.overlay import LineOp, TextOp
 from openvrcardboard.pipeline import (
     FusionWorker,
     TrackingWorker,
@@ -371,7 +372,7 @@ def test_tracking_worker_stop_defers_tracker_close_when_inference_lingers():
     assert worker.hands is None
 
 
-def test_tracking_preview_mirrors_only_the_annotated_preview():
+def test_tracking_preview_mirrors_the_base_frame_and_keeps_camera_unmodified():
     image = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
     frame = CameraFrame(
         image=image,
@@ -755,13 +756,15 @@ def test_tracking_preview_draws_driver_pose_without_detections_and_mirrors_it():
     worker.start()
     try:
         preview = None
+        overlay_scene = None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            preview, _, sequence = state.preview()
+            preview, overlay_scene, _, sequence = state.preview_frame()
             if preview is not None and sequence > 0:
                 break
             time.sleep(0.01)
         assert preview is not None
+        assert overlay_scene is not None
         assert worker.markers is not None
         assert all(
             board["state"] == "LOST"
@@ -769,88 +772,50 @@ def test_tracking_preview_draws_driver_pose_without_detections_and_mirrors_it():
         )
         assert worker.preview_stats()["count"] >= 1
 
+        # The camera pixels stay unannotated; overlays are published as a
+        # vector scene that the desktop preview paints natively at display
+        # resolution.  The base image itself is flipped for the mirrored view.
+        assert np.array_equal(preview, image[:, ::-1])
+        assert overlay_scene.mirrored is True
+        assert (overlay_scene.width, overlay_scene.height) == (1280, 720)
+
         projected = scene._project(world_point)
         assert projected is not None
         u, v = projected[0]
         assert 100.0 < u < 1180.0
-        # The preview is mirrored after annotation: cyan driver axes appear at
-        # the horizontally flipped projection, not at the unmirrored one.
-        mirrored_u = 1280 - 1 - int(round(u))
-        cv = int(round(v))
-        cyan = np.array(DRIVER_AXIS_COLOR, dtype=np.uint8)
-        amber = np.array(RAW_AXIS_COLOR, dtype=np.uint8)
-
-        def has_color(cx, cy, color):
-            radius = 30
-            patch = preview[
-                max(0, cy - radius) : cy + radius + 1,
-                max(0, cx - radius) : cx + radius + 1,
-            ]
-            return bool(np.any(np.all(patch == color, axis=2)))
-
-        assert has_color(mirrored_u, cv, cyan)
-        assert not has_color(int(round(u)), cv, cyan)
-        assert not has_color(mirrored_u, cv, amber)
-
-        # The driver label is mirrored in position but not horizontally
-        # flipped (its glyphs still read left-to-right). Render the expected
-        # upright text directly with OpenCV at the mirrored box and compare
-        # it with the old whole-frame mirror, which reversed the glyphs.
-        import cv2
-
-        style = OverlayStyle.for_frame(preview)
-        label = "DRIVER HMD phone +35ms"
-        font_scale = style.font(0.70)
-        thickness = max(2, style.px(2))
-        scratch = np.zeros_like(preview)
-        origin_x, origin_y = put_text(
-            cv2,
-            scratch,
-            label,
-            (
-                int(round(u)) + style.px(8),
-                int(round(v)) - style.px(6),
-            ),
-            DRIVER_AXIS_COLOR,
-            font_scale=font_scale,
-            thickness=thickness,
-            style=style,
-        )
-        text_width, _height, _baseline = text_size(
-            cv2, label, font_scale, thickness
-        )
-        expected = np.zeros_like(preview)
-        cv2.putText(
-            expected,
-            label,
-            (
-                int(round(preview.shape[1] - 1 - origin_x - text_width)),
-                origin_y,
-            ),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale,
-            DRIVER_AXIS_COLOR,
-            thickness,
-            cv2.LINE_AA,
-        )
-        ys, xs = np.where(np.any(expected != 0, axis=2))
-        assert ys.size > 0
-        top, bottom = int(ys.min()), int(ys.max()) + 1
-        left, right = int(xs.min()), int(xs.max()) + 1
-        wrong = np.zeros_like(expected)
-        wrong[top:bottom, left:right] = cv2.flip(
-            expected[top:bottom, left:right], 1
-        )
-
-        def match(template):
-            mask = np.any(template != 0, axis=2)
-            return float(
-                np.mean(
-                    np.all(preview[mask] == template[mask], axis=1)
-                )
+        cyan_lines = [
+            op
+            for op in overlay_scene.ops
+            if isinstance(op, LineOp)
+            and op.color == DRIVER_AXIS_COLOR
+            and not op.arrow
+        ]
+        assert cyan_lines
+        assert any(
+            min(
+                math.hypot(op.start[0] - u, op.start[1] - v),
+                math.hypot(op.end[0] - u, op.end[1] - v),
             )
-
-        assert match(expected) > 0.85
-        assert match(wrong) < 0.5
+            < 2.0
+            for op in cyan_lines
+        )
+        assert not any(
+            isinstance(op, LineOp)
+            and op.color == RAW_AXIS_COLOR
+            and max(op.start[0], op.end[0]) >= 320
+            and max(op.start[1], op.end[1]) >= 120
+            for op in overlay_scene.ops
+        )
+        labels = [
+            op
+            for op in overlay_scene.ops
+            if isinstance(op, TextOp)
+            and op.text.startswith("DRIVER HMD phone +")
+            and op.text.endswith("ms")
+        ]
+        assert labels
+        assert labels[0].color == DRIVER_AXIS_COLOR
+        assert 0 <= labels[0].origin[0] < 1280
+        assert 0 <= labels[0].origin[1] < 720
     finally:
         worker.stop()

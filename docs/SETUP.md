@@ -289,6 +289,12 @@ through the packaged wrapper:
 The wrapper preloads the capture shim and points the OpenXR loader at the
 bundled runtime. Set `phone.capture_source` to `openxr` on the desktop first.
 
+The runtime is delivered prebuilt inside the AppImage and Linux portable
+package; no compiler or build environment is needed. The integration manager
+copies it to a stable app-owned directory, and `uv run openvrcardboard` source
+checkouts find either that installed runtime or a developer build in
+`out/openxr` automatically.
+
 The package also bundles Monado's Boost-licensed `openxr-simple-example` as a
 ready-to-run smoke test:
 
@@ -410,8 +416,10 @@ from behind; move it in front or adjust `camera.rotation`.
 
 #### Reading the preview overlay
 
-The preview is annotated at `ui.preview_fps` (30 Hz by default) and mirrored
-only afterward, so every overlay stays aligned with the displayed image.
+The preview is refreshed at `ui.preview_fps` (30 Hz by default). Overlay
+geometry is recorded in source-image coordinates and painted natively by the Qt
+preview over the (optionally mirrored) camera image, so labels and lines stay
+sharp at any camera or window resolution; glyphs stay upright when mirrored.
 Tracking and driver output continue to use the unmirrored capture frame at full
 rate.
 
@@ -850,7 +858,7 @@ ctest --test-dir driver/build --output-on-failure
 End-to-end tests run in Docker and need no SteamVR, camera or phone:
 
 ```bash
-scripts/build-openxr.sh              # Monado + loader + example + capture shim
+scripts/build-openxr-docker.sh        # portable Monado + loader + example + shim
 scripts/run-e2e.sh desktop            # full Python suite + hardware-free E2E
 scripts/run-e2e.sh android            # Kotlin tests + debug APK
 scripts/run-e2e.sh emulator           # recorded OpenXR emulator E2E (needs KVM)

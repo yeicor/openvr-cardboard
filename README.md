@@ -178,8 +178,9 @@ The app opens a window with a camera preview and status badges. The driver
 badge turns green when SteamVR answers on `127.0.0.1:39100`.
 
 The window stays deliberately simple: **Preview** is the live camera view,
-with any warnings or errors overlaid as compact rows with one-click solutions;
-everything else is in **Settings**. **Phone** holds pairing, paired-phone
+with camera annotations drawn natively at window resolution and any warnings or
+errors overlaid as translucent compact rows that collapse to a one-line icon
+count; everything else is in **Settings**. **Phone** holds pairing, paired-phone
 management and video; **Diagnostics** shows live status and logs. The top bar
 also has **Start/Stop tracking** and **Settings**, while **More** contains save
 configuration, About and Quit. Settings shows Camera, Tracking and Phone first;
@@ -624,15 +625,24 @@ fallback at runtime.
 
 ### OpenXR demo
 
-`openxr-simple-example` is pinned in `scripts/build-openxr.sh` and built with
-the rest of the OpenXR stack:
+The OpenXR stack (Monado, the Khronos loader, `openxr-simple-example` and the
+capture shim) is produced as a prebuilt portable runtime for Linux, so users do
+not need a compiler toolchain or build environment. The AppImage and Linux
+portable package embed it, and **Settings → OpenXR → Open integration manager…**
+installs a stable copy under the app config for both the packaged app and
+`uv run openvrcardboard` source checkouts.
+
+Developers can reproduce the portable runtime with Docker; it is extracted
+into `out/openxr`, which the source app also discovers automatically:
 
 ```bash
-scripts/build-openxr.sh
+scripts/build-openxr-docker.sh
 ```
 
-Linux packages install the demo as `openvrcardboard-demo`. On Windows CI builds
-it with CMake, SDL2 and the OpenXR loader from vcpkg:
+`openxr-simple-example` is pinned in `scripts/build-openxr.sh` (the
+in-container build step) and installed by Linux packages as
+`openvrcardboard-demo`. On Windows CI builds it with CMake, SDL2 and the
+OpenXR loader from vcpkg:
 
 ```powershell
 scripts\build_demo_windows.ps1
@@ -678,7 +688,7 @@ uv run --directory desktop pre-commit install --config ../.pre-commit-config.yam
 
 ```bash
 ctest --test-dir driver/build --output-on-failure
-scripts/build-openxr.sh                 # Monado + OpenXR loader + example + shim
+scripts/build-openxr-docker.sh          # portable Monado + loader + example + shim
 scripts/run-e2e.sh desktop              # full Python suite in Docker
 scripts/run-e2e.sh android              # Kotlin tests + debug APK
 scripts/run-e2e.sh emulator             # recorded OpenXR emulator E2E (needs KVM)

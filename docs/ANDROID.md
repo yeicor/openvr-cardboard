@@ -133,7 +133,7 @@ installs the APK, starts the real desktop app and Monado's
 `openxr-simple-example`, and records both screens:
 
 ```bash
-../scripts/build-openxr.sh
+../scripts/build-openxr-docker.sh
 ../scripts/run-e2e.sh emulator
 ```
 

@@ -45,6 +45,7 @@ def _print_state(state) -> None:
     payload["installed"] = bool(state.installed)
     for name in (
         "driver_present",
+        "openxr_runtime_present",
         "openxr_registered",
         "monado_configured",
         "openxr_manifest_present",

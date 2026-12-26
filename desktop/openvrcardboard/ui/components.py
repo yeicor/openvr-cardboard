@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..overlay import OverlayScene
 from . import theme
+from .overlay_painter import paint_overlay_scene
 
 TONE_ALIASES = {
     "good": "ok",
@@ -254,6 +256,60 @@ class StatCard(QFrame):
         self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
 
 
+class _PreviewCanvas(QLabel):
+    """QLabel-backed canvas that paints the base image and native overlays."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._scaled_pixmap: Optional[QPixmap] = None
+        self._target = QRectF()
+        self._scene: Optional[OverlayScene] = None
+
+    def set_surface(
+        self,
+        pixmap: QPixmap,
+        target: QRectF,
+        scene: Optional[OverlayScene],
+    ) -> None:
+        self._scaled_pixmap = pixmap
+        self._target = QRectF(target)
+        self._scene = scene
+        self.update()
+
+    def clear_surface(self) -> None:
+        self._scaled_pixmap = None
+        self._target = QRectF()
+        self._scene = None
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        # Let QLabel paint the styled preview background first.
+        super().paintEvent(event)
+        pixmap = self._scaled_pixmap
+        if pixmap is None or pixmap.isNull() or self._target.isEmpty():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(
+            int(round(self._target.left())),
+            int(round(self._target.top())),
+            pixmap,
+        )
+        paint_overlay_scene(painter, self._scene, self._target)
+        painter.end()
+
+
+def _fit_rect(source_width: int, source_height: int, area_width: int, area_height: int) -> QRectF:
+    if source_width <= 0 or source_height <= 0 or area_width <= 0 or area_height <= 0:
+        return QRectF()
+    scale = min(area_width / float(source_width), area_height / float(source_height))
+    width = max(1, int(round(source_width * scale)))
+    height = max(1, int(round(source_height * scale)))
+    x = (area_width - width) // 2
+    y = (area_height - height) // 2
+    return QRectF(float(x), float(y), float(width), float(height))
+
+
 class PreviewWidget(QFrame):
     """Camera viewport with placeholder, live badge and overlay widgets."""
 
@@ -265,7 +321,7 @@ class PreviewWidget(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(0)
-        self._image = QLabel(self)
+        self._image = _PreviewCanvas(self)
         self._image.setObjectName("previewLabel")
         self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image.setMinimumSize(200, 112)
@@ -289,6 +345,8 @@ class PreviewWidget(QFrame):
         self._placeholder_subtitle.setWordWrap(True)
         self._placeholder_subtitle.setObjectName("previewSubtitle")
         self._source_pixmap: Optional[QPixmap] = None
+        self._source_size: tuple[int, int] = (0, 0)
+        self._scene: Optional[OverlayScene] = None
         self._custom_overlays: list[tuple[QWidget, Qt.AlignmentFlag, int]] = []
 
     # -- API -----------------------------------------------------------
@@ -307,15 +365,24 @@ class PreviewWidget(QFrame):
     def layout_overlays(self) -> None:
         self._layout_overlays()
 
-    def set_frame(self, image: QImage) -> None:
+    def set_frame(
+        self, image: QImage, scene: Optional[OverlayScene] = None
+    ) -> None:
         self._source_pixmap = QPixmap.fromImage(image)
+        self._scene = scene
+        if scene is not None and scene.width > 0 and scene.height > 0:
+            self._source_size = (int(scene.width), int(scene.height))
+        else:
+            self._source_size = (image.width(), image.height())
         self._placeholder_title.hide()
         self._placeholder_subtitle.hide()
         self._rescale()
 
     def clear_frame(self) -> None:
         self._source_pixmap = None
-        self._image.clear()
+        self._scene = None
+        self._source_size = (0, 0)
+        self._image.clear_surface()
 
     def set_placeholder(self, title: str, subtitle: str = "") -> None:
         self._placeholder_title.setText(title)
@@ -354,12 +421,23 @@ class PreviewWidget(QFrame):
         size = self._image.size()
         if size.width() <= 1 or size.height() <= 1:
             return
+        source_width, source_height = self._source_size
+        if source_width <= 0 or source_height <= 0:
+            source_width, source_height = pixmap.width(), pixmap.height()
+        target = _fit_rect(
+            source_width,
+            source_height,
+            size.width(),
+            size.height(),
+        )
+        if target.isEmpty():
+            return
         scaled = pixmap.scaled(
-            size,
-            Qt.AspectRatioMode.KeepAspectRatio,
+            target.size().toSize(),
+            Qt.AspectRatioMode.IgnoreAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self._image.setPixmap(scaled)
+        self._image.set_surface(scaled, target, self._scene)
 
     def _layout_overlays(self) -> None:
         width = self._image.width()

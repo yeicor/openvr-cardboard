@@ -44,6 +44,8 @@ DARK: dict[str, Any] = {
     "info_soft": "rgba(100, 168, 245, 0.14)",
     "info_border": "rgba(100, 168, 245, 0.36)",
     "preview_bg": "#05090e",
+    "preview_issue_bg": "rgba(14, 20, 30, 0.80)",
+    "preview_issue_row_hover": "rgba(30, 42, 59, 0.62)",
     "scroll_handle": "#2d3c52",
     "mono": "#c8d4e3",
 }
@@ -80,6 +82,8 @@ LIGHT: dict[str, Any] = {
     "info_soft": "rgba(43, 115, 201, 0.10)",
     "info_border": "rgba(43, 115, 201, 0.30)",
     "preview_bg": "#111720",
+    "preview_issue_bg": "rgba(255, 255, 255, 0.84)",
+    "preview_issue_row_hover": "rgba(234, 240, 247, 0.72)",
     "scroll_handle": "#c5d0de",
     "mono": "#3f4d60",
 }
@@ -362,7 +366,7 @@ def stylesheet(dark: bool = True) -> str:
         border-radius: 12px;
     }}
     QFrame#previewIssues {{
-        background: {p['surface']};
+        background: {p['preview_issue_bg']};
         border: 1px solid {p['border']};
         border-radius: 12px;
     }}
@@ -382,7 +386,35 @@ def stylesheet(dark: bool = True) -> str:
         border-radius: 8px;
     }}
     QFrame#issueRow:hover {{
-        background: {p['surface_alt']};
+        background: {p['preview_issue_row_hover']};
+    }}
+    QLabel#issueCountBad {{
+        color: {p['danger']};
+        font-weight: 700;
+        font-size: 12px;
+    }}
+    QLabel#issueCountWarn {{
+        color: {p['warning']};
+        font-weight: 700;
+        font-size: 12px;
+    }}
+    QLabel#issueSummaryTitle {{
+        color: {p['text']};
+        font-weight: 600;
+        font-size: 12px;
+    }}
+    QPushButton#issueToggle {{
+        background: transparent;
+        border: none;
+        border-radius: 6px;
+        padding: 0px;
+        min-height: 0px;
+        color: {p['text_muted']};
+        font-weight: 700;
+    }}
+    QPushButton#issueToggle:hover {{
+        background: {p['surface_hover']};
+        color: {p['text']};
     }}
     QFrame#alertBanner {{
         border-radius: 10px;

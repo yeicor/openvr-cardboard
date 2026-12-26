@@ -207,8 +207,9 @@ def find_monado_service() -> Optional[Path]:
     if configured:
         add(Path(configured).expanduser())
     try:
-        from .integration import bundled_paths
+        from .integration import bundled_paths, openxr_installed_runtime
 
+        add(openxr_installed_runtime())
         _, bundled_openxr = bundled_paths()
         add(bundled_openxr)
     except Exception:  # pragma: no cover - import guard for partial installs
@@ -345,13 +346,17 @@ class MonadoService:
             self.service = find_monado_service()
         if self.service is None:
             raise MonadoServiceError(
-                "monado-service was not found; package the OpenXR runtime or "
-                "set OVRC_OPENXR_ROOT"
+                "monado-service was not found; install the bundled OpenXR "
+                "integration or set OVRC_OPENXR_ROOT"
             )
 
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        # Monado writes a pidfile into XDG_RUNTIME_DIR and falls back to a
+        # The portable runtime resolves its bundled dependencies through
+        # relative RUNPATHs; never inject its lib directory into
+        # LD_LIBRARY_PATH because host GPU/Vulkan drivers must keep using the
+        # system's own libraries. Monado writes a pidfile into
+        # XDG_RUNTIME_DIR and falls back to a
         # literal "~/.cache" (which it cannot open) when neither variable is
         # set, for example under a service manager or a bare container.
         cache_home = Path(

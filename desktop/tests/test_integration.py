@@ -83,9 +83,26 @@ def test_install_and_uninstall_restore_every_file(tmp_path):
     assert Path(state.driver_backup).parent == steamvr / ".openvrcardboard-backups"
     assert Path(state.driver_backup).is_dir()
     assert status(state_path).installed
+    runtime_tree = state_path.parent / "openxr" / "runtime"
+    assert state.openxr_runtime == str(runtime_tree)
+    assert (runtime_tree / "lib" / "libopenxr_monado.so").is_file()
+    assert (runtime_tree / "lib" / "libmonado.so.25").is_file()
+    manifest = json.loads(Path(state.openxr_manifest).read_text(encoding="utf-8"))
+    library_path = Path(manifest["runtime"]["library_path"])
+    assert library_path == runtime_tree / "lib" / "libopenxr_monado.so"
+    assert Path(manifest["runtime"]["MND_libmonado_path"]) == (
+        runtime_tree / "lib" / "libmonado.so.25"
+    )
     runtime = json.loads(active.read_text(encoding="utf-8"))
     assert runtime["runtime"]["name"] == "OpenVR Cardboard Monado"
     assert runtime["runtime"]["library_path"].endswith("libopenxr_monado.so")
+    # The stable copy is used even when the original bundle disappears, as it
+    # does when an AppImage mount is replaced.
+    import shutil
+
+    shutil.rmtree(tmp_path / "openxr")
+    assert status(state_path).openxr_runtime_present
+    assert Path(state.openxr_runtime, "lib", "libopenxr_monado.so").is_file()
     monado_payload = json.loads(monado.read_text(encoding="utf-8"))
     assert monado_payload["active"] == "remote"
     assert monado_payload["keep"] is True
@@ -117,6 +134,7 @@ def test_install_and_uninstall_restore_every_file(tmp_path):
     assert monado.read_text(encoding="utf-8") == '{"active": "other", "keep": true}'
     assert not (state_path.parent / "backups").exists()
     assert not (steamvr / ".openvrcardboard-backups").exists()
+    assert not (state_path.parent / "openxr").exists()
 
 
 def test_install_and_uninstall_openxr_without_steamvr_or_driver(tmp_path):
@@ -136,12 +154,15 @@ def test_install_and_uninstall_openxr_without_steamvr_or_driver(tmp_path):
     assert active.is_file()
     assert Path(state.openxr_active_runtime) == active
     assert state.openxr_manifest and Path(state.openxr_manifest).is_file()
+    assert Path(state.openxr_runtime, "lib", "libopenxr_monado.so").is_file()
     assert (config_home / "monado" / "config_v0.json").is_file()
     assert status(state_path).installed
+    assert status(state_path).openxr_runtime_present
 
     uninstall(state_path=state_path)
     assert not active.exists()
     assert not state.openxr_manifest or not Path(state.openxr_manifest).exists()
+    assert not Path(state.openxr_runtime).exists()
     assert not state_path.exists()
 
 

@@ -30,7 +30,7 @@ from .fusion import (
     build_driver_previews,
 )
 from .markers import BoardTracker
-from .overlay import MirroredTextCv2
+from .overlay import OverlayScene, SceneCv2
 from .pose_geometry import BodyObservation
 from .pose_tracking import (
     BodyTracker,
@@ -433,8 +433,8 @@ class TrackingWorker:
         self._preview_thread: Optional[threading.Thread] = None
         # Timestamp until which tracking is under load (the preparation queue
         # filled up).  The preview worker slows to a few updates per second
-        # while this is active so annotation/mirroring cannot steal the CPU
-        # and GIL budget that the 240 Hz tracking pipeline needs.
+        # while this is active so overlay recording and mirroring cannot steal
+        # the CPU and GIL budget that the 240 Hz tracking pipeline needs.
         self._pipeline_backpressure_until = 0.0
         self._last_preview_render = 0.0
         self._frame_models: dict[tuple, CameraModel] = {}
@@ -467,7 +467,7 @@ class TrackingWorker:
         return self._running
 
     def preview_stats(self) -> dict:
-        """Timing summary of the 30 Hz annotation/mirroring preview path."""
+        """Timing summary of the preview scene recording/mirroring path."""
         with self._preview_timing_lock:
             timings = sorted(float(value) for value in self._preview_timings)
         count = len(timings)
@@ -871,27 +871,32 @@ class TrackingWorker:
             except Exception:
                 driver_poses = None
         mirror = bool(getattr(self.config.camera, "mirror_preview", False))
-        mirror_cv2 = None
-        if mirror:
-            try:
-                import cv2
+        real_cv2: Any = None
+        try:
+            import cv2 as _cv2
 
-                mirror_cv2 = cv2
-            except ImportError:
-                pass
-        preview_cv2 = (
-            MirroredTextCv2(mirror_cv2) if mirror_cv2 is not None else None
+            real_cv2 = _cv2
+        except ImportError:
+            pass
+        try:
+            image_height, image_width = job.image.shape[:2]
+        except Exception:
+            image_width, image_height = 1280, 720
+        scene = OverlayScene(
+            width=int(image_width),
+            height=int(image_height),
+            mirrored=mirror,
         )
-        overlay = job.image.copy()
+        canvas = SceneCv2(scene, real_cv2)
         if self.markers is not None and (job.detections or driver_poses is not None):
             try:
                 self.markers.draw(
-                    overlay,
+                    job.image,
                     job.detections,
                     now=now,
                     driver_poses=driver_poses,
                     marker_devices=self._marker_devices,
-                    cv2_module=preview_cv2,
+                    cv2_module=canvas,
                     model=job.model,
                 )
             except Exception:
@@ -899,9 +904,9 @@ class TrackingWorker:
         if self.hands is not None and job.hands:
             try:
                 self.hands.draw(
-                    overlay,
+                    job.image,
                     job.hands,
-                    cv2_module=preview_cv2,
+                    cv2_module=canvas,
                     model=job.inference_model or job.model,
                 )
             except Exception:
@@ -909,30 +914,32 @@ class TrackingWorker:
         if self.body is not None and job.body is not None:
             try:
                 self.body.draw(
-                    overlay,
+                    job.image,
                     job.body,
-                    cv2_module=preview_cv2,
+                    cv2_module=canvas,
                     model=job.inference_model or job.model,
                 )
             except Exception:
                 pass
+        # The camera pixels stay unannotated.  Overlays are painted natively
+        # at widget resolution by the desktop preview from this vector scene;
+        # mirroring the base preview is still cheap with cv2.flip (or a numpy
+        # slice fallback) and keeps tracking on the physical camera frame.
         if mirror:
-            # Mirror the annotated preview so overlays remain aligned while
-            # tracking keeps using the unmirrored frame.  Text was queued by
-            # ``MirroredTextCv2`` and is replayed after the flip so glyphs stay
-            # readable instead of reversing. cv2.flip is ~20x faster than
-            # slicing + ascontiguousarray at 720p/1080p (0.1-0.5 ms versus
-            # 5-11 ms), which keeps the preview from stealing frame budget.
-            if mirror_cv2 is not None:
-                overlay = mirror_cv2.flip(overlay, 1)
-                if preview_cv2 is not None:
-                    try:
-                        preview_cv2.replay(overlay)
-                    except Exception:
-                        pass
+            if real_cv2 is not None:
+                try:
+                    preview_image = real_cv2.flip(job.image, 1)
+                except Exception:
+                    preview_image = np.ascontiguousarray(job.image[:, ::-1])
             else:
-                overlay = np.ascontiguousarray(overlay[:, ::-1])
-        self.state.set_preview(overlay, job.timestamp)
+                preview_image = np.ascontiguousarray(job.image[:, ::-1])
+        else:
+            preview_image = job.image.copy()
+        self.state.set_preview(
+            preview_image,
+            job.timestamp,
+            scene=scene if scene.ops else None,
+        )
         elapsed_ms = (time.perf_counter() - preview_started) * 1000.0
         with self._preview_timing_lock:
             self._preview_timings.append(elapsed_ms)
@@ -1086,11 +1093,12 @@ class TrackingWorker:
                 self.inference.inference_ms if self.inference is not None else 0.0
             )
 
-            # Drawing and publishing a 720p preview at 120 Hz costs more than
-            # marker detection.  The UI only refreshes at ``preview_fps``, so
-            # hand the annotated copy to a dedicated worker at that rate.
-            # The tracking thread never blocks on preview drawing/mirroring;
-            # only the newest pending preview is kept so the image stays fresh.
+            # Recording overlay primitives and publishing a 720p preview at
+            # 120 Hz costs more than marker detection.  The UI only refreshes
+            # at ``preview_fps``, so hand the job to a dedicated worker at that
+            # rate.  The tracking thread never blocks on preview recording or
+            # mirroring; only the newest pending preview is kept so the image
+            # stays fresh.
             # On the CUDA path ``image`` is only present at the preview
             # cadence, so frames without BGR are simply skipped without
             # advancing the schedule (which would lose the next colored frame).
@@ -1099,7 +1107,7 @@ class TrackingWorker:
                 if now + preview_interval * 0.25 >= next_preview:
                     # Advance the schedule from the previous tick instead of
                     # from ``now``.  Resetting to ``now + interval`` after
-                    # annotation lets a few milliseconds of detection latency
+                    # preview work lets a few milliseconds of detection latency
                     # drift past the next 30 Hz camera frame whenever the
                     # source also runs at 30 Hz, cutting the real preview rate
                     # to ~20 updates/s.  The early window absorbs sub-frame

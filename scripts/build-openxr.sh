@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Build the real OpenXR stack used by the recorded emulator E2E:
+# In-container builder for the real OpenXR stack:
 #
 #   * Monado with the remote driver and the null compositor
 #   * the Khronos OpenXR loader (a recent loader is needed by the example)
 #   * Monado's openxr-simple-example application
 #   * the OpenVR Cardboard OpenXR capture shim
 #
-# Everything is installed under out/openxr by default so the test harness can
-# find it without touching the system. Sources are cloned into out/openxr/src.
+# Normal builds and CI use scripts/build-openxr-docker.sh, which runs this
+# script inside docker/openxr.Dockerfile, makes the result portable with
+# scripts/make-openxr-portable.sh and extracts a ready-to-use tree.  This
+# script is only the in-container CMake build step and assumes all build
+# dependencies below are already installed; it is not a user-facing OpenXR
+# setup path.  Sources are cloned into <prefix>/src.
 #
 # Build dependencies on Debian/Ubuntu:
 #   ca-certificates build-essential cmake ninja-build pkg-config git \
@@ -19,8 +23,8 @@
 #   libxcb-dri3-dev libxcb-glx0-dev libudev-dev libusb-1.0-0-dev \
 #   zlib1g-dev libbsd-dev libsdl2-dev libjpeg-dev libpng-dev
 #
-# At run time the example also needs libSDL2, libvulkan1, Mesa's lavapipe
-# (mesa-vulkan-drivers) and Xvfb.
+# At run time the example uses the host SDL2/OpenGL/Vulkan stack (or the
+# bundled copy) and Xvfb or a desktop display.
 
 set -euo pipefail
 

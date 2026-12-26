@@ -6,7 +6,7 @@ drive the controllers, the runtime streams poses through Monado's remote
 driver, and the capture shim reports the example's stereo eye textures, grab
 action and haptics back to the desktop app.
 
-Skipped when ``scripts/build-openxr.sh`` has not produced a runtime.
+Skipped when ``scripts/build-openxr-docker.sh`` has not produced a runtime.
 """
 
 import io

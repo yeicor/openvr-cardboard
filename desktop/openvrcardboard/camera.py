@@ -1044,8 +1044,8 @@ class CameraCapture:
         # Keep the captured frame in its true camera orientation.  Marker,
         # hand and body tracking all work in the physical optical frame, so
         # mirroring here would invert handedness and break ArUco decoding.
-        # ``mirror_preview`` is applied only when publishing the annotated UI
-        # preview in the tracking pipeline.
+        # ``mirror_preview`` is applied only when publishing the UI preview
+        # frame in the tracking pipeline.
         with self._lock:
             if self._stop.is_set():
                 return

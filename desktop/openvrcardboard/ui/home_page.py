@@ -9,6 +9,8 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFrame,
+    QHBoxLayout,
+    QLabel,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -76,6 +78,8 @@ class HomePage(QWidget):
         super().__init__(parent)
         self._last_preview_sequence = -1
         self._busy = False
+        self._issues_minimized = False
+        self._issue_counts = {"bad": 0, "warn": 0}
         self.issue_rows: dict[str, IssueRow] = {}
         self._build_ui()
 
@@ -94,9 +98,41 @@ class HomePage(QWidget):
         self.issue_overlay.setObjectName("previewIssues")
         self.issue_overlay.setMaximumWidth(760)
         self.issue_overlay.setProperty("tone", "warn")
-        self._issue_layout = QVBoxLayout(self.issue_overlay)
-        self._issue_layout.setContentsMargins(6, 6, 6, 6)
+        self._issue_outer = QVBoxLayout(self.issue_overlay)
+        self._issue_outer.setContentsMargins(6, 5, 6, 6)
+        self._issue_outer.setSpacing(2)
+
+        self.issue_summary_bar = QWidget(self.issue_overlay)
+        self.issue_summary_bar.setObjectName("issueSummaryBar")
+        summary_layout = QHBoxLayout(self.issue_summary_bar)
+        summary_layout.setContentsMargins(4, 1, 0, 1)
+        summary_layout.setSpacing(8)
+        self.issue_title = QLabel("Needs attention", self.issue_summary_bar)
+        self.issue_title.setObjectName("issueSummaryTitle")
+        summary_layout.addWidget(self.issue_title)
+        summary_layout.addStretch(1)
+        self.issue_bad_count = QLabel("", self.issue_summary_bar)
+        self.issue_bad_count.setObjectName("issueCountBad")
+        self.issue_bad_count.setToolTip("Errors")
+        summary_layout.addWidget(self.issue_bad_count)
+        self.issue_warn_count = QLabel("", self.issue_summary_bar)
+        self.issue_warn_count.setObjectName("issueCountWarn")
+        self.issue_warn_count.setToolTip("Warnings")
+        summary_layout.addWidget(self.issue_warn_count)
+        self.minimize_button = QPushButton("−", self.issue_summary_bar)
+        self.minimize_button.setObjectName("issueToggle")
+        self.minimize_button.setFixedSize(22, 22)
+        self.minimize_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.minimize_button.setToolTip("Minimize warnings")
+        self.minimize_button.clicked.connect(self.toggle_minimized)
+        summary_layout.addWidget(self.minimize_button)
+        self._issue_outer.addWidget(self.issue_summary_bar)
+
+        self._issue_body = QWidget(self.issue_overlay)
+        self._issue_layout = QVBoxLayout(self._issue_body)
+        self._issue_layout.setContentsMargins(0, 0, 0, 0)
         self._issue_layout.setSpacing(2)
+        self._issue_outer.addWidget(self._issue_body)
         self.issue_overlay.hide()
         self.preview_widget.add_overlay(
             self.issue_overlay,
@@ -132,22 +168,23 @@ class HomePage(QWidget):
             tone="bad",
         )
         row.set_enabled(False)
+        self._issue_counts = {"bad": 1, "warn": 0}
         self._show_issue_rows([row], tone="bad")
 
     def _show_issues(self, issues) -> None:
         rows: list[IssueRow] = []
+        counts = {"bad": 0, "warn": 0}
         for item in issues:
             row = self._ensure_issue_row(item.id)
             row.update_item(item)
             row.set_enabled(not self._busy)
             rows.append(row)
-        tone = (
-            "bad"
-            if any(item.state == SETUP_STATE_BAD for item in issues)
-            else "warn"
-        )
+            state = getattr(item, "state", SETUP_STATE_WARN)
+            counts["bad" if state == SETUP_STATE_BAD else "warn"] += 1
+        tone = "bad" if counts["bad"] else "warn"
         if not issues:
             self.issue_overlay.hide()
+            self._set_minimized(False)
             for row in self.issue_rows.values():
                 self._issue_layout.removeWidget(row)
                 row.setParent(None)
@@ -155,6 +192,7 @@ class HomePage(QWidget):
             self.issue_rows.clear()
             self.preview_widget.layout_overlays()
             return
+        self._issue_counts = counts
         self._show_issue_rows(rows, tone=tone)
 
     def _show_issue_rows(self, rows: list[IssueRow], *, tone: str) -> None:
@@ -174,6 +212,7 @@ class HomePage(QWidget):
         for row in rows:
             self._issue_layout.addWidget(row)
             row.show()
+        self._update_issue_summary(tone)
         self.issue_overlay.setProperty("tone", tone)
         style = self.issue_overlay.style()
         if style is not None:
@@ -182,6 +221,44 @@ class HomePage(QWidget):
         self.issue_overlay.update()
         self.issue_overlay.show()
         self.preview_widget.layout_overlays()
+
+    def _update_issue_summary(self, tone: Optional[str] = None) -> None:
+        bad = int(self._issue_counts.get("bad", 0))
+        warn = int(self._issue_counts.get("warn", 0))
+        self.issue_bad_count.setText(f"✕ {bad}" if bad else "")
+        self.issue_bad_count.setVisible(bad > 0)
+        self.issue_warn_count.setText(f"⚠ {warn}" if warn else "")
+        self.issue_warn_count.setVisible(warn > 0)
+        self.issue_title.setVisible(not self._issues_minimized)
+        self._issue_body.setVisible(not self._issues_minimized)
+        self.minimize_button.setText("+" if self._issues_minimized else "−")
+        self.minimize_button.setToolTip(
+            "Expand warnings" if self._issues_minimized else "Minimize warnings"
+        )
+        self.issue_overlay.setMaximumWidth(760)
+        if self._issues_minimized:
+            self.issue_summary_bar.adjustSize()
+            compact_width = max(
+                68, int(self.issue_summary_bar.sizeHint().width()) + 12
+            )
+            self.issue_overlay.setMaximumWidth(compact_width)
+        if tone is not None:
+            self.issue_overlay.setProperty("tone", tone)
+
+    def toggle_minimized(self) -> None:
+        self._set_minimized(not self._issues_minimized)
+
+    def _set_minimized(self, minimized: bool) -> None:
+        minimized = bool(minimized)
+        if minimized == self._issues_minimized:
+            return
+        self._issues_minimized = minimized
+        self._update_issue_summary()
+        self.issue_overlay.adjustSize()
+        self.preview_widget.layout_overlays()
+
+    def is_issue_overlay_minimized(self) -> bool:
+        return self._issues_minimized
 
     def _ensure_issue_row(self, item_id: str) -> IssueRow:
         row = self.issue_rows.get(item_id)
@@ -246,6 +323,7 @@ class HomePage(QWidget):
         sequence: int,
         *,
         max_width: Optional[int] = None,
+        scene=None,
     ) -> None:
         if image is None:
             if sequence != self._last_preview_sequence:
@@ -258,7 +336,7 @@ class HomePage(QWidget):
         qimage = _numpy_to_qimage(image, max_width=max_width)
         if qimage is None:
             return
-        self.preview_widget.set_frame(qimage)
+        self.preview_widget.set_frame(qimage, scene)
 
 
 __all__ = ["HomePage"]

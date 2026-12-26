@@ -11,8 +11,8 @@ motion, grabbing and haptics all happen in the real OpenXR application.
 The harness is deliberately self-contained: every step, log and recording is
 written to the artifact directory so a failed run can be diagnosed without
 re-running it. It expects Linux, KVM (unless an emulator is already running),
-Android SDK platform-tools, ffmpeg, Xvfb, xdotool and an OpenXR stack built by
-``scripts/build-openxr.sh``.
+Android SDK platform-tools, ffmpeg, Xvfb, xdotool and the portable OpenXR
+runtime produced by ``scripts/build-openxr-docker.sh``.
 """
 
 from __future__ import annotations
@@ -365,8 +365,8 @@ class EmulatorE2E:
         prefix = self.config.openxr_prefix or find_openxr_prefix()
         if prefix is None:
             raise E2EError(
-                "the OpenXR runtime was not found. Build it first with\n"
-                "  scripts/build-openxr.sh\n"
+                "the OpenXR runtime was not found. Produce it first with\n"
+                "  scripts/build-openxr-docker.sh\n"
                 "or point OVRC_OPENXR_ROOT at an installed runtime."
             )
         _log(f"OpenXR runtime: {Path(prefix).resolve()}")

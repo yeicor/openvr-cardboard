@@ -57,7 +57,7 @@ duplicated mono image.
 | `openvrcardboard-camera` | `CameraCapture` | Read newest webcam frame, retry on failure |
 | `openvrcardboard-capture` | `TrackingWorker` | Wait for the next camera frame, grayscale + ArUco corner detection, hand off to the solver |
 | `openvrcardboard-tracking` | `TrackingWorker` | Finish board PnP/EKF updates and inference publication for each prepared frame |
-| `openvrcardboard-preview` | `TrackingWorker` | Annotate and mirror the latest preview frame at `ui.preview_fps` without blocking tracking |
+| `openvrcardboard-preview` | `TrackingWorker` | Record the overlay vector scene and mirror the latest preview image at `ui.preview_fps` without blocking tracking |
 | `openvrcardboard-gamepad` | `GamepadManager` | Poll pygame pads, scan for hot-plug every 1 s |
 | `openvrcardboard-phone-imu` | `PhoneImuReceiver` | Receive IMU, order packets, answer clock pings |
 | `openvrcardboard-phone-camera` | `PhoneCameraReceiver` | Authenticate the phone camera socket, accept H.264 frames, publish an ordered bounded FIFO |
@@ -79,8 +79,11 @@ decoded frames (eight entries) with condition-variable wakeups: bursts from
 MediaCodec or the network are consumed in order at 240 FPS without being
 conflated, while the oldest pending frames are discarded if tracking falls
 behind so latency stays bounded. The capture/prepare thread hands at most one
-prepared frame at a time to the tracking thread; preview annotation runs on its
-own latest-job worker and throttles itself under tracking backpressure.
+prepared frame at a time to the tracking thread; preview overlay recording and
+image mirroring run on their own latest-job worker and throttle themselves under
+tracking backpressure. The camera pixels stay unannotated: the desktop preview
+paints the recorded vector scene natively over the mirrored image with
+`QPainter`, so overlays stay sharp at any camera or window resolution.
 
 On Linux/Windows with the optional `openvrcardboard._cuda` extension and an
 NVIDIA GPU, `PhoneCameraReceiver` selects `_CudaH264Decoder` instead of the
@@ -273,10 +276,11 @@ velocity is not extrapolated through the ambiguity.
 Because OpenCV releases the GIL inside `detectMarkers`, corner preparation and
 PnP/EKF solving genuinely overlap: at 720p the two stages each fit inside a
 4.17 ms frame budget even though their serialized sum is about 5 ms, which is
-what sustains 240 FPS. Annotated and mirrored preview rendering is submitted at
-`ui.preview_fps` to a separate latest-job worker. The tracking thread only
-publishes snapshots, so drawing text, projecting driver pose overlays and
-mirroring the image cannot add latency to pose updates.
+what sustains 240 FPS. Preview overlay scene recording and image mirroring are
+submitted at `ui.preview_fps` to a separate latest-job worker. The tracking
+thread only publishes snapshots, so recording labels, projecting driver pose
+overlays and mirroring the image cannot add latency to pose updates; the Qt
+thread renders the vector scene at the widget's native resolution.
 
 ### Hands
 

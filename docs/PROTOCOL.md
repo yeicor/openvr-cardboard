@@ -479,8 +479,9 @@ sequence instead of polling the newest frame, so a network or MediaCodec burst
 at 240 FPS is consumed in order without being conflated; if tracking falls far
 behind, the oldest pending frames are discarded to keep latency bounded.
 Marker corner preparation and PnP/EKF solving run as two pipelined stages, and
-annotated/mirrored preview rendering runs on a separate worker so it cannot
-stall tracking. The CUDA path requests BGR only at `ui.preview_fps` and the
+preview overlay scene recording and mirroring run on a separate worker so they
+cannot stall tracking; the Qt preview paints the vector scene natively. The CUDA
+path requests BGR only at `ui.preview_fps` and the
 MediaPipe RGB plane only at `tracking.mediapipe_max_fps` while hands/body
 tracking is enabled; gray, detection gray and brightness stay full-rate.
 

@@ -2094,7 +2094,7 @@ class SettingsDialog(QDialog):
 
         preview = section(
             "Preview pipeline",
-            "Advanced: resolution and frame cap of the annotated camera preview.",
+            "Advanced: resolution and frame cap of the camera preview.",
         )
         preview.row(
             "Preview width",

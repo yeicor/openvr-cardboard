@@ -125,6 +125,23 @@ def test_stack_start_timeout_stops_service_and_records_error(tmp_path, monkeypat
     assert "did not become ready" in stats.error
 
 
+def test_find_openxr_prefix_prefers_the_installed_stable_runtime(
+    tmp_path, monkeypatch
+):
+    config_dir = tmp_path / "config" / "openvrcardboard"
+    runtime = config_dir / "openxr" / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin" / "openxr-example").write_text("", encoding="utf-8")
+    (runtime / "bin" / "monado-service").write_text("", encoding="utf-8")
+    monkeypatch.delenv("OVRC_OPENXR_ROOT", raising=False)
+    monkeypatch.setenv("OPENVRCARDBOARD_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(
+        stack_module, "_repository_root", lambda: tmp_path / "repo"
+    )
+
+    assert stack_module.find_openxr_prefix() == runtime.resolve()
+
+
 def _make_icd_dir(tmp_path):
     directory = tmp_path / "icd.d"
     directory.mkdir()

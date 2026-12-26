@@ -197,17 +197,10 @@ def _bundled_openxr_prefix() -> Optional[Path]:
 
 
 def _missing_openxr_guidance() -> str:
-    command = integration.openxr_build_command()
-    if command:
-        return (
-            "The bundled OpenXR runtime files are missing. Build them from the "
-            f"source tree with: {command} (or use the portable Linux package). "
-            "Then open the integration dialog and register the runtime."
-        )
     return (
         "The bundled OpenXR runtime files are missing. Install the complete "
-        "portable Linux package, then open the integration dialog and register "
-        "the runtime."
+        "portable Linux package that includes the runtime, then open the "
+        "integration dialog and register it."
     )
 
 

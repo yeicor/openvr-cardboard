@@ -22,9 +22,11 @@ env:
 jobs:
   openxr-runtime:
     name: OpenXR runtime
-    # Keep this on the same Ubuntu release as docker/desktop.Dockerfile. The
-    # runtime is built here and executed inside the desktop and emulator test
-    # environments, so their glibc and shared-library SONAMEs must match.
+    # The runtime is built in a pinned Ubuntu 22.04 Docker image with
+    # third-party shared libraries bundled and relative RUNPATHs; glibc,
+    # compiler runtime and graphics drivers come from the host. The resulting
+    # tree runs on any reasonably modern Linux distribution, including the
+    # Ubuntu 24.04 test/package runners and the Android emulator.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -35,23 +37,52 @@ jobs:
         uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
           path: out/openxr
-          key: ${{ runner.os }}-24.04-openxr-${{ hashFiles('scripts/build-openxr.sh', 'shim/openxr_capture_shim.c') }}
+          key: ${{ runner.os }}-openxr-portable-${{ hashFiles('docker/openxr.Dockerfile', 'scripts/build-openxr.sh', 'scripts/make-openxr-portable.sh', 'scripts/build-openxr-docker.sh', 'shim/openxr_capture_shim.c') }}
 
-      - name: Install build dependencies
+      - name: Build portable Monado, OpenXR loader, example and capture shim
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ca-certificates build-essential cmake ninja-build pkg-config git \
-            libeigen3-dev libvulkan-dev vulkan-tools glslang-tools \
-            libgl1-mesa-dev libglu1-mesa-dev libx11-dev libx11-xcb-dev \
-            libxrandr-dev libxinerama-dev \
-            libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
-            libxcb-xinerama0-dev libxcb-present-dev libxcb-sync-dev \
-            libxcb-dri3-dev libxcb-glx0-dev libudev-dev libusb-1.0-0-dev \
-            zlib1g-dev libbsd-dev libsdl2-dev libjpeg-dev libpng-dev
+          if [ ! -f out/openxr/.portable ] || [ ! -x out/openxr/bin/monado-service ]; then
+            scripts/build-openxr-docker.sh --jobs 4
+          fi
 
-      - name: Build Monado, OpenXR loader, example and capture shim
-        run: scripts/build-openxr.sh --jobs 4
+      - name: Verify portable runtime
+        run: |
+          test -x out/openxr/bin/monado-service
+          test -x out/openxr/bin/openxr-example
+          test -f out/openxr/lib/libopenxr_monado.so
+          test -f out/openxr/lib/libovrc_xr_capture.so
+          test -f out/openxr/share/openxr/1/openxr_monado.json
+          # Host-provided runtime/graphics libraries must not be bundled.
+          for bundled in \
+            out/openxr/lib/libstdc++.so.* \
+            out/openxr/lib/libgcc_s.so.* \
+            out/openxr/lib/libvulkan.so.* \
+            out/openxr/lib/libGL.so.* \
+            out/openxr/lib/libGLX.so.* \
+            out/openxr/lib/libEGL.so.* \
+            out/openxr/lib/libGLES*.so.* \
+            out/openxr/lib/libOpenGL.so.* \
+            out/openxr/lib/libGLdispatch.so.* \
+            out/openxr/lib/libGLU.so.* \
+            out/openxr/lib/libdrm.so.* \
+            out/openxr/lib/libgbm.so.*; do
+            if [ -e "$bundled" ]; then
+              echo "host-provided library must not be bundled: $bundled" >&2
+              exit 1
+            fi
+          done
+          # Every dependency must resolve; bundled ones use relative RUNPATHs.
+          for binary in out/openxr/bin/monado-service out/openxr/bin/openxr-example; do
+            if ldd "$binary" | grep 'not found'; then
+              echo "unresolved shared library in $binary" >&2
+              exit 1
+            fi
+            if readelf -d "$binary" | grep -q '(RPATH)'; then
+              echo "portable binary must use RUNPATH, not RPATH: $binary" >&2
+              exit 1
+            fi
+            readelf -d "$binary" | grep -q '(RUNPATH)'
+          done
 
       - name: Package runtime
         run: |
@@ -123,7 +154,8 @@ jobs:
   desktop:
     name: Desktop tests
     needs: openxr-runtime
-    # docker/desktop.Dockerfile is Ubuntu 24.04, matching the runtime build.
+    # The portable runtime runs on this runner and in docker/desktop.Dockerfile
+    # (both Ubuntu 24.04).
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -343,8 +375,8 @@ jobs:
     needs:
       - android
       - openxr-runtime
-    # The runtime binary from the build job runs directly on this host, so use
-    # the same Ubuntu release as the build job and the desktop container.
+    # The portable runtime from the build job runs directly on this Ubuntu
+    # 24.04 host.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -460,9 +492,8 @@ jobs:
     needs:
       - driver-linux
       - openxr-runtime
-    # The bundled Monado runtime is built on Ubuntu 24.04. Keep the packaging
-    # runner on the same release so the frozen app and the runtime agree on
-    # their shared-library SONAMEs.
+    # The bundled OpenXR runtime is portable across modern Linux desktops;
+    # this runner builds the frozen app and AppImage around it.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

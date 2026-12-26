@@ -1086,13 +1086,29 @@ class MainWindow(QMainWindow):
     def _refresh_preview(self) -> None:
         if self._closing or self.pages.currentWidget() is not self.home_page:
             return
-        image, _, sequence = self.runtime.state.preview()
+        state = self.runtime.state
+        image, _, sequence = state.preview()
+        scene = None
+        get_scene = getattr(state, "preview_scene", None)
+        if callable(get_scene) and image is not None:
+            scene_value, scene_sequence = get_scene()
+            if scene_sequence != sequence:
+                # A new frame was published between the two reads; re-read
+                # once so the overlay scene matches the image it belongs to.
+                image, _, sequence = state.preview()
+                scene_value, scene_sequence = get_scene()
+            scene = scene_value if scene_sequence == sequence else None
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
             max_width = int(getattr(ui_config, "preview_width", 560) or 0)
         except (TypeError, ValueError):
             max_width = 0
-        self.home_page.update_preview(image, sequence, max_width=max_width or None)
+        self.home_page.update_preview(
+            image,
+            sequence,
+            max_width=max_width or None,
+            scene=scene,
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True

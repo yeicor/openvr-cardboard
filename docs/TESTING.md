@@ -166,11 +166,11 @@ This is the recorded end-to-end run: a real Android emulator displays the live
 stereo output of Monado's `openxr-simple-example`, driven by the real desktop
 app. It is not a mock and does not use a prerecorded video.
 
-First build the pinned OpenXR stack (Monado with the remote driver and null
-compositor, the Khronos loader, the example and the capture shim):
+First produce the portable OpenXR stack (Monado with the remote driver and null
+compositor, the Khronos loader, the example and the capture shim) in Docker:
 
 ```bash
-scripts/build-openxr.sh                 # installs under out/openxr
+scripts/build-openxr-docker.sh          # extracts to out/openxr
 scripts/run-e2e.sh emulator
 OVRC_E2E_DURATION=25 scripts/run-e2e.sh emulator
 ```
@@ -277,7 +277,7 @@ python3 scripts/emulator_e2e.py --artifacts artifacts/emulator-e2e
 
 | Job | What it runs | Published artifact |
 | --- | --- | --- |
-| `openxr-runtime` | Pinned Monado + loader + example + shim build | `openxr-runtime` |
+| `openxr-runtime` | Portable Monado + loader + example + shim build in Docker | `openxr-runtime` |
 | `driver-linux` | CMake build + CTest | `driver-linux-x64` |
 | `driver-windows` | Visual Studio build + CTest | `driver-windows-x64` |
 | `desktop` | Full container Python suite with JUnit and OpenXR integration | `desktop-test-results` |
@@ -289,9 +289,10 @@ python3 scripts/emulator_e2e.py --artifacts artifacts/emulator-e2e
 | `package-windows` | Frozen onedir app + driver, portable zip and Inno Setup `.exe` | `package-windows` |
 | `demo-windows` | `openxr-simple-example` built with vcpkg and VS 2022 | `demo-windows` |
 
-The OpenXR runtime is built on an Ubuntu 24.04 runner. The desktop container
-and the emulator runner use the same release, so the runtime binaries see the
-same C library and shared-library SONAMEs in every job.
+The OpenXR runtime is built in a pinned Ubuntu 22.04 Docker image with bundled
+third-party libraries and relative RUNPATHs; glibc, the C/C++ runtime and GPU
+driver libraries come from the host. The artifact therefore runs unchanged on
+the Ubuntu 24.04 desktop container, GitHub runners and most Linux desktops.
 
 The emulator job uses a GitHub-hosted Linux runner with KVM, the API 34
 `google_apis` x86_64 image and the same harness as the Docker target

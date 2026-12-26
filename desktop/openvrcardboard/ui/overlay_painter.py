@@ -1,0 +1,212 @@
+"""Native QPainter renderer for camera overlay scenes.
+
+The tracking pipeline records OpenCV-style drawing primitives into an
+:class:`~openvrcardboard.overlay.OverlayScene` without touching the camera
+pixels.  This renderer projects those vector primitives onto the preview
+widget at its actual display resolution: antialiased shapes, pen widths and
+text glyphs are rasterised natively by Qt, so annotations stay sharp whether
+the camera runs at 720p, 1080p or 4K.
+"""
+
+from __future__ import annotations
+
+import math
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+
+from ..overlay import (
+    CircleOp,
+    LineOp,
+    OverlayScene,
+    PolylineOp,
+    RectOp,
+    TextOp,
+)
+
+# OpenCV's Hershey Simplex at scale 1.0 is close to a 25 px sans-serif font.
+FONT_PIXELS_PER_SCALE = 25.0
+FONT_FAMILY = "DejaVu Sans"
+ARROW_ANGLE_RAD = 0.45
+
+
+def _qcolor(color: tuple[int, int, int]) -> QColor:
+    """Convert an OpenCV BGR triple to an RGB ``QColor``."""
+    return QColor(int(color[2]), int(color[1]), int(color[0]))
+
+
+def _pen(color: QColor, width: float) -> QPen:
+    pen = QPen(color)
+    pen.setWidthF(max(1.0, float(width)))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def paint_overlay_scene(
+    painter: QPainter,
+    scene: OverlayScene | None,
+    target: QRectF,
+    *,
+    font_family: str = FONT_FAMILY,
+) -> None:
+    """Paint ``scene`` inside ``target`` (the letterboxed camera rectangle)."""
+    if scene is None or not scene.ops or target.width() <= 0 or target.height() <= 0:
+        return
+    source_width = max(1, int(scene.width))
+    source_height = max(1, int(scene.height))
+    sx = float(target.width()) / source_width
+    sy = float(target.height()) / source_height
+    # The camera aspect ratio is preserved, so sx and sy are within a rounding
+    # pixel of each other.  Use the mean for radially symmetric sizes.
+    scale = (sx + sy) * 0.5
+    mirrored = bool(scene.mirrored)
+
+    def map_x(x: float) -> float:
+        if mirrored:
+            x = source_width - 1.0 - x
+        return target.left() + float(x) * sx
+
+    def map_y(y: float) -> float:
+        return target.top() + float(y) * sy
+
+    def map_point(point: tuple[float, float]) -> QPointF:
+        return QPointF(map_x(point[0]), map_y(point[1]))
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+
+    for op in scene.ops:
+        if isinstance(op, LineOp):
+            _paint_line(painter, op, map_point, scale)
+        elif isinstance(op, PolylineOp):
+            _paint_polyline(painter, op, map_point, scale)
+        elif isinstance(op, CircleOp):
+            _paint_circle(painter, op, map_x, map_y, scale)
+        elif isinstance(op, RectOp):
+            _paint_rect(painter, op, map_x, map_y, scale)
+        elif isinstance(op, TextOp):
+            _paint_text(
+                painter,
+                op,
+                scene,
+                target,
+                sx,
+                sy,
+                mirrored,
+                font_family,
+            )
+
+    painter.restore()
+
+
+def _paint_line(painter: QPainter, op: LineOp, map_point, scale: float) -> None:
+    color = _qcolor(op.color)
+    width = max(1.0, float(op.thickness) * scale)
+    painter.setPen(_pen(color, width))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    start = map_point(op.start)
+    end = map_point(op.end)
+    painter.drawLine(start, end)
+    if not op.arrow:
+        return
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    length = math.hypot(dx, dy)
+    if length < 0.5:
+        return
+    tip = max(2.0, length * max(0.01, min(1.0, float(op.tip_length))))
+    angle = math.atan2(dy, dx)
+    for offset in (ARROW_ANGLE_RAD, -ARROW_ANGLE_RAD):
+        barb = QPointF(
+            end.x() - tip * math.cos(angle + offset),
+            end.y() - tip * math.sin(angle + offset),
+        )
+        painter.drawLine(end, barb)
+
+
+def _paint_polyline(
+    painter: QPainter, op: PolylineOp, map_point, scale: float
+) -> None:
+    if len(op.points) < 2:
+        return
+    color = _qcolor(op.color)
+    painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    polygon = QPolygonF([map_point(point) for point in op.points])
+    if op.closed:
+        painter.drawPolygon(polygon)
+    else:
+        painter.drawPolyline(polygon)
+
+
+def _paint_circle(
+    painter: QPainter, op: CircleOp, map_x, map_y, scale: float
+) -> None:
+    color = _qcolor(op.color)
+    cx = map_x(op.center[0])
+    cy = map_y(op.center[1])
+    radius = max(0.5, float(op.radius) * scale)
+    rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+    if op.thickness < 0:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+    else:
+        painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(rect)
+
+
+def _paint_rect(
+    painter: QPainter, op: RectOp, map_x, map_y, scale: float
+) -> None:
+    color = _qcolor(op.color)
+    x1 = map_x(op.start[0])
+    y1 = map_y(op.start[1])
+    x2 = map_x(op.end[0])
+    y2 = map_y(op.end[1])
+    rect = QRectF(
+        min(x1, x2),
+        min(y1, y2),
+        abs(x2 - x1),
+        abs(y2 - y1),
+    )
+    if op.thickness < 0:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+    else:
+        painter.setPen(_pen(color, max(1.0, float(op.thickness) * scale)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRect(rect)
+
+
+def _paint_text(
+    painter: QPainter,
+    op: TextOp,
+    scene: OverlayScene,
+    target: QRectF,
+    sx: float,
+    sy: float,
+    mirrored: bool,
+    font_family: str,
+) -> None:
+    pixel_size = max(1, int(round(float(op.font_scale) * FONT_PIXELS_PER_SCALE * sy)))
+    font = QFont(font_family)
+    font.setPixelSize(pixel_size)
+    font.setWeight(QFont.Weight.DemiBold)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    painter.setFont(font)
+    color = _qcolor(op.color)
+    painter.setPen(color)
+    if mirrored:
+        source_x = scene.width - 1.0 - float(op.origin[0]) - float(op.width)
+    else:
+        source_x = float(op.origin[0])
+    x = target.left() + source_x * sx
+    y = target.top() + float(op.origin[1]) * sy
+    painter.drawText(QPointF(x, y), op.text)
+
+
+__all__ = ["FONT_FAMILY", "FONT_PIXELS_PER_SCALE", "paint_overlay_scene"]

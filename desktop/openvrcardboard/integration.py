@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import sys
 import time
@@ -31,6 +30,7 @@ from .config import default_config_dir
 DRIVER_NAME = "openvrcardboard"
 BACKUP_DIRNAME = ".openvrcardboard-backups"
 OPENXR_MANIFEST_NAME = "openvrcardboard_runtime.json"
+OPENXR_RUNTIME_DIRNAME = "runtime"
 DEFAULT_OPENXR_VIEW_WIDTH = 2400
 DEFAULT_OPENXR_VIEW_HEIGHT = 1080
 DEFAULT_OPENXR_REMOTE_PORT = 4242
@@ -213,6 +213,7 @@ class InstallState:
     driver: str = ""
     driver_backup: str = ""
     openxr_manifest: str = ""
+    openxr_runtime: str = ""
     openxr_active_runtime: str = ""
     openxr_active_backup: str = ""
     monado_config: str = ""
@@ -242,6 +243,13 @@ class InstallState:
         return bool(
             self.driver
             and _is_our_driver(Path(self.driver).expanduser())
+        )
+
+    @property
+    def openxr_runtime_present(self) -> bool:
+        return bool(
+            self.openxr_runtime
+            and _is_openxr_runtime(Path(self.openxr_runtime).expanduser())
         )
 
     @property
@@ -296,6 +304,7 @@ class InstallState:
         return bool(
             self.installed
             or self.openxr_manifest_present
+            or self.openxr_runtime_present
             or self.driver_backup_present
             or self.openxr_active_backup_present
             or self.monado_config_backup_present
@@ -307,6 +316,7 @@ class InstallState:
         for name in (
             "installed",
             "driver_present",
+            "openxr_runtime_present",
             "openxr_registered",
             "monado_configured",
             "openxr_manifest_present",
@@ -519,6 +529,21 @@ def _install_driver(
 # ---------------------------------------------------------------------------
 # OpenXR
 # ---------------------------------------------------------------------------
+def _is_openxr_runtime(path: Path) -> bool:
+    """True when *path* is a self-contained copied OpenXR runtime tree."""
+    return (
+        path.is_dir()
+        and (path / "lib" / "libopenxr_monado.so").is_file()
+    )
+
+
+def openxr_installed_runtime(state_path: Optional[Path] = None) -> Optional[Path]:
+    """Return the app-owned stable OpenXR runtime copy when present."""
+    path = Path(state_path).expanduser() if state_path else default_state_path()
+    runtime = path.parent / "openxr" / OPENXR_RUNTIME_DIRNAME
+    return runtime if _is_openxr_runtime(runtime) else None
+
+
 def _pick_openxr_library(prefix: Path) -> Path:
     candidates = [
         prefix / "lib" / "libopenxr_monado.so",
@@ -528,8 +553,7 @@ def _pick_openxr_library(prefix: Path) -> Path:
         if candidate.is_file():
             return candidate
     raise IntegrationError(
-        f"no Monado OpenXR runtime library under {prefix}; "
-        "build it with scripts/build-openxr.sh"
+        f"no Monado OpenXR runtime library under {prefix}"
     )
 
 
@@ -596,6 +620,49 @@ def _monado_config(
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
+def _copy_openxr_runtime(source: Path, destination: Path) -> None:
+    """Copy the bundled runtime to the app-owned stable location.
+
+    The AppImage is mounted at a new temporary path on every launch, so the
+    OpenXR manifest must never point into the packaged folder.  Copy the
+    runtime once, like the SteamVR driver, and point all generated files at
+    this stable tree instead.
+    """
+    if source.resolve() == destination.resolve():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / f".{destination.name}-staging-{os.getpid()}"
+    previous = destination.parent / f".{destination.name}-previous-{os.getpid()}"
+    for path in (staging, previous):
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    try:
+        shutil.copytree(
+            source,
+            staging,
+            symlinks=False,
+            ignore=shutil.ignore_patterns(
+                "src", "build", ".git", "__pycache__", "*.pyc"
+            ),
+        )
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    moved_original = False
+    try:
+        if destination.exists():
+            destination.rename(previous)
+            moved_original = True
+        staging.rename(destination)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        if moved_original and not destination.exists() and previous.exists():
+            previous.rename(destination)
+        raise
+    if previous.exists():
+        shutil.rmtree(previous, ignore_errors=True)
+
+
 def _install_openxr(
     prefix: Path,
     config_home: Path,
@@ -605,10 +672,14 @@ def _install_openxr(
     view_height: int,
     remote_port: int,
     state_file: Path,
-    manifest_text: Optional[str] = None,
 ) -> tuple[str, str, str, str, str]:
-    if manifest_text is None:
-        manifest_text = _runtime_manifest(prefix)
+    runtime_destination = (
+        state_file.parent / "openxr" / OPENXR_RUNTIME_DIRNAME
+    )
+    _copy_openxr_runtime(prefix, runtime_destination)
+    state.openxr_runtime = str(runtime_destination)
+    state.save(state_file)
+    manifest_text = _runtime_manifest(runtime_destination)
     # Keep the generated descriptor next to the integration record. In the
     # app's default configuration this is the same user config directory as
     # before, while custom state locations and tests stay self-contained.
@@ -890,6 +961,38 @@ def _detect_state(
     if found_manifest is not None:
         state.openxr_manifest = str(found_manifest)
 
+    runtime_candidates: list[Path] = []
+    for value in (
+        state.openxr_runtime,
+        str(state_file.parent / "openxr" / OPENXR_RUNTIME_DIRNAME),
+    ):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate not in runtime_candidates:
+                runtime_candidates.append(candidate)
+    try:
+        default_runtime = (
+            default_config_dir() / "openxr" / OPENXR_RUNTIME_DIRNAME
+        )
+        if default_runtime not in runtime_candidates:
+            runtime_candidates.append(default_runtime)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    found_runtime = next(
+        (
+            candidate
+            for candidate in runtime_candidates
+            if _is_openxr_runtime(candidate)
+        ),
+        None,
+    )
+    if found_runtime is not None:
+        state.openxr_runtime = str(found_runtime)
+    elif state.openxr_runtime and not _path_present(
+        Path(state.openxr_runtime).expanduser()
+    ):
+        state.openxr_runtime = ""
+
     # -- Monado remote configuration ------------------------------------
     default_monado = xdg_home / "monado" / "config_v0.json"
     monado_candidates: list[Path] = []
@@ -984,7 +1087,6 @@ def install(
             )
 
     prefix: Optional[Path] = None
-    manifest_text: Optional[str] = None
     xdg_config_home: Optional[Path] = None
     if register_openxr:
         if openxr_prefix is None:
@@ -992,7 +1094,9 @@ def install(
         prefix = Path(openxr_prefix)
         if not prefix.is_dir():
             raise IntegrationError(f"OpenXR runtime folder does not exist: {prefix}")
-        manifest_text = _runtime_manifest(prefix)
+        # Validate the source runtime before touching the SteamVR driver so a
+        # failed preflight leaves the existing installation untouched.
+        _pick_openxr_library(prefix)
         xdg_config_home = (
             Path(config_home).expanduser() if config_home else default_xdg_config_home()
         )
@@ -1026,7 +1130,6 @@ def install(
             view_height,
             remote_port,
             state_file,
-            manifest_text=manifest_text,
         )
 
     state.installed_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -1246,6 +1349,34 @@ def uninstall(
         if _path_present(path) and _is_our_runtime_manifest(path):
             _unlink_path(path)
 
+    runtime_entries: list[Path] = []
+    for value in (
+        recorded.openxr_runtime,
+        state.openxr_runtime,
+        str(state_file.parent / "openxr" / OPENXR_RUNTIME_DIRNAME),
+    ):
+        if not value:
+            continue
+        candidate = Path(value).expanduser()
+        if candidate not in runtime_entries:
+            runtime_entries.append(candidate)
+    try:
+        default_runtime = (
+            default_config_dir() / "openxr" / OPENXR_RUNTIME_DIRNAME
+        )
+        if default_runtime not in runtime_entries:
+            runtime_entries.append(default_runtime)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    for path in runtime_entries:
+        if not _path_present(path):
+            continue
+        if path.is_dir() and not path.is_symlink():
+            if _is_openxr_runtime(path) or force:
+                shutil.rmtree(path)
+        elif force or path.is_file() or path.is_symlink():
+            _unlink_path(path)
+
     monado_entries: list[tuple[Path, str]] = []
     default_monado = xdg_home / "monado" / "config_v0.json"
     add_unique_entry(
@@ -1304,22 +1435,6 @@ def status(
     )
 
 
-def openxr_build_command() -> str:
-    """Return a ready-to-paste command that builds the bundled OpenXR runtime.
-
-    Only source checkouts contain ``scripts/build-openxr.sh``; frozen portable
-    builds either already bundle the runtime or need to be reinstalled from a
-    complete package.
-    """
-    if getattr(sys, "frozen", False):
-        return ""
-    root = Path(__file__).resolve().parents[2]
-    script = root / "scripts" / "build-openxr.sh"
-    if not script.is_file():
-        return ""
-    return f"cd {shlex.quote(str(root))} && scripts/build-openxr.sh"
-
-
 def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:
     """Return ``(driver_source, openxr_prefix)`` from a portable build."""
     if getattr(sys, "frozen", False):
@@ -1334,6 +1449,12 @@ def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:
         root / "openxr",
         root / "out" / "openxr",
     ]
+    if sys.platform.startswith("linux"):
+        # A source checkout run after the packaged app installed the
+        # integration can reuse the stable app-owned runtime copy too.
+        installed_runtime = openxr_installed_runtime()
+        if installed_runtime is not None:
+            openxr_candidates.append(installed_runtime)
     binary_rel = Path("bin") / platform_dir() / library_name()
     driver = next(
         (
@@ -1348,7 +1469,7 @@ def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:
         (
             path
             for path in openxr_candidates
-            if (path / "lib" / "libopenxr_monado.so").is_file()
+            if _is_openxr_runtime(path)
         ),
         None,
     )

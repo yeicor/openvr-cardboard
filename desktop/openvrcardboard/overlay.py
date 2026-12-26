@@ -1,17 +1,18 @@
-"""Resolution-independent OpenCV overlay helpers.
+"""Resolution-independent overlay geometry and recording helpers.
 
-Preview annotations are drawn into the camera image itself, which may be
-1280x720 on one machine and 1920x1080 or 3840x2160 on another.  A fixed pixel
-font size that is readable in one image becomes tiny or huge in another.  All
-overlay geometry is therefore derived from the short image side relative to a
-720p design baseline: 720p and smaller use scale 1.0, 1080p uses 1.5 and 4K
-uses 3.0.  Text is kept inside the image bounds so labels near an edge remain
-readable.
+Camera overlays are recorded as vector primitives in source-image coordinates
+(``OverlayScene`` / ``SceneCv2``) instead of being rasterised into the camera
+pixels, so the desktop preview can paint them sharply with the native toolkit
+at any camera or widget resolution.  Overlay geometry is still derived from
+the short image side relative to a 720p design baseline: 720p and smaller use
+scale 1.0, 1080p uses 1.5 and 4K uses 3.0, and text is kept inside the image
+bounds so labels near an edge remain readable.  The OpenCV helpers and
+``MirroredTextCv2`` remain available for direct CPU-rendered overlays.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 BASE_SHORT_SIDE = 720.0
@@ -263,12 +264,315 @@ class MirroredTextCv2:
         self._pending.clear()
 
 
+@dataclass(frozen=True, slots=True)
+class LineOp:
+    """One anti-aliased line segment in source-image coordinates."""
+
+    start: tuple[float, float]
+    end: tuple[float, float]
+    color: tuple[int, int, int]
+    thickness: int
+    arrow: bool = False
+    tip_length: float = 0.1
+
+
+@dataclass(frozen=True, slots=True)
+class PolylineOp:
+    """One closed or open polyline in source-image coordinates."""
+
+    points: tuple[tuple[float, float], ...]
+    color: tuple[int, int, int]
+    thickness: int
+    closed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CircleOp:
+    """A filled or outlined circle."""
+
+    center: tuple[float, float]
+    radius: float
+    color: tuple[int, int, int]
+    thickness: int
+
+
+@dataclass(frozen=True, slots=True)
+class RectOp:
+    """An axis-aligned filled or outlined rectangle."""
+
+    start: tuple[float, float]
+    end: tuple[float, float]
+    color: tuple[int, int, int]
+    thickness: int
+
+
+@dataclass(frozen=True, slots=True)
+class TextOp:
+    """Text positioned with an OpenCV left-baseline origin."""
+
+    text: str
+    origin: tuple[float, float]
+    font_scale: float
+    color: tuple[int, int, int]
+    thickness: int
+    width: int
+
+
+OverlayOp = LineOp | PolylineOp | CircleOp | RectOp | TextOp
+
+
+@dataclass(slots=True)
+class OverlayScene:
+    """Resolution-independent vector annotations for one camera frame.
+
+    Coordinates and sizes use the camera frame's pixel grid, exactly like the
+    OpenCV overlay code they were recorded from.  The desktop preview paints
+    the operations natively with QPainter scaled to the widget, so shapes and
+    text remain sharp at every camera and window resolution.  ``mirrored``
+    records that the preview image is horizontally flipped: the renderer
+    mirrors geometry and keeps glyphs upright.
+    """
+
+    width: int
+    height: int
+    mirrored: bool = False
+    ops: list[OverlayOp] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(self.ops)
+
+
+def _point(value) -> tuple[float, float]:
+    return (float(value[0]), float(value[1]))
+
+
+def _color(value) -> tuple[int, int, int]:
+    if isinstance(value, (int, float)):
+        channel = int(value)
+        return (channel, channel, channel)
+    values = tuple(value)
+    if len(values) >= 3:
+        return (int(values[0]), int(values[1]), int(values[2]))
+    channel = int(values[0]) if values else 0
+    return (channel, channel, channel)
+
+
+def _polyline_points(group) -> tuple[tuple[float, float], ...]:
+    if hasattr(group, "reshape"):
+        group = group.reshape(-1, 2)
+    if hasattr(group, "tolist"):
+        group = group.tolist()
+    points = []
+    for item in group:
+        if hasattr(item, "tolist"):
+            item = item.tolist()
+        if isinstance(item, (list, tuple)) and item and isinstance(item[0], (list, tuple)):
+            for nested in item:
+                points.append(_point(nested))
+        else:
+            points.append(_point(item))
+    return tuple(points)
+
+
+class SceneCv2:
+    """OpenCV-compatible drawing proxy that records primitives into a scene.
+
+    The tracker ``draw`` methods call the small subset of ``cv2`` used by the
+    overlay code.  Passing this proxy records the calls without touching the
+    camera pixels; the Qt preview then re-renders them at the display's native
+    resolution.  Measurement and constant attributes delegate to real OpenCV
+    (when available) so text clamping and geometry match the cv2 path.
+    """
+
+    FONT_HERSHEY_SIMPLEX = 0
+    LINE_AA = 16
+    mirrors_preview = False
+
+    def __init__(self, scene: OverlayScene, cv2_module=None) -> None:
+        self.scene = scene
+        self._cv2 = cv2_module
+        if cv2_module is not None:
+            self.FONT_HERSHEY_SIMPLEX = int(
+                getattr(cv2_module, "FONT_HERSHEY_SIMPLEX", 0)
+            )
+            self.LINE_AA = int(getattr(cv2_module, "LINE_AA", 16))
+            self.__version__ = str(getattr(cv2_module, "__version__", ""))
+        else:
+            self.__version__ = ""
+
+    @property
+    def real_cv2(self):
+        return self._cv2
+
+    def __getattr__(self, name: str):
+        if self._cv2 is None:
+            raise AttributeError(name)
+        return getattr(self._cv2, name)
+
+    def getTextSize(  # noqa: N802 - OpenCV API name
+        self, text: str, font_face: int, font_scale: float, thickness: int
+    ):
+        if self._cv2 is not None:
+            return self._cv2.getTextSize(
+                str(text), int(font_face), float(font_scale), int(thickness)
+            )
+        height = max(8, int(round(float(font_scale) * 30.0)))
+        width = max(1, int(round(len(str(text)) * float(font_scale) * 12.0)))
+        return (width, height), max(2, height // 4)
+
+    def line(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        pt1,
+        pt2,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        shift: int = 0,
+    ) -> None:
+        del image, line_type, shift
+        self.scene.ops.append(
+            LineOp(
+                _point(pt1),
+                _point(pt2),
+                _color(color),
+                int(thickness),
+            )
+        )
+
+    def arrowedLine(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        pt1,
+        pt2,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        shift: int = 0,
+        tipLength: float = 0.1,
+    ) -> None:
+        del image, line_type, shift
+        self.scene.ops.append(
+            LineOp(
+                _point(pt1),
+                _point(pt2),
+                _color(color),
+                int(thickness),
+                arrow=True,
+                tip_length=float(tipLength),
+            )
+        )
+
+    def circle(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        center,
+        radius,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        shift: int = 0,
+    ) -> None:
+        del image, line_type, shift
+        self.scene.ops.append(
+            CircleOp(
+                _point(center),
+                float(radius),
+                _color(color),
+                int(thickness),
+            )
+        )
+
+    def rectangle(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        pt1,
+        pt2,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        shift: int = 0,
+    ) -> None:
+        del image, line_type, shift
+        self.scene.ops.append(
+            RectOp(
+                _point(pt1),
+                _point(pt2),
+                _color(color),
+                int(thickness),
+            )
+        )
+
+    def polylines(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        pts,
+        isClosed: bool,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        shift: int = 0,
+    ) -> None:
+        del image, line_type, shift
+        if not isinstance(pts, (list, tuple)):
+            pts = [pts]
+        color_value = _color(color)
+        for group in pts:
+            points = _polyline_points(group)
+            if len(points) >= 2:
+                self.scene.ops.append(
+                    PolylineOp(
+                        points,
+                        color_value,
+                        int(thickness),
+                        bool(isClosed),
+                    )
+                )
+
+    def putText(  # noqa: N802 - OpenCV API name
+        self,
+        image,
+        text: str,
+        org,
+        font_face,
+        font_scale,
+        color,
+        thickness: int = 1,
+        line_type: int = 8,
+        bottom_left_origin: bool = False,
+    ) -> None:
+        del image, line_type, bottom_left_origin
+        scale = float(font_scale)
+        stroke = int(thickness)
+        width, _height, _baseline = text_size(
+            self, str(text), scale, stroke
+        )
+        self.scene.ops.append(
+            TextOp(
+                str(text),
+                _point(org),
+                scale,
+                _color(color),
+                stroke,
+                int(width),
+            )
+        )
+
+
 __all__ = [
     "BASE_SHORT_SIDE",
     "MAX_OVERLAY_SCALE",
     "MIN_OVERLAY_SCALE",
+    "CircleOp",
+    "LineOp",
     "MirroredTextCv2",
+    "OverlayOp",
+    "OverlayScene",
     "OverlayStyle",
+    "PolylineOp",
+    "RectOp",
+    "SceneCv2",
+    "TextOp",
     "overlay_scale",
     "put_text",
     "text_size",

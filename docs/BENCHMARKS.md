@@ -399,9 +399,10 @@ The development webcam only negotiates `1280x720@30 MJPG`, so sustained
 pre-rendered frames. The harness separates full-frame detection from the
 complete paced `TrackingWorker` loop; the latter runs a real 250 Hz
 `FusionWorker` and copies every composed frame like `DriverLink`, while the
-preview path builds the annotated/mirrored 30 Hz image with raw detections and
-driver poses on a separate worker. MediaPipe hand/body inference is disabled
-because it already runs on its own decoupled worker in the application.
+preview path records the vector overlay scene with raw detections and driver
+poses on a separate worker and mirrors the 30 Hz base image; the GUI paints the
+overlay scene natively. MediaPipe hand/body inference is disabled because it
+already runs on its own decoupled worker in the application.
 
 ```bash
 cd desktop
@@ -460,12 +461,14 @@ The relevant hot-path changes are:
   covariance stabilisation.
 - Camera intrinsics/models are cached per actual frame size so resolution
   fallbacks never rescale per board, and each tracker uses the frame's model.
-- Preview annotation and mirroring run on a dedicated latest-job worker, never
-  on the tracking thread. Its schedule advances from the previous tick so a
-  30 Hz camera still receives 30 preview updates/s instead of drifting down to
-  ~20, and it eases to ~10 Hz when the tracking preparation queue is under
-  backpressure so it cannot steal the CPU/GIL budget needed at 240 Hz.
-  Mirroring uses `cv2.flip` after annotation (0.13 ms at 720p and 0.46 ms at
+- Preview overlay scene recording and mirroring run on a dedicated latest-job
+  worker, never on the tracking thread. The worker records vector primitives
+  without touching the camera pixels and lets the Qt preview paint them sharply
+  at the widget's native resolution. Its schedule advances from the previous
+  tick so a 30 Hz camera still receives 30 preview updates/s instead of drifting
+  down to ~20, and it eases to ~10 Hz when the tracking preparation queue is
+  under backpressure so it cannot steal the CPU/GIL budget needed at 240 Hz.
+  Mirroring the base image uses `cv2.flip` (0.13 ms at 720p and 0.46 ms at
   1080p versus 4.7/10.6 ms for a NumPy slice copy). Driver previews are built
   from the latest composed frame only on preview ticks. Local webcam capture
   polls at 1 ms when idle instead of 2 ms, which avoids missing 120 Hz camera
@@ -473,8 +476,7 @@ The relevant hot-path changes are:
   Overlay text and stroke geometry scale from a 720p baseline by
   `min(width, height) / 720` so labels stay readable at 1080p/4K; the debug
   overlay projects all of a board's outline, axes and anchors in one scalar
-  pinhole pass (cached transforms, cached text metrics and a cached legend
-  patch for real `cv2`).
+  pinhole pass (cached transforms and cached text metrics).
 
 ### Phone-camera end-to-end proof: CUDA 1080p240+ and ffmpeg fallback
 

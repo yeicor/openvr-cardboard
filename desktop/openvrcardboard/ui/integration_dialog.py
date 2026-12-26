@@ -16,7 +16,6 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -344,7 +343,6 @@ class IntegrationDialog(QDialog):
             self.driver_status.setText("Not installed")
 
         bundled_openxr = self._is_linux() and openxr_prefix is not None
-        build_command = integration.openxr_build_command()
         if state.openxr_registered:
             self.openxr_status.setText(
                 f"Registered at {state.openxr_active_runtime}"
@@ -364,9 +362,7 @@ class IntegrationDialog(QDialog):
                 )
             elif self._is_linux():
                 self._set_openxr_guidance(
-                    self._missing_openxr_message(build_command),
-                    "copy" if build_command else "",
-                    "Copy build command" if build_command else "",
+                    self._missing_openxr_message(), "", ""
                 )
             else:
                 self._set_openxr_guidance(
@@ -389,9 +385,7 @@ class IntegrationDialog(QDialog):
                 )
             elif self._is_linux():
                 self._set_openxr_guidance(
-                    self._missing_openxr_message(build_command),
-                    "copy" if build_command else "",
-                    "Copy build command" if build_command else "",
+                    self._missing_openxr_message(), "", ""
                 )
             else:
                 self._set_openxr_guidance(
@@ -416,9 +410,7 @@ class IntegrationDialog(QDialog):
                         "Not registered — bundled runtime files missing"
                     )
                     self._set_openxr_guidance(
-                        self._missing_openxr_message(build_command),
-                        "copy" if build_command else "",
-                        "Copy build command" if build_command else "",
+                        self._missing_openxr_message(), "", ""
                     )
             else:
                 self.openxr_status.setText("Not registered")
@@ -482,8 +474,8 @@ class IntegrationDialog(QDialog):
             openxr_text = f"bundled OpenXR runtime available at {openxr_prefix}"
         elif self._is_linux():
             openxr_text = (
-                "no bundled OpenXR runtime found (build it with "
-                "scripts/build-openxr.sh or use the portable Linux package)"
+                "no bundled OpenXR runtime found (use a complete portable "
+                "Linux package that includes it)"
             )
         else:
             openxr_text = "OpenXR registration is intended for the Linux package"
@@ -491,14 +483,7 @@ class IntegrationDialog(QDialog):
         self._update_action_buttons()
 
     @staticmethod
-    def _missing_openxr_message(command: str) -> str:
-        if command:
-            return (
-                "The bundled OpenXR runtime files are missing, so there is "
-                "nothing to register yet. Build them from the source tree with: "
-                f"{command} — or use the portable Linux package. Then press "
-                "Refresh and register the runtime."
-            )
+    def _missing_openxr_message() -> str:
         return (
             "The bundled OpenXR runtime files are missing, so there is nothing "
             "to register yet. Install the complete portable Linux package that "
@@ -641,16 +626,7 @@ class IntegrationDialog(QDialog):
     def _openxr_action_clicked(self) -> None:
         if self._busy:
             return
-        mode = self._openxr_action_mode
-        if mode == "copy":
-            command = integration.openxr_build_command()
-            if command:
-                clipboard = QApplication.clipboard()
-                if clipboard is not None:
-                    clipboard.setText(command)
-                self._show_result(f"Copied build command: {command}", "info")
-            return
-        if mode in ("register", "repair"):
+        if self._openxr_action_mode in ("register", "repair"):
             self._install_clicked(openxr_only=True)
 
     def _install_clicked(self, openxr_only: bool = False) -> None:
@@ -678,7 +654,7 @@ class IntegrationDialog(QDialog):
                 self,
                 "SteamVR & OpenXR integration",
                 "The bundled OpenXR runtime files are missing.\n\n"
-                + self._missing_openxr_message(integration.openxr_build_command()),
+                + self._missing_openxr_message(),
             )
             return
         if not install_driver and not register_openxr:
@@ -690,10 +666,9 @@ class IntegrationDialog(QDialog):
                     "SteamVR was not detected. Start SteamVR or enter its folder; "
                     "OpenXR registration can still be installed on Linux."
                     if driver_source is not None
-                    else "No bundled driver or OpenXR runtime was found. Build "
-                    "the OpenXR runtime with scripts/build-openxr.sh from a "
-                    "source checkout or use the portable package "
-                    "(openvrcardboard-install)."
+                    else "No bundled driver or OpenXR runtime was found. Use "
+                    "the complete portable package (openvrcardboard-install) "
+                    "that includes both components."
                 )
                 + " See docs/SETUP.md for instructions.",
             )

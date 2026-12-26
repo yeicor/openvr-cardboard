@@ -256,7 +256,8 @@ def prepare_folder(
 
         # The reference OpenXR demo is part of the bundled runtime. A tiny
         # wrapper makes it usable like a normal packaged application without
-        # asking users to locate the runtime JSON or set LD_LIBRARY_PATH.
+        # asking users to locate the runtime JSON; its relative RUNPATH
+        # resolves bundled libraries without touching LD_LIBRARY_PATH.
         demo = folder / f"{name}-demo"
         demo.write_text(
             "#!/bin/sh\n"
@@ -267,7 +268,6 @@ def prepare_folder(
             '  echo "error: the bundled OpenXR demo is missing" >&2\n'
             "  exit 2\n"
             "fi\n"
-            'export LD_LIBRARY_PATH="$HERE/openxr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
             ': "${XR_RUNTIME_JSON:=$HERE/openxr/share/openxr/1/openxr_monado.json}"\n'
             "export XR_RUNTIME_JSON\n"
             'exec "$DEMO" "$@"\n',
@@ -501,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(f"OpenXR runtime is incomplete: {openxr}")
             print(
                 "OpenXR runtime not found; packaging without it "
-                "(run scripts/build-openxr.sh to include it)",
+                "(run scripts/build-openxr-docker.sh to produce out/openxr)",
                 file=sys.stderr,
             )
             openxr = None

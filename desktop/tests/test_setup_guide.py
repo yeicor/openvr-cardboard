@@ -363,14 +363,9 @@ def test_evaluate_setup_distinguishes_missing_openxr_runtime(tmp_path, monkeypat
     assert openxr.action_label == "Register OpenXR runtime…"
     assert "Register OpenXR runtime" in openxr.guidance
 
-    # Without the bundled runtime files the user needs build/package guidance
-    # instead of an impossible registration step.
+    # Without the bundled runtime files the user needs package guidance
+    # instead of an impossible registration step or build instructions.
     monkeypatch.setattr(integration, "bundled_paths", lambda: (None, None))
-    monkeypatch.setattr(
-        integration,
-        "openxr_build_command",
-        lambda: "cd /src/ovrc && scripts/build-openxr.sh",
-    )
     report = evaluate_setup(
         config,
         base_dir=tmp_path,
@@ -382,8 +377,8 @@ def test_evaluate_setup_distinguishes_missing_openxr_runtime(tmp_path, monkeypat
     assert openxr is not None and openxr.state == SETUP_STATE_WARN
     assert "missing" in openxr.summary
     assert openxr.action == "open_integration"
-    assert "scripts/build-openxr.sh" in openxr.guidance
     assert "portable" in openxr.guidance.lower()
+    assert "build" not in openxr.guidance.lower()
 
 
 def test_evaluate_setup_phone_connection_and_phone_camera(tmp_path):

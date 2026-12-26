@@ -9,8 +9,9 @@
 #   scripts/run-e2e.sh all                # desktop + Android + emulator (needs KVM)
 #
 # The repository is bind-mounted at /workspace, so the containers always test
-# the current working tree. The OpenXR stack built by scripts/build-openxr.sh
-# (out/openxr by default) is mounted read-only at /opt/openxr. Set
+# the current working tree. The portable OpenXR stack produced by
+# scripts/build-openxr-docker.sh (out/openxr by default) is mounted read-only
+# at /opt/openxr. Set
 # OVRC_DOCKER_BUILD_ARGS (e.g. "--no-cache") to pass extra flags to docker build.
 set -euo pipefail
 
@@ -129,7 +130,7 @@ run_emulator() {
     fi
     if [ "${#OPENXR_MOUNTS[@]}" -eq 0 ]; then
         echo "error: the OpenXR runtime was not found in ${OPENXR_DIR}" >&2
-        echo "       build it first with scripts/build-openxr.sh" >&2
+        echo "       produce it first with scripts/build-openxr-docker.sh" >&2
         exit 2
     fi
     # The harness installs this APK into the emulator.

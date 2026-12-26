@@ -965,6 +965,90 @@ def test_main_window_preview_overlays_warnings_and_dispatches_actions(
     assert integration_row.button.isEnabled()
 
 
+def test_preview_issue_overlay_minimizes_to_compact_summary(
+    app, make_window, monkeypatch
+):
+    items = (
+        SetupItem(
+            id="camera",
+            title="Camera",
+            state="bad",
+            summary="No camera detected",
+            action="settings_camera",
+            action_label="Camera settings…",
+        ),
+        SetupItem(
+            id="integration",
+            title="SteamVR integration",
+            state="warn",
+            summary="Driver not installed",
+            action="open_integration",
+            action_label="Set up integration…",
+        ),
+    )
+    runtime, window = make_window(
+        setup_report=SetupReport(items=items, next_item=items[0])
+    )
+    home = window.home_page
+    overlay = home.issue_overlay
+    assert overlay.isVisibleTo(window)
+    assert theme.DARK["preview_issue_bg"].startswith("rgba(")
+    assert theme.LIGHT["preview_issue_bg"].startswith("rgba(")
+    assert "rgba(" in theme.stylesheet(True)
+    assert home.issue_title.isVisibleTo(window)
+    assert home._issue_body.isVisibleTo(window)
+    assert home.issue_bad_count.text() == "✕ 1"
+    assert home.issue_warn_count.text() == "⚠ 1"
+    assert home.minimize_button.text() == "−"
+
+    home.minimize_button.click()
+    app.processEvents()
+    assert home.is_issue_overlay_minimized()
+    assert home.minimize_button.text() == "+"
+    assert home.minimize_button.toolTip() == "Expand warnings"
+    assert not home.issue_title.isVisibleTo(window)
+    assert not home._issue_body.isVisibleTo(window)
+    assert home.issue_bad_count.isVisibleTo(window)
+    assert home.issue_warn_count.isVisibleTo(window)
+    assert home.issue_bad_count.text() == "✕ 1"
+    assert home.issue_warn_count.text() == "⚠ 1"
+    # The collapsed overlay shrinks to a single compact row with icons/counts.
+    assert overlay.height() <= 48
+    assert overlay.width() <= 160
+    # Quick actions still dispatch and stay busy-gated while minimized.
+    calls: list[tuple[str, object]] = []
+    actions: list[str] = []
+    monkeypatch.setattr(
+        window,
+        "_open_settings",
+        lambda section=None: calls.append(("settings", section)),
+    )
+    home.setup_action.connect(actions.append)
+    home.set_busy(True)
+    assert not home.issue_rows["camera"].button.isEnabled()
+    home.issue_rows["camera"].button.click()
+    assert actions == []
+    assert calls == []
+    home.set_busy(False)
+    home.issue_rows["camera"].button.click()
+    assert actions == ["settings_camera"]
+    assert calls == [("settings", "camera")]
+
+    # Updating the report while minimized keeps the compact summary accurate.
+    home.set_setup_report(SetupReport(items=(items[1],), next_item=items[1]))
+    app.processEvents()
+    assert home.is_issue_overlay_minimized()
+    assert home.issue_bad_count.isHidden()
+    assert home.issue_warn_count.text() == "⚠ 1"
+
+    home.minimize_button.click()
+    app.processEvents()
+    assert not home.is_issue_overlay_minimized()
+    assert home.issue_title.isVisibleTo(window)
+    assert home._issue_body.isVisibleTo(window)
+    assert overlay.maximumWidth() == 760
+
+
 def test_main_window_setup_error_and_healthy_preview(app, make_window, monkeypatch):
     runtime, window = make_window()
     home = window.home_page
@@ -1816,12 +1900,10 @@ def test_integration_dialog_missing_bundle_and_failure(
         assert "no bundled OpenXR runtime found" in bundled_missing.bundled_status.text()
         assert "missing" in bundled_missing.openxr_status.text()
         assert not bundled_missing.openxr_hint.isHidden()
-        assert "scripts/build-openxr.sh" in bundled_missing.openxr_hint.text()
-        assert not bundled_missing.openxr_button.isHidden()
-        assert bundled_missing.openxr_button.text() == "Copy build command"
-        bundled_missing.openxr_button.click()
-        assert "Copied build command" in bundled_missing.result_label.text()
-        assert "build-openxr.sh" in QApplication.clipboard().text()
+        hint = bundled_missing.openxr_hint.text().lower()
+        assert "portable" in hint
+        assert "build" not in hint
+        assert bundled_missing.openxr_button.isHidden()
         assert not bundled_missing.install_button.isEnabled()
         assert not bundled_missing.uninstall_button.isEnabled()
     finally:

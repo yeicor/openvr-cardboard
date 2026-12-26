@@ -59,6 +59,7 @@ class SharedState:
         self._gamepad_names: dict[int, str] = {}
         self._gamepad_time = 0.0
         self._preview: Optional[np.ndarray] = None
+        self._preview_scene = None
         self._preview_time = 0.0
         self._preview_sequence = 0
         # Latest composed frame actually handed to the driver link.  The frame
@@ -183,10 +184,17 @@ class SharedState:
                 for key in sorted(self._gamepads)
             ]
 
-    def set_preview(self, image: Optional[np.ndarray], timestamp: Optional[float] = None) -> None:
+    def set_preview(
+        self,
+        image: Optional[np.ndarray],
+        timestamp: Optional[float] = None,
+        *,
+        scene=None,
+    ) -> None:
         stamp = time.monotonic() if timestamp is None else float(timestamp)
         with self._lock:
             self._preview = image
+            self._preview_scene = scene if image is not None else None
             self._preview_time = stamp
             self._preview_sequence += 1
 
@@ -280,6 +288,21 @@ class SharedState:
     def preview(self) -> tuple[Optional[np.ndarray], float, int]:
         with self._lock:
             return self._preview, self._preview_time, self._preview_sequence
+
+    def preview_scene(self):
+        """Return ``(scene, sequence)`` for the published preview frame."""
+        with self._lock:
+            return self._preview_scene, self._preview_sequence
+
+    def preview_frame(self):
+        """Return ``(image, scene, timestamp, sequence)`` atomically."""
+        with self._lock:
+            return (
+                self._preview,
+                self._preview_scene,
+                self._preview_time,
+                self._preview_sequence,
+            )
 
     def phone(self) -> Optional[PhoneSample]:
         with self._lock:

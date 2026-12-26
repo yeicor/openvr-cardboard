@@ -1,8 +1,8 @@
 """Launcher for the real OpenXR stack used by recorded end-to-end tests.
 
-The stack is built by ``scripts/build-openxr.sh`` and contains Monado with the
-remote driver and null compositor, the Khronos OpenXR loader, Monado's
-``openxr-simple-example`` demo and the OpenVR Cardboard capture shim. This
+The stack is a prebuilt portable runtime (Monado with the remote driver and
+null compositor, the Khronos OpenXR loader, Monado's ``openxr-simple-example``
+demo and the OpenVR Cardboard capture shim). This
 module only orchestrates those pinned binaries: it writes a throw-away Monado
 configuration, keeps the service's stdin pipe open (Monado exits when stdin
 closes) and starts the example with ``LD_PRELOAD`` pointing at the shim.
@@ -125,12 +125,23 @@ def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _default_config_dir() -> Path:
+    override = os.environ.get("OPENVRCARDBOARD_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base).expanduser() / "openvrcardboard"
+
+
 def find_openxr_prefix() -> Optional[Path]:
     """Return the first installed OpenXR stack, or ``None`` when absent."""
     candidates = []
     configured = os.environ.get("OVRC_OPENXR_ROOT")
     if configured:
         candidates.append(Path(configured).expanduser())
+    candidates.append(
+        _default_config_dir() / "openxr" / "runtime"
+    )
     candidates.append(_repository_root() / "out" / "openxr")
     candidates.append(Path("/opt/openxr"))
     for candidate in candidates:
@@ -185,8 +196,8 @@ class OpenXRStack:
         configured = prefix or find_openxr_prefix()
         if configured is None:
             raise OpenXRStackError(
-                "OpenXR runtime not found; run scripts/build-openxr.sh or set "
-                "OVRC_OPENXR_ROOT"
+                "OpenXR runtime not found; install the bundled OpenXR runtime "
+                "or set OVRC_OPENXR_ROOT"
             )
         self.prefix = Path(configured).resolve()
         self.work_dir = Path(work_dir or (Path.home() / ".cache" / "openvrcardboard" / "openxr-e2e"))
@@ -309,9 +320,6 @@ class OpenXRStack:
         env["XDG_RUNTIME_DIR"] = str(runtime_dir)
         env["XDG_CACHE_HOME"] = str(cache_home)
         env["XR_RUNTIME_JSON"] = str(self.runtime_manifest)
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(
-            [str(self.prefix / "lib"), env.get("LD_LIBRARY_PATH", "")]
-        ).rstrip(os.pathsep)
         env["XRT_COMPOSITOR_NULL"] = "1"
         env["XRT_COMPOSITOR_NULL_FPS"] = str(max(30, min(240, self.capture_fps)))
         env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
