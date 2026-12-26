@@ -1,10 +1,10 @@
 """MediaPipe Tasks model assets: bundled, cached and downloaded on demand.
 
-The Tasks API loads a ``.task`` model file instead of the model that used to be
-compiled into the legacy ``mediapipe.solutions`` packages. Keeping the files in
-a cache makes the desktop app small and lets users run fully offline once a
-model has been fetched. Portable builds ship the same files next to the
-executable, and ``OPENVRCARDBOARD_MODEL_DIR`` overrides both locations.
+The Tasks API loads a ``.task`` model file rather than embedding models in the
+package. Keeping the files in a cache makes the desktop app small and lets
+users run fully offline once a model has been fetched. Portable builds ship the
+same files next to the executable, and ``OPENVRCARDBOARD_MODEL_DIR`` overrides
+both locations.
 
 Downloads are verified against a pinned SHA-256 before they become visible to
 MediaPipe, so an interrupted transfer or a captive portal can never leave a

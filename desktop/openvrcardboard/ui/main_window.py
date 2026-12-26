@@ -254,17 +254,6 @@ class MainWindow(QMainWindow):
 
         self._connect_page_signals()
 
-        # Compatibility aliases for code that inspects the overview widgets.
-        self.notes = self.diagnostics_page.notes
-        self.status_labels = self.diagnostics_page.status_labels
-        self.preview_widget = self.home_page.preview_widget
-        self.setup_summary = self.home_page.setup_summary
-        self.setup_next = self.home_page.setup_next
-        self.setup_next_title = self.home_page.setup_next_title
-        self.setup_fix_button = self.home_page.setup_fix_button
-        self.setup_progress = self.home_page.setup_progress
-        self._setup_rows = self.home_page.setup_rows
-
         self.statusBar().showMessage("Ready")
         self.select_page("overview")
 
@@ -300,7 +289,6 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         self.driver_pill = StatusPill("Checking SteamVR…", "muted")
         self.driver_pill.setToolTip("SteamVR driver link status")
-        self.driver_badge = self.driver_pill
         self.tracking_pill = StatusPill("Tracking paused", "muted")
         self.tracking_pill.setToolTip("Camera and tracking pipeline status")
         layout.addWidget(self.driver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -679,7 +667,9 @@ class MainWindow(QMainWindow):
         self._set_top_buttons_enabled(enabled)
         if enabled:
             action = getattr(self.home_page, "_next_action", "")
-            self.setup_fix_button.setEnabled(bool(action) and not self._busy)
+            self.home_page.setup_fix_button.setEnabled(
+                bool(action) and not self._busy
+            )
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:

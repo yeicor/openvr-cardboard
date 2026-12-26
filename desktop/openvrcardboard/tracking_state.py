@@ -1501,20 +1501,9 @@ class TrackedObject:
             }
 
 
-class SingleMarkerObjectTracker(TrackedObject):
-    """Compatibility name for objects tracked without a board.
-
-    The body/hand trackers do not publish full board states, so the fusion
-    layer can still use the same estimator interface for them if desired.
-    """
-
-    pass
-
-
 __all__ = [
     "ObjectMeasurement",
     "ObjectPose",
     "TrackingState",
     "TrackedObject",
-    "SingleMarkerObjectTracker",
 ]

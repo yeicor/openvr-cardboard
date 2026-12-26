@@ -742,13 +742,6 @@ def _stderr_now(process: subprocess.Popen) -> str:
         return ""
 
 
-def _normalise_backend(config: PhoneConfig) -> str:
-    backend = (config.encoder or "auto").lower()
-    if backend in ("cpu", "libx264"):
-        return "x264"
-    return backend
-
-
 def select_stream_encoder(
     config: PhoneConfig, capabilities: Optional[GpuCapabilities] = None
 ) -> StreamSelection:
@@ -762,7 +755,7 @@ def select_stream_encoder(
     codec = (config.codec or "auto").lower()
     if codec not in ("auto", "jpeg", "hevc", "av1", "h264"):
         codec = "auto"
-    backend = _normalise_backend(config)
+    backend = (config.encoder or "auto").lower()
     if codec == "jpeg":
         return StreamSelection("jpeg", "", "JPEG explicitly configured")
     capabilities = capabilities or detect_gpu()
@@ -864,8 +857,3 @@ def create_stream_encoder(config: PhoneConfig, width: int, height: int):
         selection.reason,
     )
     return encoder
-
-
-# The class used to be NVENC-only. Keep the old name importable for callers
-# that pinned it before the CPU backend was added.
-NvencVideoEncoder = FfmpegVideoEncoder

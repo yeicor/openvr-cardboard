@@ -176,11 +176,10 @@ def _scalar_rotate_quaternion(quaternion, vector) -> tuple[float, float, float]:
 
 @dataclass(slots=True)
 class MarkerDetection:
-    """Filtered pose of one tracked object, keyed by its central marker ID.
+    """Filtered pose of one tracked board, keyed by its central marker ID.
 
-    The name is kept for compatibility with the shared-state and fusion
-    layers, which speak in terms of marker IDs.  A detection now represents a
-    whole board, not one square marker.
+    The shared-state and fusion layers address boards by their central marker
+    ID, while the detection itself represents the whole board.
     """
 
     marker_id: int

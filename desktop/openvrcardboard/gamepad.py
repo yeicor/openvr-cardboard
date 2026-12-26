@@ -83,7 +83,7 @@ class SyntheticJoystick:
         self.rumble_events: list[SyntheticRumble] = []
         self._lock = threading.Lock()
 
-    def init(self) -> None:  # pygame compatibility
+    def init(self) -> None:
         pass
 
     def get_name(self) -> str:
@@ -112,9 +112,6 @@ class SyntheticJoystick:
     def rumble(self, low: float, high: float, duration_ms: int) -> bool:
         self.record_rumble(max(float(low), float(high)), duration_ms)
         return True
-
-    def rumble_play(self, amplitude: float, duration_ms: int) -> None:
-        self.record_rumble(float(amplitude), duration_ms)
 
     def record_rumble(self, amplitude: float, duration_ms: int) -> None:
         event = SyntheticRumble(
@@ -742,11 +739,7 @@ class GamepadManager:
         amplitude = clamp(float(amplitude), 0.0, 1.0)
         duration_ms = int(max(10.0, min(2000.0, float(duration) * 1000.0)))
         try:
-            if hasattr(pad.joystick, "rumble"):
-                return bool(pad.joystick.rumble(amplitude, amplitude, duration_ms))
-            if hasattr(pad.joystick, "rumble_play"):  # very old pygame
-                pad.joystick.rumble_play(amplitude, duration_ms)
-                return True
+            return bool(pad.joystick.rumble(amplitude, amplitude, duration_ms))
         except Exception as exc:
             LOGGER.debug("gamepad rumble failed: %s", exc)
         return False
@@ -754,8 +747,7 @@ class GamepadManager:
     def stop_rumble(self) -> None:
         for pad in self._pads.values():
             try:
-                if hasattr(pad.joystick, "stop_rumble"):
-                    pad.joystick.stop_rumble()
+                pad.joystick.stop_rumble()
             except Exception:
                 pass
 

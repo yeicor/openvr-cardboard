@@ -11,7 +11,7 @@ camera for the desktop:
   UDP (default port `39101`), or over length-prefixed TCP on the same port
   when connected through the USB bridge,
 - receives and displays the desktop's stereo video over WebSocket (default port
-  `8765`), targeting 1200×1080 per eye (2400×1080 side-by-side) at 90 FPS.
+  `8765`), targeting 1200×1080 per eye (2400×1080 side-by-side) at 120 FPS.
   H.264/HEVC/AV1 are decoded by MediaCodec straight onto a display surface;
   JPEG remains the universal fallback with quality 65,
 - reports the current display rotation so the desktop can compensate when the
@@ -187,7 +187,7 @@ standard SDK location, or through the `ADB` environment variable.
 ### Manual mode
 
 Turn on **Manual host and ports** for custom networks such as Tailscale, a
-router that blocks broadcast, or an older desktop without discovery. The
+router that blocks broadcast, or a desktop whose discovery broadcasts are blocked. The
 advanced fields appear:
 
 | Field | Default | Notes |
@@ -197,11 +197,11 @@ advanced fields appear:
 | Video port | `8765` | Headset mode only; must match `phone.video_port` |
 | Camera port | `8766` | Camera mode only; must match `phone.camera_port` |
 | Sensor Hz | `120` | Headset mode only; 10–400 |
-| Pairing token | empty | Legacy/manual shared token; must match `phone.token` if one is set. Paired tokens are managed automatically and do not need to be typed here |
 
-Manual mode still uses the normal per-desktop paired token when one exists and
-can still trigger the six-digit pairing flow; the typed token is only for older
-desktops that use a fixed `phone.token`.
+The app probes the entered host on the control port (`39103`), authenticates
+with the paired token remembered for that desktop, and runs the same six-digit
+pairing flow on first use. The entered IMU, video and camera ports override the
+ports advertised by the desktop.
 
 ### Controls and status
 
@@ -234,7 +234,7 @@ MediaCodec or the JPEG decoder for the announced codec, and displays the stereo
 video full-screen.
 
 For H.264, HEVC and AV1 the phone prefers a hardware-accelerated `MediaCodec`
-decoder and configures it for realtime priority, a 90 Hz operating rate and the
+decoder and configures it for realtime priority, frame-rate/operating-rate hints matching the stream and the
 API 30+ low-latency mode. The decoder renders into the display `Surface`, so
 decoded frames never touch a `Bitmap` and are composed directly by the display
 pipeline. It is driven from one worker thread, keeps at most three queued
@@ -252,7 +252,7 @@ The JPEG path uses one decode worker with a latest-frame queue: if decoding
 falls behind, older frames are dropped instead of building latency. Bitmaps are
 reused through a small pool, decoded as `RGB_565`, and released back to the
 renderer after drawing. The activity asks for the highest refresh rate the
-display reports and logs decode and display FPS separately, so a 90 FPS stream
+display reports and logs decode and display FPS separately, so a 120 FPS stream
 can be checked against the panel's actual refresh rate. Smaller per-eye sizes,
 a lower JPEG quality or a hardware codec are the first controls if the phone
 cannot keep up.
@@ -277,12 +277,12 @@ is no longer present). If the phone has no front camera, choosing **Front**
 shows a message and keeps the rear camera.
 
 Tap **Start** in automatic mode to discover/pair with the desktop as described
-above, or enable manual mode and enter the host, camera port and token. The app
+above, or enable manual mode and enter the host and camera port. The app
 requests camera permission on first use, opens the selected camera and connects
 to `ws://<desktop>:<camera-port>/camera?token=…`. Changing the rear/front
 selector, resolution or FPS while a camera stream is running stops the current
 upload and restarts it with the new camera/mode, reusing the resolved desktop
-and token. The selected target is tried first; if it cannot be opened the app
+and token from the shared peer store. The selected target is tried first; if it cannot be opened the app
 walks the shared ladder from the closest lower-or-equal entry and finally
 accepts the best mode the camera supports. A manual selection is never replaced
 by a higher resolution or frame rate. The app uses a Camera2 constrained
@@ -315,7 +315,7 @@ Wi-Fi locks. Headset mode keeps the display awake because the viewer is looking
 at it.
 
 Camera and Headset modes share the same automatic discovery, paired desktop
-identity, token and manual host/ports. Camera mode additionally remembers the
+identity, peer token and manual host/ports. Camera mode additionally remembers the
 selected facing and its resolution/FPS per camera. Only the active camera stays
 open: while the phone streams fresh frames, the desktop releases its local
 camera; when the stream stops, the desktop reopens the local camera in the
@@ -373,18 +373,19 @@ by a phone automation script:
 | `camera_height` | int | Camera-mode resolution height (e.g. `720`); mapped to the closest supported mode |
 | `camera_fps` | int | Camera-mode frame rate (e.g. `60`); mapped to the best supported rate |
 | `sensor_hz` | int | Requested sensor rate, 10–400 |
-| `token` | string | Legacy/manual pairing token |
 | `autostart` | boolean | Run the same action as tapping **Start** 600 ms after the activity opens |
 
 Values are saved to shared preferences before autostart. Without `host` or
 `manual=true`, autostart uses automatic discovery (and may show the desktop
 chooser or six-digit pairing prompts if the device is not already paired).
-Example manual launch:
+Manual mode still authenticates through the normal paired-peer flow; pair on
+first use (or copy the desktop's `phone_peers.json` entry when automating a
+test device). Example manual launch:
 
 ```bash
 adb shell am start -S -n dev.openvrcardboard.phone/.MainActivity \
   --es host 192.168.1.20 --ei imu_port 39101 --ei video_port 8765 \
-  --ei sensor_hz 60 --es token my-token --ez autostart true
+  --ei sensor_hz 60 --ez autostart true
 ```
 
 Automatic discovery launch (no host):
@@ -400,7 +401,7 @@ Camera mode from an automation script (rear camera):
 adb shell am start -S -n dev.openvrcardboard.phone/.MainActivity \
   --es mode webcam --es host 192.168.42.1 --ei camera_port 8766 \
   --ei camera_width 1280 --ei camera_height 720 --ei camera_fps 60 \
-  --es token my-token --ez autostart true
+  --ez autostart true
 ```
 
 Front camera with automatic discovery:
@@ -434,7 +435,7 @@ together with screenshots, to prove that the game is actually being displayed.
    through the packaged `openvrcardboard-openxr` wrapper. The test pattern is
    useful for diagnosing the link itself.
 5. `phone.width`/`height` describe one eye for stereo, not the full panel. The
-   defaults produce a 2400×1080 side-by-side frame at 90 FPS.
+   defaults produce a 2400×1080 side-by-side frame at 120 FPS.
 
 The desktop logs the phone's first `hello`, discovery/pairing events and the
 video client count. If the phone reports no desktop, check `phone.discovery_port`
@@ -447,8 +448,8 @@ and the selected capture source.
 
 - First-time pairing requires approval on both screens and encrypts the issued
   token with the six-digit code, but stream traffic is still plaintext
-  WebSocket, UDP or TCP. Use a trusted LAN, clear paired phones you no longer
-  trust, and set `phone.token` if you also have devices that share it. TLS is
+  WebSocket, UDP or TCP. Use a trusted LAN and clear paired phones you no longer
+  trust. TLS is
   not implemented because self-signed certificates on a phone require extra
   trust-store work; add a reverse proxy with a real certificate if the stream
   crosses an untrusted network. Paired tokens are stored unencrypted in the
@@ -491,9 +492,9 @@ and the selected capture source.
 | Camera mode says permission denied | grant the camera permission in Android app settings, then Start again |
 | **Front** shows `Front camera is not available` | the phone has no front-facing Camera2 lens, or the selected camera is in use; switch back to **Rear** |
 | Rear/front camera switch restarts the stream | expected: the app closes the current upload and starts the selected camera with its own resolution/FPS choices |
-| Camera stream connects but the desktop still uses the local camera | check TCP `8766`, token, **Camera** mode selected; the desktop switches after fresh frames and falls back after `phone.camera_timeout_s` without them |
-| Phone camera calibration is not offered | update the Android app, connect in Camera mode and wait for frames; older apps do not report a camera ID, so the desktop keeps using the reported FOV. Rear and front lenses have separate calibration profiles |
+| Camera stream connects but the desktop still uses the local camera | check TCP `8766`, pairing, **Camera** mode selected; the desktop switches after fresh frames and falls back after `phone.camera_timeout_s` without them |
+| Phone camera calibration is not offered | connect in Camera mode and wait for frames; the desktop reports the camera ID and FOV so rear and front lenses can have separate calibration profiles |
 | Camera mode drops frames | use USB via `adb reverse` or tethering, lower `phone.camera_bitrate_mbps`, or accept a lower camera frame rate; check `frames_skipped` in the desktop status |
 | Camera stream stops with the screen off or app in background | keep the camera-mode foreground notification enabled and exclude the app from aggressive OEM battery restrictions; verify `CameraService` is running in Android app settings |
-| Decode/display FPS below 90 | lower `phone.width`/`height`, lower `jpeg_quality`, use 5 GHz Wi-Fi, check that the panel actually offers a 90 Hz mode, and let `phone.codec=auto` use the hardware decoder |
+| Decode/display FPS below 120 | lower `phone.width`/`height`, lower `jpeg_quality`, use 5 GHz Wi-Fi, check that the panel actually offers a 120 Hz mode, and let `phone.codec=auto` use the hardware decoder |
 | `Switching to JPEG` message | the phone has no decoder for the negotiated codec or its decoder rejected the stream; this is expected on older devices and reduces bandwidth/quality rather than breaking video |

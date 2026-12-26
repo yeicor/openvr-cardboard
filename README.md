@@ -420,16 +420,15 @@ stereo video. For a phone-only HMD:
    `adb` and USB debugging). On first connection confirm the same six-digit
    code on the phone and desktop dialogs; the per-phone token is remembered
    afterwards. **Manual host and ports** remains available for Tailscale,
-   routed networks or older desktops.
+   routed networks or blocked broadcasts.
 4. Recenter after putting the headset on.
 
 **Settings → Phone** holds the discovery/USB-bridge toggles, paired-phone count
 and **Forget paired phones** action; **Tools → Forget paired phones…** does the
-same. Legacy `phone.token` is still accepted alongside paired tokens, and the
-manual mode fields match the desktop's **Advanced connection (manual /
+same. The manual mode fields match the desktop's **Advanced connection (manual /
 Tailscale)** section.
 
-Defaults are 1200×1080 per eye (2400×1080 side-by-side) at 90 FPS. On a machine
+Defaults are 1200×1080 per eye (2400×1080 side-by-side) at 120 FPS. On a machine
 with an NVIDIA GPU and ffmpeg, the desktop encodes HEVC (or AV1) with NVENC and
 the phone decodes it in hardware; otherwise the always-available JPEG path
 (quality 65) is used. Non-NVIDIA machines can use `phone.codec=h264` with
@@ -473,8 +472,8 @@ notification, partial wake lock and high-performance Wi-Fi lock) so streaming
 continues with the screen off or another app in front; stop the stream or
 switch back to **Headset** to release the camera. The desktop no longer sets
 phone-camera resolution, frame rate or lens; it only supplies the upload
-bitrate and fallback timeout, and legacy
-`phone.camera_width`/`camera_height`/`camera_fps` config keys are ignored.
+bitrate and fallback timeout; resolution and frame rate are chosen on the
+phone.
 Only one camera is kept open: the desktop releases the local camera while
 fresh phone frames arrive and reopens it in the background after the phone
 stops, so expect a short gap on fallback. On a machine with the optional
@@ -714,11 +713,11 @@ archive. Each successful run also publishes one consolidated
 | Phone reports `No desktop found` | Desktop app running with discovery enabled, same Wi‑Fi/Ethernet subnet, firewall allows UDP/TCP `39103`, router AP isolation off; for USB check `adb devices` and `adb reverse --list` include `tcp:39103`; or enable manual mode for Tailscale. |
 | Pairing prompt missing or fails | Check the desktop confirmation dialog (it may be behind the window), confirm the same 6-digit code on both screens, avoid a concurrent pairing (`pair_busy`); use **Tools → Forget paired phones…** if trust state is stale. |
 | Phone IMU not seen | LAN: PC IP, UDP `39101`, firewall, AP isolation, phone on the same subnet. USB: `adb reverse --list` includes `tcp:39101` (IMU uses TCP framing over USB) and the desktop USB bridge is active. |
-| Phone video not seen | TCP `8765` (or its USB reverse entry), token mismatch, server started, capture source/test pattern. |
+| Phone video not seen | TCP `8765` (or its USB reverse entry), pairing mismatch, server started, capture source/test pattern. |
 | SteamVR app plays but phone stays black | Set `phone.capture_source` to `steamvr`, keep the desktop app running, start SteamVR and a VR app, and check that `/tmp/openvrcardboard-steamvr-frames-<uid>` exists. |
 | Wayland screen capture fails | KDE Wayland uses KWin `ScreenShot2` via `jeepney` (or `busctl`); on other compositors it falls back to `mss`. |
-| Phone camera not used | TCP `8766` (or its USB reverse entry), token mismatch, **Camera** mode and the desired Rear/Front lens selected, camera permission granted, firewall allows the link. |
-| Phone camera calibration unavailable | update the Android app and reconnect in **Camera** mode after frames start; calibrate rear and front lenses separately; older apps do not report a camera ID. |
+| Phone camera not used | TCP `8766` (or its USB reverse entry), pairing mismatch, **Camera** mode and the desired Rear/Front lens selected, camera permission granted, firewall allows the link. |
+| Phone camera calibration unavailable | reconnect in **Camera** mode after frames start; calibrate rear and front lenses separately. |
 | Video lag | Use 5 GHz or USB, lower `phone.fps`, `width`/`height` and JPEG quality. |
 | Virtual HMD conflicts with a real headset | Disable `driver.enable_virtual_hmd`. |
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
@@ -737,7 +736,7 @@ Logs:
 - The driver link is loopback-only by default and carries no authentication.
   Keep `driver.udp_host` at `127.0.0.1` unless you understand the risk.
 - Phone IMU, clock sync, video and camera frames are plaintext on your LAN or
-  USB tether. Set `phone.token` to authenticate the IMU/clock packets, the
+  USB tether. Pair each phone to authenticate the IMU/clock packets, the
   video WebSocket and the camera WebSocket, and use a trusted network. The
   Android app requests `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`,
   `CAMERA`, `ACCESS_LOCAL_NETWORK`, `WAKE_LOCK`, `FOREGROUND_SERVICE`,

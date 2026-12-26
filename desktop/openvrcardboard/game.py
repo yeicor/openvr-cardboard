@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .mathutil import inverse, multiply, normalize, to_euler_zyx_deg
+from .video import VideoSource
 
 Vec3 = tuple[float, float, float]
 
@@ -86,7 +87,7 @@ def _project(
     )
 
 
-class StereoGameSource:
+class StereoGameSource(VideoSource):
     """Render the demo flight game directly in the requested stereo layout."""
 
     name = "game"

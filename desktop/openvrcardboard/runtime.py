@@ -85,7 +85,6 @@ class Runtime:
         )
         self.phone = PhoneImuReceiver(
             port=config.phone.imu_port,
-            token=config.phone.token,
             token_registry=self.token_registry,
             tcp=True,
             on_sample=self._on_phone_sample,
@@ -521,9 +520,7 @@ class Runtime:
             return False
 
     def _refresh_phone_tokens(self) -> None:
-        tokens = [str(self.config.phone.token or "")]
-        tokens.extend(self.pairing_store.all_tokens())
-        self.token_registry.update(tokens)
+        self.token_registry.update(self.pairing_store.all_tokens())
 
     def _on_phone_event(self, message: str, detail: dict) -> None:
         LOGGER.info("%s", message)

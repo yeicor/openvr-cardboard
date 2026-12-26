@@ -86,7 +86,7 @@ def test_inference_worker_accepts_gpu_rgb_without_bgr():
     class FakeHands:
         model = None
 
-        def process(self, image, timestamp, rgb=None):
+        def process(self, image, timestamp, rgb=None, model=None):
             calls.append((image, timestamp, rgb))
             return {}
 
@@ -175,7 +175,7 @@ def test_inference_worker_survives_invalid_frame_size():
     class FakeHands:
         model = None
 
-        def process(self, image, timestamp, rgb=None):
+        def process(self, image, timestamp, rgb=None, model=None):
             calls.append(timestamp)
             return {}
 

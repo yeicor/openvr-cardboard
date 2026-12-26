@@ -87,6 +87,10 @@ def test_harness_config_uses_synthetic_openxr_stack(tmp_path):
     payload = json.loads((tmp_path / "app-config.json").read_text())
 
     assert payload["camera"]["source"] == "synthetic"
+    assert "token" not in payload["phone"]
+    pairing = json.loads((tmp_path / "phone_peers.json").read_text())
+    assert pairing["desktop_id"] == harness.desktop_pairing_id
+    assert pairing["peers"]["ovrc-e2e-phone"]["token"] == "ovrc-e2e-token"
     assert payload["tracking"]["hmd_source"] == "markers"
     assert payload["tracking"]["body_enabled"] is True
     assert payload["tracking"]["pose_max_age_s"] == 1.5
@@ -103,6 +107,22 @@ def test_harness_config_uses_synthetic_openxr_stack(tmp_path):
     assert harness.openxr_remote_port != harness.openxr_capture_port
     assert payload["openxr"]["remote_port"] == harness.openxr_remote_port
     assert payload["openxr"]["capture_port"] == harness.openxr_capture_port
+
+
+def test_harness_phone_prefs_xml_seeds_paired_peer():
+    import xml.etree.ElementTree as ET
+
+    from e2e.emulator import _phone_prefs_xml
+
+    xml = _phone_prefs_xml("phone-1", "desktop-1", "Desk", "token-123")
+    root = ET.fromstring(xml)
+    values = {
+        entry.attrib["name"]: entry.text
+        for entry in root.findall("string")
+    }
+    assert values["phone_id"] == "phone-1"
+    peers = json.loads(values["desktop_peers"])
+    assert peers == {"desktop-1": {"name": "Desk", "token": "token-123"}}
 
 
 def test_harness_helpers_format_and_clip_text(tmp_path):

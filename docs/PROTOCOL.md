@@ -219,12 +219,11 @@ uint8  reserved[3]            3
 
 Total: 64 bytes, or 80 bytes with a pairing token.
 
-When the phone has a token (a paired bearer token or a manually configured
-legacy `phone.token`) it appends a 16-byte authenticator after the reserved
-bytes: the first 16 bytes of `SHA-256(token UTF-8)`. The desktop keeps a
-`TokenRegistry` containing the legacy `phone.token` (if set) plus every token
-issued through pairing, and accepts a packet when any registered token
-matches. When the registry is empty no authenticator is sent and the desktop
+When the phone has a paired bearer token it appends a 16-byte authenticator
+after the reserved bytes: the first 16 bytes of `SHA-256(token UTF-8)`. The
+desktop keeps a `TokenRegistry` containing every token issued through pairing,
+and accepts a packet when any registered token matches. When no phone has been
+paired yet the registry is empty, so no authenticator is sent and the desktop
 accepts the 64-byte form; once any token is registered, IMU packets whose
 authenticator is missing or wrong are rejected.
 
@@ -297,8 +296,8 @@ The desktop app hosts a WebSocket server (default `ws://0.0.0.0:8765/video`).
 Only binary frames carry video. Text frames carry JSON control messages.
 
 - The phone connects to `/video`, optionally with `?token=<pairing token>`.
-  The desktop accepts the legacy `phone.token` or any paired phone token from
-  its `TokenRegistry`; when the registry is empty no token is required.
+  The desktop accepts any paired phone token from its `TokenRegistry`; when the
+  registry is empty no token is required.
 - The desktop immediately sends a `welcome` message describing the stream.
 - Depending on `phone.codec`, the desktop sends JPEG frames, or H.264/HEVC/AV1
   access units encoded by NVIDIA NVENC. H.264 can instead run on the CPU
@@ -363,20 +362,19 @@ Phone → desktop:
 phone sends it when it has no MediaCodec decoder for the negotiated codec or
 when its hardware decoder rejects the stream; the desktop then closes the
 encoder, re-broadcasts a JPEG `video_config` and continues streaming. This keeps
-old or low-end phones usable without reconnecting.
+low-end phones usable without reconnecting.
 
 Desktop → phone:
 
 ```json
-{"type":"welcome","protocol":2,"session":"a4f2","video":{"format":"hevc","codec":"hevc","layout":"sbs","width":2400,"height":1080,"per_eye_width":1200,"per_eye_height":1080,"fps":90,"quality":65,"bitrate_mbps":40.0,"csd":"AAAA...","lens":{"lens_separation_mm":63.0,"eye_screen_distance_mm":45.0,"screen_width_mm":0.0,"screen_height_mm":0.0,"fov_deg":90.0,"distortion_k1":0.0,"distortion_k2":0.0,"chromatic_aberration":0.0,"image_scale":1.0,"eye_offset_x":0.0,"eye_offset_y":0.0,"overscan":0.0}}}
+{"type":"welcome","protocol":2,"session":"a4f2","video":{"codec":"hevc","layout":"sbs","width":2400,"height":1080,"per_eye_width":1200,"per_eye_height":1080,"fps":120,"quality":65,"bitrate_mbps":40.0,"csd":"AAAA...","lens":{"lens_separation_mm":63.0,"eye_screen_distance_mm":45.0,"screen_width_mm":0.0,"screen_height_mm":0.0,"fov_deg":90.0,"distortion_k1":0.0,"distortion_k2":0.0,"chromatic_aberration":0.0,"image_scale":1.0,"eye_offset_x":0.0,"eye_offset_y":0.0,"overscan":0.0}}}
 {"type":"video_config","codec":"jpeg","csd":""}
 {"type":"pong","t":123.456}
 {"type":"recenter"}
 {"type":"error","message":"invalid pairing token"}
 ```
 
-`format` is kept for older clients; `codec` is authoritative. `width` and
-`height` are the complete stereo frame, while `per_eye_width` and
+`width` and `height` are the complete stereo frame, while `per_eye_width` and
 `per_eye_height` are the configured per-eye values. `csd` is base64
 codec-specific data (H.264 SPS/PPS, HEVC VPS/SPS/PPS, or the AV1 sequence
 header) and may be empty; `HardwareVideoDecoder` extracts parameter sets from
@@ -396,10 +394,10 @@ ffmpeg decoder, and exposes decoded frames (including precomputed gray,
 detection and inference planes) to the tracking loop. Only one phone is accepted
 at a time; a new authenticated connection replaces the old one.
 
-- The phone connects to `/camera` (the desktop also accepts `/webcam` and `/`),
-  optionally with `?token=<pairing token>`. The token is checked against the
-  same `TokenRegistry` used for IMU and video (the legacy `phone.token` plus
-  all paired phone tokens), and is unnecessary when the registry is empty.
+- The phone connects to `/camera`, optionally with `?token=<pairing token>`.
+  The token is checked against the
+  same `TokenRegistry` used for IMU and video (all paired phone tokens), and is
+  unnecessary when the registry is empty.
 - The desktop immediately sends `camera_welcome` with the preferred stream
   parameters and the configured bitrate.
 - The phone replies with `camera_hello`, then starts sending binary frames.
@@ -417,9 +415,8 @@ locally from the modes that selected camera and an H.264 encoder support. The
 selected target is tried first, followed by the shared ladder (1080p240,
 720p240, 1080p120, 720p120, 1080p90, 720p90, 1080p60, 720p60, 1080p30, 720p30) without
 exceeding the selected resolution or frame rate; if none of those modes can
-be opened it keeps the best available mode. Older desktops may include legacy
-`prefer_width`, `prefer_height` and `prefer_fps` fields in `camera_welcome`;
-current phones ignore them. Unknown fields must be ignored.
+be opened it keeps the best available mode. Unknown fields in
+`camera_welcome` must be ignored.
 
 `camera_hello` (phone → desktop):
 
@@ -431,8 +428,8 @@ current phones ignore them. Unknown fields must be ignored.
 Camera2 device and lens; together they form the stable calibration key
 `phone:<device>:<camera_id>`. `camera_name` is a human-readable label used in
 the calibration dialog (rear and front lenses report distinct names and ids,
-for example `… rear camera` and `… front camera`). Older apps that omit
-`camera_id` keep using the FOV estimate and cannot be calibrated per camera.
+for example `… rear camera` and `… front camera`). A hello without
+`camera_id` keeps using the FOV estimate and cannot be calibrated per camera.
 `hfov_deg` is optional; when
 present and between 10° and 150° the desktop uses it to build the pinhole
 camera model for marker and body tracking at the streamed resolution instead
@@ -630,12 +627,12 @@ The phone stores trusted desktops in SharedPreferences JSON keyed by
 `desktop_id` with their name and token, plus its own `phone_id`. Re-pairing a
 known `phone_id` replaces its token.
 
-The desktop's `TokenRegistry` is the union of the legacy `phone.token` (if
-configured) and every paired peer token. It is shared by the IMU receiver (UDP
-and TCP), the video WebSocket server and the phone-camera WebSocket server, and
-is refreshed immediately when a pairing completes or **Forget paired phones**
-clears the peer store. An empty registry means no authentication is required,
-matching the tokenless legacy protocol.
+The desktop's `TokenRegistry` contains every paired peer token. It is shared
+by the IMU receiver (UDP and TCP), the video WebSocket server and the
+phone-camera WebSocket server, and is refreshed immediately when a pairing
+completes or **Forget paired phones** clears the peer store. An empty registry
+means no phone has been paired yet, so tokenless connections are accepted until
+the first pairing.
 
 The six-digit code protects the token while it travels over the LAN, and
 requiring approval on both screens prevents a silently accepted pairing.
@@ -667,7 +664,7 @@ Defaults shared by all components:
 | pose timeout | 1000 ms |
 | video layout | `sbs` |
 | video per-eye size | 1200 × 1080 |
-| video FPS target | 90 |
+| video FPS target | 120 |
 | video codec | `auto` (HEVC NVENC, then AV1, H.264, JPEG) |
 | video encoder | `auto` (NVENC, or CPU `x264` for explicit H.264) |
 | video bitrate | 40 Mbps |

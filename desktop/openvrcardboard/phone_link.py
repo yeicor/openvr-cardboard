@@ -8,7 +8,6 @@ estimate the desktop clock offset.
 
 from __future__ import annotations
 
-import hmac
 import logging
 import math
 import os
@@ -24,11 +23,11 @@ import numpy as np
 
 from .mathutil import normalize
 from .netutil import PacketRateLimiter
+from .pairing import TokenRegistry
 from .protocol import (
     PacketType,
     PhoneImuPacket,
     ProtocolError,
-    auth_tag,
     pack_time_pong,
     parse_packet,
 )
@@ -85,17 +84,14 @@ class PhoneImuReceiver:
         host: str = "0.0.0.0",
         port: int = 39101,
         on_sample: Optional[SampleCallback] = None,
-        token: str = "",
+        token_registry: Optional[TokenRegistry] = None,
         socket_factory: Callable[..., socket.socket] = socket.socket,
-        token_registry=None,
         tcp: bool = False,
     ):
         self.host = host
         self.port = int(port)
         self.on_sample = on_sample
-        self.token = str(token or "")
-        self._auth = auth_tag(self.token)
-        self._token_registry = token_registry
+        self._token_registry = token_registry or TokenRegistry()
         self._socket_factory = socket_factory
         self._socket = self._open_socket()
         self._tcp_enabled = bool(tcp)
@@ -574,13 +570,8 @@ class PhoneImuReceiver:
         self._dispatch(emitted)
 
     def _authorized(self, payload) -> bool:
-        """Return True unless a token is configured and the tag does not match."""
-        supplied = getattr(payload, "auth", b"")
-        if self._token_registry is not None:
-            return bool(self._token_registry.verify_auth_tag(supplied))
-        if not self._auth:
-            return True
-        return hmac.compare_digest(supplied, self._auth)
+        """Return True when no token is required or the auth tag matches."""
+        return bool(self._token_registry.verify_auth_tag(getattr(payload, "auth", b"")))
 
     def _note_clock_candidate(self, candidate: float) -> None:
         if not math.isfinite(candidate):

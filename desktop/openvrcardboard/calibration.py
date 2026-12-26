@@ -21,7 +21,7 @@ from typing import Optional
 
 import numpy as np
 
-from .config import CameraConfig, resolve_relative
+from .config import CameraConfig, _float_list, resolve_relative
 from .mathutil import (
     OPTICAL_TO_VIEW,
     camera_optical_to_play,
@@ -147,8 +147,6 @@ def _calibration_problem(
     cx: float,
     cy: float,
     distortion: np.ndarray,
-    *,
-    dimensions_declared: bool,
 ) -> str:
     """Return why intrinsics look unusable, or ``""`` when plausible.
 
@@ -171,26 +169,25 @@ def _calibration_problem(
             f"implausible focal length aspect ratio fx/fy={aspect:.3g} "
             f"(fx={fx:g}, fy={fy:g})"
         )
-    if dimensions_declared:
-        # A pinhole lens with a 10-150 degree field of view has fx/width
-        # between ~0.13 and ~5.7; keep a generous margin so unusual optics are
-        # still accepted while degenerate calibrations are rejected.
-        fx_ratio = fx / float(width)
-        fy_ratio = fy / float(height)
-        if not (0.05 <= fx_ratio <= 10.0 and 0.05 <= fy_ratio <= 10.0):
-            return (
-                f"focal lengths fx={fx:g}, fy={fy:g} are implausible for "
-                f"{width}x{height} (fx/width={fx_ratio:.3g}, "
-                f"fy/height={fy_ratio:.3g})"
-            )
-        if not (
-            -0.25 * width <= cx <= 1.25 * width
-            and -0.25 * height <= cy <= 1.25 * height
-        ):
-            return (
-                f"principal point ({cx:g}, {cy:g}) lies outside "
-                f"the {width}x{height} image"
-            )
+    # A pinhole lens with a 10-150 degree field of view has fx/width
+    # between ~0.13 and ~5.7; keep a generous margin so unusual optics are
+    # still accepted while degenerate calibrations are rejected.
+    fx_ratio = fx / float(width)
+    fy_ratio = fy / float(height)
+    if not (0.05 <= fx_ratio <= 10.0 and 0.05 <= fy_ratio <= 10.0):
+        return (
+            f"focal lengths fx={fx:g}, fy={fy:g} are implausible for "
+            f"{width}x{height} (fx/width={fx_ratio:.3g}, "
+            f"fy/height={fy_ratio:.3g})"
+        )
+    if not (
+        -0.25 * width <= cx <= 1.25 * width
+        and -0.25 * height <= cy <= 1.25 * height
+    ):
+        return (
+            f"principal point ({cx:g}, {cy:g}) lies outside "
+            f"the {width}x{height} image"
+        )
     k1, k2, p1, p2, k3, k4, k5, k6, _rational = _distortion_coefficients(
         distortion
     )
@@ -221,12 +218,14 @@ class CameraModel:
         default_factory=lambda: np.zeros(5, dtype=np.float64)
     )
     _matrix: np.ndarray = field(init=False, repr=False, compare=False)
-    _dimensions_declared: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._dimensions_declared = self.width > 0 and self.height > 0
-        self.width = max(1, int(self.width))
-        self.height = max(1, int(self.height))
+        self.width = int(self.width)
+        self.height = int(self.height)
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(
+                f"invalid calibration dimensions {self.width}x{self.height}"
+            )
         self.fx = float(self.fx)
         self.fy = float(self.fy)
         self.cx = float(self.cx)
@@ -244,7 +243,6 @@ class CameraModel:
             self.cx,
             self.cy,
             self.distortion,
-            dimensions_declared=self._dimensions_declared,
         )
         if problem:
             raise ValueError(problem)
@@ -337,24 +335,19 @@ class CameraModel:
     def from_dict(cls, values: dict) -> "CameraModel":
         raw_width = values.get("width")
         raw_height = values.get("height")
-        if raw_width is None and raw_height is None:
-            # Legacy files omit dimensions; load()/the store fills them in
-            # from the active frame size without rescaling.
-            width = height = 0
-        else:
-            if raw_width is None or raw_height is None:
-                raise ValueError("calibration must specify both width and height")
-            try:
-                width = int(raw_width)
-                height = int(raw_height)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "calibration dimensions must be integers"
-                ) from exc
-            if width <= 0 or height <= 0:
-                raise ValueError(
-                    f"invalid calibration dimensions {width}x{height}"
-                )
+        if raw_width is None or raw_height is None:
+            raise ValueError("calibration must specify both width and height")
+        try:
+            width = int(raw_width)
+            height = int(raw_height)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "calibration dimensions must be integers"
+            ) from exc
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                f"invalid calibration dimensions {width}x{height}"
+            )
         matrix = values.get("camera_matrix")
         if matrix is not None:
             matrix = np.asarray(matrix, dtype=np.float64)
@@ -383,18 +376,7 @@ class CameraModel:
         values = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
         if not isinstance(values, dict):
             raise ValueError("calibration root is not an object")
-        model = cls.from_dict(values)
-        if not model._dimensions_declared:
-            model = cls(
-                width,
-                height,
-                model.fx,
-                model.fy,
-                model.cx,
-                model.cy,
-                model.distortion,
-            )
-        return model.scaled(width, height)
+        return cls.from_dict(values).scaled(width, height)
 
 
 CALIBRATION_STORE_VERSION = 1
@@ -448,16 +430,6 @@ class CameraCalibrationStore:
                     exc,
                 )
                 return None
-            if not model._dimensions_declared:
-                model = CameraModel(
-                    width,
-                    height,
-                    model.fx,
-                    model.fy,
-                    model.cx,
-                    model.cy,
-                    model.distortion,
-                )
             return model.scaled(width, height)
 
     def count(self) -> int:
@@ -636,8 +608,6 @@ def camera_model_for_config(
 
 
 def camera_pose(config: CameraConfig) -> tuple[np.ndarray, np.ndarray]:
-    from .config import _float_list
-
     position = np.asarray(
         _float_list(config.position, 3, [0.0, 1.5, -1.5]), dtype=np.float64
     )
@@ -676,7 +646,7 @@ def detect_chessboard(
 
     Returns an ``(N, 1, 2)`` float32 array or ``None``. The symmetric pattern
     detector is preferred because it is much less sensitive to motion blur and
-    uneven lighting than the legacy corner detector.
+    uneven lighting than the standard corner detector.
     """
     try:
         import cv2

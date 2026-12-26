@@ -83,10 +83,9 @@ def _opengl_vendor() -> str:
 def choose_vulkan_icd() -> Optional[Path]:
     """Pick a Vulkan implementation that can share textures with GLX.
 
-    ``VK_ICD_FILENAMES`` is only set for the test stack when the caller has not
-    chosen an ICD already. Matching the GL vendor avoids the cross-vendor
-    external-memory crash described above; software GL (Xvfb/llvmpipe) prefers
-    lavapipe, which is both correct and what CI uses.
+    Matching the GL vendor avoids the cross-vendor external-memory crash
+    described above; software GL (Xvfb/llvmpipe) prefers lavapipe, which is
+    both correct and what CI uses.
     """
     vendor = _opengl_vendor()
     if "nvidia" in vendor:
@@ -106,24 +105,19 @@ def apply_vulkan_icd_environment(
 
     Both the OpenXR runtime service and the client process must load the same
     Vulkan driver when the null compositor shares textures with the
-    application's graphics API. Preserve an explicit choice from either
-    variable and mirror it to the other; otherwise pick the ICD matching the
-    current GL vendor once and mirror it into both variables. Returns the
+    application's graphics API. Preserve an explicit ``VK_DRIVER_FILES``;
+    otherwise pick the ICD matching the current GL vendor. Returns the
     selected filename (or ``""`` when none could be found).
     """
-    existing = str(
-        env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or ""
-    ).strip()
+    existing = str(env.get("VK_DRIVER_FILES") or "").strip()
     if existing:
         env["VK_DRIVER_FILES"] = existing
-        env["VK_ICD_FILENAMES"] = existing
         return existing
     icd = choose_vulkan_icd()
     if icd is None:
         return ""
     value = str(icd)
     env["VK_DRIVER_FILES"] = value
-    env["VK_ICD_FILENAMES"] = value
     return value
 
 
@@ -185,7 +179,7 @@ class OpenXRStack:
         view_height: int = DEFAULT_VIEW_HEIGHT,
         display: Optional[str] = None,
         extra_env: Optional[dict[str, str]] = None,
-        capture_fps: int = 30,
+        capture_fps: int = 120,
         capture_quality: int = 80,
     ):
         configured = prefix or find_openxr_prefix()

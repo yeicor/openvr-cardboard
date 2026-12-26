@@ -526,14 +526,6 @@ def pack_video_frame(
     )
 
 
-def unpack_video_frame(data: bytes) -> tuple[int, int, int, int, float, bytes]:
-    """Return the legacy tuple ``(layout, width, height, sequence, time, payload)``."""
-    layout, width, height, sequence, timestamp, payload, _codec, _key, _config = (
-        unpack_video_frame_details(data)
-    )
-    return layout, width, height, sequence, timestamp, payload
-
-
 def unpack_video_frame_details(
     data: bytes,
 ) -> tuple[int, int, int, int, float, bytes, str, bool, bool]:

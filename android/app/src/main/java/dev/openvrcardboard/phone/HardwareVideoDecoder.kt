@@ -13,7 +13,7 @@ import java.nio.ByteBuffer
  *
  * The desktop streams H.264/HEVC as Annex-B access units and AV1 as temporal
  * units. Rendering to a surface avoids the JPEG decode + bitmap upload path,
- * which is the difference between a 60 FPS phone and a 90+ FPS phone. The
+ * which is the difference between a 60 FPS phone and a 120 FPS phone. The
  * decoder is deliberately synchronous: it is driven by one dedicated thread,
  * never the OkHttp reader thread, and drops frames until the next keyframe if
  * the codec falls behind.
@@ -24,6 +24,7 @@ class HardwareVideoDecoder(
 ) {
     companion object {
         private const val TAG = "OpenVRCardboard"
+        const val DEFAULT_STREAM_FPS = 120
 
         /** Normalize wire and control aliases to one canonical codec name. */
         fun canonicalCodec(codec: String): String = when (val lower = codec.trim().lowercase()) {
@@ -126,7 +127,7 @@ class HardwareVideoDecoder(
         frameHeight: Int,
         csd: ByteArray,
         surface: Surface,
-        fps: Int = 90,
+        fps: Int = DEFAULT_STREAM_FPS,
     ): Boolean {
         release()
         val targetMime = mimeFor(codecName)
@@ -176,7 +177,8 @@ class HardwareVideoDecoder(
                 waitingForKeyframe = true
                 Log.i(
                     TAG,
-                    "hardware decoder started: $codecName ${frameWidth}x$frameHeight",
+                    "hardware decoder started: $codecName ${frameWidth}x$frameHeight " +
+                        "@ ${fps.takeIf { it > 0 } ?: DEFAULT_STREAM_FPS} fps",
                 )
             }
         }
@@ -184,7 +186,7 @@ class HardwareVideoDecoder(
 
     /**
      * Prefer a hardware-accelerated decoder. Vendor decoders expose
-     * low-latency modes and keep the 90 FPS stream off the CPU; the regular
+     * low-latency modes and keep the 120 FPS stream off the CPU; the regular
      * default can be a software decoder on devices with unusual codec lists.
      */
     private fun createDecoder(mime: String): MediaCodec {
@@ -217,13 +219,10 @@ class HardwareVideoDecoder(
      * must never prevent configuration.
      */
     private fun applyLowLatencyHints(format: MediaFormat, fps: Int) {
+        val streamFps = fps.takeIf { it > 0 } ?: DEFAULT_STREAM_FPS
         runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
-        runCatching {
-            format.setInteger(
-                MediaFormat.KEY_OPERATING_RATE,
-                fps.takeIf { it > 0 } ?: 90,
-            )
-        }
+        runCatching { format.setInteger(MediaFormat.KEY_FRAME_RATE, streamFps) }
+        runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, streamFps) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
         }

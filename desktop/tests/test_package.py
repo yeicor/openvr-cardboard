@@ -77,4 +77,4 @@ def test_prepare_folder_openxr_launcher_sets_matching_icd(tmp_path):
     )
     assert "--print-vulkan-icd" in openxr_text
     assert "VK_DRIVER_FILES" in openxr_text
-    assert "VK_ICD_FILENAMES" in openxr_text
+    assert "VK_ICD_FILENAMES" not in openxr_text

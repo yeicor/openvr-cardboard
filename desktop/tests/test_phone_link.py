@@ -184,8 +184,14 @@ def test_receiver_reorders_network_packets_and_drops_stale_ones():
 
 
 def test_receiver_requires_the_pairing_token_when_configured():
+    from openvrcardboard.pairing import TokenRegistry
+
     events = []
-    receiver = PhoneImuReceiver(port=0, token="correct horse", on_sample=events.append)
+    receiver = PhoneImuReceiver(
+        port=0,
+        token_registry=TokenRegistry(["correct horse"]),
+        on_sample=events.append,
+    )
     address = ("192.168.1.20", 5555)
     try:
         assert not receiver.handle_datagram(valid_imu(1, timestamp=1.0), address, now=1.0)
@@ -205,7 +211,11 @@ def test_receiver_requires_the_pairing_token_when_configured():
 
 
 def test_receiver_rejects_unauthenticated_time_pings():
-    receiver = PhoneImuReceiver(port=0, token="secret")
+    from openvrcardboard.pairing import TokenRegistry
+
+    receiver = PhoneImuReceiver(
+        port=0, token_registry=TokenRegistry(["secret"])
+    )
     try:
         assert not receiver.handle_datagram(
             pack_time_ping(1, 10.0), ("10.0.0.2", 1000), now=1.0
@@ -392,9 +402,9 @@ def test_receiver_accepts_framed_tcp_imu_and_time_pings():
         assert sample.timestamp > 0.0
         assert sample.screen_rotation == 2
 
-        # The legacy per-socket token path still rejects wrong tokens.
+        # Wrong tokens are rejected over the framed TCP path as well.
         _send_tcp_frame(
-            connection, valid_imu(3, timestamp=10.2, token="legacy")
+            connection, valid_imu(3, timestamp=10.2, token="wrong-token")
         )
         _send_tcp_frame(
             connection, pack_time_ping(6, 200.0, token="paired-token")

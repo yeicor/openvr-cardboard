@@ -624,21 +624,6 @@ def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
         assert dialog.field("phone.discovery_port").value() == 39103
         assert not dialog.forget_phones_button.isEnabled()
         assert "0" in dialog.forget_phones_button.text()
-        assert (
-            dialog.phone_token_field.echoMode()
-            == dialog.phone_token_field.EchoMode.Password
-        )
-        dialog.token_show_toggle.setChecked(True)
-        assert (
-            dialog.phone_token_field.echoMode()
-            == dialog.phone_token_field.EchoMode.Normal
-        )
-        dialog.token_show_toggle.setChecked(False)
-        assert (
-            dialog.phone_token_field.echoMode()
-            == dialog.phone_token_field.EchoMode.Password
-        )
-
         dialog.field("phone.video_enabled").setChecked(False)
         dialog.field("phone.stream_on_launch").setChecked(True)
         dialog.field("phone.camera_enabled").setChecked(False)
@@ -648,7 +633,6 @@ def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
         dialog.field("phone.imu_port").setValue(39201)
         dialog.field("phone.video_port").setValue(8865)
         dialog.field("phone.camera_port").setValue(8866)
-        dialog.phone_token_field.setText("legacy-token")
         cfg = dialog.result_config()
         assert cfg.phone.video_enabled is False
         assert cfg.phone.stream_on_launch is True
@@ -659,7 +643,6 @@ def test_settings_phone_controls_and_forget_paired_phones(app, monkeypatch):
         assert cfg.phone.imu_port == 39201
         assert cfg.phone.video_port == 8865
         assert cfg.phone.camera_port == 8866
-        assert cfg.phone.token == "legacy-token"
     finally:
         dialog.close()
 
@@ -729,13 +712,11 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
     assert window.settings_button.text() == "Settings"
     assert window.more_button.text() == "More"
     assert window.integration_action.text() == "SteamVR & OpenXR integration…"
-    assert window.driver_badge is window.driver_pill
-    assert window.notes is window.diagnostics_page.notes
-    assert window.status_labels is window.diagnostics_page.status_labels
-    assert window.preview_widget is window.home_page.preview_widget
-    assert window.setup_summary is window.home_page.setup_summary
-    assert window.setup_fix_button is window.home_page.setup_fix_button
-    assert window._setup_rows is window.home_page.setup_rows
+    assert window.diagnostics_page.notes
+    assert window.home_page.preview_widget is not None
+    assert window.home_page.setup_summary is not None
+    assert window.home_page.setup_fix_button is not None
+    assert window.home_page.setup_rows is not None
 
     for key in ("phone", "diagnostics", "tools", "overview"):
         assert window.select_page(key) is True
@@ -860,35 +841,35 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
     runtime, window = make_window(setup_report=report)
     assert window._setup_report is report
     assert window._next_action == "settings_camera"
-    assert window.setup_summary.text() == report.summary
-    assert window.setup_summary.tone() == "warn"
-    assert window.setup_progress.maximum() == 3
-    assert window.setup_progress.value() == 2
-    assert "CAMERA" in window.setup_next_title.text()
-    assert window.setup_next.text() == "Check the cable or pick another device."
-    assert window.setup_fix_button.text() == "Camera settings…"
-    assert window.setup_fix_button.isVisibleTo(window)
-    assert window.setup_fix_button.isEnabled()
-    assert set(window._setup_rows) == {"camera", "calibration", "integration"}
-    camera_row = window._setup_rows["camera"]
+    assert window.home_page.setup_summary.text() == report.summary
+    assert window.home_page.setup_summary.tone() == "warn"
+    assert window.home_page.setup_progress.maximum() == 3
+    assert window.home_page.setup_progress.value() == 2
+    assert "CAMERA" in window.home_page.setup_next_title.text()
+    assert window.home_page.setup_next.text() == "Check the cable or pick another device."
+    assert window.home_page.setup_fix_button.text() == "Camera settings…"
+    assert window.home_page.setup_fix_button.isVisibleTo(window)
+    assert window.home_page.setup_fix_button.isEnabled()
+    assert set(window.home_page.setup_rows) == {"camera", "calibration", "integration"}
+    camera_row = window.home_page.setup_rows["camera"]
     assert camera_row.title_label.text() == "Camera"
     assert camera_row.summary_label.text() == "No camera detected"
     assert camera_row.button.text() == "Camera settings…"
     assert camera_row.button.isEnabled()
-    assert window._setup_rows["integration"].button.isHidden()
+    assert window.home_page.setup_rows["integration"].button.isHidden()
     # Only items needing attention are shown by default; the rest stay one
     # click away.
     assert not camera_row.isHidden()
-    assert window._setup_rows["calibration"].isHidden()
+    assert window.home_page.setup_rows["calibration"].isHidden()
     assert window.home_page.setup_all_button.isVisibleTo(window)
     assert "3" in window.home_page.setup_all_button.text()
     window.home_page.setup_all_button.click()
     app.processEvents()
-    assert not window._setup_rows["calibration"].isHidden()
+    assert not window.home_page.setup_rows["calibration"].isHidden()
     assert "only issues" in window.home_page.setup_all_button.text().lower()
     window.home_page.setup_all_button.click()
     app.processEvents()
-    assert window._setup_rows["calibration"].isHidden()
+    assert window.home_page.setup_rows["calibration"].isHidden()
 
     calls: list[tuple[str, object]] = []
     monkeypatch.setattr(
@@ -897,11 +878,11 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
     monkeypatch.setattr(
         window, "_calibrate_camera", lambda: calls.append(("calibrate_camera", None))
     )
-    window.setup_fix_button.click()
+    window.home_page.setup_fix_button.click()
     assert calls[-1] == ("settings", "camera")
     camera_row.button.click()
     assert calls[-1] == ("settings", "camera")
-    window._setup_rows["calibration"].button.click()
+    window.home_page.setup_rows["calibration"].button.click()
     assert calls[-1] == ("calibrate_camera", None)
 
     # Every action id maps to the intended handler.
@@ -936,7 +917,7 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
 
     # Busy gating disables the checklist and the main action.
     window.home_page.set_busy(True)
-    assert not window.setup_fix_button.isEnabled()
+    assert not window.home_page.setup_fix_button.isEnabled()
     assert not camera_row.button.isEnabled()
     window.home_page.set_busy(False)
     assert camera_row.button.isEnabled()
@@ -945,9 +926,9 @@ def test_main_window_renders_setup_report_and_dispatches_actions(
 def test_main_window_setup_error_and_all_ready_state(app, make_window, monkeypatch):
     runtime, window = make_window()
     window.home_page.set_setup_report(SetupReport(items=(), next_item=None))
-    assert window.setup_next_title.text() == "ALL SET"
-    assert window.setup_fix_button.isHidden()
-    assert not window.setup_fix_button.isEnabled()
+    assert window.home_page.setup_next_title.text() == "ALL SET"
+    assert window.home_page.setup_fix_button.isHidden()
+    assert not window.home_page.setup_fix_button.isEnabled()
 
     def broken_report(*args, **kwargs):
         raise RuntimeError("setup exploded")
@@ -956,12 +937,12 @@ def test_main_window_setup_error_and_all_ready_state(app, make_window, monkeypat
     window._refresh_setup()
     assert window._setup_report is None
     assert window._next_action == ""
-    assert window.setup_summary.text() == "Setup check failed"
-    assert window.setup_summary.tone() == "bad"
-    assert window.setup_next_title.text() == "SETUP CHECK FAILED"
-    assert "RuntimeError: setup exploded" in window.setup_next.text()
-    assert window.setup_fix_button.isHidden()
-    assert not window.setup_fix_button.isEnabled()
+    assert window.home_page.setup_summary.text() == "Setup check failed"
+    assert window.home_page.setup_summary.tone() == "bad"
+    assert window.home_page.setup_next_title.text() == "SETUP CHECK FAILED"
+    assert "RuntimeError: setup exploded" in window.home_page.setup_next.text()
+    assert window.home_page.setup_fix_button.isHidden()
+    assert not window.home_page.setup_fix_button.isEnabled()
 
 
 # ---------------------------------------------------------------------------
@@ -1200,7 +1181,7 @@ def test_diagnostics_log_and_clipboard_copy(app, make_window, monkeypatch):
     assert page.log_view.toPlainText() == "first note\nsecond note"
     page.append_log("extra event")
     assert page.log_view.toPlainText().endswith("extra event")
-    assert window.notes.toPlainText() == page.log_view.toPlainText()
+    assert window.diagnostics_page.notes.toPlainText() == page.log_view.toPlainText()
     # Periodic status refreshes replace runtime notes without wiping events
     # appended by completed actions.
     page.set_notes(["first note", "third note"])

@@ -40,6 +40,29 @@ def test_synthetic_camera_forces_known_geometry():
     assert any("synthetic camera forces" in warning for warning in warnings)
 
 
+def test_phone_stream_defaults_to_120fps_and_ignores_removed_token(tmp_path):
+    config = AppConfig()
+    assert config.phone.fps == 120
+    config.phone.fps = 240
+    assert validate_config(config) == []
+    assert config.phone.fps == 240
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "phone": {"fps": 120, "token": "stale-shared-token"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded, warnings = load_config(path)
+    assert loaded.phone.fps == 120
+    assert not hasattr(loaded.phone, "token")
+    assert not any("token" in warning for warning in warnings)
+
+
 def test_phone_camera_defaults_and_port_collision():
     config = AppConfig()
     assert (
@@ -75,26 +98,6 @@ def test_phone_camera_settings_are_clamped():
     assert config.phone.camera_port == 1
     assert config.phone.camera_bitrate_mbps == pytest.approx(200.0)
     assert config.phone.camera_timeout_s == pytest.approx(0.1)
-
-
-def test_legacy_phone_camera_target_keys_are_ignored(tmp_path):
-    path = tmp_path / "config.json"
-    save_config(AppConfig(), path)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["phone"].update(
-        {
-            "camera_width": 1280,
-            "camera_height": 720,
-            "camera_fps": 60,
-        }
-    )
-    path.write_text(json.dumps(data), encoding="utf-8")
-    config, warnings = load_config(path)
-    assert warnings == []
-    assert config.phone.camera_port == 8766
-    assert not hasattr(config.phone, "camera_width")
-    assert not hasattr(config.phone, "camera_height")
-    assert not hasattr(config.phone, "camera_fps")
 
 
 def test_comfort_filter_settings_are_clamped():
@@ -211,36 +214,13 @@ def test_unknown_dictionary_falls_back_to_default():
     assert any("unknown ArUco dictionary" in warning for warning in warnings)
 
 
-def test_old_config_version_is_migrated_and_keeps_compatible_values(tmp_path):
-    path = tmp_path / "config.json"
-    path.write_text(
-        json.dumps(
-            {
-                "config_version": CONFIG_VERSION - 1,
-                "camera": {
-                    "marker_size_m": 0.5,
-                    "width": 1280,
-                    "index": "2",
-                },
-                "tracking": {
-                    "left_marker_id": 1,
-                    "hands_enabled": True,
-                },
-                "ui": {"preview_fps": 60},
-            }
-        ),
-        encoding="utf-8",
-    )
-    config, warnings = load_config(path)
-    assert config.config_version == CONFIG_VERSION
-    assert config.camera.dictionary == "DICT_3X3_15"
-    assert config.camera.width == 1280
-    assert config.camera.index == 2
-    assert config.tracking.left_marker_id == 5
-    assert config.tracking.hands_enabled is True
-    assert config.ui.preview_fps == 60
-    assert not hasattr(config.camera, "marker_size_m")
-    assert any("migrating configuration from version" in warning for warning in warnings)
+def test_phone_encoder_rejects_aliases():
+    config = AppConfig()
+    for alias in ("cpu", "libx264", "software"):
+        config.phone.encoder = alias
+        warnings = validate_config(config)
+        assert config.phone.encoder == "auto"
+        assert any("unknown phone encoder" in warning for warning in warnings)
 
 
 def test_newer_config_version_starts_fresh(tmp_path):

@@ -31,14 +31,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from xml.sax.saxutils import escape
 
 from openvrcardboard.config import AppConfig, save_config
 from openvrcardboard.openxr_stack import OpenXRStack, find_openxr_prefix
+from openvrcardboard.pairing import PairingStore
 
 PACKAGE = "dev.openvrcardboard.phone"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 TAG = "OpenVRCardboard"
 TOKEN = "ovrc-e2e-token"
+PHONE_ID = "ovrc-e2e-phone"
 VIDEO_PORT = 8765
 IMU_PORT = 39101
 HOST_FOR_EMULATOR = "10.0.2.2"
@@ -52,13 +55,12 @@ SCREENRECORD_PATH = "/sdcard/ovrc-e2e.mp4"
 OPENXR_WINDOW = "OpenXR Example"
 DESKTOP_WINDOW = "OpenVR Cardboard"
 # 2400x1080 total stereo is 1200x1080 per eye, the target for a 1080p phone
-# panel at 90 Hz. The capture shim, Monado view configuration, phone stream and
-# recording all use this single geometry.
+# panel at 120 Hz. The capture shim, Monado view configuration, phone stream
+# and recording all use this single geometry.
 OPENXR_VIEW_WIDTH = 2400
 OPENXR_VIEW_HEIGHT = 1080
 PHONE_EYE_WIDTH = OPENXR_VIEW_WIDTH // 2
 PHONE_EYE_HEIGHT = OPENXR_VIEW_HEIGHT
-PHONE_FPS = 90
 OPENXR_CAPTURE_FPS = 90
 OPENXR_CAPTURE_QUALITY = 65
 # The phone stream deliberately runs the CPU libx264 backend at half per-eye
@@ -79,6 +81,21 @@ OPENXR_WINDOW_Y = (SCREEN_HEIGHT - PHONE_EYE_HEIGHT // 2) // 2
 
 class E2EError(RuntimeError):
     """Raised when a step of the emulator E2E cannot complete."""
+
+
+def _phone_prefs_xml(phone_id: str, desktop_id: str, desktop_name: str, token: str) -> str:
+    """Build the Android SharedPreferences XML for a pre-paired test phone."""
+    peers = json.dumps(
+        {desktop_id: {"name": desktop_name, "token": token}},
+        separators=(",", ":"),
+    )
+    return (
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
+        "<map>\n"
+        f'    <string name="phone_id">{escape(phone_id)}</string>\n'
+        f'    <string name="desktop_peers">{escape(peers)}</string>\n'
+        "</map>\n"
+    )
 
 
 @dataclass
@@ -190,6 +207,8 @@ class EmulatorE2E:
         self.apk: Optional[Path] = None
         self.config_path: Optional[Path] = None
         self.status_path: Optional[Path] = None
+        self.desktop_pairing_id: Optional[str] = None
+        self.desktop_pairing_name: Optional[str] = None
 
         self._xvfb: Optional[subprocess.Popen] = None
         self._desktop: Optional[subprocess.Popen] = None
@@ -581,9 +600,41 @@ class EmulatorE2E:
         self._adb("shell", "pm", "clear", PACKAGE, check=False)
         self._device_ready = True
 
+    def _seed_phone_pairing(self) -> None:
+        store_path = self.artifact_dir / "phone_peers.json"
+        assert self.desktop_pairing_id is not None
+        assert self.desktop_pairing_name is not None
+        xml = _phone_prefs_xml(
+            PHONE_ID,
+            self.desktop_pairing_id,
+            self.desktop_pairing_name,
+            TOKEN,
+        )
+        remote = (
+            f"run-as {shlex.quote(PACKAGE)} sh -c "
+            + shlex.quote(
+                "mkdir -p shared_prefs && "
+                "cat > shared_prefs/openvrcardboard.xml"
+            )
+        )
+        command = self._adb_command("shell", remote)
+        result = self._exec(
+            command,
+            input_text=xml,
+            timeout=30,
+            check=False,
+            quiet=True,
+        )
+        if result.returncode != 0:
+            raise E2EError(
+                "could not seed paired phone preferences "
+                f"({store_path.name}):\n{result.stdout}\n{result.stderr}"
+            )
+
     def _launch_phone(self) -> None:
         self._adb("logcat", "-c", check=False)
         self._adb("shell", "am", "force-stop", PACKAGE, check=False)
+        self._seed_phone_pairing()
         command = [
             "shell",
             "am",
@@ -604,9 +655,6 @@ class EmulatorE2E:
             "--ei",
             "sensor_hz",
             "60",
-            "--es",
-            "token",
-            TOKEN,
             "--ez",
             "autostart",
             "true",
@@ -791,7 +839,6 @@ class EmulatorE2E:
         config.phone.codec = self.config.phone_codec
         config.phone.encoder = self.config.phone_encoder
         config.phone.jpeg_quality = OPENXR_CAPTURE_QUALITY
-        config.phone.token = TOKEN
         config.phone.video_port = VIDEO_PORT
         config.phone.imu_port = IMU_PORT
         config.phone.video_enabled = True
@@ -800,6 +847,10 @@ class EmulatorE2E:
         self.config_path = self.artifact_dir / "app-config.json"
         self.status_path = self.artifact_dir / "status.json"
         save_config(config, self.config_path)
+        pairing = PairingStore(self.artifact_dir / "phone_peers.json")
+        pairing.add_peer(PHONE_ID, "E2E Phone", TOKEN)
+        self.desktop_pairing_id = pairing.desktop_id
+        self.desktop_pairing_name = pairing.desktop_name
         self.summary["config"] = "app-config.json"
         self.summary["openxr_ports"] = {
             "remote": self.openxr_remote_port,

@@ -70,8 +70,8 @@ _TASKS_API = None
 def _load_mediapipe():
     """Import MediaPipe once and require the Tasks API.
 
-    The legacy ``mp.solutions`` API was removed in recent builds. Every tracker
-    now uses ``HandLandmarker``/``PoseLandmarker`` from ``mediapipe.tasks``.
+    Every tracker uses ``HandLandmarker``/``PoseLandmarker`` from
+    ``mediapipe.tasks``.
     """
     global _TASKS_API
     if _TASKS_API is not None:

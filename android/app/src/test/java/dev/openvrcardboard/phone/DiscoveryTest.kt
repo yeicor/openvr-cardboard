@@ -210,6 +210,32 @@ class DiscoveryTest {
     }
 
     @Test
+    fun probeHostDiscoversDesktopOverLanTransport() {
+        val seenRequest = AtomicReference<JSONObject>()
+        val (server, thread) = tcpServer { socket ->
+            val request = DesktopDiscovery.readJsonLine(socket.getInputStream())
+            seenRequest.set(request)
+            DesktopDiscovery.writeJsonLine(
+                socket.getOutputStream(),
+                desktopInfo(paired = false),
+            )
+        }
+        val info = DesktopDiscovery.probeHost(
+            phoneId,
+            "127.0.0.1",
+            server.localPort,
+            timeoutMs = 2000,
+        )
+        thread.join(2000)
+        assertEquals("discover", seenRequest.get()?.optString("type"))
+        assertEquals(phoneId, seenRequest.get()?.optString("phone_id"))
+        assertNotNull(info)
+        assertEquals(desktopId, info!!.desktopId)
+        assertEquals("127.0.0.1", info.host)
+        assertEquals(DesktopDiscovery.TRANSPORT_LAN, info.transport)
+    }
+
+    @Test
     fun probeLoopbackReturnsNullWhenNothingListens() {
         val probe = ServerSocket(0)
         val port = probe.localPort

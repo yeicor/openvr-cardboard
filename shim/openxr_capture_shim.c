@@ -20,7 +20,7 @@
  *   OVRC_CAPTURE_PORT      desktop TCP port (default 39102)
  *   OVRC_CAPTURE_EYE_WIDTH per-eye capture width (default 640)
  *   OVRC_CAPTURE_EYE_HEIGHT per-eye capture height (default 720)
- *   OVRC_CAPTURE_FPS       maximum captured frames per second (default 30)
+ *   OVRC_CAPTURE_FPS       maximum captured frames per second (default 120)
  *   OVRC_CAPTURE_QUALITY   JPEG quality 20..95 (default 80)
  *   OVRC_CAPTURE_GAMMA     sRGB encode exponent, 0 disables (default 2.2)
  *   OVRC_CAPTURE_DEBUG     set to 1 to log per-eye capture diagnostics
@@ -132,7 +132,7 @@ static char g_host[256] = "127.0.0.1";
 static int g_port = 39102;
 static int g_eye_width = 640;
 static int g_eye_height = 720;
-static int g_fps = 30;
+static int g_fps = 120;
 static int g_quality = 80;
 static double g_gamma = 2.2;
 static uint8_t g_gamma_lut[256];

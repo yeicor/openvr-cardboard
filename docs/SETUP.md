@@ -589,12 +589,11 @@ The phone then connects to the video WebSocket and starts the IMU stream. On
 Wi‑Fi/Ethernet the IMU uses UDP `39101`; on USB it uses length-prefixed TCP on
 `39101` because `adb reverse` cannot forward UDP. Manual mode is still present
 in the phone app's **Manual host and ports** switch for Tailscale, routed
-networks, broadcast-blocking routers, older desktops or explicit port/token
-overrides; it exposes the host, active-mode ports, sensor rate and legacy
-`phone.token`. The desktop's **Advanced connection (manual / Tailscale)**
-section exposes the discovery port (`39103`), service ports and legacy token
-for the same cases. Legacy `phone.token` remains valid alongside all paired
-tokens.
+networks, broadcast-blocking routers or explicit port overrides; it exposes the
+host, active-mode ports and sensor rate, and probes the control port (`39103`)
+to use the same paired-token and six-digit pairing flow as automatic discovery.
+The desktop's **Advanced connection (manual / Tailscale)** section exposes the
+discovery port (`39103`) and service ports for the same cases.
 
 For a phone-only HMD, mount the phone in a cardboard-style holder, put the HMD
 board (IDs 0–4) on the holder facing the camera, and recenter after putting it
@@ -608,7 +607,8 @@ otherwise discovery, pairing and streaming are blocked.
 to the desktop, so the phone can replace the webcam while connected. In the
 app choose **Camera** instead of **Headset**, then press **Start**; automatic
 discovery/pairing reuses the same desktop and paired token as Headset mode, or
-manual mode accepts the host, camera port (default `8766`) and token as before.
+manual mode accepts the host and camera port (default `8766`) and uses the same
+paired-token flow.
 Only the active camera stays open: while fresh phone frames arrive (within
 `phone.camera_timeout_s`, default 0.5 s) the tracking loop uses them and
 releases the local camera, and when the phone stops the desktop reopens its
@@ -634,8 +634,7 @@ keeps the rear lens.
 The desktop no longer configures phone-camera resolution or frame rate; its
 **Settings → Phone** section keeps the discovery/USB toggles, paired-phone
 controls, upload bitrate, fallback timeout and (under Advanced) the camera
-port. Legacy `phone.camera_width`/`camera_height`/`camera_fps` keys in old
-config files are ignored. Quality is the priority: `phone.camera_bitrate_mbps`
+port. Quality is the priority: `phone.camera_bitrate_mbps`
 (default 40 Mbps) controls the phone upload, and `phone.bitrate_mbps` (default
 40 Mbps) controls the desktop-to-phone headset stream. Raise either on USB or a
 clean 5 GHz link. The phone reports its horizontal FOV, Camera2 ID and camera
@@ -730,11 +729,11 @@ Configuration validation warns and disables discovery if
 | | `hand_inputs true`, `hand_trigger_pinch 0.35` | Pinch/grip controller input |
 | | `pose_max_age_s 0.25`, `body_scale 1.0` | Freshness and body scaling |
 | | `manual_hmd_position [0,1.65,0]`, `controller_offset_*` | Fallback poses |
-| `phone` | `imu_port 39101`, `video_port 8765`, `token ""` | Phone link; IMU uses TCP on `39101` over USB. `token` is the optional legacy shared token, accepted alongside paired tokens |
+| `phone` | `imu_port 39101`, `video_port 8765` | Phone link; IMU uses TCP on `39101` over USB. Pairing tokens are stored per phone in `phone_peers.json` |
 | | `discovery_enabled true`, `discovery_port 39103`, `usb_bridge true` | UDP/TCP discovery and pairing responder, and automatic `adb reverse` forwards for USB; collision validation can disable discovery |
-| | `camera_enabled true`, `camera_port 8766`, `camera_bitrate_mbps 40`, `camera_timeout_s 0.5` | Phone-as-webcam receiver, upload budget and local-camera fallback. Rear/front camera, resolution and FPS are selected on the phone; legacy `camera_width`/`camera_height`/`camera_fps` keys are ignored |
+| | `camera_enabled true`, `camera_port 8766`, `camera_bitrate_mbps 40`, `camera_timeout_s 0.5` | Phone-as-webcam receiver, upload budget and local-camera fallback. Rear/front camera, resolution and FPS are selected on the phone |
 | | `layout sbs`, `width 1200`, `height 1080` | Per-eye size; 2400×1080 side-by-side |
-| | `fps 90`, `codec auto`, `encoder auto`, `bitrate_mbps 40`, `keyframe_interval_s 1.0` | Video budget and NVENC/CPU encoder choice |
+| | `fps 120`, `codec auto`, `encoder auto`, `bitrate_mbps 40`, `keyframe_interval_s 1.0` | Video budget and NVENC/CPU encoder choice |
 | | `jpeg_quality 65` | JPEG fallback and non-GPU machines |
 | | `lens.lens_separation_mm 63`, `lens.eye_screen_distance_mm 45` | Cardboard lens alignment sent to the phone |
 | | `lens.fov_deg 90`, `distortion_k1/k2 0`, `overscan 0` | Distortion/overscan sent to the phone |
@@ -870,10 +869,10 @@ manual.
 | Pairing prompt missing or times out | Desktop approval dialog may be behind another window; another phone is pairing (`pair_busy`); the request was cancelled; or Android 17 **Nearby devices** permission is denied. |
 | Pairing code/proof fails | Confirm the same six-digit code on both screens and retry. Use **Tools → Forget paired phones…** (or **Settings → Phone → Remembered phones → Forget paired phones**) if a stale trust entry is suspected; the phone then pairs again automatically. |
 | Phone IMU not seen | LAN: PC/phone IP, UDP `39101`, firewall, AP isolation, same subnet. USB: `adb reverse --list` must list `tcp:39101` and the desktop USB bridge must be enabled; USB uses TCP-framed IMU. |
-| Phone video not seen | TCP `8765` (or its USB reverse entry), token mismatch, server started, capture source/test pattern. |
+| Phone video not seen | TCP `8765` (or its USB reverse entry), pairing mismatch, server started, capture source/test pattern. |
 | SteamVR app plays but phone stays black | Set `phone.capture_source` to `steamvr`, keep the desktop app running, start SteamVR and a VR app, and check that `/tmp/openvrcardboard-steamvr-frames-<uid>` exists. |
 | Wayland screen capture fails | KDE Wayland uses KWin `ScreenShot2` via `jeepney` (or `busctl`); other compositors fall back to `mss`. |
-| Phone camera not used | TCP `8766` (or its USB reverse entry), token mismatch, **Camera** mode and the desired Rear/Front lens selected, phone camera permission granted, firewall allows the tether/Wi-Fi interface. |
+| Phone camera not used | TCP `8766` (or its USB reverse entry), pairing mismatch, **Camera** mode and the desired Rear/Front lens selected, phone camera permission granted, firewall allows the tether/Wi-Fi interface. |
 | Front camera missing | The phone may have no front Camera2 lens or it is already in use; the app reports it and keeps Rear. Each lens needs its own calibration profile if used for tracking. |
 | Phone reports `USB TCP setup failed` | The `adb reverse` tunnel for `39101` is missing or USB debugging disconnected; enable the desktop USB bridge and check `adb reverse --list`. |
 | Video lag | Use 5 GHz, lower `phone.fps`, `width/height` and JPEG quality. |

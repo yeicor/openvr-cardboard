@@ -70,7 +70,6 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_CAMERA_HEIGHT = "camera_height"
         private const val KEY_CAMERA_FPS = "camera_fps"
         private const val KEY_MODE = "mode"
-        private const val KEY_TOKEN = "token"
         private const val KEY_SENSOR_HZ = "sensor_hz"
         private const val KEY_DESKTOP_ID = "desktop_id"
         private const val KEY_DESKTOP_NAME = "desktop_name"
@@ -97,7 +96,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraPortField: EditText
     private lateinit var cameraResolutionField: MaterialAutoCompleteTextView
     private lateinit var cameraFpsField: MaterialAutoCompleteTextView
-    private lateinit var tokenField: EditText
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
     private lateinit var statusText: TextView
@@ -152,7 +150,7 @@ class MainActivity : AppCompatActivity() {
     private var activeImuPort = DEFAULT_IMU_PORT
     private var activeVideoPort = DEFAULT_VIDEO_PORT
     private var activeCameraPort = DEFAULT_CAMERA_PORT
-    private var activeToken = ""
+    private var activeDesktopId = ""
     private var activeUseTcp = false
     private var activeCameraId: String? = null
     private var cameraFacing = CameraCatalogScanner.FACING_BACK
@@ -415,7 +413,6 @@ class MainActivity : AppCompatActivity() {
         "camera_fps",
         "mode",
         "sensor_hz",
-        "token",
     ).any { intent.hasExtra(it) }
 
     override fun onNewIntent(intent: Intent) {
@@ -524,10 +521,6 @@ class MainActivity : AppCompatActivity() {
             sensorHzField.setText(formatInteger(intent.getIntExtra("sensor_hz", DEFAULT_SENSOR_HZ)))
             changed = true
         }
-        if (intent.hasExtra("token")) {
-            tokenField.setText(intent.getStringExtra("token") ?: "")
-            changed = true
-        }
         updateModeVisibility()
         updateDesktopStatusText()
         if (changed) {
@@ -541,7 +534,6 @@ class MainActivity : AppCompatActivity() {
                 videoPort,
                 cameraPort,
                 sensorHz,
-                tokenField.text.toString().trim(),
                 if (isWebcamMode()) MODE_WEBCAM else MODE_HEADSET,
             )
         }
@@ -566,7 +558,6 @@ class MainActivity : AppCompatActivity() {
         cameraPortField = findViewById(R.id.cameraPortField)
         cameraResolutionField = findViewById(R.id.cameraResolutionField)
         cameraFpsField = findViewById(R.id.cameraFpsField)
-        tokenField = findViewById(R.id.tokenField)
         startButton = findViewById(R.id.startButton)
         stopButton = findViewById(R.id.stopButton)
         statusText = findViewById(R.id.statusText)
@@ -617,7 +608,6 @@ class MainActivity : AppCompatActivity() {
             formatInteger(prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT)),
         )
         sensorHzField.setText(formatInteger(prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ)))
-        tokenField.setText(prefs.getString(KEY_TOKEN, ""))
         manualModeSwitch.isChecked = prefs.getBoolean(KEY_MANUAL_MODE, false)
         if (prefs.getString(KEY_MODE, MODE_HEADSET) == MODE_WEBCAM) {
             modeGroup.check(R.id.webcamModeButton)
@@ -827,10 +817,19 @@ class MainActivity : AppCompatActivity() {
                 if (destroyed || token != webcamRestartToken) return@post
                 webcamRestartPending = false
                 if (!running && !connecting && isWebcamMode() && activeHost.isNotBlank()) {
+                    val token = peerStore.tokenFor(activeDesktopId)
+                    if (token.isEmpty()) {
+                        connectionError = DesktopControl.PAIRING_EXPIRED_MESSAGE
+                        startButton.isEnabled = true
+                        stopButton.isEnabled = false
+                        setPanelVisible(true)
+                        updateStatus()
+                        return@post
+                    }
                     startWebcam(
                         activeHost,
                         activeCameraPort,
-                        activeToken,
+                        token,
                         selectedCameraMode(),
                         selectedCameraId,
                     )
@@ -901,7 +900,6 @@ class MainActivity : AppCompatActivity() {
         videoPort: Int,
         cameraPort: Int,
         sensorHz: Int,
-        token: String,
         mode: String,
     ) {
         prefs.edit {
@@ -910,7 +908,6 @@ class MainActivity : AppCompatActivity() {
             putInt(KEY_VIDEO_PORT, videoPort)
             putInt(KEY_CAMERA_PORT, cameraPort)
             putInt(KEY_SENSOR_HZ, sensorHz)
-            putString(KEY_TOKEN, token)
             putString(KEY_MODE, mode)
             putString(KEY_CAMERA_FACING, cameraFacing)
         }
@@ -1121,8 +1118,9 @@ class MainActivity : AppCompatActivity() {
             hostField.requestFocus()
             return
         }
-        val token = tokenField.text.toString().trim()
         val checkedCameraPort = parsePort(cameraPortField, DEFAULT_CAMERA_PORT) ?: return
+        val checkedImuPort: Int
+        val checkedVideoPort: Int
         if (webcam) {
             try {
                 DesktopEndpoint.parse(host, checkedCameraPort, "/camera")
@@ -1131,30 +1129,20 @@ class MainActivity : AppCompatActivity() {
                 hostField.requestFocus()
                 return
             }
-            savePreferences(
-                host,
-                imuPortField.text.toString().toIntOrNull() ?: DEFAULT_IMU_PORT,
-                videoPortField.text.toString().toIntOrNull() ?: DEFAULT_VIDEO_PORT,
-                checkedCameraPort,
-                sensorHz,
-                token,
-                mode,
-            )
-            hideKeyboard()
-            updateDesktopStatusText()
-            withLocalNetworkPermission {
-                launchWebcam(host, checkedCameraPort, token, selectedCameraMode(), selectedCameraId)
+            checkedImuPort = imuPortField.text.toString().trim().toIntOrNull()
+                ?.takeIf { it in 1..65535 } ?: DEFAULT_IMU_PORT
+            checkedVideoPort = videoPortField.text.toString().trim().toIntOrNull()
+                ?.takeIf { it in 1..65535 } ?: DEFAULT_VIDEO_PORT
+        } else {
+            checkedImuPort = parsePort(imuPortField, DEFAULT_IMU_PORT) ?: return
+            checkedVideoPort = parsePort(videoPortField, DEFAULT_VIDEO_PORT) ?: return
+            try {
+                DesktopEndpoint.parse(host, checkedImuPort)
+            } catch (error: Exception) {
+                toast(error.message ?: "Invalid desktop address")
+                hostField.requestFocus()
+                return
             }
-            return
-        }
-        val checkedImuPort = parsePort(imuPortField, DEFAULT_IMU_PORT) ?: return
-        val checkedVideoPort = parsePort(videoPortField, DEFAULT_VIDEO_PORT) ?: return
-        try {
-            DesktopEndpoint.parse(host, checkedImuPort)
-        } catch (error: Exception) {
-            toast(error.message ?: "Invalid desktop address")
-            hostField.requestFocus()
-            return
         }
         savePreferences(
             host,
@@ -1162,16 +1150,55 @@ class MainActivity : AppCompatActivity() {
             checkedVideoPort,
             checkedCameraPort,
             sensorHz,
-            token,
             mode,
         )
         hideKeyboard()
-        activeUseTcp = isLoopbackHost(host)
-        prefs.edit { putBoolean(KEY_USE_TCP, activeUseTcp) }
         updateDesktopStatusText()
         withLocalNetworkPermission {
-            startHeadset(host, checkedImuPort, checkedVideoPort, sensorHz, token, activeUseTcp)
+            beginManualConnect(
+                host,
+                checkedImuPort,
+                checkedVideoPort,
+                checkedCameraPort,
+                mode,
+                sensorHz,
+            )
         }
+    }
+
+    private fun beginManualConnect(
+        host: String,
+        imuPort: Int,
+        videoPort: Int,
+        cameraPort: Int,
+        mode: String,
+        sensorHz: Int,
+    ) {
+        if (connecting) return
+        connecting = true
+        connectGeneration += 1
+        val generation = connectGeneration
+        busyStatus = "Finding desktop at $host…"
+        connectionError = null
+        startButton.isEnabled = false
+        stopButton.isEnabled = true
+        setPanelVisible(true)
+        updateStatus()
+        val transport = if (isLoopbackHost(host)) {
+            DesktopDiscovery.TRANSPORT_USB
+        } else {
+            DesktopDiscovery.TRANSPORT_LAN
+        }
+        probeAndConnect(
+            host,
+            imuPort,
+            videoPort,
+            cameraPort,
+            mode,
+            sensorHz,
+            generation,
+            transport,
+        )
     }
 
     private fun launchWebcam(
@@ -1248,24 +1275,17 @@ class MainActivity : AppCompatActivity() {
                     isLoopbackHost(savedHost) -> DesktopDiscovery.TRANSPORT_USB
                     else -> DesktopDiscovery.TRANSPORT_LAN
                 }
-                val savedTarget = DesktopInfo(
-                    desktopId = prefs.getString(KEY_DESKTOP_ID, "").orEmpty(),
-                    desktopName = prefs.getString(KEY_DESKTOP_NAME, "").orEmpty()
-                        .ifEmpty { savedHost },
-                    host = savedHost,
-                    controlPort = PairingProtocol.DEFAULT_CONTROL_PORT,
-                    imuPort = prefs.getInt(KEY_IMU_PORT, DEFAULT_IMU_PORT),
-                    videoPort = prefs.getInt(KEY_VIDEO_PORT, DEFAULT_VIDEO_PORT),
-                    cameraPort = prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT),
-                    transport = transport,
-                    paired = false,
-                )
-                finishAutoConnect(
-                    savedTarget,
-                    prefs.getString(KEY_TOKEN, "").orEmpty(),
+                busyStatus = "Finding desktop at $savedHost…"
+                updateStatus()
+                probeAndConnect(
+                    savedHost,
+                    prefs.getInt(KEY_IMU_PORT, DEFAULT_IMU_PORT),
+                    prefs.getInt(KEY_VIDEO_PORT, DEFAULT_VIDEO_PORT),
+                    prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT),
                     mode,
                     sensorHz,
                     generation,
+                    transport,
                 )
             } else {
                 failAutoConnect(getString(R.string.no_desktop_found), generation)
@@ -1315,106 +1335,170 @@ class MainActivity : AppCompatActivity() {
     ) {
         busyStatus = "Connecting to ${desktop.desktopName}…"
         updateStatus()
+        Thread(
+            { resolveAndLaunch(desktop, mode, sensorHz, generation, preservePorts = false) },
+            "openvrcardboard-connect",
+        ).apply { isDaemon = true }.start()
+    }
+
+    private fun probeAndConnect(
+        host: String,
+        imuPort: Int,
+        videoPort: Int,
+        cameraPort: Int,
+        mode: String,
+        sensorHz: Int,
+        generation: Int,
+        transport: String,
+    ) {
         val phoneId = peerStore.phoneId()
-        val phoneName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-            .ifEmpty { "Android phone" }
         Thread({
-            try {
-                var target = desktop
-                var token = peerStore.tokenFor(target.desktopId)
-                var needsPairing = token.isEmpty()
-                if (!needsPairing) {
-                    when (val auth = DesktopControl.authenticate(target, phoneId, token)) {
-                        is DesktopControl.AuthResult.Authenticated -> {
-                            target = auth.desktop
-                            token = auth.token
-                        }
-                        is DesktopControl.AuthResult.PairRequired -> {
-                            target = auth.desktop
-                            token = ""
-                            peerStore.removePeer(target.desktopId)
-                            needsPairing = true
-                        }
-                        is DesktopControl.AuthResult.Failed -> {
-                            mainHandler.post {
-                                failAutoConnect(auth.message, generation)
-                            }
-                            return@Thread
-                        }
-                    }
-                }
-                if (needsPairing) {
-                    val code = PairingProtocol.randomCode()
-                    val nonce = PairingProtocol.randomHex(16)
-                    if (!askPairingApproval(target, code, generation)) {
-                        mainHandler.post {
-                            if (!isAttemptCurrent(generation)) return@post
-                            failAutoConnect("Pairing cancelled", generation, error = false)
-                        }
-                        return@Thread
-                    }
-                    if (!isAttemptCurrent(generation)) return@Thread
-                    mainHandler.post {
-                        if (!isAttemptCurrent(generation)) return@post
-                        busyStatus = "Approve code $code on ${target.desktopName}…"
-                        updateStatus()
-                    }
-                    var abort: (() -> Unit)? = null
-                    val pair = try {
-                        DesktopControl.pair(
-                            target,
-                            phoneId,
-                            phoneName,
-                            code,
-                            nonce,
-                        ) { close ->
-                            abort = close
-                            pairingAbort = close
-                        }
-                    } finally {
-                        if (pairingAbort === abort) pairingAbort = null
-                    }
-                    when (pair) {
-                        is DesktopControl.PairResult.Success -> {
-                            target = pair.desktop
-                            token = pair.token
-                            peerStore.savePeer(target.desktopId, target.desktopName, token)
-                        }
-                        is DesktopControl.PairResult.Denied -> {
-                            mainHandler.post {
-                                if (!isAttemptCurrent(generation)) return@post
-                                dismissPairingDialog()
-                                failAutoConnect(
-                                    "Desktop declined pairing: ${pair.message}",
-                                    generation,
-                                )
-                            }
-                            return@Thread
-                        }
-                        is DesktopControl.PairResult.Failed -> {
-                            mainHandler.post {
-                                if (!isAttemptCurrent(generation)) return@post
-                                dismissPairingDialog()
-                                failAutoConnect(pair.message, generation)
-                            }
-                            return@Thread
-                        }
-                    }
-                }
-                mainHandler.post {
-                    if (!isAttemptCurrent(generation)) return@post
-                    dismissPairingDialog()
-                    finishAutoConnect(target, token, mode, sensorHz, generation)
-                }
-            } catch (error: Exception) {
+            val probed = DesktopDiscovery.probeHost(
+                phoneId,
+                host,
+                PairingProtocol.DEFAULT_CONTROL_PORT,
+                timeoutMs = 2000,
+                transport = transport,
+            )
+            if (probed == null) {
                 mainHandler.post {
                     failAutoConnect(
-                        error.message ?: "Connection failed",
+                        "Could not reach the desktop at $host — check the " +
+                            "address and that the desktop app is running",
                         generation,
                     )
                 }
+                return@Thread
             }
+            val target = probed.copy(
+                host = host,
+                imuPort = imuPort,
+                videoPort = videoPort,
+                cameraPort = cameraPort,
+            )
+            mainHandler.post {
+                if (!isAttemptCurrent(generation)) return@post
+                busyStatus = "Connecting to ${target.desktopName}…"
+                updateStatus()
+            }
+            resolveAndLaunch(target, mode, sensorHz, generation, preservePorts = true)
         }, "openvrcardboard-connect").apply { isDaemon = true }.start()
+    }
+
+    private fun resolveAndLaunch(
+        desktop: DesktopInfo,
+        mode: String,
+        sensorHz: Int,
+        generation: Int,
+        preservePorts: Boolean,
+    ) {
+        val phoneId = peerStore.phoneId()
+        val phoneName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            .ifEmpty { "Android phone" }
+        try {
+            var target = desktop
+            var token = peerStore.tokenFor(target.desktopId)
+            var needsPairing = token.isEmpty()
+            if (!needsPairing) {
+                when (val auth = DesktopControl.authenticate(target, phoneId, token)) {
+                    is DesktopControl.AuthResult.Authenticated -> {
+                        target = auth.desktop
+                        token = auth.token
+                    }
+                    is DesktopControl.AuthResult.PairRequired -> {
+                        target = auth.desktop
+                        token = ""
+                        peerStore.removePeer(target.desktopId)
+                        needsPairing = true
+                    }
+                    is DesktopControl.AuthResult.Failed -> {
+                        mainHandler.post {
+                            failAutoConnect(auth.message, generation)
+                        }
+                        return
+                    }
+                }
+            }
+            if (needsPairing) {
+                val code = PairingProtocol.randomCode()
+                val nonce = PairingProtocol.randomHex(16)
+                if (!askPairingApproval(target, code, generation)) {
+                    mainHandler.post {
+                        if (!isAttemptCurrent(generation)) return@post
+                        failAutoConnect("Pairing cancelled", generation, error = false)
+                    }
+                    return
+                }
+                if (!isAttemptCurrent(generation)) return
+                mainHandler.post {
+                    if (!isAttemptCurrent(generation)) return@post
+                    busyStatus = "Approve code $code on ${target.desktopName}…"
+                    updateStatus()
+                }
+                var abort: (() -> Unit)? = null
+                val pair = try {
+                    DesktopControl.pair(
+                        target,
+                        phoneId,
+                        phoneName,
+                        code,
+                        nonce,
+                    ) { close ->
+                        abort = close
+                        pairingAbort = close
+                    }
+                } finally {
+                    if (pairingAbort === abort) pairingAbort = null
+                }
+                when (pair) {
+                    is DesktopControl.PairResult.Success -> {
+                        target = pair.desktop
+                        token = pair.token
+                        peerStore.savePeer(target.desktopId, target.desktopName, token)
+                    }
+                    is DesktopControl.PairResult.Denied -> {
+                        mainHandler.post {
+                            if (!isAttemptCurrent(generation)) return@post
+                            dismissPairingDialog()
+                            failAutoConnect(
+                                "Desktop declined pairing: ${pair.message}",
+                                generation,
+                            )
+                        }
+                        return
+                    }
+                    is DesktopControl.PairResult.Failed -> {
+                        mainHandler.post {
+                            if (!isAttemptCurrent(generation)) return@post
+                            dismissPairingDialog()
+                            failAutoConnect(pair.message, generation)
+                        }
+                        return
+                    }
+                }
+            }
+            if (preservePorts) {
+                target = target.copy(
+                    host = desktop.host,
+                    imuPort = desktop.imuPort,
+                    videoPort = desktop.videoPort,
+                    cameraPort = desktop.cameraPort,
+                    transport = desktop.transport,
+                )
+            }
+            mainHandler.post {
+                if (!isAttemptCurrent(generation)) return@post
+                dismissPairingDialog()
+                finishAutoConnect(target, token, mode, sensorHz, generation)
+            }
+        } catch (error: Exception) {
+            mainHandler.post {
+                failAutoConnect(
+                    error.message ?: "Connection failed",
+                    generation,
+                )
+            }
+        }
     }
 
     private fun askPairingApproval(
@@ -1540,16 +1624,15 @@ class MainActivity : AppCompatActivity() {
         imuPortField.setText(formatInteger(target.imuPort))
         videoPortField.setText(formatInteger(target.videoPort))
         cameraPortField.setText(formatInteger(target.cameraPort))
-        tokenField.setText(token)
         savePreferences(
             target.host,
             target.imuPort,
             target.videoPort,
             target.cameraPort,
             sensorHz,
-            token,
             mode,
         )
+        activeDesktopId = target.desktopId
         prefs.edit {
             putString(KEY_DESKTOP_ID, target.desktopId)
             putString(KEY_DESKTOP_NAME, target.desktopName)
@@ -1611,10 +1694,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePairingExpired(message: String) {
-        val desktopId = prefs.getString(KEY_DESKTOP_ID, "").orEmpty()
+        val desktopId = activeDesktopId.ifEmpty {
+            prefs.getString(KEY_DESKTOP_ID, "").orEmpty()
+        }
         peerStore.removePeer(desktopId)
-        prefs.edit { remove(KEY_TOKEN) }
-        tokenField.setText("")
         if (running) stopStreaming(showPanel = true)
         connectionError = message
         startButton.isEnabled = true
@@ -1660,7 +1743,6 @@ class MainActivity : AppCompatActivity() {
         activeHost = host
         activeImuPort = imuPort
         activeVideoPort = videoPort
-        activeToken = token
         activeUseTcp = useTcp
         Log.i(TAG, "headset streaming requested")
         imuBad = false
@@ -1780,7 +1862,6 @@ class MainActivity : AppCompatActivity() {
         displayStatsFrames = 0L
         activeHost = host
         activeCameraPort = port
-        activeToken = token
         activeUseTcp = isLoopbackHost(host)
         activeCameraId = cameraId
         Log.i(TAG, "camera streaming requested: ${mode.width}x${mode.height}@${mode.fps}")
@@ -2134,9 +2215,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Ask the panel for its highest refresh mode. Headset streaming only feels
-     * right at 90 Hz or more, and many phones keep 60 Hz unless an app requests
-     * a high-refresh mode explicitly.
+     * Ask the panel for its highest refresh mode. Headset streaming needs
+     * 90 Hz or more, and many phones keep 60 Hz unless an app requests a
+     * high-refresh mode (such as 120 Hz) explicitly.
      */
     @Suppress("DEPRECATION")
     private fun applyPreferredRefreshRate() {
@@ -2147,16 +2228,16 @@ class MainActivity : AppCompatActivity() {
             null
         }
         if (modes.isNullOrEmpty()) return
-        val best = modes
-            .filter { it.refreshRate >= 89.0f }
-            .maxWithOrNull(
-                compareBy<Display.Mode>(
-                    { it.refreshRate },
-                    { it.physicalWidth * it.physicalHeight },
+        val best = DisplayModeSelector.choose(
+            modes.map {
+                DisplayModeChoice(
+                    modeId = it.modeId,
+                    width = it.physicalWidth,
+                    height = it.physicalHeight,
+                    refreshRateHz = it.refreshRate,
                 )
-            )
-            ?: modes.maxByOrNull { it.refreshRate }
-            ?: return
+            },
+        ) ?: return
         val params = window.attributes
         if (params.preferredDisplayModeId != best.modeId) {
             params.preferredDisplayModeId = best.modeId
@@ -2165,12 +2246,12 @@ class MainActivity : AppCompatActivity() {
         val current = try {
             display.refreshRate
         } catch (_: Exception) {
-            best.refreshRate
+            best.refreshRateHz
         }
         Log.i(
             TAG,
-            "display mode ${best.modeId}: ${best.physicalWidth}x${best.physicalHeight} " +
-                "@ %.0f Hz (panel now %.0f Hz)".format(best.refreshRate, current),
+            "display mode ${best.modeId}: ${best.width}x${best.height} " +
+                "@ %.0f Hz (panel now %.0f Hz)".format(best.refreshRateHz, current),
         )
     }
 

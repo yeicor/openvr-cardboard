@@ -23,10 +23,10 @@ and the impact you expect.
   no authentication. Keep `driver.udp_host` at `127.0.0.1`; exposing it to a
   network lets anyone inject poses, inputs or haptics.
 - **Phone link:** IMU, clock-sync and video traffic is plaintext UDP/WebSocket
-  on the LAN. Setting `phone.token` authenticates IMU and clock packets with a
-  16-byte SHA-256 trailer and protects the video WebSocket with the same token.
-  It does not encrypt the stream and it is not a substitute for a trusted
-  network.
+  on the LAN. Paired phones authenticate IMU and clock packets with a 16-byte
+  SHA-256 trailer and protect the video and camera WebSockets with their
+  per-phone pairing token. It does not encrypt the stream and it is not a
+  substitute for a trusted network.
 - **Parsing:** UDP packets are untrusted input. Malformed or truncated packets
   are rejected as `ProtocolError`; the receivers apply a per-source rate limit
   so a flood cannot starve the application.

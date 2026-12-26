@@ -7,7 +7,7 @@
     <string name="desktop_searching_hint">Open the desktop app, then tap Start. This phone finds it automatically over Wi‑Fi, Ethernet or USB. First pairing shows the same 6-digit code on both screens.</string>
     <string name="connection_section_title">ADVANCED CONNECTION</string>
     <string name="manual_mode">Manual host and ports</string>
-    <string name="manual_mode_hint">Only needed for custom networks such as Tailscale, or when automatic discovery cannot find the desktop. Enter the desktop address; the default ports work for most setups.</string>
+    <string name="manual_mode_hint">Only needed for custom networks such as Tailscale, or when automatic discovery cannot find the desktop. Enter the desktop address and ports; first connection asks for the 6-digit pairing code.</string>
     <string name="host_label">Desktop address</string>
     <string name="imu_port_label">IMU port</string>
     <string name="video_port_label">Video port</string>
@@ -18,14 +18,13 @@
     <string name="camera_front">Front</string>
     <string name="camera_resolution_label">Resolution</string>
     <string name="camera_fps_label">FPS</string>
-    <string name="token_label">Pairing token (optional legacy)</string>
     <string name="start">Start</string>
     <string name="stop">Stop</string>
     <string name="mode_headset">Headset</string>
     <string name="mode_webcam">Camera</string>
     <string name="status_title">STATUS</string>
     <string name="hide_settings">Hide settings</string>
-    <string name="help">Pairing: on first connection, confirm the same 6-digit code on this phone and on the desktop. Later connections use the remembered pairing and skip the code. USB needs USB debugging enabled and adb on the desktop. For custom networks such as Tailscale, open Advanced connection and enable Manual host and ports.</string>
+    <string name="help">Pairing: on first connection, confirm the same 6-digit code on this phone and on the desktop. Later connections use the remembered pairing and skip the code. USB needs USB debugging enabled and adb on the desktop. For custom networks such as Tailscale, open Advanced connection and enable Manual host and ports; the first connection there also confirms the 6-digit code on both screens.</string>
     <string name="help_webcam">Choose Rear or Front and a supported resolution and FPS, then tap Start. Changing camera or mode restarts the stream and refreshes that camera\'s options. The desktop releases its local webcam while phone frames are fresh and reopens it when phone frames stop.</string>
     <string name="no_desktop_found">No desktop found automatically. Open the OpenVR Cardboard app on the computer and connect both devices to the same Wi‑Fi/Ethernet, or use USB with USB debugging. For custom addresses, open Advanced connection below.</string>
     <string name="pair_dialog_title">Pair with desktop</string>

@@ -237,7 +237,7 @@ def run_benchmark(
         raise SystemExit("benchmark clip has no access units")
 
     receiver = PhoneCameraReceiver(
-        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        PhoneConfig(camera_enabled=True, camera_port=0),
         host="127.0.0.1",
     )
     state = SharedState()
@@ -256,91 +256,86 @@ def run_benchmark(
     from websockets.sync.client import connect
 
     url = f"ws://127.0.0.1:{port}/camera"
-    connection = connect(
-        url,
-        open_timeout=5.0,
-        close_timeout=2.0,
-        legacy=True,
-        max_size=8 << 20,
-    )
     stop = threading.Event()
     sent = 0
     send_errors: list[object] = []
     try:
-        welcome = json.loads(connection.recv(timeout=2.0))
-        if welcome.get("type") != "camera_welcome":
-            raise RuntimeError(f"unexpected camera greeting: {welcome}")
-        connection.send(
-            json.dumps(
-                {
-                    "type": "camera_hello",
-                    "width": width,
-                    "height": height,
-                    "fps": int(round(fps)),
-                    "codec": "h264",
-                    "camera_id": "0",
-                    "device": "Benchmark",
-                }
+        with connect(
+            url,
+            open_timeout=5.0,
+            close_timeout=2.0,
+            max_size=8 << 20,
+        ) as connection:
+            welcome = json.loads(connection.recv(timeout=2.0))
+            if welcome.get("type") != "camera_welcome":
+                raise RuntimeError(f"unexpected camera greeting: {welcome}")
+            connection.send(
+                json.dumps(
+                    {
+                        "type": "camera_hello",
+                        "width": width,
+                        "height": height,
+                        "fps": int(round(fps)),
+                        "codec": "h264",
+                        "camera_id": "0",
+                        "device": "Benchmark",
+                    }
+                )
             )
-        )
 
-        def sender() -> None:
-            nonlocal sent
-            started = time.monotonic()
-            deadline = started
-            sent_here = 0
-            try:
-                while not stop.is_set():
-                    now = time.monotonic()
-                    if now < deadline:
-                        stop.wait(deadline - now)
-                        continue
-                    for _ in range(burst):
-                        payload, keyframe = access_units[sent_here % len(access_units)]
-                        connection.send(
-                            pack_camera_frame(
-                                sent_here,
-                                sent_here / fps,
-                                width,
-                                height,
-                                payload,
-                                keyframe,
+            def sender() -> None:
+                nonlocal sent
+                started = time.monotonic()
+                deadline = started
+                sent_here = 0
+                try:
+                    while not stop.is_set():
+                        now = time.monotonic()
+                        if now < deadline:
+                            stop.wait(deadline - now)
+                            continue
+                        for _ in range(burst):
+                            payload, keyframe = access_units[sent_here % len(access_units)]
+                            connection.send(
+                                pack_camera_frame(
+                                    sent_here,
+                                    sent_here / fps,
+                                    width,
+                                    height,
+                                    payload,
+                                    keyframe,
+                                )
                             )
-                        )
-                        sent_here += 1
-                    sent = sent_here
-                    deadline = started + sent_here / fps
-                    if deadline < time.monotonic():
-                        deadline = time.monotonic()
-            except Exception as exc:  # recorded and reported below
-                send_errors.append(exc)
+                            sent_here += 1
+                        sent = sent_here
+                        deadline = started + sent_here / fps
+                        if deadline < time.monotonic():
+                            deadline = time.monotonic()
+                except Exception as exc:  # recorded and reported below
+                    send_errors.append(exc)
 
-        thread = threading.Thread(target=sender, name="bench-sender", daemon=True)
-        thread.start()
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not receiver.frame_if_active(1.0):
-            time.sleep(0.02)
-        time.sleep(warmup)
-        status0 = receiver.status()
-        processed0 = worker.frames_processed
-        skipped0 = worker.frames_skipped
-        sent0 = sent
-        started = time.monotonic()
-        time.sleep(duration)
-        elapsed = time.monotonic() - started
-        status = receiver.status()
-        receiver_stats = receiver.stats()
-        processed = worker.frames_processed - processed0
-        skipped = worker.frames_skipped - skipped0
-        sent_delta = sent - sent0
-        marker = worker.markers.status() if worker.markers is not None else {}
-        preview_stats = worker.preview_stats()
+            thread = threading.Thread(target=sender, name="bench-sender", daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not receiver.frame_if_active(1.0):
+                time.sleep(0.02)
+            time.sleep(warmup)
+            status0 = receiver.status()
+            processed0 = worker.frames_processed
+            skipped0 = worker.frames_skipped
+            sent0 = sent
+            started = time.monotonic()
+            time.sleep(duration)
+            elapsed = time.monotonic() - started
+            status = receiver.status()
+            receiver_stats = receiver.stats()
+            processed = worker.frames_processed - processed0
+            skipped = worker.frames_skipped - skipped0
+            sent_delta = sent - sent0
+            marker = worker.markers.status() if worker.markers is not None else {}
+            preview_stats = worker.preview_stats()
     finally:
         stop.set()
-        try:
-            connection.close()
-        except Exception:
-            pass
         worker.stop()
         receiver.stop()
 

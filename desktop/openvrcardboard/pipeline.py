@@ -124,18 +124,11 @@ def _run_tracker(
     """Invoke a MediaPipe tracker thread-safely with explicit frame context.
 
     Tracker instances are shared with the preview thread, which reads their
-    drawing configuration.  Passing the active camera model per call avoids
+    drawing configuration. Passing the active camera model per call avoids
     mutating ``tracker.model`` from the inference thread while preview may be
-    rendering an older frame.  Keyword arguments are only forwarded when set
-    so lightweight test doubles with the older ``process(image, timestamp)``
-    signature keep working.
+    rendering an older frame.
     """
-    kwargs: dict[str, Any] = {}
-    if rgb is not None:
-        kwargs["rgb"] = rgb
-    if model is not None:
-        kwargs["model"] = model
-    return tracker.process(image, timestamp, **kwargs)
+    return tracker.process(image, timestamp, rgb=rgb, model=model)
 
 
 class _InferenceWorker:

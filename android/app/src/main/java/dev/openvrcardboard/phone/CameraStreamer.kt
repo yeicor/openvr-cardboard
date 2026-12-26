@@ -291,9 +291,8 @@ class CameraStreamer(
                             }
                         }
                         // Resolution and FPS come from the phone's own
-                        // supported-mode dropdowns. Older desktops may still
-                        // send prefer_* hints; ignore them. The bitrate above
-                        // stays desktop-controlled.
+                        // supported-mode dropdowns; the bitrate above stays
+                        // desktop-controlled.
                         mainHandler.post {
                             if (isConnectionCurrent(generation)) startPipelineIfNeeded()
                         }

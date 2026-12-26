@@ -57,7 +57,7 @@ def _track_popen(monkeypatch):
 
 
 def test_stack_start_failure_stops_service_and_records_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("VK_ICD_FILENAMES", "dummy.json")
+    monkeypatch.setenv("VK_DRIVER_FILES", "dummy.json")
     prefix = _make_prefix(tmp_path, READY_SERVICE)
     created = _track_popen(monkeypatch)
     stack = OpenXRStack(prefix=prefix, work_dir=tmp_path / "work")
@@ -77,7 +77,7 @@ def test_stack_start_failure_stops_service_and_records_error(tmp_path, monkeypat
 
 
 def test_stack_start_service_exit_cleans_temporary_runtime(tmp_path, monkeypatch):
-    monkeypatch.setenv("VK_ICD_FILENAMES", "dummy.json")
+    monkeypatch.setenv("VK_DRIVER_FILES", "dummy.json")
     prefix = _make_prefix(
         tmp_path,
         "import sys\nprint('startup failed', flush=True)\nsys.exit(3)\n",
@@ -107,7 +107,7 @@ def test_stack_start_service_exit_cleans_temporary_runtime(tmp_path, monkeypatch
 
 
 def test_stack_start_timeout_stops_service_and_records_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("VK_ICD_FILENAMES", "dummy.json")
+    monkeypatch.setenv("VK_DRIVER_FILES", "dummy.json")
     prefix = _make_prefix(
         tmp_path,
         "import time\nwhile True:\n    time.sleep(1)\n",
@@ -156,48 +156,19 @@ def test_choose_vulkan_icd_matches_gl_vendor(tmp_path, monkeypatch):
         assert stack_module.choose_vulkan_icd() == directory / expected
 
 
-def test_apply_vulkan_icd_environment_selects_and_mirrors(tmp_path, monkeypatch):
-    monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
-    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
+def test_apply_vulkan_icd_environment_selects_and_preserves(tmp_path, monkeypatch):
     selected = tmp_path / "intel_icd.json"
     monkeypatch.setattr(stack_module, "choose_vulkan_icd", lambda: selected)
     env = {}
     assert stack_module.apply_vulkan_icd_environment(env) == str(selected)
-    assert env == {
-        "VK_DRIVER_FILES": str(selected),
-        "VK_ICD_FILENAMES": str(selected),
-    }
+    assert env == {"VK_DRIVER_FILES": str(selected)}
 
-    legacy = {"VK_ICD_FILENAMES": "/legacy_icd.json"}
+    existing = {"VK_DRIVER_FILES": "/existing_icd.json"}
     assert (
-        stack_module.apply_vulkan_icd_environment(legacy)
-        == "/legacy_icd.json"
+        stack_module.apply_vulkan_icd_environment(existing)
+        == "/existing_icd.json"
     )
-    assert legacy == {
-        "VK_DRIVER_FILES": "/legacy_icd.json",
-        "VK_ICD_FILENAMES": "/legacy_icd.json",
-    }
-
-    modern = {"VK_DRIVER_FILES": "/modern_icd.json"}
-    assert (
-        stack_module.apply_vulkan_icd_environment(modern)
-        == "/modern_icd.json"
-    )
-    assert modern == {
-        "VK_DRIVER_FILES": "/modern_icd.json",
-        "VK_ICD_FILENAMES": "/modern_icd.json",
-    }
-
-    # Modern VK_DRIVER_FILES wins and both variables are reconciled.
-    conflict = {
-        "VK_DRIVER_FILES": "/modern_icd.json",
-        "VK_ICD_FILENAMES": "/legacy_icd.json",
-    }
-    assert (
-        stack_module.apply_vulkan_icd_environment(conflict)
-        == "/modern_icd.json"
-    )
-    assert conflict["VK_ICD_FILENAMES"] == "/modern_icd.json"
+    assert existing == {"VK_DRIVER_FILES": "/existing_icd.json"}
 
     monkeypatch.setattr(stack_module, "choose_vulkan_icd", lambda: None)
     empty = {}

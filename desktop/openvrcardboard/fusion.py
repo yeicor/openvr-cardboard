@@ -606,8 +606,7 @@ class PoseComposer:
 
         A live board tracker has already filtered and predicted the pose to
         ``now``; reusing it avoids stacking a second smoother over the Kalman
-        filter. Plain snapshots without ``tracked_objects`` keep the legacy
-        smoothing path.
+        filter. Plain marker snapshots use the marker smoothing path.
         """
         tracked = snapshot.tracked_objects.get(int(marker_id))
         if tracked is not None:

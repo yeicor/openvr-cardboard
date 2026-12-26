@@ -100,27 +100,27 @@ def test_valid_hex_checks_shape_and_content():
     assert not valid_hex("00\n11", 2, 8)
 
 
-def test_token_registry_accepts_legacy_and_paired_tokens():
+def test_token_registry_updates_and_verifies_tokens():
     registry = TokenRegistry()
     assert not registry.required
     assert registry.verify_token("anything")
     assert registry.verify_auth_tag(b"")
     assert registry.verify_auth_tag(b"anything")
 
-    registry.update(["", "legacy", "paired-token", "paired-token"])
+    registry.update(["", "first-token", "paired-token", "paired-token"])
     assert registry.required
-    assert registry.tokens() == ("legacy", "paired-token")
-    assert registry.verify_token("legacy")
+    assert registry.tokens() == ("first-token", "paired-token")
+    assert registry.verify_token("first-token")
     assert registry.verify_token("paired-token")
     assert not registry.verify_token("wrong")
-    assert registry.verify_auth_tag(auth_tag("legacy"))
+    assert registry.verify_auth_tag(auth_tag("first-token"))
     assert registry.verify_auth_tag(auth_tag("paired-token"))
     assert not registry.verify_auth_tag(auth_tag("wrong"))
     assert not registry.verify_auth_tag(b"")
 
     registry.update(["paired-token"])
     assert registry.tokens() == ("paired-token",)
-    assert not registry.verify_token("legacy")
+    assert not registry.verify_token("first-token")
     assert registry.verify_auth_tag(auth_tag("paired-token"))
 
     registry.update([])

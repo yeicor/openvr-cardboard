@@ -170,11 +170,30 @@ object DesktopDiscovery {
         phoneId: String,
         port: Int = PairingProtocol.DEFAULT_CONTROL_PORT,
         timeoutMs: Int = 350,
+    ): DesktopInfo? = probeHost(
+        phoneId,
+        USB_HOST,
+        port,
+        timeoutMs,
+        TRANSPORT_USB,
+    )
+
+    fun probeHost(
+        phoneId: String,
+        host: String,
+        port: Int = PairingProtocol.DEFAULT_CONTROL_PORT,
+        timeoutMs: Int = 1200,
+        transport: String = TRANSPORT_LAN,
     ): DesktopInfo? {
-        try {
+        val targetHost = host.trim()
+        if (targetHost.isEmpty() || port !in 1..65535) return null
+        return try {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(USB_HOST, port), timeoutMs)
+                socket.connect(
+                    InetSocketAddress(targetHost, port),
+                    timeoutMs.coerceAtLeast(100),
+                )
                 socket.soTimeout = timeoutMs.coerceAtLeast(500)
                 writeJsonLine(
                     socket.getOutputStream(),
@@ -184,15 +203,15 @@ object DesktopDiscovery {
                 )
                 val payload = JsonLineReader(socket.getInputStream()).readLine()
                     ?: return null
-                return parseDesktopInfo(
+                parseDesktopInfo(
                     payload,
-                    USB_HOST,
-                    TRANSPORT_USB,
+                    targetHost,
+                    transport,
                     null,
                 )
             }
         } catch (_: Exception) {
-            return null
+            null
         }
     }
 

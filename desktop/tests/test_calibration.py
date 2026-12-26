@@ -64,8 +64,8 @@ def test_save_load_roundtrip_and_scaling(tmp_path):
     assert smaller.cx == pytest.approx(320.0)
 
 
-def test_load_legacy_file_without_dimensions_does_not_scale(tmp_path):
-    path = tmp_path / "legacy.json"
+def test_load_file_without_dimensions_is_rejected(tmp_path):
+    path = tmp_path / "missing_dimensions.json"
     path.write_text(
         json.dumps(
             {
@@ -79,23 +79,18 @@ def test_load_legacy_file_without_dimensions_does_not_scale(tmp_path):
         ),
         encoding="utf-8",
     )
-    loaded = CameraModel.load(path, 640, 360)
-    assert loaded.width == 640
-    assert loaded.height == 360
-    assert loaded.fx == pytest.approx(900.0)
-    assert loaded.fy == pytest.approx(910.0)
-    assert loaded.cx == pytest.approx(640.0)
-    assert loaded.cy == pytest.approx(360.0)
+    with pytest.raises(ValueError, match="width and height"):
+        CameraModel.load(path, 640, 360)
 
 
-def test_store_legacy_entry_without_dimensions_does_not_scale(tmp_path):
+def test_store_rejects_entry_without_dimensions(tmp_path):
     path = tmp_path / "phone_calibrations.json"
     path.write_text(
         json.dumps(
             {
                 "version": 1,
                 "cameras": {
-                    "phone:Legacy:0": {
+                    "phone:Missing:0": {
                         "camera_matrix": [
                             [900.0, 0.0, 640.0],
                             [0.0, 910.0, 360.0],
@@ -109,22 +104,12 @@ def test_store_legacy_entry_without_dimensions_does_not_scale(tmp_path):
         encoding="utf-8",
     )
     store = CameraCalibrationStore(path)
-    model = store.get("phone:Legacy:0", 640, 360)
-    assert model is not None
-    assert model.width == 640
-    assert model.height == 360
-    assert model.fx == pytest.approx(900.0)
-    assert model.fy == pytest.approx(910.0)
-    assert model.cx == pytest.approx(640.0)
-    assert model.cy == pytest.approx(360.0)
+    assert store.get("phone:Missing:0", 640, 360) is None
 
 
-def test_direct_constructor_still_clamps_invalid_dimensions():
-    model = CameraModel(0, -5, 900.0, 900.0, 10.0, 10.0)
-    assert model.width == 1
-    assert model.height == 1
-    assert model.to_dict()["width"] == 1
-    assert model.to_dict()["height"] == 1
+def test_direct_constructor_rejects_invalid_dimensions():
+    with pytest.raises(ValueError, match="invalid calibration dimensions"):
+        CameraModel(0, -5, 900.0, 900.0, 10.0, 10.0)
 
 
 def test_checkerboard_object_points_are_row_major():

@@ -204,8 +204,10 @@ The harness (`desktop/e2e/emulator.py`) performs these steps:
    then places the app and the example preview side by side;
 6. starts 60 FPS `ffmpeg` recording of the desktop display and
    `adb shell screenrecord` on the emulator;
-7. launches the phone app through an intent with the emulator's host address
-   (`10.0.2.2`), the ports, the token and `autostart=true`;
+7. seeds a paired phone identity and token in the desktop `phone_peers.json`
+   and the app's SharedPreferences, then launches the phone app through an
+   intent with the emulator's host address (`10.0.2.2`), the ports and
+   `autostart=true`;
 8. waits until logcat reports at least 60 displayed video frames and a started
    MediaCodec H.264 decoder while sampling `--status-json` for capture frames,
    remote packets, board IDs, body poses, grab values, haptics and composed
@@ -228,8 +230,8 @@ the measured decode/display means and maxima under `phone`. The AVD panel is
 60 Hz and decodes H.264 on emulated x86 cores, so those numbers measure the
 pipeline rather than phone hardware. The client requests the highest refresh
 rate the panel reports and drops stale frames instead of queueing them;
-sustained 90 FPS at the full 2400×1080 geometry still needs to be confirmed on
-a real 90 Hz phone over 5 GHz Wi-Fi. Set `OVRC_E2E_PHONE_CODEC=jpeg`,
+sustained 120 FPS at the full 2400×1080 geometry still needs to be confirmed on
+a real 120 Hz phone over 5 GHz Wi-Fi. Set `OVRC_E2E_PHONE_CODEC=jpeg`,
 `OVRC_E2E_PHONE_WIDTH=1200` and `OVRC_E2E_PHONE_HEIGHT=1080` to run the JPEG
 path instead.
 
@@ -325,5 +327,5 @@ These still need a real machine and are tracked as manual validation:
 - real Windows behaviour: the headless Windows job checks imports, the Qt
   lifecycle and packaging, but SteamVR, webcams, gamepads, the installer wizard
   and Android tooling still need a real Windows machine;
-- sustained 90 FPS on real phone hardware and Wi-Fi (the emulator measures the
+- sustained 120 FPS on real phone hardware and Wi-Fi (the emulator measures the
   pipeline, but its software renderer and host networking are not a phone).

@@ -1763,26 +1763,6 @@ class SettingsDialog(QDialog):
             self._int_field("phone.camera_port", 1, 65535),
             advanced=True,
         )
-        self.phone_token_field = self._text_field(
-            "phone.token", "optional legacy shared token", password=True
-        )
-        advanced.row(
-            "Legacy pairing token",
-            self.phone_token_field,
-            "Only for older apps or manual connections.",
-            advanced=True,
-        )
-        self.token_show_toggle = ToggleSwitch()
-        self.token_show_toggle.toggled.connect(
-            lambda shown: self.phone_token_field.setEchoMode(
-                QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
-            )
-        )
-        advanced.row(
-            "Show legacy token",
-            self.token_show_toggle,
-            advanced=True,
-        )
 
     def _sync_paired_phones(self) -> None:
         if not hasattr(self, "forget_phones_button"):

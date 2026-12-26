@@ -14,7 +14,6 @@ from openvrcardboard.openxr import CaptureFrame
 from openvrcardboard.protocol import (
     VideoLayout,
     pack_video_frame,
-    unpack_video_frame,
     unpack_video_frame_details,
 )
 from openvrcardboard.video import (
@@ -110,38 +109,38 @@ def test_video_server_counts_raw_openxr_passthrough_frames():
         height=90,
         fps=15,
         jpeg_quality=55,
-        token="secret",
     )
+    from openvrcardboard.pairing import TokenRegistry
+
     server = VideoStreamServer(
-        config, host="127.0.0.1", capture_provider=FakeCapture([frame])
+        config,
+        host="127.0.0.1",
+        capture_provider=FakeCapture([frame]),
+        token_registry=TokenRegistry(["secret"]),
     )
     server.start(timeout=5.0)
-    connection = None
     try:
         connect = websocket_client()
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{server.local_port}/video?token=secret",
             open_timeout=2.0,
             max_size=1 << 20,
-            legacy=True,
-        )
-        assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
-        packet = connection.recv(timeout=3.0)
-        assert isinstance(packet, bytes)
-        layout, width, height, _, _, jpeg = unpack_video_frame(packet)
-        assert layout == VideoLayout.SBS
-        assert (width, height) == (320, 90)
-        assert jpeg == frame.jpeg
-        deadline = time.monotonic() + 2.0
-        stats = server.stats()
-        while time.monotonic() < deadline and stats.raw_frames == 0:
-            time.sleep(0.05)
+        ) as connection:
+            assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
+            packet = connection.recv(timeout=3.0)
+            assert isinstance(packet, bytes)
+            layout, width, height, _, _, jpeg, _, _, _ = unpack_video_frame_details(packet)
+            assert layout == VideoLayout.SBS
+            assert (width, height) == (320, 90)
+            assert jpeg == frame.jpeg
+            deadline = time.monotonic() + 2.0
             stats = server.stats()
-        assert stats.raw_frames >= 1
-        assert stats.composed_frames == 0
+            while time.monotonic() < deadline and stats.raw_frames == 0:
+                time.sleep(0.05)
+                stats = server.stats()
+            assert stats.raw_frames >= 1
+            assert stats.composed_frames == 0
     finally:
-        if connection is not None:
-            connection.close()
         server.stop()
 
 
@@ -183,14 +182,6 @@ def test_video_frame_flags_carry_codec_keyframe_and_config():
     assert codec == "hevc"
     assert keyframe
     assert not config
-    # The legacy tuple stays compatible with older phone builds.
-    assert unpack_video_frame(packet)[:5] == (
-        VideoLayout.SBS,
-        2400,
-        1080,
-        7,
-        pytest.approx(12.5),
-    )
 
 
 def test_frame_dimensions():
@@ -499,52 +490,48 @@ def test_video_server_streams_frames_and_answers_ping():
     )
     server = VideoStreamServer(config, host="127.0.0.1")
     server.start(timeout=5.0)
-    connection = None
     try:
         connect = websocket_client()
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{server.local_port}/video",
             open_timeout=2.0,
             max_size=1 << 20,
-            legacy=True,
-        )
-        welcome = json.loads(connection.recv(timeout=2.0))
-        assert welcome["type"] == "welcome"
-        assert welcome["video"]["layout"] == "sbs"
-        assert welcome["video"]["width"] == 320
-        assert welcome["video"]["height"] == 90
+        ) as connection:
+            welcome = json.loads(connection.recv(timeout=2.0))
+            assert welcome["type"] == "welcome"
+            assert welcome["video"]["layout"] == "sbs"
+            assert welcome["video"]["width"] == 320
+            assert welcome["video"]["height"] == 90
 
-        packet = connection.recv(timeout=3.0)
-        assert isinstance(packet, bytes)
-        layout, width, height, sequence, timestamp, jpeg = unpack_video_frame(packet)
-        assert layout == VideoLayout.SBS
-        assert (width, height) == (320, 90)
-        assert jpeg[:2] == b"\xff\xd8"
-        assert timestamp > 0.0
+            packet = connection.recv(timeout=3.0)
+            assert isinstance(packet, bytes)
+            layout, width, height, sequence, timestamp, jpeg, _, _, _ = unpack_video_frame_details(packet)
+            assert layout == VideoLayout.SBS
+            assert (width, height) == (320, 90)
+            assert jpeg[:2] == b"\xff\xd8"
+            assert timestamp > 0.0
 
-        connection.send(json.dumps({"type": "ping", "t": 42.5}))
-        deadline = time.monotonic() + 2.0
-        pong = None
-        while time.monotonic() < deadline:
-            message = connection.recv(timeout=2.0)
-            if isinstance(message, str):
-                parsed = json.loads(message)
-                if parsed.get("type") == "pong":
-                    pong = parsed
-                    break
-        assert pong is not None
-        assert pong["t"] == 42.5
+            connection.send(json.dumps({"type": "ping", "t": 42.5}))
+            deadline = time.monotonic() + 2.0
+            pong = None
+            while time.monotonic() < deadline:
+                message = connection.recv(timeout=2.0)
+                if isinstance(message, str):
+                    parsed = json.loads(message)
+                    if parsed.get("type") == "pong":
+                        pong = parsed
+                        break
+            assert pong is not None
+            assert pong["t"] == 42.5
 
-        stats = server.stats()
-        assert stats.running
-        assert stats.clients == 1
-        assert stats.frames >= 1
-        assert stats.last_error == ""
-        assert stats.width == 320
-        assert stats.height == 90
+            stats = server.stats()
+            assert stats.running
+            assert stats.clients == 1
+            assert stats.frames >= 1
+            assert stats.last_error == ""
+            assert stats.width == 320
+            assert stats.height == 90
     finally:
-        if connection is not None:
-            connection.close()
         server.stop()
 
 
@@ -557,24 +544,23 @@ def test_video_server_rejects_bad_token():
         width=80,
         height=60,
         fps=5,
-        token="secret",
     )
-    server = VideoStreamServer(config, host="127.0.0.1")
+    from openvrcardboard.pairing import TokenRegistry
+
+    server = VideoStreamServer(
+        config, host="127.0.0.1", token_registry=TokenRegistry(["secret"])
+    )
     server.start(timeout=5.0)
-    connection = None
     try:
         connect = websocket_client()
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{server.local_port}/video",
             open_timeout=2.0,
-            legacy=True,
-        )
-        message = json.loads(connection.recv(timeout=2.0))
-        assert message["type"] == "error"
-        assert "token" in message["message"]
+        ) as connection:
+            message = json.loads(connection.recv(timeout=2.0))
+            assert message["type"] == "error"
+            assert "token" in message["message"]
     finally:
-        if connection is not None:
-            connection.close()
         server.stop()
 
 
@@ -629,27 +615,23 @@ def test_video_server_broadcast_recenter():
     )
     server = VideoStreamServer(config, host="127.0.0.1")
     server.start(timeout=5.0)
-    connection = None
     try:
         connect = websocket_client()
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{server.local_port}/video",
             open_timeout=2.0,
-            legacy=True,
-        )
-        assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
-        assert server.recenter() == 1
-        deadline = time.monotonic() + 2.0
-        found = False
-        while time.monotonic() < deadline:
-            message = connection.recv(timeout=2.0)
-            if isinstance(message, str) and json.loads(message).get("type") == "recenter":
-                found = True
-                break
-        assert found
+        ) as connection:
+            assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
+            assert server.recenter() == 1
+            deadline = time.monotonic() + 2.0
+            found = False
+            while time.monotonic() < deadline:
+                message = connection.recv(timeout=2.0)
+                if isinstance(message, str) and json.loads(message).get("type") == "recenter":
+                    found = True
+                    break
+            assert found
     finally:
-        if connection is not None:
-            connection.close()
         server.stop()
 
 
@@ -665,37 +647,28 @@ def test_video_server_uses_paired_tokens_from_registry():
         width=80,
         height=60,
         fps=5,
-        token="ignored-legacy",
     )
     server = VideoStreamServer(
         config, host="127.0.0.1", token_registry=registry
     )
     server.start(timeout=5.0)
-    connection = None
     try:
         connect = websocket_client()
-        rejected = connect(
-            f"ws://127.0.0.1:{server.local_port}/video?token=ignored-legacy",
+        with connect(
+            f"ws://127.0.0.1:{server.local_port}/video?token=unpaired-token",
             open_timeout=2.0,
-            legacy=True,
-        )
-        try:
+        ) as rejected:
             message = json.loads(rejected.recv(timeout=2.0))
             assert message["type"] == "error"
             assert "token" in message["message"]
-        finally:
-            rejected.close()
 
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{server.local_port}/video?token=paired-token",
             open_timeout=2.0,
             max_size=1 << 20,
-            legacy=True,
-        )
-        assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
+        ) as connection:
+            assert json.loads(connection.recv(timeout=2.0))["type"] == "welcome"
     finally:
-        if connection is not None:
-            connection.close()
         server.stop()
 
 
@@ -1751,7 +1724,7 @@ def test_video_server_pipeline_failure_falls_back_to_jpeg(monkeypatch):
         fps=50,
     )
 
-    class PipelineSource:
+    class PipelineSource(VideoSource):
         name = "array"
 
         def open(self):

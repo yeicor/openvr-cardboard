@@ -716,24 +716,9 @@ def run_benchmark(args) -> dict:
     }
     if codec_name != "h264":
         decoder_kwargs["codec"] = codec_name
-    try:
-        decoder = cuda_module.CudaDecoder(
-            width, height, det_width, det_height, 0, 0, **decoder_kwargs
-        )
-    except TypeError:
-        # Compatibility with older native builds that predate marker geometry
-        # or HEVC codec selection.
-        legacy_kwargs = {}
-        if codec_name != "h264":
-            legacy_kwargs["codec"] = codec_name
-        try:
-            decoder = cuda_module.CudaDecoder(
-                width, height, det_width, det_height, 0, 0, **legacy_kwargs
-            )
-        except TypeError:
-            decoder = cuda_module.CudaDecoder(
-                width, height, det_width, det_height, 0, 0
-            )
+    decoder = cuda_module.CudaDecoder(
+        width, height, det_width, det_height, 0, 0, **decoder_kwargs
+    )
     offsets = tuple(int(value) for value in decoder.plane_offsets)
     off_gray = offsets[0]
     marker_offset = int(getattr(decoder, "marker_offset"))
@@ -893,25 +878,21 @@ def run_benchmark(args) -> dict:
                 and gpu_empty_count % 3 == 2
             )
             started = time.perf_counter()
-            decode_kwargs = {"color": False, "inference": False}
-            if retry_allowed:
-                decode_kwargs["retry_allowed"] = True
-            if det_width == 0 and not bool(getattr(args, "copy_gray", False)):
-                decode_kwargs["copy_gray"] = False
-            while True:
-                try:
-                    results = list(
-                        decoder.decode(payload, pts, keyframe, **decode_kwargs)
-                    )
-                    break
-                except TypeError:
-                    if "copy_gray" in decode_kwargs:
-                        decode_kwargs.pop("copy_gray")
-                        continue
-                    if "retry_allowed" in decode_kwargs:
-                        decode_kwargs.pop("retry_allowed")
-                        continue
-                    raise
+            results = list(
+                decoder.decode(
+                    payload,
+                    pts,
+                    keyframe,
+                    color=False,
+                    inference=False,
+                    retry_allowed=retry_allowed,
+                    copy_gray=not (
+                        det_width == 0
+                        and not bool(getattr(args, "copy_gray", False))
+                    ),
+                    pipeline=False,
+                )
+            )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             profiles = _drain_profiles()
             if not results:

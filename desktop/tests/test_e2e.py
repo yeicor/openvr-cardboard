@@ -33,13 +33,14 @@ from openvrcardboard.protocol import (
     pack_status,
     pack_time_ping,
     parse_packet,
-    unpack_video_frame,
+    unpack_video_frame_details,
 )
 from openvrcardboard.runtime import Runtime
 
 pytestmark = pytest.mark.e2e
 
 IN_CONTAINER = os.environ.get("OVRC_E2E") == "1"
+E2E_TOKEN = "e2e-token"
 
 
 def free_udp_port() -> int:
@@ -62,7 +63,6 @@ def e2e_config() -> AppConfig:
         config.phone.imu_port = free_udp_port()
     config.phone.video_enabled = True
     config.phone.video_port = free_tcp_port()
-    config.phone.token = "e2e-token"
     config.phone.layout = "mono"
     config.phone.width = 160
     config.phone.height = 120
@@ -78,6 +78,14 @@ def e2e_config() -> AppConfig:
     config.tracking.hands_enabled = False
     config.tracking.body_enabled = False
     return config
+
+
+def make_runtime(config: AppConfig, tmp_path) -> Runtime:
+    from openvrcardboard.pairing import PairingStore
+
+    store = PairingStore(tmp_path / "phone_peers.json")
+    store.add_peer("e2e-phone", "E2E Phone", E2E_TOKEN)
+    return Runtime(config, tmp_path / "config.json")
 
 
 class FakeDriver:
@@ -181,11 +189,11 @@ def recv_json(connection, timeout: float = 5.0) -> dict:
             return json.loads(message)
 
 
-def test_driver_state_and_status_roundtrip():
+def test_driver_state_and_status_roundtrip(tmp_path):
     config = e2e_config()
     driver = FakeDriver(config.driver.udp_port)
     driver.start()
-    runtime = Runtime(config)
+    runtime = make_runtime(config, tmp_path)
     try:
         runtime.start(start_tracking=False)
         state = driver.wait(lambda item: hmd_pose(item) is not None)
@@ -220,11 +228,11 @@ def test_driver_state_and_status_roundtrip():
         driver.close()
 
 
-def test_phone_imu_time_sync_and_hmd_orientation():
+def test_phone_imu_time_sync_and_hmd_orientation(tmp_path):
     config = e2e_config()
     driver = FakeDriver(config.driver.udp_port)
     driver.start()
-    runtime = Runtime(config)
+    runtime = make_runtime(config, tmp_path)
     phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     phone.bind(("127.0.0.1", 0))
     phone.settimeout(3.0)
@@ -235,7 +243,7 @@ def test_phone_imu_time_sync_and_hmd_orientation():
         client_time = 1234.5
         phone.sendto(
             pack_time_ping(
-                sequence=7, client_time=client_time, token=config.phone.token
+                sequence=7, client_time=client_time, token=E2E_TOKEN
             ),
             target,
         )
@@ -257,7 +265,7 @@ def test_phone_imu_time_sync_and_hmd_orientation():
                     acceleration=(0.0, 0.0, 9.81),
                     accuracy=3,
                     screen_rotation=1,
-                    token=config.phone.token,
+                    token=E2E_TOKEN,
                 ),
                 target,
             )
@@ -315,7 +323,7 @@ def test_phone_imu_time_sync_and_hmd_orientation():
                     acceleration=(0.0, 0.0, 9.81),
                     accuracy=3,
                     screen_rotation=1,
-                    token=config.phone.token,
+                    token=E2E_TOKEN,
                 ),
                 target,
             )
@@ -335,25 +343,25 @@ def test_phone_imu_time_sync_and_hmd_orientation():
         driver.close()
 
 
-def test_video_websocket_end_to_end():
+def test_video_websocket_end_to_end(tmp_path):
     from PIL import Image
     from websockets.sync.client import connect
 
     config = e2e_config()
     driver = FakeDriver(config.driver.udp_port)
     driver.start()
-    runtime = Runtime(config)
+    runtime = make_runtime(config, tmp_path)
     try:
         runtime.start(start_tracking=False)
         runtime.start_video()
         assert runtime.video is not None
         port = runtime.video.local_port
-        uri = f"ws://127.0.0.1:{port}/video?token={config.phone.token}"
+        uri = f"ws://127.0.0.1:{port}/video?token={E2E_TOKEN}"
 
         with connect(uri, open_timeout=5.0, close_timeout=2.0) as connection:
             welcome = recv_json(connection)
             assert welcome["type"] == "welcome"
-            assert welcome["video"]["format"] == "jpeg"
+            assert welcome["video"]["codec"] == "jpeg"
             assert welcome["video"]["layout"] == "mono"
             assert welcome["video"]["width"] == 160
             assert welcome["video"]["height"] == 120
@@ -368,7 +376,7 @@ def test_video_websocket_end_to_end():
                     raise AssertionError("video frame or recenter message did not arrive")
                 message = connection.recv(timeout=remaining)
                 if isinstance(message, bytes):
-                    layout, width, height, _sequence, _timestamp, jpeg = unpack_video_frame(message)
+                    layout, width, height, _sequence, _timestamp, jpeg, _, _, _ = unpack_video_frame_details(message)
                     assert layout == int(VideoLayout.MONO)
                     assert (width, height) == (160, 120)
                     image = Image.open(BytesIO(jpeg))
@@ -407,7 +415,7 @@ def test_video_websocket_end_to_end():
         driver.close()
 
 
-def test_stereo_game_stream():
+def test_stereo_game_stream(tmp_path):
     from PIL import Image
     from websockets.sync.client import connect
 
@@ -419,14 +427,14 @@ def test_stereo_game_stream():
     config.phone.fps = 24
     driver = FakeDriver(config.driver.udp_port)
     driver.start()
-    runtime = Runtime(config)
+    runtime = make_runtime(config, tmp_path)
     try:
         runtime.start(start_tracking=False)
         runtime.start_video()
         assert runtime.video is not None
         uri = (
             f"ws://127.0.0.1:{runtime.video.local_port}/video"
-            f"?token={config.phone.token}"
+            f"?token={E2E_TOKEN}"
         )
         with connect(uri, open_timeout=5.0, close_timeout=2.0) as connection:
             welcome = recv_json(connection)
@@ -443,7 +451,7 @@ def test_stereo_game_stream():
                 message = connection.recv(timeout=remaining)
                 if not isinstance(message, bytes):
                     continue
-                layout, width, height, _sequence, _timestamp, jpeg = unpack_video_frame(message)
+                layout, width, height, _sequence, _timestamp, jpeg, _, _, _ = unpack_video_frame_details(message)
                 assert layout == int(VideoLayout.SBS)
                 assert (width, height) == (640, 180)
                 image = Image.open(BytesIO(jpeg))
@@ -525,7 +533,7 @@ def test_container_screen_capture_source():
 
 
 @pytest.mark.skipif(not IN_CONTAINER, reason="optional stack is checked in the container")
-def test_container_qt_ui_lifecycle():
+def test_container_qt_ui_lifecycle(tmp_path):
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -547,7 +555,7 @@ def test_container_qt_ui_lifecycle():
         assert predicate()
 
     app = QApplication.instance() or QApplication([])
-    runtime = Runtime(config)
+    runtime = Runtime(config, tmp_path / "config.json")
     window = MainWindow(runtime, start_tracking=False)
     try:
         window.show()

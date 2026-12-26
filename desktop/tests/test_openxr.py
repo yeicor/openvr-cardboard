@@ -624,7 +624,6 @@ def test_monado_service_environment_uses_matching_vulkan_icd(
     from openvrcardboard import openxr_stack
     from openvrcardboard.openxr import MonadoService, MonadoServiceError
 
-    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
     monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg-runtime"))
     monkeypatch.setattr(
@@ -648,7 +647,7 @@ def test_monado_service_environment_uses_matching_vulkan_icd(
     with pytest.raises(MonadoServiceError, match="could not start"):
         service.start()
     assert captured["VK_DRIVER_FILES"] == "/fake/nvidia_icd.json"
-    assert captured["VK_ICD_FILENAMES"] == "/fake/nvidia_icd.json"
+    assert "VK_ICD_FILENAMES" not in captured
 
 
 @pytest.mark.skipif(

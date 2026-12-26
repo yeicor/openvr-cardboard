@@ -8,7 +8,6 @@ from openvrcardboard.config import PhoneConfig
 from openvrcardboard.encoder import (
     FfmpegVideoEncoder,
     IvfDemuxer,
-    NvencVideoEncoder,
     TsDemuxer,
     _is_keyframe,
     choose_stream_codec,
@@ -275,7 +274,6 @@ def test_x264_selection_is_explicit_and_h264_only(monkeypatch):
     assert selection.codec == "h264"
     assert selection.encoder == "libx264"
     assert "CPU" in selection.reason
-    assert select_stream_encoder(PhoneConfig(codec="h264", encoder="cpu")).codec == "h264"
     assert select_stream_encoder(PhoneConfig(codec="hevc", encoder="x264")).codec == "jpeg"
 
     missing = GpuCapabilities(available=False, ffmpeg="/usr/bin/ffmpeg", reason="no encoder")
@@ -631,6 +629,6 @@ def test_find_ffmpeg_prefers_an_explicit_path(monkeypatch, tmp_path):
     assert gpu.find_ffmpeg(str(tmp_path / "missing")) == "/usr/bin/ffmpeg"
 
 
-def test_nvenc_encoder_rejects_unknown_codec():
+def test_ffmpeg_encoder_rejects_unknown_codec():
     with pytest.raises(Exception):
-        NvencVideoEncoder("vp9", 640, 360, 30)
+        FfmpegVideoEncoder("vp9", 640, 360, 30)

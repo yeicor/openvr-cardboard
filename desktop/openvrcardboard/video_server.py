@@ -20,15 +20,13 @@ from urllib.parse import parse_qs, urlparse
 
 from .config import PhoneConfig
 from .encoder import create_stream_encoder, parameter_sets
+from .pairing import TokenRegistry
 from .protocol import pack_video_frame
 from .video import (
-    EncodedFrame,
     VideoError,
     VideoSource,
     VideoStreamStats,
-    _fit,
     create_source,
-    encode_jpeg,
     frame_dimensions,
     layout_value,
 )
@@ -175,14 +173,13 @@ class VideoStreamServer:
         self.host = host
         self.view_provider = view_provider
         self.capture_provider = capture_provider
-        self.token_registry = token_registry
+        self.token_registry = token_registry or TokenRegistry()
         self.width = max(16, int(config.width))
         self.height = max(16, int(config.height))
         self.layout = config.layout if config.layout in ("mono", "sbs", "top_bottom") else "sbs"
         self.frame_width, self.frame_height = frame_dimensions(
             self.layout, self.width, self.height
         )
-        self.token = str(config.token or "")
 
         self._running = False
         self._stop = threading.Event()
@@ -445,7 +442,7 @@ class VideoStreamServer:
         except Exception:
             pass
         parsed = urlparse(path)
-        if parsed.path not in ("/video", "/"):
+        if parsed.path != "/video":
             self._control_send(connection, {"type": "error", "message": "unknown path"})
             connection.close()
             return
@@ -494,7 +491,6 @@ class VideoStreamServer:
                             "protocol": 2,
                             "session": self._session,
                             "video": {
-                                "format": codec,
                                 "codec": codec,
                                 "layout": self.layout,
                                 "width": self.frame_width,
@@ -550,14 +546,10 @@ class VideoStreamServer:
             LOGGER.info("phone video client disconnected: %s", client.address)
 
     def _tokens_required(self) -> bool:
-        if self.token_registry is not None:
-            return bool(self.token_registry.required)
-        return bool(self.token)
+        return bool(self.token_registry.required)
 
     def _token_authorized(self, supplied: str) -> bool:
-        if self.token_registry is not None:
-            return bool(self.token_registry.verify_token(str(supplied or "")))
-        return secrets.compare_digest(str(supplied or ""), self.token)
+        return bool(self.token_registry.verify_token(str(supplied or "")))
 
     def _handle_text(self, client: _Client, message: str) -> None:
         try:
@@ -938,24 +930,13 @@ class VideoStreamServer:
             elif not handled:
                 try:
                     started = time.perf_counter()
-                    if hasattr(source, "read_encoded"):
-                        encoded = source.read_encoded(
-                            self.layout,
-                            self.width,
-                            self.height,
-                            source_config.jpeg_quality,
-                            annotate_eyes=source.name == "test",
-                        )
-                    else:
-                        # Legacy providers such as StereoGameSource render in
-                        # the requested layout themselves and only expose read().
-                        image = source.read()
-                        output = _fit(image, (self.frame_width, self.frame_height))
-                        encoded = EncodedFrame(
-                            jpeg=encode_jpeg(output, source_config.jpeg_quality),
-                            width=output.width,
-                            height=output.height,
-                        )
+                    encoded = source.read_encoded(
+                        self.layout,
+                        self.width,
+                        self.height,
+                        source_config.jpeg_quality,
+                        annotate_eyes=source.name == "test",
+                    )
                     finish = time.perf_counter()
                 except Exception as exc:
                     self._last_error = str(exc)

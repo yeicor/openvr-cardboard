@@ -370,7 +370,7 @@ class MonadoService:
                 env["XDG_RUNTIME_DIR"] = str(runtime_dir)
                 env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
                 env["XRT_COMPOSITOR_NULL"] = "1"
-                env.setdefault("XRT_COMPOSITOR_NULL_FPS", "90")
+                env.setdefault("XRT_COMPOSITOR_NULL_FPS", "120")
                 # The null compositor shares textures with the client through
                 # the Vulkan driver. Use a GL-vendor-matching ICD rather than
                 # a hard-coded lavapipe path that may not even be installed.

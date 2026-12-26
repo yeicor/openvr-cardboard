@@ -9,11 +9,11 @@ MediaPipe RGB and brightness) into pinned zero-copy buffers; otherwise it uses
 the bundled ffmpeg decoder. Decoded frames are published through the same
 interface as :class:`openvrcardboard.camera.CameraCapture`.
 
-Only one phone is accepted at a time. The token is the existing
-``phone.token`` and is checked in the URL, so camera mode reuses the phone's
-normal connection settings. A phone frame becomes stale after
-``phone.camera_timeout_s``; :class:`CameraRouter` then falls back to the local
-camera until frames arrive again.
+Only one phone is accepted at a time. Paired tokens from the shared registry
+are checked in the URL, so camera mode reuses the phone's normal connection
+settings. A phone frame becomes stale after ``phone.camera_timeout_s``;
+:class:`CameraRouter` then falls back to the local camera until frames arrive
+again.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ import numpy as np
 from .camera import CameraFrame, CameraStats, FrameRateMeter
 from .config import PhoneConfig
 from .gpu import cuda_extension_status, find_ffmpeg
+from .pairing import TokenRegistry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -125,8 +126,8 @@ def camera_key_for_info(info: dict) -> str:
     """Build a stable calibration key from a ``camera_hello`` payload.
 
     The Camera2 ID is only unique within one phone, so the key includes the
-    device name reported by the app. Older apps that do not send a camera ID
-    return an empty key and keep using the FOV estimate.
+    device name reported by the app. A hello without a camera ID returns an
+    empty key and keeps using the FOV estimate.
     """
     camera_id = str(info.get("camera_id", "") or "").strip()
     if not camera_id:
@@ -557,8 +558,6 @@ class _CudaH264Decoder:
         self.horizontal_fov_deg = float(horizontal_fov_deg)
         self.focal_length_px = float(focal_length_px)
         self._copy_gray = bool(copy_gray)
-        self._decode_supports_copy_gray = True
-        self._decode_supports_pipeline = False
         self._pipeline_has_pending = False
         self._pts_generation: dict[int, int] = {}
         self.on_frame = on_frame
@@ -606,18 +605,14 @@ class _CudaH264Decoder:
                 self.inference_width,
                 self.inference_height,
             )
-            try:
-                decoder = module.CudaDecoder(
-                    *decoder_args,
-                    marker_size=self.marker_size,
-                    horizontal_fov_deg=self.horizontal_fov_deg,
-                    focal_length_px=self.focal_length_px,
-                )
-            except TypeError:
-                # Compatibility with older native builds and test doubles
-                # that only accept the original six positional arguments.
-                decoder = module.CudaDecoder(*decoder_args)
+            decoder = module.CudaDecoder(
+                *decoder_args,
+                marker_size=self.marker_size,
+                horizontal_fov_deg=self.horizontal_fov_deg,
+                focal_length_px=self.focal_length_px,
+            )
             offsets = tuple(int(value) for value in decoder.plane_offsets)
+            marker_offset = int(decoder.marker_offset)
         except Exception as exc:
             raise PhoneCameraError(f"could not initialize CUDA decoder: {exc}") from exc
         if len(offsets) != 6:
@@ -630,27 +625,14 @@ class _CudaH264Decoder:
             _off_stats,
             self._total_bytes,
         ) = offsets
-        marker_offset_value = getattr(decoder, "marker_offset", None)
-        self._marker_offset: Optional[int] = None
-        if marker_offset_value is not None:
-            parsed_marker_offset = int(marker_offset_value)
-            if (
-                parsed_marker_offset >= 0
-                and parsed_marker_offset + _MARKER_HEADER_SIZE
-                <= self._total_bytes
-            ):
-                self._marker_offset = parsed_marker_offset
-        # Older native builds lack marker support (and the retry flag).
-        self._decode_supports_retry = self._marker_offset is not None
+        if (
+            marker_offset < 0
+            or marker_offset + _MARKER_HEADER_SIZE > self._total_bytes
+        ):
+            raise PhoneCameraError("CUDA decoder returned invalid marker offset")
+        self._marker_offset = marker_offset
         self._marker_empty_count = 0
         self._decoder = decoder
-        # A native decoder that exposes flush_pending() can keep the last
-        # decoded frame's marker work running concurrently with the next
-        # NVDEC packet submission.  Legacy builds and test doubles stay on
-        # the synchronous decode path.
-        self._decode_supports_pipeline = callable(
-            getattr(decoder, "flush_pending", None)
-        )
         thread = threading.Thread(
             target=self._decode_loop,
             name="openvrcardboard-camera-cuda-decode",
@@ -806,10 +788,6 @@ class _CudaH264Decoder:
 
     def _retry_allowed(self) -> bool:
         """Whether the next frame should schedule a full-resolution retry."""
-        if not getattr(self, "_decode_supports_retry", False) or getattr(
-            self, "_marker_offset", None
-        ) is None:
-            return False
         if not (
             self.detection_width > 0
             and self.detection_height > 0
@@ -838,10 +816,7 @@ class _CudaH264Decoder:
 
     def _decode_loop(self) -> None:
         while not self._stop.is_set():
-            pipeline_pending = bool(
-                getattr(self, "_decode_supports_pipeline", False)
-                and getattr(self, "_pipeline_has_pending", False)
-            )
+            pipeline_pending = bool(self._pipeline_has_pending)
             try:
                 item = self._queue.get(
                     timeout=_PIPELINE_IDLE_FLUSH_S if pipeline_pending else 0.1
@@ -877,15 +852,10 @@ class _CudaH264Decoder:
             if isinstance(item, _FlushRequest):
                 try:
                     started = time.perf_counter()
-                    flush_results: list[Any] = []
-                    flush_pending = getattr(self._decoder, "flush_pending", None)
-                    if getattr(self, "_decode_supports_pipeline", False) and callable(
-                        flush_pending
-                    ):
-                        pending_results = flush_pending()
-                        if pending_results:
-                            flush_results.extend(pending_results)
-                        self._pipeline_has_pending = False
+                    flush_results: list[Any] = list(
+                        self._decoder.flush_pending()
+                    )
+                    self._pipeline_has_pending = False
                     flush_results.extend(self._decoder.flush())
                     elapsed_ms = (time.perf_counter() - started) * 1000.0
                     count = self._emit_results(
@@ -928,44 +898,17 @@ class _CudaH264Decoder:
             )
             started = time.perf_counter()
             try:
-                decode_kwargs: dict[str, Any] = {
-                    "color": include_color,
-                    "inference": include_inference,
-                }
-                if self._decode_supports_retry:
-                    decode_kwargs["retry_allowed"] = self._retry_allowed()
-                if not self._copy_gray and self._decode_supports_copy_gray:
-                    decode_kwargs["copy_gray"] = False
-                if getattr(self, "_decode_supports_pipeline", False):
-                    decode_kwargs["pipeline"] = True
-                decode_results: Any = None
-                for _attempt in range(3):
-                    try:
-                        decode_results = self._decoder.decode(
-                            data,
-                            pts,
-                            keyframe,
-                            **decode_kwargs,
-                        )
-                        break
-                    except TypeError:
-                        if decode_kwargs.get("pipeline") is True:
-                            # Older native builds without the pipelined path.
-                            self._decode_supports_pipeline = False
-                            self._pipeline_has_pending = False
-                            decode_kwargs.pop("pipeline", None)
-                            continue
-                        if decode_kwargs.get("copy_gray") is False:
-                            # Older native builds and test doubles predate
-                            # the copy_gray keyword; keep the full gray plane.
-                            self._decode_supports_copy_gray = False
-                            decode_kwargs.pop("copy_gray", None)
-                            continue
-                        raise
-                if decode_results is None:
-                    raise RuntimeError("CUDA decode produced no result")
-                if getattr(self, "_decode_supports_pipeline", False):
-                    self._pipeline_has_pending = True
+                decode_results: Any = self._decoder.decode(
+                    data,
+                    pts,
+                    keyframe,
+                    color=include_color,
+                    inference=include_inference,
+                    retry_allowed=self._retry_allowed(),
+                    copy_gray=self._copy_gray,
+                    pipeline=True,
+                )
+                self._pipeline_has_pending = True
             except Exception as exc:
                 self._fail(f"CUDA decode failed: {exc}")
                 try:
@@ -1013,11 +956,10 @@ class _CudaH264Decoder:
         generation: Optional[int] = None,
     ) -> int:
         count = 0
-        pipeline = bool(getattr(self, "_decode_supports_pipeline", False))
         mapping = getattr(self, "_pts_generation", None)
         for result in results or ():
             buffer, brightness, pts = result
-            if pipeline and mapping is not None:
+            if mapping is not None:
                 frame_generation = mapping.pop(int(pts), None)
                 if (
                     frame_generation is None
@@ -1087,48 +1029,47 @@ class _CudaH264Decoder:
         marker_corners: Optional[np.ndarray] = None
         marker_scale: Optional[float] = None
         gray_skipped = False
-        if self._marker_offset is not None:
-            reserved: tuple[Any, ...] = ()
-            try:
-                header = _MARKER_HEADER.unpack_from(raw, self._marker_offset)
-                magic = int(header[0])
-                marker_count = int(header[3])
-                raw_scale = float(header[6])
-                reserved = tuple(header[7:])
-            except struct.error:
-                magic = 0
-                marker_count = 0
-                raw_scale = 0.0
-            if magic == _MARKER_MAGIC and raw_scale > 0.0 and np.isfinite(raw_scale):
-                gray_skipped = bool(reserved and (reserved[0] & 1))
-                count = max(0, min(int(marker_count), _MARKER_MAX_RESULTS))
-                entry_start = self._marker_offset + _MARKER_HEADER_SIZE
-                available = max(
-                    0, (raw.size - entry_start) // _MARKER_ENTRY_SIZE
+        reserved: tuple[Any, ...] = ()
+        try:
+            header = _MARKER_HEADER.unpack_from(raw, self._marker_offset)
+            magic = int(header[0])
+            marker_count = int(header[3])
+            raw_scale = float(header[6])
+            reserved = tuple(header[7:])
+        except struct.error:
+            magic = 0
+            marker_count = 0
+            raw_scale = 0.0
+        if magic == _MARKER_MAGIC and raw_scale > 0.0 and np.isfinite(raw_scale):
+            gray_skipped = bool(reserved and (reserved[0] & 1))
+            count = max(0, min(int(marker_count), _MARKER_MAX_RESULTS))
+            entry_start = self._marker_offset + _MARKER_HEADER_SIZE
+            available = max(
+                0, (raw.size - entry_start) // _MARKER_ENTRY_SIZE
+            )
+            count = min(count, available)
+            if count:
+                records = np.frombuffer(
+                    raw,
+                    dtype=_MARKER_ENTRY_DTYPE,
+                    count=count,
+                    offset=entry_start,
                 )
-                count = min(count, available)
-                if count:
-                    records = np.frombuffer(
-                        raw,
-                        dtype=_MARKER_ENTRY_DTYPE,
-                        count=count,
-                        offset=entry_start,
-                    )
-                    marker_ids = np.array(
-                        records["id"], dtype=np.int32, copy=True
-                    )
-                    marker_corners = np.array(
-                        records["corners"], dtype=np.float32, copy=True
-                    ).reshape(count, 4, 2)
+                marker_ids = np.array(
+                    records["id"], dtype=np.int32, copy=True
+                )
+                marker_corners = np.array(
+                    records["corners"], dtype=np.float32, copy=True
+                ).reshape(count, 4, 2)
+            else:
+                marker_ids = np.empty((0,), dtype=np.int32)
+                marker_corners = np.empty((0, 4, 2), dtype=np.float32)
+            marker_scale = float(raw_scale)
+            with self._lock:
+                if count == 0:
+                    self._marker_empty_count += 1
                 else:
-                    marker_ids = np.empty((0,), dtype=np.int32)
-                    marker_corners = np.empty((0, 4, 2), dtype=np.float32)
-                marker_scale = float(raw_scale)
-                with self._lock:
-                    if count == 0:
-                        self._marker_empty_count += 1
-                    else:
-                        self._marker_empty_count = 0
+                    self._marker_empty_count = 0
         if gray_skipped:
             # Native only omits the large full-resolution gray D2H copy when
             # the marker header is a valid full-resolution GPU result.
@@ -1202,8 +1143,7 @@ class PhoneCameraReceiver:
     ):
         self.config = config
         self.host = host
-        self.token = str(getattr(config, "token", "") or "")
-        self.token_registry = token_registry
+        self.token_registry = token_registry or TokenRegistry()
         # Tracking settings used to size the CUDA preprocessing planes.  The
         # marker pipeline accepts a GPU detection gray only when its shape
         # matches its configured downscale target, and MediaPipe accepts the
@@ -1470,7 +1410,7 @@ class PhoneCameraReceiver:
         except Exception:
             pass
         parsed = urlparse(path)
-        if parsed.path not in ("/camera", "/webcam", "/"):
+        if parsed.path != "/camera":
             self._send_json({"type": "error", "message": "unknown path"}, connection)
             connection.close()
             return
@@ -1606,14 +1546,10 @@ class PhoneCameraReceiver:
             LOGGER.info("phone camera disconnected: %s", address)
 
     def _tokens_required(self) -> bool:
-        if self.token_registry is not None:
-            return bool(self.token_registry.required)
-        return bool(self.token)
+        return bool(self.token_registry.required)
 
     def _token_authorized(self, supplied: str) -> bool:
-        if self.token_registry is not None:
-            return bool(self.token_registry.verify_token(str(supplied or "")))
-        return secrets.compare_digest(str(supplied or ""), self.token)
+        return bool(self.token_registry.verify_token(str(supplied or "")))
 
     def _handle_text(self, message: str, session: int = 0) -> None:
         try:

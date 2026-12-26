@@ -130,6 +130,7 @@ class VideoClient(
     private var decoderCodec = ""
     private var decoderWidth = 0
     private var decoderHeight = 0
+    private var decoderFps = 0
 
     private val decodeOptions = BitmapFactory.Options()
     private var statsAt = 0L
@@ -369,7 +370,7 @@ class VideoClient(
     private fun handleWelcome(message: JSONObject) {
         val video = message.optJSONObject("video") ?: return
         val codec = HardwareVideoDecoder.canonicalCodec(
-            video.optString("codec", video.optString("format", "jpeg")),
+            video.optString("codec", "jpeg"),
         )
         val width = video.optInt("width", 0)
         val height = video.optInt("height", 0)
@@ -675,7 +676,8 @@ class VideoClient(
                 !hardwareDecoder.configured ||
                 decoderCodec != jobCodec ||
                 decoderWidth != job.width ||
-                decoderHeight != job.height
+                decoderHeight != job.height ||
+                decoderFps != fps
             ) {
                 releaseHardwareDecoder()
                 val csd = if (formatC.isNotEmpty()) {
@@ -703,6 +705,7 @@ class VideoClient(
                 decoderCodec = jobCodec
                 decoderWidth = job.width
                 decoderHeight = job.height
+                decoderFps = fps
             }
             if (!hardwareDecoder.queue(
                     job.data,
@@ -747,6 +750,7 @@ class VideoClient(
             decoderCodec = ""
             decoderWidth = 0
             decoderHeight = 0
+            decoderFps = 0
         }
     }
 

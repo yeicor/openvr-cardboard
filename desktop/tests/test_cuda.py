@@ -429,7 +429,7 @@ def test_cuda_extension_status_can_be_disabled(monkeypatch):
 
 def test_cuda_decoder_dimensions_scale_to_configured_targets():
     receiver = PhoneCameraReceiver(
-        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        PhoneConfig(camera_enabled=True, camera_port=0),
         detection_width=1280,
         inference_width=960,
         inference_height=0,
@@ -439,14 +439,14 @@ def test_cuda_decoder_dimensions_scale_to_configured_targets():
     assert receiver._cuda_decoder_dimensions(1920, 1080) == (1280, 720, 960, 540)
 
     full = PhoneCameraReceiver(
-        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        PhoneConfig(camera_enabled=True, camera_port=0),
         detection_width=0,
         inference_width=1920,
         inference_height=1080,
     )
     assert full._cuda_decoder_dimensions(1920, 1080) == (0, 0, 0, 0)
     capped = PhoneCameraReceiver(
-        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        PhoneConfig(camera_enabled=True, camera_port=0),
         detection_width=640,
         inference_width=320,
         inference_height=180,
@@ -458,6 +458,7 @@ class _FakeNativeDecoder:
     width = 4
     height = 4
     plane_offsets = (0, 16, 32, 80, 92, 156)
+    marker_offset = 92
 
     def __init__(self, payload: bytes | None = None):
         self.payload = bytearray(
@@ -481,6 +482,9 @@ class _FakeNativeDecoder:
         *,
         color: bool = True,
         inference: bool = True,
+        retry_allowed: bool = False,
+        copy_gray: bool = True,
+        pipeline: bool = False,
     ):
         self.calls.append(
             (bytes(data), int(pts), bool(keyframe), bool(color), bool(inference))
@@ -492,6 +496,9 @@ class _FakeNativeDecoder:
             raise RuntimeError(self.raise_error)
         return [(memoryview(self.payload), 0.5, int(pts))]
 
+    def flush_pending(self):
+        return []
+
     def flush(self):
         return []
 
@@ -502,7 +509,15 @@ class _FakeNativeDecoder:
 def _fake_cuda_module(decoder: _FakeNativeDecoder | None = None):
     created: list[_FakeNativeDecoder] = []
 
-    def factory(width, height, det_width, det_height, inf_width, inf_height):
+    def factory(
+        width,
+        height,
+        det_width,
+        det_height,
+        inf_width,
+        inf_height,
+        **_marker_geometry,
+    ):
         assert (width, height) == (4, 4)
         assert (det_width, det_height) == (2, 2)
         assert (inf_width, inf_height) == (2, 2)
@@ -853,6 +868,12 @@ def test_cuda_wrapper_reset_stream_drops_inflight_and_queued_frames():
 
 def test_cuda_wrapper_flush_drops_remaining_results_after_stream_reset():
     class MultiFlushNative(_FakeNativeDecoder):
+        def decode(self, data, pts, keyframe, **kwargs):
+            self.calls.append(
+                (bytes(data), int(pts), bool(keyframe), True, True)
+            )
+            return []
+
         def flush(self):
             return [
                 (memoryview(self.payload), 0.5, 0),
@@ -878,6 +899,9 @@ def test_cuda_wrapper_flush_drops_remaining_results_after_stream_reset():
         cuda_module=module,
     )
     try:
+        decoder.feed(b"first", True)
+        decoder.feed(b"second", False)
+        assert _wait_for(lambda: len(native.calls) == 2)
         assert decoder.flush(timeout=2.0) == 1
         assert received == [pytest.approx(0.5)]
         assert decoder.frames == 1
@@ -1035,88 +1059,85 @@ def test_receiver_uses_cuda_decoder_and_publishes_artifacts(cuda_module, tmp_pat
     ref_bgr = _decode_reference(ffmpeg, clip, "bgr24", width, height)
 
     receiver = PhoneCameraReceiver(
-        PhoneConfig(camera_enabled=True, camera_port=0, token=""),
+        PhoneConfig(camera_enabled=True, camera_port=0),
         host="127.0.0.1",
         detection_width=160,
         inference_width=160,
         inference_height=0,
     )
-    connection = None
     try:
         receiver.start()
         from websockets.sync.client import connect
 
-        connection = connect(
+        with connect(
             f"ws://127.0.0.1:{receiver.local_port}/camera",
             open_timeout=5.0,
             close_timeout=2.0,
-            legacy=True,
-        )
-        assert json.loads(connection.recv(timeout=2.0))["type"] == "camera_welcome"
-        connection.send(
-            json.dumps(
-                {
-                    "type": "camera_hello",
-                    "width": width,
-                    "height": height,
-                    "fps": 120,
-                    "codec": "h264",
-                    "camera_id": "0",
-                    "device": "CUDA Test",
-                }
-            )
-        )
-        for index, (payload, keyframe) in enumerate(access_units):
+        ) as connection:
+            assert json.loads(connection.recv(timeout=2.0))["type"] == "camera_welcome"
             connection.send(
-                pack_camera_frame(
-                    index,
-                    index / 120.0,
-                    width,
-                    height,
-                    payload,
-                    keyframe,
+                json.dumps(
+                    {
+                        "type": "camera_hello",
+                        "width": width,
+                        "height": height,
+                        "fps": 120,
+                        "codec": "h264",
+                        "camera_id": "0",
+                        "device": "CUDA Test",
+                    }
                 )
             )
-        # cuvid holds one access unit until the next packet arrives, so the
-        # stream publishes len(access_units) - 1 frames without an explicit
-        # flush. The trailing frame is drained by flush() on shutdown.
-        expected_frames = len(access_units) - 1
-        frames_out = []
-        last_sequence = 0
-        for _ in range(expected_frames):
-            frame = receiver.wait_frame(last_sequence, timeout=5.0)
-            assert frame is not None
-            last_sequence = frame.sequence
-            frames_out.append(frame)
-        assert len(frames_out) == expected_frames
-        first = frames_out[0]
-        assert first.image.shape == (height, width, 3)
-        assert first.gray is not None and first.gray.shape == (height, width)
-        assert first.detection_gray is not None
-        assert first.detection_gray.shape == (120, 160)
-        assert first.inference_rgb is not None
-        assert first.inference_rgb.shape == (120, 160, 3)
-        assert first.brightness == pytest.approx(
-            float(ref_gray[0].mean()) / 255.0, abs=0.01
-        )
-        status = receiver.status()
-        assert status["decoder"] == "cuda"
-        assert status["cuda"] is True
-        assert status["error"] == ""
-        for frame_index, frame in enumerate(frames_out):
-            gray_diff = np.abs(
-                frame.gray.astype(np.int16)
-                - ref_gray[frame_index].astype(np.int16)
+            for index, (payload, keyframe) in enumerate(access_units):
+                connection.send(
+                    pack_camera_frame(
+                        index,
+                        index / 120.0,
+                        width,
+                        height,
+                        payload,
+                        keyframe,
+                    )
+                )
+            # cuvid holds one access unit until the next packet arrives, so
+            # the stream publishes len(access_units) - 1 frames without an
+            # explicit flush. The trailing frame is drained by flush() on
+            # shutdown.
+            expected_frames = len(access_units) - 1
+            frames_out = []
+            last_sequence = 0
+            for _ in range(expected_frames):
+                frame = receiver.wait_frame(last_sequence, timeout=5.0)
+                assert frame is not None
+                last_sequence = frame.sequence
+                frames_out.append(frame)
+            assert len(frames_out) == expected_frames
+            first = frames_out[0]
+            assert first.image.shape == (height, width, 3)
+            assert first.gray is not None and first.gray.shape == (height, width)
+            assert first.detection_gray is not None
+            assert first.detection_gray.shape == (120, 160)
+            assert first.inference_rgb is not None
+            assert first.inference_rgb.shape == (120, 160, 3)
+            assert first.brightness == pytest.approx(
+                float(ref_gray[0].mean()) / 255.0, abs=0.01
             )
-            assert gray_diff.max() <= 1
-            image_diff = np.abs(
-                frame.image.astype(np.int16)
-                - ref_bgr[frame_index].astype(np.int16)
-            )
-            assert image_diff.mean() <= 2.0
+            status = receiver.status()
+            assert status["decoder"] == "cuda"
+            assert status["cuda"] is True
+            assert status["error"] == ""
+            for frame_index, frame in enumerate(frames_out):
+                gray_diff = np.abs(
+                    frame.gray.astype(np.int16)
+                    - ref_gray[frame_index].astype(np.int16)
+                )
+                assert gray_diff.max() <= 1
+                image_diff = np.abs(
+                    frame.image.astype(np.int16)
+                    - ref_bgr[frame_index].astype(np.int16)
+                )
+                assert image_diff.mean() <= 2.0
     finally:
-        if connection is not None:
-            connection.close()
         receiver.stop()
     assert receiver.status()["decoder"] == ""
 
@@ -1140,10 +1161,19 @@ class _MarkerFakeNativeDecoder(_FakeNativeDecoder):
         color: bool = True,
         inference: bool = True,
         retry_allowed: bool = False,
+        copy_gray: bool = True,
+        pipeline: bool = False,
     ):
         self.retry_calls.append(bool(retry_allowed))
         return super().decode(
-            data, pts, keyframe, color=color, inference=inference
+            data,
+            pts,
+            keyframe,
+            color=color,
+            inference=inference,
+            retry_allowed=retry_allowed,
+            copy_gray=copy_gray,
+            pipeline=pipeline,
         )
 
 
@@ -1818,10 +1848,19 @@ def test_cuda_wrapper_skip_gray_flag_hides_stale_gray_plane():
         inference=True,
         retry_allowed=False,
         copy_gray=True,
+        pipeline=False,
     ):
         copy_gray_calls.append(bool(copy_gray))
         return _FakeNativeDecoder.decode(
-            native, data, pts, keyframe, color=color, inference=inference
+            native,
+            data,
+            pts,
+            keyframe,
+            color=color,
+            inference=inference,
+            retry_allowed=retry_allowed,
+            copy_gray=copy_gray,
+            pipeline=pipeline,
         )
 
     native.decode = decode  # type: ignore[method-assign]
@@ -1848,34 +1887,6 @@ def test_cuda_wrapper_skip_gray_flag_hides_stale_gray_plane():
         assert artifacts.marker_ids.tolist() == [7]
         assert artifacts.marker_scale == pytest.approx(1.0)
         assert (artifacts.width, artifacts.height) == (4, 4)
-    finally:
-        decoder.close()
-
-
-def test_cuda_wrapper_copy_gray_falls_back_for_legacy_decoder():
-    corners = np.zeros((1, 4, 2), dtype=np.float32)
-    native = _MarkerFakeNativeDecoder(_marker_frame([7], corners, scale=1.0))
-    module, _created = _fake_cuda_module(native)
-    received = []
-    decoder = _CudaH264Decoder(
-        4,
-        4,
-        lambda _image, _elapsed, artifacts: received.append(artifacts),
-        detection_width=2,
-        detection_height=2,
-        inference_width=2,
-        inference_height=2,
-        cuda_module=module,
-        copy_gray=False,
-    )
-    try:
-        decoder.feed(b"marker-key", True)
-        assert _wait_for(lambda: len(received) == 1)
-        artifacts = received[0]
-        assert artifacts.gray is not None and artifacts.gray.shape == (4, 4)
-        assert artifacts.marker_ids is not None
-        assert artifacts.marker_ids.tolist() == [7]
-        assert decoder._decode_supports_copy_gray is False
     finally:
         decoder.close()
 
@@ -1941,6 +1952,7 @@ class _PipelineFakeNativeDecoder:
     width = 4
     height = 4
     plane_offsets = (0, 16, 32, 80, 92, 156)
+    marker_offset = 92
 
     def __init__(self):
         self.closed = False

@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Any, Optional, cast
+from typing import Any, Optional
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -734,9 +734,7 @@ class ScreenSource(VideoSource):
             import mss
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise VideoSourceError("screen capture needs the 'mss' package") from exc
-        # mss 10 renamed the factory to MSS and kept mss() as a deprecated alias.
-        factory = getattr(mss, "MSS", None) or getattr(mss, "mss")
-        instance = factory()
+        instance = mss.MSS()
         try:
             monitors = instance.monitors
             if not monitors:
@@ -838,7 +836,7 @@ class OpenXRCaptureSource(VideoSource):
     The shim already sends a complete JPEG. When the requested phone frame has
     the same dimensions, that JPEG is forwarded byte-for-byte: no decode, no
     resize and no second JPEG generation. This is what keeps the 1200x1080
-    per-eye stream comfortably above 90 FPS on a CPU.
+    per-eye stream comfortably above 120 FPS on a CPU.
     """
 
     name = "openxr"
@@ -1746,13 +1744,10 @@ def create_source(
     if config.capture_source == "game":
         from .game import StereoGameSource
 
-        return cast(
-            VideoSource,
-            StereoGameSource(
-                config.layout,
-                config.width,
-                config.height,
-                view_provider=view_provider,
-            ),
+        return StereoGameSource(
+            config.layout,
+            config.width,
+            config.height,
+            view_provider=view_provider,
         )
     return TestPatternSource(config.width, config.height, config.test_pattern)
