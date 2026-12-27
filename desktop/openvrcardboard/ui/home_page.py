@@ -21,7 +21,7 @@ from .components import IssueRow, PreviewWidget
 
 
 def _numpy_to_qimage(
-    array: np.ndarray, max_width: Optional[int] = None
+    array: np.ndarray, max_width: Optional[int] = None, *, copy: bool = True
 ) -> Optional[QImage]:
     array = np.asarray(array)
     if array.ndim == 3 and array.shape[2] == 3:
@@ -49,7 +49,7 @@ def _numpy_to_qimage(
             return image.scaledToWidth(
                 max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
             )
-        return image.copy()
+        return image.copy() if copy else image
     if array.ndim == 2:
         contiguous = np.ascontiguousarray(array)
         height, width = contiguous.shape[:2]
@@ -64,7 +64,7 @@ def _numpy_to_qimage(
             return image.scaledToWidth(
                 max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
             )
-        return image.copy()
+        return image.copy() if copy else image
     return None
 
 
@@ -333,7 +333,9 @@ class HomePage(QWidget):
         if sequence == self._last_preview_sequence:
             return
         self._last_preview_sequence = sequence
-        qimage = _numpy_to_qimage(image, max_width=max_width)
+        # The image is converted to a QPixmap immediately, which copies the
+        # pixels; avoid a redundant full-frame QImage copy first.
+        qimage = _numpy_to_qimage(image, max_width=max_width, copy=False)
         if qimage is None:
             return
         self.preview_widget.set_frame(qimage, scene)

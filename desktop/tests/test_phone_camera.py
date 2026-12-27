@@ -1036,6 +1036,97 @@ def test_h264_decoder_overflow_keeps_keyframe_and_requests_when_missing():
     assert decoder.dropped == 6
 
 
+def test_capture_timestamp_mapping_removes_arrival_jitter_and_falls_back():
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+    # First packet anchors the phone/desktop clock offset.
+    assert receiver._map_capture_timestamp(100.0, 500.0) == pytest.approx(500.0)
+    # The next frame arrived 25 ms late from the transport, but its mapped
+    # timestamp follows the phone's 120 Hz capture cadence.
+    mapped = receiver._map_capture_timestamp(100.008333, 500.033333)
+    assert mapped == pytest.approx(500.008333)
+    # A later packet with no extra delay establishes the better minimum and
+    # keeps the mapped timestamp monotonic and aligned to capture time.
+    mapped = receiver._map_capture_timestamp(100.016667, 500.016667)
+    assert mapped == pytest.approx(500.016667)
+    assert receiver._map_capture_timestamp(0.0, 500.03) is None
+    assert receiver._map_capture_timestamp(float("nan"), 500.03) is None
+    assert receiver._map_capture_timestamp(-1.0, 500.03) is None
+    # A phone reboot/stream restart resets the PTS baseline cleanly.
+    reset = receiver._map_capture_timestamp(5.0, 500.05)
+    assert reset == pytest.approx(500.05)
+
+
+def test_receiver_threads_capture_timestamp_to_timestamped_decoder(monkeypatch):
+    class TimestampedFakeDecoder(FakeDecoder):
+        supports_capture_timestamps = True
+
+        def __init__(
+            self,
+            width,
+            height,
+            on_frame,
+            on_error=None,
+            on_keyframe_request=None,
+            on_frame_timestamped=None,
+        ):
+            super().__init__(
+                width,
+                height,
+                on_frame,
+                on_error=on_error,
+                on_keyframe_request=on_keyframe_request,
+            )
+            self.on_frame_timestamped = on_frame_timestamped
+            self.capture_times = []
+
+        def feed(self, data: bytes, keyframe: bool, capture_time=None) -> None:
+            super().feed(data, keyframe)
+            self.capture_times.append(capture_time)
+
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", TimestampedFakeDecoder)
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+    receiver._running = True
+    receiver._connected = True
+    receiver._accept_frames = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._handle_binary(
+            pack_camera_frame(1, 123.5, 16, 16, b"\x00\x00\x01\x65key", True),
+            None,
+            session=1,
+        )
+        assert _wait_for(lambda: len(FakeDecoder.instances) == 1, timeout=2.0)
+        decoder = FakeDecoder.instances[0]
+        assert _wait_for(lambda: len(decoder.capture_times) == 1, timeout=2.0)
+        capture_time = decoder.capture_times[0]
+        assert capture_time is not None
+        assert capture_time == pytest.approx(time.monotonic(), abs=1.0)
+        assert decoder.on_frame_timestamped is not None
+
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        decoder.on_frame_timestamped(image, 1.5, None, capture_time)
+        frame = receiver.latest()
+        assert frame is not None
+        assert frame.timestamp == pytest.approx(capture_time)
+        assert receiver.stats().timestamp_source == "phone_pts"
+
+        # A frame without usable capture metadata keeps the arrival timestamp.
+        before = time.monotonic()
+        decoder.on_frame_timestamped(image, 1.5, None, None)
+        frame = receiver.latest()
+        assert frame is not None
+        assert frame.timestamp >= before
+        assert receiver.stats().timestamp_source == "arrival"
+    finally:
+        receiver.stop()
+
+
 def test_stale_decoder_callback_cannot_publish_after_disconnect_or_stop(
     monkeypatch,
 ):

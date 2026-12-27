@@ -2022,6 +2022,78 @@ class _PipelineFakeNativeDecoder:
         self.closed = True
 
 
+def test_cuda_wrapper_pipeline_forwards_capture_timestamps(monkeypatch):
+    from openvrcardboard import phone_camera
+
+    monkeypatch.setattr(phone_camera, "_PIPELINE_IDLE_FLUSH_S", 5.0)
+    native = _PipelineFakeNativeDecoder()
+    module, _created = _fake_cuda_module(native)
+    received = []
+
+    def on_frame(*_args):
+        raise AssertionError("timestamped callback should be preferred")
+
+    def on_frame_timestamped(_image, _elapsed_ms, _artifacts, capture_time):
+        received.append(capture_time)
+
+    decoder = _CudaH264Decoder(
+        4,
+        4,
+        on_frame,
+        on_frame_timestamped=on_frame_timestamped,
+        detection_width=2,
+        detection_height=2,
+        inference_width=2,
+        inference_height=2,
+        cuda_module=module,
+    )
+    try:
+        decoder.feed(b"frame-0", True, 10.25)
+        assert _wait_for(lambda: len(native.calls) == 1)
+        assert received == []
+        decoder.feed(b"frame-1", False, 10.333333)
+        assert _wait_for(lambda: len(received) == 1)
+        assert received == [pytest.approx(10.25)]
+        assert decoder.flush(timeout=2.0) == 1
+        assert received == [pytest.approx(10.25), pytest.approx(10.333333)]
+    finally:
+        decoder.close()
+    assert native.closed
+
+
+def test_cuda_wrapper_can_publish_each_frame_without_pending_hold():
+    native = _PipelineFakeNativeDecoder()
+    module, _created = _fake_cuda_module(native)
+    received = []
+
+    decoder = _CudaH264Decoder(
+        4,
+        4,
+        lambda _image, _elapsed, artifacts: received.append(artifacts),
+        pipeline_decode=False,
+        detection_width=2,
+        detection_height=2,
+        inference_width=2,
+        inference_height=2,
+        cuda_module=module,
+    )
+    try:
+        decoder.feed(b"frame-0", True)
+        assert _wait_for(lambda: len(received) == 1)
+        assert native.calls[0][5] is False
+        assert native.flush_pending_calls == 0
+        decoder.feed(b"frame-1", False)
+        assert _wait_for(lambda: len(received) == 2)
+        assert [artifacts.brightness for artifacts in received] == [
+            pytest.approx(0.0),
+            pytest.approx(1.0),
+        ]
+        assert native.flush_pending_calls == 0
+    finally:
+        decoder.close()
+    assert native.closed
+
+
 def test_cuda_wrapper_pipeline_holds_frame_until_explicit_flush(monkeypatch):
     from openvrcardboard import phone_camera
 

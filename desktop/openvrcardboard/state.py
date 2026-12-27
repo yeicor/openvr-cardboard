@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
 
@@ -63,6 +63,7 @@ class SharedState:
         self._preview_scene = None
         self._preview_time = 0.0
         self._preview_sequence = 0
+        self._preview_listeners: list[Callable[[], None]] = []
         # Latest composed frame actually handed to the driver link.  The frame
         # is published by reference (it is immutable after composer.update) so
         # the 250 Hz fusion loop pays for one assignment, not a deep copy.
@@ -200,6 +201,26 @@ class SharedState:
             self._preview_scene = scene if image is not None else None
             self._preview_time = stamp
             self._preview_sequence += 1
+            listeners = tuple(self._preview_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                # A listener failure must never break preview production.
+                pass
+
+    def add_preview_listener(self, listener: Callable[[], None]) -> None:
+        """Subscribe to preview publications; called outside the state lock."""
+        with self._lock:
+            if listener not in self._preview_listeners:
+                self._preview_listeners.append(listener)
+
+    def remove_preview_listener(self, listener: Callable[[], None]) -> None:
+        with self._lock:
+            try:
+                self._preview_listeners.remove(listener)
+            except ValueError:
+                pass
 
     def set_driver_frame(
         self,

@@ -130,6 +130,35 @@ def test_preview_and_phone_are_shared():
     assert state.snapshot().phone is None
 
 
+def test_preview_listeners_are_notified_outside_the_lock_and_isolated():
+    state = SharedState()
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    events: list[str] = []
+
+    def failing() -> None:
+        events.append("failing")
+        raise RuntimeError("listener failure")
+
+    def healthy() -> None:
+        # Reading preview state from the callback must not deadlock and the
+        # publication must already be visible when listeners run.
+        assert state.preview()[0] is image
+        events.append("healthy")
+
+    state.add_preview_listener(failing)
+    state.add_preview_listener(healthy)
+    state.add_preview_listener(healthy)
+    state.set_preview(image, timestamp=1.0)
+    assert events == ["failing", "healthy"]
+
+    events.clear()
+    state.remove_preview_listener(healthy)
+    state.set_preview(image, timestamp=2.0)
+    assert events == ["failing"]
+    # Removing an absent listener is harmless.
+    state.remove_preview_listener(healthy)
+
+
 def test_invalid_markers_are_not_snapshotted():
     state = SharedState()
     marker = detection()

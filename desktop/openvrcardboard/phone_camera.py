@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
 import queue
 import secrets
 import socket
@@ -228,6 +229,7 @@ class _H264Decoder:
     """ffmpeg child process fed one Annex-B access unit at a time."""
 
     backend = "ffmpeg"
+    supports_capture_timestamps = True
 
     def __init__(
         self,
@@ -236,12 +238,15 @@ class _H264Decoder:
         on_frame: Callable[[np.ndarray, float], None],
         on_error: Optional[Callable[[str], None]] = None,
         on_keyframe_request: Optional[Callable[[], None]] = None,
+        on_frame_timestamped: Optional[Callable[..., None]] = None,
     ):
         self.width = int(width)
         self.height = int(height)
         self.on_frame = on_frame
+        self.on_frame_timestamped = on_frame_timestamped
         self.on_error = on_error
         self.on_keyframe_request = on_keyframe_request
+        self._capture_times: deque[Optional[float]] = deque()
         self._queue: queue.Queue[tuple[bytes, bool]] = queue.Queue(_QUEUE_DEPTH)
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -326,7 +331,12 @@ class _H264Decoder:
     def failed(self) -> bool:
         return self._failed
 
-    def feed(self, data: bytes, keyframe: bool) -> None:
+    def feed(
+        self,
+        data: bytes,
+        keyframe: bool,
+        capture_time: Optional[float] = None,
+    ) -> None:
         if not data:
             return
         with self._lock:
@@ -336,8 +346,13 @@ class _H264Decoder:
                 self.dropped += 1
                 self._retry_keyframe_request()
                 return
+            capture_times = getattr(self, "_capture_times", None)
+            if capture_times is None:
+                capture_times = deque()
+                self._capture_times = capture_times
             try:
                 self._queue.put_nowait((bytes(data), bool(keyframe)))
+                capture_times.append(capture_time)
                 if keyframe:
                     self._waiting_keyframe = False
                     self._stream_reset_pending = False
@@ -354,10 +369,13 @@ class _H264Decoder:
                 except queue.Empty:
                     break
                 drained += 1
+                if capture_times:
+                    capture_times.popleft()
             self.dropped += drained
             if keyframe:
                 try:
                     self._queue.put_nowait((bytes(data), True))
+                    capture_times.append(capture_time)
                     self._waiting_keyframe = False
                     self._stream_reset_pending = False
                     return
@@ -398,6 +416,9 @@ class _H264Decoder:
                     self._queue.get_nowait()
                 except queue.Empty:
                     break
+            capture_times = getattr(self, "_capture_times", None)
+            if capture_times is not None:
+                capture_times.clear()
             self._waiting_keyframe = True
 
     def _write_loop(self) -> None:
@@ -449,8 +470,18 @@ class _H264Decoder:
                 ):
                     continue
                 self.frames += 1
+                capture_times = getattr(self, "_capture_times", None)
+                capture_time = (
+                    capture_times.popleft()
+                    if capture_times
+                    else None
+                )
+                timestamped = getattr(self, "on_frame_timestamped", None)
                 try:
-                    self.on_frame(image, elapsed_ms)
+                    if timestamped is not None:
+                        timestamped(image, elapsed_ms, None, capture_time)
+                    else:
+                        self.on_frame(image, elapsed_ms)
                 except Exception:
                     LOGGER.debug("phone camera frame callback failed", exc_info=True)
 
@@ -528,6 +559,7 @@ class _CudaH264Decoder:
     """
 
     backend = "cuda"
+    supports_capture_timestamps = True
 
     def __init__(
         self,
@@ -536,6 +568,8 @@ class _CudaH264Decoder:
         on_frame: Callable[..., None],
         on_error: Optional[Callable[[str], None]] = None,
         on_keyframe_request: Optional[Callable[[], None]] = None,
+        on_frame_timestamped: Optional[Callable[..., None]] = None,
+        pipeline_decode: bool = True,
         detection_width: int = 0,
         detection_height: int = 0,
         inference_width: int = 0,
@@ -558,9 +592,12 @@ class _CudaH264Decoder:
         self.horizontal_fov_deg = float(horizontal_fov_deg)
         self.focal_length_px = float(focal_length_px)
         self._copy_gray = bool(copy_gray)
+        self._pipeline_decode = bool(pipeline_decode)
         self._pipeline_has_pending = False
         self._pts_generation: dict[int, int] = {}
+        self._pts_capture_time: dict[int, Optional[float]] = {}
         self.on_frame = on_frame
+        self.on_frame_timestamped = on_frame_timestamped
         self.on_error = on_error
         self.on_keyframe_request = on_keyframe_request
         self._queue: queue.Queue[Optional[Any]] = queue.Queue(_CUDA_QUEUE_DEPTH)
@@ -689,7 +726,12 @@ class _CudaH264Decoder:
             return True, next_time
         return False, next_time
 
-    def feed(self, data: bytes, keyframe: bool) -> None:
+    def feed(
+        self,
+        data: bytes,
+        keyframe: bool,
+        capture_time: Optional[float] = None,
+    ) -> None:
         if not data:
             return
         with self._lock:
@@ -707,6 +749,7 @@ class _CudaH264Decoder:
                 if keyframe:
                     self._waiting_keyframe = False
                 self._record_pts_generation_locked(pts, item[3])
+                self._record_pts_capture_time_locked(pts, capture_time)
                 return
             except queue.Full:
                 pass
@@ -718,6 +761,7 @@ class _CudaH264Decoder:
                     self._queue.put_nowait(item)
                     self._waiting_keyframe = False
                     self._record_pts_generation_locked(pts, item[3])
+                    self._record_pts_capture_time_locked(pts, capture_time)
                     return
                 except queue.Full:
                     pass
@@ -745,6 +789,16 @@ class _CudaH264Decoder:
         if mapping is not None:
             mapping[int(pts)] = int(generation)
 
+    def _record_pts_capture_time_locked(
+        self, pts: int, capture_time: Optional[float]
+    ) -> None:
+        mapping = getattr(self, "_pts_capture_time", None)
+        if mapping is not None:
+            if capture_time is None:
+                mapping.pop(int(pts), None)
+            else:
+                mapping[int(pts)] = float(capture_time)
+
     def _drain_queue_locked(self, error: str) -> int:
         """Empty the pending queue under ``_lock``.
 
@@ -767,6 +821,9 @@ class _CudaH264Decoder:
                 mapping = getattr(self, "_pts_generation", None)
                 if mapping is not None and len(item) >= 2:
                     mapping.pop(int(item[1]), None)
+                capture_times = getattr(self, "_pts_capture_time", None)
+                if capture_times is not None and len(item) >= 2:
+                    capture_times.pop(int(item[1]), None)
             try:
                 self._queue.task_done()
             except ValueError:
@@ -781,6 +838,9 @@ class _CudaH264Decoder:
             mapping = getattr(self, "_pts_generation", None)
             if mapping is not None:
                 mapping.clear()
+            capture_times = getattr(self, "_pts_capture_time", None)
+            if capture_times is not None:
+                capture_times.clear()
             self._waiting_keyframe = True
             self._next_color = 0.0
             self._next_inference = 0.0
@@ -882,6 +942,9 @@ class _CudaH264Decoder:
                 mapping = getattr(self, "_pts_generation", None)
                 if mapping is not None:
                     mapping.pop(int(pts), None)
+                capture_times = getattr(self, "_pts_capture_time", None)
+                if capture_times is not None:
+                    capture_times.pop(int(pts), None)
                 try:
                     self._queue.task_done()
                 except ValueError:
@@ -906,9 +969,11 @@ class _CudaH264Decoder:
                     inference=include_inference,
                     retry_allowed=self._retry_allowed(),
                     copy_gray=self._copy_gray,
-                    pipeline=True,
+                    pipeline=bool(getattr(self, "_pipeline_decode", True)),
                 )
-                self._pipeline_has_pending = True
+                self._pipeline_has_pending = bool(
+                    getattr(self, "_pipeline_decode", True)
+                )
             except Exception as exc:
                 self._fail(f"CUDA decode failed: {exc}")
                 try:
@@ -959,18 +1024,25 @@ class _CudaH264Decoder:
         mapping = getattr(self, "_pts_generation", None)
         for result in results or ():
             buffer, brightness, pts = result
+            session_generation = None
             if mapping is not None:
-                frame_generation = mapping.pop(int(pts), None)
-                if (
-                    frame_generation is None
-                    or frame_generation != self._generation
-                    or (
-                        generation is not None
-                        and frame_generation != generation
-                    )
-                ):
-                    # Frame launched for an earlier phone session.
-                    continue
+                session_generation = mapping.pop(int(pts), None)
+            capture_times = getattr(self, "_pts_capture_time", None)
+            capture_time = (
+                capture_times.pop(int(pts), None)
+                if capture_times is not None
+                else None
+            )
+            if mapping is not None and (
+                session_generation is None
+                or session_generation != self._generation
+                or (
+                    generation is not None
+                    and session_generation != generation
+                )
+            ):
+                # Frame launched for an earlier phone session.
+                continue
             artifacts = self._build_artifacts(
                 buffer,
                 float(brightness),
@@ -984,8 +1056,14 @@ class _CudaH264Decoder:
                     break
                 self.frames += 1
                 count += 1
+                timestamped = getattr(self, "on_frame_timestamped", None)
                 try:
-                    self.on_frame(artifacts.image, elapsed_ms, artifacts)
+                    if timestamped is not None:
+                        timestamped(
+                            artifacts.image, elapsed_ms, artifacts, capture_time
+                        )
+                    else:
+                        self.on_frame(artifacts.image, elapsed_ms, artifacts)
                 except Exception:
                     LOGGER.debug("phone camera frame callback failed", exc_info=True)
         return count
@@ -1216,10 +1294,23 @@ class PhoneCameraReceiver:
         self._decoder_starting_generation = 0
         self._decoder_warmup_pending = False
         self._decoder_pending: deque[tuple[bytes, bool]] = deque()
+        self._decoder_pending_capture_times: deque[Optional[float]] = deque()
         self._decoder_pending_waiting = True
         self._predecode_dropped = 0
         self._last_predecode_keyframe_request = 0.0
         self._decoder_precreate_cancel: Optional[threading.Event] = None
+
+        # Phone camera packets carry the MediaCodec presentation timestamp
+        # from the phone's monotonic clock. A rolling minimum of arrival - pts
+        # estimates the clock offset without needing the (camera-mode-off)
+        # IMU clock sync, removing socket/encoder jitter from frame timestamps
+        # while keeping them anchored to real capture cadence.
+        self._capture_clock_offset: Optional[float] = None
+        self._capture_clock_candidates: deque[float] = deque(maxlen=256)
+        self._last_capture_pts: Optional[float] = None
+        self._last_capture_arrival = 0.0
+        self._last_mapped_capture = 0.0
+        self._timestamp_source = "arrival"
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1338,14 +1429,14 @@ class PhoneCameraReceiver:
             self._connected = False
             self._accept_frames = False
             self._active_session = 0
+            self._reset_capture_clock_locked()
             self._lock.notify_all()
         with self._decoder_lock:
             self._decoder_starting_size = None
             self._decoder_starting_session = 0
             self._decoder_starting_generation += 1
             self._decoder_warmup_pending = False
-            self._decoder_pending.clear()
-            self._decoder_pending_waiting = True
+            self._clear_decoder_pending_locked()
             cancel_precreate = self._decoder_precreate_cancel
             if cancel_precreate is not None:
                 cancel_precreate.set()
@@ -1450,13 +1541,13 @@ class PhoneCameraReceiver:
             self._camera_id = ""
             self._camera_key = ""
             self._camera_name = ""
+            self._reset_capture_clock_locked()
         # Carry an existing decoder into the new session so its cleanup
         # cannot close it while the replacement is taking over. The first
         # frame will replace it if the size changed or it failed. Flush any
         # frames queued by the old phone so they cannot be published as new.
         with self._decoder_lock:
-            self._decoder_pending.clear()
-            self._decoder_pending_waiting = True
+            self._clear_decoder_pending_locked()
             self._last_predecode_keyframe_request = 0.0
             with self._keyframe_lock:
                 self._last_keyframe_request = 0.0
@@ -1535,6 +1626,7 @@ class PhoneCameraReceiver:
                     self._camera_id = ""
                     self._camera_key = ""
                     self._camera_name = ""
+                    self._reset_capture_clock_locked()
                     self._lock.notify_all()
             try:
                 connection.close()
@@ -1620,7 +1712,7 @@ class PhoneCameraReceiver:
         self, data: bytes, connection: Any, session: int = 0
     ) -> None:
         try:
-            _sequence, _timestamp, width, height, payload, keyframe = parse_camera_frame(
+            _sequence, timestamp, width, height, payload, keyframe = parse_camera_frame(
                 data
             )
         except ValueError as exc:
@@ -1629,6 +1721,7 @@ class PhoneCameraReceiver:
             return
         if not payload:
             return
+        arrival = time.monotonic()
         if not self._running:
             # Direct calls from lifecycle tests use the synchronous helper; the
             # live server path below never blocks its WebSocket reader on a
@@ -1640,15 +1733,17 @@ class PhoneCameraReceiver:
                 with self._lock:
                     if session and self._active_session != session:
                         return
+                    capture_time = self._map_capture_timestamp(timestamp, arrival)
                 if self._decoder is not decoder:
                     return
                 assert decoder is not None
-                decoder.feed(payload, keyframe)
+                self._feed_decoder(decoder, payload, keyframe, capture_time)
             return
 
         spawn = False
         request_keyframe = False
         generation = 0
+        capture_time = None
         with self._decoder_lock:
             cancel_precreate = self._decoder_precreate_cancel
             if cancel_precreate is not None:
@@ -1657,13 +1752,14 @@ class PhoneCameraReceiver:
             with self._lock:
                 if session and self._active_session != session:
                     return
+                capture_time = self._map_capture_timestamp(timestamp, arrival)
             decoder = self._decoder
             if (
                 decoder is not None
                 and self._decoder_size == (width, height)
                 and not decoder.failed
             ):
-                decoder.feed(payload, keyframe)
+                self._feed_decoder(decoder, payload, keyframe, capture_time)
                 return
             size = (int(width), int(height))
             if self._decoder_starting_size != size:
@@ -1676,14 +1772,13 @@ class PhoneCameraReceiver:
                 self._decoder_warmup_pending = (
                     _CUDA_WARMUP_STARTED and not _CUDA_WARMUP_DONE.is_set()
                 )
-                self._decoder_pending.clear()
-                self._decoder_pending_waiting = True
+                self._clear_decoder_pending_locked()
                 self._last_predecode_keyframe_request = 0.0
                 spawn = True
             else:
                 generation = self._decoder_starting_generation
             request_keyframe = not self._buffer_decoder_frame_locked(
-                payload, keyframe
+                payload, keyframe, capture_time
             )
             if self._decoder_warmup_pending:
                 # While the driver's cold CUDA initialization runs, keep any
@@ -1703,26 +1798,121 @@ class PhoneCameraReceiver:
             # creation thread finishes (the phone also sends periodic IDRs).
             self._request_predecode_keyframe()
 
-    def _buffer_decoder_frame_locked(self, payload: bytes, keyframe: bool) -> bool:
+    def _reset_capture_clock_locked(self) -> None:
+        self._capture_clock_offset = None
+        self._capture_clock_candidates.clear()
+        self._last_capture_pts = None
+        self._last_capture_arrival = 0.0
+        self._last_mapped_capture = 0.0
+        self._timestamp_source = "arrival"
+
+    def _map_capture_timestamp(
+        self, timestamp: float, arrival: float
+    ) -> Optional[float]:
+        """Convert a phone capture PTS to desktop monotonic time.
+
+        Returns ``None`` when the packet timestamp is unusable so the caller
+        can fall back to the arrival time.  The rolling minimum mirrors the
+        IMU clock sync: a delayed packet only overestimates the offset, so the
+        minimum over a short window is the best estimate of clock skew plus
+        baseline transport latency.  The resulting timestamps follow the
+        camera's real cadence instead of socket scheduling jitter.
+        """
+        if not math.isfinite(timestamp) or timestamp <= 0.0:
+            return None
+        if not math.isfinite(arrival):
+            return None
+        candidate = arrival - timestamp
+        if not math.isfinite(candidate):
+            return None
+        with self._lock:
+            offset = self._capture_clock_offset
+            last_pts = self._last_capture_pts
+            if offset is None or last_pts is None:
+                reset = True
+            else:
+                pts_delta = timestamp - last_pts
+                arrival_delta = arrival - self._last_capture_arrival
+                reset = (
+                    pts_delta <= 0.0
+                    or pts_delta > 2.0
+                    or abs(arrival_delta - pts_delta) > 1.0
+                    or abs(candidate - offset) > 2.0
+                )
+            if reset:
+                effective_offset = candidate
+                self._capture_clock_candidates = deque(
+                    [candidate], maxlen=256
+                )
+            else:
+                candidates = self._capture_clock_candidates
+                candidates.append(candidate)
+                effective_offset = min(candidates)
+            self._capture_clock_offset = effective_offset
+            mapped = timestamp + effective_offset
+            if (
+                not math.isfinite(mapped)
+                or mapped > arrival + 0.02
+                or arrival - mapped > 0.5
+            ):
+                self._reset_capture_clock_locked()
+                return None
+            if (
+                self._last_mapped_capture > 0.0
+                and mapped <= self._last_mapped_capture
+            ):
+                mapped = min(arrival, self._last_mapped_capture + 0.0001)
+            self._last_capture_pts = timestamp
+            self._last_capture_arrival = arrival
+            self._last_mapped_capture = mapped
+            return mapped
+
+    @staticmethod
+    def _feed_decoder(
+        decoder: Any,
+        payload: bytes,
+        keyframe: bool,
+        capture_time: Optional[float] = None,
+    ) -> None:
+        if capture_time is not None and getattr(
+            decoder, "supports_capture_timestamps", False
+        ):
+            decoder.feed(payload, keyframe, capture_time)
+        else:
+            decoder.feed(payload, keyframe)
+
+    def _buffer_decoder_frame_locked(
+        self,
+        payload: bytes,
+        keyframe: bool,
+        capture_time: Optional[float] = None,
+    ) -> bool:
         """Queue a frame received before the decoder finished initializing."""
         if self._decoder_pending_waiting:
             if not keyframe:
                 self._predecode_dropped += 1
                 return False
+            self._clear_decoder_pending_locked()
             self._decoder_pending_waiting = False
-            self._decoder_pending.clear()
         if len(self._decoder_pending) >= _CUDA_QUEUE_DEPTH:
             self._predecode_dropped += len(self._decoder_pending)
-            self._decoder_pending.clear()
+            self._clear_decoder_pending_locked()
             if keyframe:
                 self._decoder_pending.append((payload, True))
+                self._decoder_pending_capture_times.append(capture_time)
                 self._decoder_pending_waiting = False
                 return True
             self._decoder_pending_waiting = True
             self._predecode_dropped += 1
             return False
         self._decoder_pending.append((payload, bool(keyframe)))
+        self._decoder_pending_capture_times.append(capture_time)
         return True
+
+    def _clear_decoder_pending_locked(self) -> None:
+        self._decoder_pending.clear()
+        self._decoder_pending_capture_times.clear()
+        self._decoder_pending_waiting = True
 
     def _request_predecode_keyframe(self) -> None:
         now = time.monotonic()
@@ -1773,8 +1963,7 @@ class PhoneCameraReceiver:
                 self._decoder_warmup_pending = (
                     _CUDA_WARMUP_STARTED and not _CUDA_WARMUP_DONE.is_set()
                 )
-                self._decoder_pending.clear()
-                self._decoder_pending_waiting = True
+                self._clear_decoder_pending_locked()
                 self._last_predecode_keyframe_request = 0.0
             self._create_decoder_async(
                 size[0], size[1], generation, request_keyframe=False
@@ -1842,8 +2031,7 @@ class PhoneCameraReceiver:
                     self._decoder_starting_session = 0
                     self._decoder_warmup_pending = False
                     self._predecode_dropped += len(self._decoder_pending)
-                    self._decoder_pending.clear()
-                    self._decoder_pending_waiting = True
+                    self._clear_decoder_pending_locked()
             with self._lock:
                 self._last_error = str(error or "could not create camera decoder")
             LOGGER.warning("phone camera decoder creation failed: %s", error)
@@ -1865,8 +2053,7 @@ class PhoneCameraReceiver:
                         self._decoder_starting_session = 0
                         self._decoder_warmup_pending = False
                         self._predecode_dropped += len(self._decoder_pending)
-                        self._decoder_pending.clear()
-                        self._decoder_pending_waiting = True
+                        self._clear_decoder_pending_locked()
                 else:
                     stale = self._decoder
                     self._decoder = fresh
@@ -1876,8 +2063,12 @@ class PhoneCameraReceiver:
                     self._decoder_starting_session = 0
                     self._decoder_warmup_pending = False
                     pending = list(self._decoder_pending)
-                    self._decoder_pending.clear()
-                    self._decoder_pending_waiting = True
+                    pending_times = list(self._decoder_pending_capture_times)
+                    self._clear_decoder_pending_locked()
+                    if len(pending_times) < len(pending):
+                        pending_times.extend(
+                            [None] * (len(pending) - len(pending_times))
+                        )
                     need_keyframe = not pending or not pending[0][1]
                     if need_keyframe:
                         if pending:
@@ -1885,6 +2076,7 @@ class PhoneCameraReceiver:
                             # chain; discard it and wait for the requested IDR.
                             self._predecode_dropped += len(pending)
                             pending = []
+                            pending_times = []
                         try:
                             fresh._waiting_keyframe = True
                         except Exception:
@@ -1897,8 +2089,12 @@ class PhoneCameraReceiver:
                                         "could not arm fresh decoder for keyframe",
                                         exc_info=True,
                                     )
-                    for frame_payload, frame_keyframe in pending:
-                        fresh.feed(frame_payload, frame_keyframe)
+                    for (frame_payload, frame_keyframe), capture_time in zip(
+                        pending, pending_times
+                    ):
+                        self._feed_decoder(
+                            fresh, frame_payload, frame_keyframe, capture_time
+                        )
         finally:
             if stale is not None:
                 try:
@@ -1974,6 +2170,8 @@ class PhoneCameraReceiver:
                     self._publish,
                     on_error=self._decoder_error,
                     on_keyframe_request=self._request_keyframe,
+                    on_frame_timestamped=self._publish_capture,
+                    pipeline_decode=False,
                     detection_width=det_width,
                     detection_height=det_height,
                     inference_width=inf_width,
@@ -1992,12 +2190,16 @@ class PhoneCameraReceiver:
                     "CUDA phone camera decoder unavailable (%s); falling back to ffmpeg",
                     exc,
                 )
+        fallback_kwargs: dict[str, Any] = {}
+        if getattr(_H264Decoder, "supports_capture_timestamps", False):
+            fallback_kwargs["on_frame_timestamped"] = self._publish_capture
         return _H264Decoder(
             width,
             height,
             self._publish,
             on_error=self._decoder_error,
             on_keyframe_request=self._request_keyframe,
+            **fallback_kwargs,
         )
 
     def _ensure_decoder(
@@ -2051,8 +2253,7 @@ class PhoneCameraReceiver:
                 self._decoder_starting_generation += 1
                 self._decoder_warmup_pending = False
                 self._predecode_dropped += len(self._decoder_pending)
-                self._decoder_pending.clear()
-                self._decoder_pending_waiting = True
+                self._clear_decoder_pending_locked()
             if self._decoder_session != session:
                 return None
             decoder = self._decoder
@@ -2071,8 +2272,7 @@ class PhoneCameraReceiver:
             self._decoder_starting_session = 0
             self._decoder_starting_generation += 1
             self._decoder_warmup_pending = False
-            self._decoder_pending.clear()
-            self._decoder_pending_waiting = True
+            self._clear_decoder_pending_locked()
         if decoder is not None:
             decoder.close()
 
@@ -2114,11 +2314,21 @@ class PhoneCameraReceiver:
     # ------------------------------------------------------------------
     # Frame publication
     # ------------------------------------------------------------------
+    def _publish_capture(
+        self,
+        image: Optional[np.ndarray],
+        elapsed_ms: float,
+        artifacts: Optional[Any],
+        capture_time: Optional[float],
+    ) -> None:
+        self._publish(image, elapsed_ms, artifacts, capture_time=capture_time)
+
     def _publish(
         self,
         image: Optional[np.ndarray],
         elapsed_ms: float,
         artifacts: Optional[Any] = None,
+        capture_time: Optional[float] = None,
     ) -> None:
         now = time.monotonic()
         gray = getattr(artifacts, "gray", None)
@@ -2158,9 +2368,21 @@ class PhoneCameraReceiver:
                 height = int(getattr(artifacts, "height"))
             else:
                 height, width = self._cuda_inference_height, self._cuda_inference_width
+            frame_timestamp = now
+            if (
+                capture_time is not None
+                and math.isfinite(capture_time)
+                and capture_time > 0.0
+                and capture_time <= now + 0.05
+                and now - capture_time <= 0.5
+            ):
+                frame_timestamp = float(capture_time)
+                self._timestamp_source = "phone_pts"
+            else:
+                self._timestamp_source = "arrival"
             frame = CameraFrame(
                 image=image,
-                timestamp=now,
+                timestamp=frame_timestamp,
                 sequence=self._sequence,
                 width=int(width),
                 height=int(height),
@@ -2284,7 +2506,7 @@ class PhoneCameraReceiver:
                 requested_fps=self._requested_fps,
                 mode_ok=True,
                 backend="phone",
-                timestamp_source="arrival",
+                timestamp_source=self._timestamp_source,
                 source="phone",
                 phone_connected=self._connected,
                 phone_active=self._frame is not None,

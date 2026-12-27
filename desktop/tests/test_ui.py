@@ -879,6 +879,50 @@ def test_main_window_preview_uses_prescaled_display_image(
         window.close()
 
 
+def test_main_window_preview_publication_wakes_ui_without_poll_wait(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    window.select_page("preview")
+    calls: list[int] = []
+    original = window.home_page.update_preview
+
+    def record_update(image_arg, sequence, **kwargs):
+        calls.append(sequence)
+        return original(image_arg, sequence, **kwargs)
+
+    monkeypatch.setattr(window.home_page, "update_preview", record_update)
+    try:
+        listener = window._notify_preview_threadsafe
+        assert listener in runtime.state._preview_listeners
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        worker = threading.Thread(target=runtime.state.set_preview, args=(image,))
+        worker.start()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        app.processEvents()
+        assert len(calls) == 1
+        assert calls[0] == runtime.state.preview()[2]
+
+        # Several publications before the event loop runs coalesce into a
+        # single queued wake-up; the refresh still reads the newest frame.
+        calls.clear()
+        workers = [
+            threading.Thread(target=runtime.state.set_preview, args=(image,))
+            for _ in range(4)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=2.0)
+        app.processEvents()
+        assert len(calls) == 1
+        assert calls[0] == runtime.state.preview()[2]
+    finally:
+        window.close()
+    assert listener not in runtime.state._preview_listeners
+
+
 def test_main_window_preview_overlays_warnings_and_dispatches_actions(
     app, make_window, monkeypatch
 ):

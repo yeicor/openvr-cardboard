@@ -261,7 +261,7 @@ class _PreviewCanvas(QLabel):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self._scaled_pixmap: Optional[QPixmap] = None
+        self._pixmap: Optional[QPixmap] = None
         self._target = QRectF()
         self._scene: Optional[OverlayScene] = None
 
@@ -271,13 +271,13 @@ class _PreviewCanvas(QLabel):
         target: QRectF,
         scene: Optional[OverlayScene],
     ) -> None:
-        self._scaled_pixmap = pixmap
+        self._pixmap = pixmap
         self._target = QRectF(target)
         self._scene = scene
         self.update()
 
     def clear_surface(self) -> None:
-        self._scaled_pixmap = None
+        self._pixmap = None
         self._target = QRectF()
         self._scene = None
         self.update()
@@ -285,16 +285,14 @@ class _PreviewCanvas(QLabel):
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         # Let QLabel paint the styled preview background first.
         super().paintEvent(event)
-        pixmap = self._scaled_pixmap
+        pixmap = self._pixmap
         if pixmap is None or pixmap.isNull() or self._target.isEmpty():
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.drawPixmap(
-            int(round(self._target.left())),
-            int(round(self._target.top())),
-            pixmap,
-        )
+        # Scale during the paint transform instead of allocating a scaled
+        # pixmap copy on the GUI thread for every incoming frame.
+        painter.drawPixmap(self._target, pixmap, QRectF(pixmap.rect()))
         paint_overlay_scene(painter, self._scene, self._target)
         painter.end()
 
@@ -432,12 +430,7 @@ class PreviewWidget(QFrame):
         )
         if target.isEmpty():
             return
-        scaled = pixmap.scaled(
-            target.size().toSize(),
-            Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._image.set_surface(scaled, target, self._scene)
+        self._image.set_surface(pixmap, target, self._scene)
 
     def _layout_overlays(self) -> None:
         width = self._image.width()

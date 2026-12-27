@@ -163,6 +163,9 @@ class MainWindow(QMainWindow):
     # records the approval decision.
     pairing_requested = Signal(object, object)
     pairing_dismissed = Signal(object)
+    # Coalesced wake-up from the pipeline preview publisher. Emitted from a
+    # worker thread and delivered on the GUI thread as a queued connection.
+    preview_updated = Signal()
 
     def __init__(self, runtime: Runtime, start_tracking: bool = True):
         super().__init__()
@@ -177,6 +180,8 @@ class MainWindow(QMainWindow):
         self._setup_report: Optional[SetupReport] = None
         self._last_preview_sequence = -1
         self._theme_applied = False
+        self._preview_notify_lock = threading.Lock()
+        self._preview_notify_pending = False
 
         self._apply_theme_for_config()
         self.setWindowTitle("OpenVR Cardboard")
@@ -188,7 +193,11 @@ class MainWindow(QMainWindow):
         self.action_finished.connect(self._on_action_finished)
         self.pairing_requested.connect(self._present_pair_request)
         self.pairing_dismissed.connect(self._dismiss_pair_request)
+        self.preview_updated.connect(self._on_preview_published)
         self.runtime.set_pair_request_handler(self._approve_pair_request)
+        add_listener = getattr(self.runtime.state, "add_preview_listener", None)
+        if callable(add_listener):
+            add_listener(self._notify_preview_threadsafe)
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
@@ -1083,6 +1092,27 @@ class MainWindow(QMainWindow):
         if not self._preview_timer.isActive():
             self._preview_timer.start()
 
+    def _notify_preview_threadsafe(self) -> None:
+        """Coalesce preview publications into one queued GUI wake-up."""
+        if self._closing:
+            return
+        with self._preview_notify_lock:
+            if self._preview_notify_pending:
+                return
+            self._preview_notify_pending = True
+        try:
+            self.preview_updated.emit()
+        except RuntimeError:
+            with self._preview_notify_lock:
+                self._preview_notify_pending = False
+
+    def _on_preview_published(self) -> None:
+        with self._preview_notify_lock:
+            self._preview_notify_pending = False
+        if self._closing:
+            return
+        self._refresh_preview()
+
     def _refresh_preview(self) -> None:
         if self._closing or self.pages.currentWidget() is not self.home_page:
             return
@@ -1126,6 +1156,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True
+        remove_listener = getattr(self.runtime.state, "remove_preview_listener", None)
+        if callable(remove_listener):
+            remove_listener(self._notify_preview_threadsafe)
         if self._pairing_holder is not None:
             self._dismiss_pair_request(self._pairing_holder)
         self._timer.stop()
