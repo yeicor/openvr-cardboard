@@ -241,3 +241,62 @@ def test_close_board_tracks_from_large_central_marker_when_periphery_leaves_fram
         assert 0.11 < detection.distance < 0.17
         # A consecutive close frame must stay usable and keep filtering.
         frame = frame.copy()
+
+
+def _render_partial_board(scene, board_name, visible_ids, elapsed=0.0):
+    """Render the scene with all but ``visible_ids`` on one board erased."""
+    board = scene.boards[board_name]
+    frame = scene.render(elapsed).copy()
+    position, rotation = scene.object_poses(elapsed)[board_name]
+    for marker in board.markers:
+        if marker.marker_id in visible_ids:
+            continue
+        corners = scene._project_board_points(
+            board, position, rotation, marker.object_points()
+        )
+        if corners is None:
+            continue
+        hull = cv2.convexHull(corners.astype(np.float32)).astype(np.int32)
+        cv2.fillConvexPoly(frame, hull, (248, 248, 248))
+    return frame
+
+
+def test_pair_of_visible_markers_reports_degraded_not_lost(scene):
+    tracker = make_tracker(scene)
+    board = scene.boards["hmd"]
+    visible = {board.marker_ids[3], board.marker_ids[4]}
+    frame = _render_partial_board(scene, "hmd", visible)
+    base = time.monotonic()
+    for index in range(3):
+        detections = tracker.detect(frame, timestamp=base + index / 30.0)
+        assert set(detections) == {0, 5, 10}
+        detection = detections[board.primary_id]
+        assert detection.marker_count == 2
+        assert detection.valid
+        assert detection.state.value == "DEGRADED"
+
+
+def test_pair_of_visible_markers_reacquires_after_board_loss(scene):
+    tracker = make_tracker(scene)
+    board = scene.boards["hmd"]
+    base = time.monotonic()
+    full = scene.render(0.0).copy()
+    detections = tracker.detect(full, timestamp=base)
+    assert detections[board.primary_id].state.value == "TRACKING"
+    reacquire_at = base + 2.0
+    lost = tracker.object_states()[board.primary_id].pose_at(reacquire_at)
+    assert lost is not None and lost.state.value == "LOST"
+    visible = {board.marker_ids[3], board.marker_ids[4]}
+    partial = _render_partial_board(scene, "hmd", visible)
+    states = []
+    for index in range(4):
+        detections = tracker.detect(
+            partial, timestamp=reacquire_at + index / 30.0
+        )
+        detection = detections[board.primary_id]
+        assert detection.marker_count == 2
+        assert detection.valid
+        states.append(detection.state.value)
+        assert detection.state.value != "LOST"
+    assert states[0] == "REACQUIRING"
+    assert states[-1] == "DEGRADED"

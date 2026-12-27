@@ -1180,24 +1180,34 @@ class TrackedObject:
                 else math.inf
             )
             previous_state = self.state
+            quality_ok = (
+                measurement.reprojection_error <= self.max_reprojection_px
+                and measurement.confidence >= self.min_confidence
+            )
             good_measurement = (
                 measurement.marker_count >= self.min_markers_tracking
-                and measurement.reprojection_error <= self.max_reprojection_px
-                and measurement.confidence >= self.min_confidence
+                and quality_ok
             )
             central_only = (
                 measurement.marker_count == 1
                 and len(measurement.marker_ids) == 1
                 and int(measurement.marker_ids[0]) == self.primary_marker_id
             )
+            # Two or more markers on the same rigid board determine its pose
+            # even below the preferred tracking threshold.  Accept them as a
+            # degraded measurement so a partially occluded/cropped board
+            # acquires, degrades and reacquires instead of staying LOST while
+            # its markers are still solved and drawn.
+            pair_measurement = measurement.marker_count >= 2 and quality_ok
             strong_central = (
                 central_only
                 and measurement.primary_marker_fraction
                 >= self.min_central_marker_fraction
-                and measurement.reprojection_error <= self.max_reprojection_px
-                and measurement.confidence >= self.min_confidence
+                and quality_ok
             )
-            acceptable_measurement = good_measurement or strong_central
+            acceptable_measurement = (
+                good_measurement or pair_measurement or strong_central
+            )
 
             if not had_state:
                 # A lone peripheral marker (or other low-quality solve) must
@@ -1310,7 +1320,7 @@ class TrackedObject:
                     if good_measurement:
                         self.state = TrackingState.TRACKING
                         self.reacquire_streak = 0
-                    elif strong_central:
+                    elif acceptable_measurement:
                         self.state = TrackingState.DEGRADED
                         self.reacquire_streak = 0
                     else:

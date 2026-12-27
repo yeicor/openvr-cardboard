@@ -296,6 +296,69 @@ def test_degraded_state_when_markers_are_missing():
     assert tracked.pose_at(5 / 30.0).state == TrackingState.DEGRADED
 
 
+def test_pair_measurement_acquires_degraded_tracking():
+    tracked = tracker()
+    state = tracked.observe(
+        measurement(1.0, (0.0, 1.5, 0.0), marker_count=2, marker_ids=(3, 4))
+    )
+    assert state == TrackingState.DEGRADED
+    pose = tracked.pose_at(1.0)
+    assert pose is not None
+    assert pose.valid
+    assert pose.state == TrackingState.DEGRADED
+
+
+def test_pair_measurement_reacquires_after_loss_without_reporting_lost():
+    tracked = tracker()
+    times = 1.0 + np.arange(0.0, 0.3, 1.0 / 30.0)
+    feed(tracked, times, (0.0, 1.5, 0.0))
+    assert tracked.state == TrackingState.TRACKING
+    lost_pose = tracked.pose_at(3.0)
+    assert lost_pose is not None
+    assert lost_pose.state == TrackingState.LOST
+    assert not lost_pose.valid
+    states = [
+        tracked.observe(
+            measurement(
+                3.0 + index / 30.0,
+                (0.0, 1.5, 0.0),
+                marker_count=2,
+                marker_ids=(3, 4),
+            )
+        )
+        for index in range(3)
+    ]
+    assert states[0] == TrackingState.REACQUIRING
+    assert TrackingState.LOST not in states
+    assert states[-1] == TrackingState.DEGRADED
+    pose = tracked.pose_at(3.0 + 2 / 30.0)
+    assert pose is not None
+    assert pose.valid
+    assert pose.state == TrackingState.DEGRADED
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"confidence": 0.1},
+        {"reprojection_error": 4.5},
+    ],
+)
+def test_pair_measurement_respects_quality_gates(overrides):
+    tracked = tracker()
+    state = tracked.observe(
+        measurement(
+            1.0,
+            (0.0, 1.5, 0.0),
+            marker_count=2,
+            marker_ids=(3, 4),
+            **overrides,
+        )
+    )
+    assert state == TrackingState.LOST
+    assert tracked.pose_at(1.0) is None
+
+
 def test_adaptive_noise_drops_at_rest_and_recovers_with_motion():
     adaptive = _ErrorStateEkf(
         linear_acceleration_noise=1.0,

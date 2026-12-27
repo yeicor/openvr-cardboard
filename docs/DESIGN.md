@@ -155,10 +155,13 @@ ambiguity; averaging the results does not remove either problem. One board
 solve also gives the peripheral markers a vote in the centre's pose and makes
 the long baseline useful.
 
-A board needs at least `tracking.marker_min_markers` markers (default 3) and a
-reprojection error below `camera.max_reprojection_error` (default 4 px) to
-produce a measurement. Fewer markers or a weaker fit produce a measurement with
-larger covariance, not an immediate loss.
+A board reports `TRACKING` with at least `tracking.marker_min_markers` markers
+(default 3) and a reprojection error below `camera.max_reprojection_error`
+(default 4 px). Two or more markers that pass the quality gates are still
+accepted as a `DEGRADED` measurement, including when acquiring or reacquiring
+after a loss, with larger covariance instead of remaining `LOST`. A single
+large central marker is likewise usable as `DEGRADED`; a lone peripheral or
+small central marker does not seed or reacquire tracking.
 
 ### Planar ambiguity
 

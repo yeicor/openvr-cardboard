@@ -245,7 +245,10 @@ best solution is refined with Levenberg–Marquardt when
 rest of the board is rejected and the board is re-solved without it, so one
 corrupt detection cannot drag the pose. A board needs at least
 `marker_min_markers` markers (default 3) and a reprojection error below
-`camera.max_reprojection_error` to produce a measurement.
+`camera.max_reprojection_error` to report `TRACKING`. Two or more markers
+within those gates are accepted as `DEGRADED`, including when acquiring or
+reacquiring, so a partially visible board does not stay `LOST` while its
+markers are still solved.
 
 The raw board pose is transformed into the tracked object frame, then into play
 space, and passed to the per-board error-state Kalman filter. The filter keeps
