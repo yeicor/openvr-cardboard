@@ -16,7 +16,7 @@ from typing import Any, Optional, Union, get_args, get_origin, get_type_hints
 from .camera_modes import DEFAULT_CAMERA_MODE
 
 APP_NAME = "openvrcardboard"
-CONFIG_VERSION = 7
+CONFIG_VERSION = 8
 
 # The project ships a custom 3x3 dictionary. Its larger modules survive motion
 # blur and distance better than any predefined 4x4/5x5 dictionary, and fifteen
@@ -256,10 +256,12 @@ class TrackingConfig:
     smoothing_min_cutoff: float = 2.0
     smoothing_beta: float = 0.25
     orientation_cutoff: float = 4.0
-    # The driver is the single prediction owner. Poses are sent at their
-    # measured timestamps and the driver applies this horizon through
-    # ``poseTimeOffset``; no source adds its own hidden prediction horizon.
-    pose_prediction_ms: int = 35
+    # The driver is the single prediction owner. The prediction horizon is
+    # derived adaptively from the measured capture age and the actual processed
+    # pipeline frame interval, then scaled by this 0-100% strength and sent as
+    # the STATE packet horizon (mapped to ``poseTimeOffset`` by the driver).
+    # No tracker or composer adds its own hidden prediction horizon.
+    pose_prediction_strength: int = 100
     # Board tracker: hold/lost timeouts, state-machine reacquisition, filter
     # noise and measurement quality thresholds.
     marker_hold_s: float = 0.22
@@ -833,7 +835,9 @@ def validate_config(config: AppConfig) -> list[str]:
     cfg.tracking.smoothing_min_cutoff = _clamp(cfg.tracking.smoothing_min_cutoff, 0.0, 100.0, float)
     cfg.tracking.smoothing_beta = _clamp(cfg.tracking.smoothing_beta, 0.0, 10.0, float)
     cfg.tracking.orientation_cutoff = _clamp(cfg.tracking.orientation_cutoff, 0.0, 100.0, float)
-    cfg.tracking.pose_prediction_ms = int(_clamp(cfg.tracking.pose_prediction_ms, 0, 200, int))
+    cfg.tracking.pose_prediction_strength = int(
+        _clamp(cfg.tracking.pose_prediction_strength, 0, 100, int)
+    )
     cfg.tracking.marker_hold_s = _clamp(cfg.tracking.marker_hold_s, 0.02, 2.0, float)
     cfg.tracking.marker_lost_s = _clamp(
         cfg.tracking.marker_lost_s, cfg.tracking.marker_hold_s, 10.0, float

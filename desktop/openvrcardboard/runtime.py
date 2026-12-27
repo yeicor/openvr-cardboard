@@ -26,7 +26,7 @@ from .config import (
 )
 from .discovery import PairRequest, PhoneDiscoveryServer
 from .driver_link import DriverLink
-from .fusion import PhonePoseEstimator, PoseComposer
+from .fusion import PhonePoseEstimator, PoseComposer, prediction_horizon_ms
 from .game import GameInput
 from .gamepad import GamepadManager
 from .openxr import OpenXRManager
@@ -77,11 +77,19 @@ class Runtime:
         self._pair_request_handler = None
         self._refresh_phone_tokens()
 
+        initial_prediction_ms = prediction_horizon_ms(
+            0.0,
+            0.0,
+            config.tracking.pose_prediction_strength,
+            fallback_fps=float(config.camera.fps or 60.0),
+        )
         self.driver = DriverLink(
             host=config.driver.udp_host,
             port=config.driver.udp_port,
             rate_hz=config.driver.state_rate_hz,
-            prediction_ms=config.tracking.pose_prediction_ms,
+            # The fusion worker replaces this with the adaptive per-frame
+            # horizon before the first STATE packet is sent.
+            prediction_ms=initial_prediction_ms,
             on_haptic=self._on_haptic,
         )
         self.phone = PhoneImuReceiver(
@@ -722,6 +730,8 @@ class Runtime:
                 "phone_active": camera.phone_active,
                 "frames_processed": self.tracking.frames_processed,
                 "frames_skipped": self.tracking.frames_skipped,
+                "processed_fps": self.tracking.processed_fps,
+                "capture_age_ms": self.tracking.capture_age_ms,
             },
             "phone_camera": self.phone_camera.status(),
             "markers": self.markers_available(),
@@ -752,6 +762,9 @@ class Runtime:
                 "connected": self.driver.stats().connected,
                 "packets": self.driver.stats().send_packets,
                 "prediction_ms": self.driver.stats().prediction_ms,
+                "prediction_strength": self.config.tracking.pose_prediction_strength,
+                "capture_age_ms": self.tracking.capture_age_ms,
+                "processed_fps": self.tracking.processed_fps,
             },
             "openxr": self.openxr.stats(),
         }

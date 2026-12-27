@@ -196,8 +196,10 @@ class _StubDriver:
         self.prediction_ms = float(prediction_ms)
         self.frames = 0
 
-    def update_frame(self, frame, now=None):
+    def update_frame(self, frame, now=None, prediction_ms=None):
         frame.copy()
+        if prediction_ms is not None:
+            self.prediction_ms = float(prediction_ms)
         self.frames += 1
 
     def stats(self, now=None):
@@ -226,7 +228,7 @@ def test_tracking_worker_keeps_up_with_paced_720p_and_mirrored_preview(
     config.ui.preview_fps = 30
     camera = _PacedCamera(frame, fps)
     state = SharedState()
-    driver = _StubDriver(config.tracking.pose_prediction_ms)
+    driver = _StubDriver(0.0)
     estimator = PhonePoseEstimator(
         neutral_position=config.tracking.manual_hmd_position,
         recenter_on_start=config.tracking.phone_recenter_on_start,

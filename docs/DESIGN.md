@@ -13,8 +13,8 @@ budgets behind them.
 - Target 1920 × 1080 capture at 30 FPS, working range up to 2 m.
 - Reject corner-detection noise at the source instead of hiding it with output
   smoothing.
-- Keep end-to-end latency low enough for a 35 ms prediction horizon to be
-  useful.
+- Keep end-to-end latency low; the driver prediction horizon adapts to the
+  measured capture-to-tracking age and actual processed frame rate.
 - Survive short occlusions and reacquire smoothly without teleporting.
 - Run on OpenCV's CPU detector by default. The detector leaves ample headroom
   for local webcam tracking; the optional CUDA marker pipeline accelerates the
@@ -269,12 +269,20 @@ takes 12 ms to process is integrated at its capture time, and the filter's
 interval is computed from that timestamp, not from wall-clock arrival.
 
 `pose_at(t)` returns the estimate at exactly `t`; it never adds a hidden
-horizon. The driver is the single prediction owner: the desktop publishes
-measured-time poses and puts `tracking.pose_prediction_ms` (default 35 ms) in
-the STATE packet, and the driver maps it to `poseTimeOffset`. This compensates
-capture, USB, detection and composition latency exactly once. The composer,
-the phone estimator and the board filter must not add their own lead, or fast
-motion would overshoot.
+horizon. The driver is the single prediction owner. For each composed frame the
+desktop measures capture-to-tracking age using the exact capture timestamp
+(`CAP_PROP_POS_MSEC` for the local webcam and the mapped presentation timestamp
+for the phone camera), smooths it with an EMA, and measures the actual
+processed pipeline FPS in `TrackingWorker` (skipped camera frames do not update
+the meter). The base horizon is that capture age plus one processed-frame
+interval (`1 / processed_fps`), using `camera.fps` until the meter has a sample.
+`tracking.pose_prediction_strength` (0–100%, default 100%) scales the base
+horizon; `0%` sends poses with exactly 0 ms, and the final value is clamped to
+0–1000 ms. The per-frame value is placed in the STATE packet as
+`prediction_ms`, and the driver maps it to `poseTimeOffset`. This compensates
+capture, USB/network, detection and composition latency exactly once. The
+composer, the phone estimator and the board filter must not add their own lead,
+or fast motion would overshoot.
 
 The filter's own short-horizon extrapolation only bridges the gap between a
 measurement and the current timestamp; it is bounded by the state machine.
@@ -367,7 +375,7 @@ tracker on the same synthetic scenes and the same camera model. It reports:
 - **Dynamic error** — position/orientation error during the scripted sway,
   depth and wrist motion, including peak error and overshoot relative to the
   ground-truth path.
-- **Prediction** — error at the configured 35 ms lead versus the zero-lead
+- **Prediction** — error at the active adaptive horizon versus the zero-lead
   estimate, and whether prediction overshoots during direction changes.
 - **Composed static** — resting jitter after the full `BoardTracker` →
   `PoseComposer` path, which is what actually reaches the driver.

@@ -91,9 +91,12 @@ uint8  reserved[3]              3
 input_count × ControllerInput  36 each
 ```
 
-`prediction_ms` is the horizon the desktop already wants the driver to apply;
-it is clamped to 0…1000 ms. The driver maps it to `poseTimeOffset` and never
-predicts a second time. State packets are also sequence-numbered: a driver
+`prediction_ms` is the horizon the desktop already wants the driver to apply.
+It changes per frame: the desktop derives it from the measured
+capture-to-tracking age plus one processed-frame interval, scaled by
+`tracking.pose_prediction_strength` (0–100%; 0 sends exactly 0 ms), and clamps
+it to 0…1000 ms. The driver maps it to `poseTimeOffset` and never predicts a
+second time. State packets are also sequence-numbered: a driver
 must reject duplicate or older sequences from the same sender, using signed
 32-bit comparison so wraparound is handled, and may reset the comparison when
 the sender address changes.

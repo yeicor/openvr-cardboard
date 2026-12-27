@@ -130,8 +130,10 @@ sensor noise and all three boards in view. Errors are against the exact
 synthetic ground truth. `baseline` is one IPPE square solve of the 80 mm central
 marker; `raw` is the board PnP measurement; `filtered` is the error-state filter
 at the capture time; `+35 ms` evaluates the same filter 35 ms ahead, matching
-the driver's `poseTimeOffset` horizon. No tracker or composer adds its own
-prediction. The filter uses the default Balanced preset: adaptive process noise
+the fixed horizon these tables were recorded with. The current benchmark script
+derives a one-processed-frame horizon from `tracking.pose_prediction_strength`
+(33.3 ms at the default 100% strength and 30 FPS). No tracker or composer adds
+its own prediction. The filter uses the default Balanced preset: adaptive process noise
 on, `marker_static_noise_scale` 0.2, and output smoothing off.
 
 ### Position error (mm)
@@ -223,8 +225,10 @@ occlusion behaviour are the results that the synthetic scene supports.
 
 The scripted scene sways the root, bobs the head, and waves both wrists while
 the three boards rotate. The same 180-frame, 30 FPS, 2.0-noise run is used.
-`+35 ms` is the estimate 35 ms ahead compared with the ground truth at that
-future time; the baseline cannot predict and is shown at its current frame.
+`+35 ms` is the historical estimate 35 ms ahead compared with the ground truth
+at that future time; the baseline cannot predict and is shown at its current
+frame. At runtime the horizon instead adapts to capture age and actual processed
+frame rate, scaled by `tracking.pose_prediction_strength` (0–100%).
 
 ### Position error (mm), 180 frames
 

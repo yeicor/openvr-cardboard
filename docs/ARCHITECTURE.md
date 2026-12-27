@@ -257,7 +257,7 @@ linear and angular acceleration are derived from the corrections and smoothed
 rather than carried as noisy filter states. Between detections it predicts
 forward with process noise, but no stage adds a hidden output lead: poses are
 published at their measured timestamps and the driver applies the single
-`tracking.pose_prediction_ms` horizon from the STATE packet. Measurement
+adaptive `prediction_ms` horizon from the STATE packet. Measurement
 covariance is based on the observed reprojection error, board span in pixels,
 incidence angle and marker count, with conservative floors so a barely visible
 board cannot become overconfident. Innovations are NIS-gated. When
@@ -337,9 +337,11 @@ avoids visible snapping and lets SteamVR show a tracking-loss state.
 Board-tracked devices arrive already filtered by their per-board error-state
 Kalman filter, so `PoseComposer` does not run One-Euro smoothing on top of
 them: the composer emits the measured-time pose and the driver applies the
-single `tracking.pose_prediction_ms` horizon. Setting
-`marker_output_smoothing_hz` above zero explicitly enables a second comfort
-stage. Hand and body poses use One-Euro
+per-frame adaptive `prediction_ms` horizon. That horizon is the smoothed
+capture age plus one processed-frame interval from the actual processed FPS,
+scaled by `tracking.pose_prediction_strength` (0–100%, default 100%) and
+clamped to 0–1000 ms. Setting `marker_output_smoothing_hz` above zero
+explicitly enables a second comfort stage. Hand and body poses use One-Euro
 (`smoothing_min_cutoff` default 2.0 Hz, `smoothing_beta` default 0.25 and
 `orientation_cutoff` default 4.0 Hz) and their landmarks are filtered before
 composition. Smoothing is cached by source timestamp, so the 250 Hz loop does
@@ -361,7 +363,7 @@ device: a physical trigger press is never overridden by a stale pinch estimate.
 4. rotates the device-frame gyroscope by the inverse screen rotation so angular
    velocity is expressed in the phone's screen frame;
 5. extrapolates the newest sample only to the requested consumer timestamp;
-   the configured prediction horizon is the driver's job;
+   the adaptive prediction horizon is the driver's job;
 6. reports a fixed position (`manual_hmd_position`) and `orientation_only=true`.
 
 When the HMD is also tracked by a board, `auto` keeps the board position and
@@ -399,12 +401,14 @@ components; generic trackers expose tracker roles and input profiles from
 `driver/resources/input/`. Haptic events are sent back to the desktop and
 routed to the matching gamepad.
 
-Every STATE packet carries a monotonic sequence and a `prediction_ms` horizon.
-`DriverLink` rejects duplicate or out-of-order sequences from the same sender
-using a signed 32-bit difference, so wraparound does not look like a stale
-packet and a restarted desktop is accepted immediately. `DeviceBase` maps the
-packet horizon to `poseTimeOffset` and never applies a second extrapolation;
-the driver is the only component that turns measured poses into future ones.
+Every STATE packet carries a monotonic sequence and a per-frame
+`prediction_ms` horizon. `DriverLink` keeps each frame paired with the horizon
+that was computed for it and rejects duplicate or out-of-order sequences from
+the same sender using a signed 32-bit difference, so wraparound does not look
+like a stale packet and a restarted desktop is accepted immediately.
+`DeviceBase` maps the packet horizon to `poseTimeOffset` and never applies a
+second extrapolation; the driver is the only component that turns measured
+poses into future ones.
 
 If SteamVR is not running, the desktop keeps sending into the void; the
 `driver: waiting` badge simply means no status packet has arrived. This is

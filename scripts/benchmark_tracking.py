@@ -38,7 +38,7 @@ from openvrcardboard.boards import (  # noqa: E402
     boards_from_config,
 )
 from openvrcardboard.config import AppConfig  # noqa: E402
-from openvrcardboard.fusion import PoseComposer  # noqa: E402
+from openvrcardboard.fusion import PoseComposer, prediction_horizon_ms  # noqa: E402
 from openvrcardboard.markers import BoardTracker  # noqa: E402
 from openvrcardboard.mathutil import (  # noqa: E402
     OPTICAL_TO_VIEW,
@@ -422,7 +422,13 @@ def static_benchmark(
     baseline_rotations = {name: [] for name in boards}
     filtered_rotations = {name: [] for name in boards}
     base = time.monotonic() - frames / max(1.0, fps)
-    horizon = float(config.tracking.pose_prediction_ms) / 1000.0
+    horizon_ms = prediction_horizon_ms(
+        0.0,
+        fps,
+        config.tracking.pose_prediction_strength,
+        fallback_fps=fps,
+    )
+    horizon = horizon_ms / 1000.0
 
     for index in range(frames):
         frame = _noisy(
@@ -522,7 +528,14 @@ def static_benchmark(
             ),
         }
     result["sensor_noise_sigma"] = sigma
-    result["prediction_ms"] = float(config.tracking.pose_prediction_ms)
+    result["prediction_ms"] = float(
+        prediction_horizon_ms(
+            0.0,
+            fps,
+            config.tracking.pose_prediction_strength,
+            fallback_fps=fps,
+        )
+    )
     result["width"] = width
     result["height"] = height
     result["fps"] = fps
@@ -595,7 +608,13 @@ def dynamic_benchmark(
     filtered_overshoot = {name: [] for name in boards}
     predicted_overshoot = {name: [] for name in boards}
     base = time.monotonic() - frames / max(1.0, fps, 1.0)
-    horizon = float(config.tracking.pose_prediction_ms) / 1000.0
+    horizon_ms = prediction_horizon_ms(
+        0.0,
+        fps,
+        config.tracking.pose_prediction_strength,
+        fallback_fps=fps,
+    )
+    horizon = horizon_ms / 1000.0
 
     for index in range(frames):
         elapsed = index / fps
@@ -684,7 +703,14 @@ def dynamic_benchmark(
             "predicted_overshoot_mm": _max_or_none(predicted_overshoot[name]),
         }
     result["sensor_noise_sigma"] = sigma
-    result["prediction_ms"] = float(config.tracking.pose_prediction_ms)
+    result["prediction_ms"] = float(
+        prediction_horizon_ms(
+            0.0,
+            fps,
+            config.tracking.pose_prediction_strength,
+            fallback_fps=fps,
+        )
+    )
     result["width"] = width
     result["height"] = height
     result["fps"] = fps

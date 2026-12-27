@@ -15,7 +15,7 @@ from openvrcardboard.config import (
 def test_default_boards_use_disjoint_five_id_ranges():
     config = AppConfig()
     validate_config(config)
-    assert CONFIG_VERSION == 7
+    assert CONFIG_VERSION == 8
     assert (config.tracking.hmd_marker_id, config.tracking.left_marker_id) == (0, 5)
     assert config.tracking.right_marker_id == 10
     assert config.camera.dictionary == "DICT_3X3_15"
@@ -98,6 +98,32 @@ def test_phone_camera_settings_are_clamped():
     assert config.phone.camera_port == 1
     assert config.phone.camera_bitrate_mbps == pytest.approx(200.0)
     assert config.phone.camera_timeout_s == pytest.approx(0.1)
+
+
+def test_prediction_strength_is_clamped_and_legacy_field_ignored(tmp_path):
+    config = AppConfig()
+    assert config.tracking.pose_prediction_strength == 100
+    assert not hasattr(config.tracking, "pose_prediction_ms")
+    config.tracking.pose_prediction_strength = 500
+    validate_config(config)
+    assert config.tracking.pose_prediction_strength == 100
+    config.tracking.pose_prediction_strength = -5
+    validate_config(config)
+    assert config.tracking.pose_prediction_strength == 0
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION - 1,
+                "tracking": {"pose_prediction_ms": 35},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded, warnings = load_config(path)
+    assert loaded.tracking.pose_prediction_strength == 100
+    assert any("migrating configuration" in warning for warning in warnings)
 
 
 def test_comfort_filter_settings_are_clamped():

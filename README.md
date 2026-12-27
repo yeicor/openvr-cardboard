@@ -338,10 +338,14 @@ to the phone.
   error, board span, viewing angle and marker count; NIS gating rejects
   inconsistent frames.
 - **Prediction** — the driver is the single prediction owner. The desktop
-  publishes each pose at its measured timestamp and includes
-  `tracking.pose_prediction_ms` (default 35 ms) as a horizon in the STATE
-  packet; the driver applies that horizon through `poseTimeOffset`. No tracker
-  or composer adds a hidden second lead.
+  derives the horizon adaptively from each frame's measured capture-to-tracking
+  age (using the exact webcam or phone-camera capture timestamp) plus one
+  interval of the actual processed pipeline frame rate; skipped camera frames
+  do not lower the measured rate. `tracking.pose_prediction_strength` (0–100%,
+  default 100%) scales the result, with `0%` sending poses exactly as measured,
+  and the horizon is clamped to 0–1000 ms. The per-frame `prediction_ms` value
+  is carried in the STATE packet and mapped by the driver to
+  `poseTimeOffset`. No tracker or composer adds a hidden second lead.
 - **Comfort presets** — **Settings → Tracking → Board tracking preset** offers
   `Comfort`, `Balanced` and `Responsive`, plus `Custom`. Comfort lowers the
   board filter noise (0.5 linear, 1.0 angular) and applies 6 Hz output
@@ -391,8 +395,10 @@ Other settings that matter more than smoothing:
 - Prefer a stable frame rate over a higher resolution. A steady 720p60 feed is
   usually more comfortable than an uneven 1080p30 one.
 - If prediction overshoots during direction changes, lower
-  `tracking.pose_prediction_ms` in 5–10 ms steps; `0` is only for debugging
-  because it increases perceived latency.
+  `tracking.pose_prediction_strength` (for example to 50–70%); `0` sends poses
+  exactly as measured and is mainly useful for debugging because it increases
+  perceived latency. **Diagnostics** shows the active prediction horizon,
+  processed FPS and smoothed capture age.
 
 ### Hands and body
 

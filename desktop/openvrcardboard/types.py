@@ -105,6 +105,9 @@ class RuntimeStatus:
     camera_resolution: tuple[int, int] = (0, 0)
     camera_error: str = ""
     inference_ms: float = 0.0
+    processed_fps: float = 0.0
+    capture_age_ms: float = 0.0
+    prediction_ms: float = 0.0
     marker_count: int = 0
     hands_visible: bool = False
     body_visible: bool = False
@@ -132,6 +135,9 @@ class RuntimeStatus:
             camera_resolution=self.camera_resolution,
             camera_error=self.camera_error,
             inference_ms=self.inference_ms,
+            processed_fps=self.processed_fps,
+            capture_age_ms=self.capture_age_ms,
+            prediction_ms=self.prediction_ms,
             marker_count=self.marker_count,
             hands_visible=self.hands_visible,
             body_visible=self.body_visible,

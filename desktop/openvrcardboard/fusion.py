@@ -442,6 +442,58 @@ def _device_source(frame: ComposedFrame, device_id: int) -> str:
     return frame.sources.get(f"tracker:{int(device_id)}", "")
 
 
+MAX_PREDICTION_MS = 1000.0
+
+
+def prediction_horizon_ms(
+    capture_age_ms: float,
+    processed_fps: float,
+    strength_percent: float = 100.0,
+    *,
+    fallback_fps: float = 60.0,
+) -> float:
+    """Derive the driver prediction horizon from measured pipeline timing.
+
+    The base horizon is the current capture-to-composition age plus one
+    interval of the actually processed pipeline frame rate.  This predicts
+    across both the latency already spent before the fusion tick and the
+    expected wait until the next processed camera frame.  ``strength_percent``
+    scales the result from 0% (pose sent exactly as measured) to 100%; the
+    final horizon is clamped to the protocol's 0..1000 ms range.
+    """
+    try:
+        strength = float(strength_percent)
+    except (TypeError, ValueError):
+        strength = 0.0
+    if not math.isfinite(strength) or strength <= 0.0:
+        return 0.0
+    strength = min(100.0, strength) / 100.0
+
+    try:
+        age_ms = float(capture_age_ms)
+    except (TypeError, ValueError):
+        age_ms = 0.0
+    if not math.isfinite(age_ms) or age_ms < 0.0:
+        age_ms = 0.0
+
+    try:
+        fps = float(processed_fps)
+    except (TypeError, ValueError):
+        fps = 0.0
+    if not math.isfinite(fps) or fps <= 0.0:
+        try:
+            fps = float(fallback_fps)
+        except (TypeError, ValueError):
+            fps = 0.0
+    if not math.isfinite(fps) or fps <= 0.0:
+        fps = 0.0
+    frame_interval_ms = 1000.0 / fps if fps > 0.0 else 0.0
+    horizon = (age_ms + frame_interval_ms) * strength
+    if not math.isfinite(horizon):
+        return 0.0
+    return max(0.0, min(MAX_PREDICTION_MS, horizon))
+
+
 def build_driver_previews(
     frame: ComposedFrame,
     frame_time: float,

@@ -241,9 +241,11 @@ class _BenchmarkDriver:
         self._frame_time = 0.0
         self._frames = 0
 
-    def update_frame(self, frame, now=None):
+    def update_frame(self, frame, now=None, prediction_ms=None):
         snapshot = frame.copy()
         stamp = time.monotonic() if now is None else float(now)
+        if prediction_ms is not None:
+            self.prediction_ms = max(0.0, min(1000.0, float(prediction_ms)))
         with self._lock:
             self._frame = snapshot
             self._frame_time = stamp
@@ -416,7 +418,7 @@ def pipeline_benchmark(
         auto_recenter=cfg.tracking.phone_auto_recenter,
     )
     composer = PoseComposer(cfg.tracking, phone_estimator=estimator)
-    driver = _BenchmarkDriver(cfg.tracking.pose_prediction_ms)
+    driver = _BenchmarkDriver(0.0)
     fusion = FusionWorker(
         state,
         cfg,

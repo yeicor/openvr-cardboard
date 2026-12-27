@@ -8,6 +8,7 @@ composes driver poses with :class:`PoseComposer` and feeds the UDP driver link.
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import sys
 import threading
@@ -20,7 +21,7 @@ import numpy as np
 
 from .boards import boards_from_config
 from .calibration import CameraModel
-from .camera import CameraCapture, CameraRouter
+from .camera import CameraCapture, CameraRouter, FrameRateMeter
 from .config import AppConfig
 from .driver_link import DriverLink
 from .fusion import (
@@ -28,6 +29,7 @@ from .fusion import (
     PhonePoseEstimator,
     PoseComposer,
     build_driver_previews,
+    prediction_horizon_ms,
 )
 from .markers import BoardTracker
 from .overlay import LabelLayout, OverlayScene, SceneCv2
@@ -51,6 +53,9 @@ _BACKPRESSURE_ENTER_WAIT_S = 0.008
 _BACKPRESSURE_RELEASE_WAIT_S = 0.004
 # While tracking is genuinely behind, keep the preview alive but at most 10 Hz.
 _BACKPRESSURE_PREVIEW_INTERVAL_S = 0.1
+# Smooth capture-to-tracking latency so one delayed frame cannot swing the
+# driver prediction horizon; the first sample is used directly.
+_CAPTURE_AGE_EMA_ALPHA = 0.2
 
 
 def _downscale_preview(cv2, image, target_width: int, target_height: int):
@@ -469,6 +474,13 @@ class TrackingWorker:
         )
         self.frames_processed = 0
         self.frames_skipped = 0
+        # Actual processed (not delivered) frame rate and smoothed capture age
+        # feed the adaptive prediction horizon.  Skipped frames never update
+        # the processed-rate meter.
+        self.processed_fps = 0.0
+        self.capture_age_ms = 0.0
+        self._processed_meter = FrameRateMeter()
+        self._capture_age_ema: Optional[float] = None
         self._preview_timings: deque[float] = deque(maxlen=240)
         self._preview_timing_lock = threading.Lock()
         self._preview_lock = threading.Lock()
@@ -559,6 +571,11 @@ class TrackingWorker:
         self._init_errors.clear()
         self._frame_models.clear()
         self._label_layout.clear()
+        self.processed_fps = 0.0
+        self.capture_age_ms = 0.0
+        self._processed_meter.reset()
+        self._capture_age_ema = None
+        self.state.set_tracking_timing(0.0, 0.0)
         try:
             set_rates = getattr(self.phone_camera, "set_artifact_rates", None)
             if callable(set_rates):
@@ -1243,6 +1260,24 @@ class TrackingWorker:
                         inference_model=inference_model,
                     )
 
+            finished_at = time.monotonic()
+            if math.isfinite(timestamp) and timestamp > 0.0:
+                raw_age_ms = max(
+                    0.0,
+                    min(1000.0, (finished_at - timestamp) * 1000.0),
+                )
+            else:
+                raw_age_ms = 0.0
+            if self._capture_age_ema is None:
+                self._capture_age_ema = raw_age_ms
+            else:
+                self._capture_age_ema += (
+                    raw_age_ms - self._capture_age_ema
+                ) * _CAPTURE_AGE_EMA_ALPHA
+            self.capture_age_ms = max(0.0, self._capture_age_ema)
+            self.processed_fps = self._processed_meter.update(finished_at)
+            self.state.set_tracking_timing(self.capture_age_ms, self.processed_fps)
+
             stats = self.camera.stats()
             self.state.set_status(
                 camera_fps=stats.fps,
@@ -1250,6 +1285,8 @@ class TrackingWorker:
                 camera_resolution=(stats.width, stats.height),
                 camera_error=stats.last_error,
                 inference_ms=inference_ms,
+                processed_fps=self.processed_fps,
+                capture_age_ms=self.capture_age_ms,
             )
             elapsed = time.perf_counter() - started
             # If inference took longer than a frame, drop the pending frame and
@@ -1287,6 +1324,7 @@ class FusionWorker:
         self._last_frame: Optional[ComposedFrame] = None
         self._frames = 0
         self._started_at = time.monotonic()
+        self.prediction_ms = 0.0
 
     @property
     def running(self) -> bool:
@@ -1375,11 +1413,27 @@ class FusionWorker:
         frame = self.composer.update(snapshot, stamp)
         self._last_frame = frame
         self._frames += 1
-        prediction_ms = getattr(
-            self.driver, "prediction_ms", self.config.tracking.pose_prediction_ms
+        capture_age_ms, processed_fps = self.state.tracking_timing()
+        prediction_ms = prediction_horizon_ms(
+            capture_age_ms,
+            processed_fps,
+            float(
+                getattr(
+                    self.config.tracking,
+                    "pose_prediction_strength",
+                    100.0,
+                )
+            ),
+            fallback_fps=float(getattr(self.config.camera, "fps", 60.0) or 60.0),
         )
+        self.prediction_ms = prediction_ms
         self.state.set_driver_frame(frame, stamp, prediction_ms)
-        self.driver.update_frame(frame, stamp)
+        try:
+            self.driver.update_frame(frame, stamp, prediction_ms)
+        except TypeError:
+            # Keep compatibility with minimal driver doubles that only accept
+            # (frame, now); the horizon is still published through state.
+            self.driver.update_frame(frame, stamp)
         if self.on_frame is not None:
             try:
                 self.on_frame(frame, stamp)
@@ -1390,6 +1444,7 @@ class FusionWorker:
         self.state.set_status(
             driver_connected=link_stats.connected,
             driver_packets=link_stats.send_packets,
+            prediction_ms=prediction_ms,
         )
         return frame
 

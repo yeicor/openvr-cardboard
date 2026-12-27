@@ -1199,7 +1199,8 @@ class SettingsDialog(QDialog):
         smoothing = section(
             "Pose smoothing & prediction",
             "Presets set the filter below. The driver owns the single prediction "
-            "horizon applied to every tracked pose.",
+            "horizon, derived adaptively from measured capture latency and the "
+            "actual processed frame rate.",
         )
         self.smoothing_preset = QComboBox()
         self.smoothing_preset.addItems(["Balanced", "Responsive", "Stable", "Custom"])
@@ -1215,9 +1216,10 @@ class SettingsDialog(QDialog):
             "Applies to MediaPipe hand/body poses only.",
         )
         smoothing.row(
-            "Driver pose prediction",
-            self._int_field("tracking.pose_prediction_ms", 0, 200, " ms"),
-            "0 sends poses exactly as measured.",
+            "Pose prediction strength",
+            self._int_field("tracking.pose_prediction_strength", 0, 100, " %"),
+            "Scales the adaptive latency/frame-rate horizon from 0% (poses "
+            "sent exactly as measured) to 100%.",
             advanced=True,
         )
         self.track_smoothing = self._double_field(

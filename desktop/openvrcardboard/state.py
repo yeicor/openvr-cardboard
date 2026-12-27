@@ -7,6 +7,7 @@ and the UI read a consistent view without blocking the producers for long.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import TYPE_CHECKING, Callable, Optional
@@ -71,6 +72,8 @@ class SharedState:
         self._driver_frame_time = 0.0
         self._driver_prediction_ms = 0.0
         self._driver_frame_sequence = 0
+        self._capture_age_ms = 0.0
+        self._processed_fps = 0.0
         self._status = RuntimeStatus()
         self._recenter_requested = False
         self._recenter_count = 0
@@ -267,6 +270,37 @@ class SharedState:
                 self._driver_frame_time,
                 self._driver_prediction_ms,
             )
+
+    # ------------------------------------------------------------------
+    # Prediction timing
+    # ------------------------------------------------------------------
+    def set_tracking_timing(
+        self, capture_age_ms: float, processed_fps: float
+    ) -> None:
+        """Publish the measured latency/rate inputs for adaptive prediction."""
+        try:
+            age = float(capture_age_ms)
+        except (TypeError, ValueError):
+            age = 0.0
+        if not math.isfinite(age):
+            age = 0.0
+        age = min(1000.0, max(0.0, age))
+        try:
+            fps = float(processed_fps)
+        except (TypeError, ValueError):
+            fps = 0.0
+        if not math.isfinite(fps) or fps < 0.0:
+            fps = 0.0
+        with self._lock:
+            self._capture_age_ms = age
+            self._processed_fps = fps
+            self._status.capture_age_ms = age
+            self._status.processed_fps = fps
+
+    def tracking_timing(self) -> tuple[float, float]:
+        """Return ``(capture_age_ms, processed_fps)`` for the fusion worker."""
+        with self._lock:
+            return self._capture_age_ms, self._processed_fps
 
     # ------------------------------------------------------------------
     # Status

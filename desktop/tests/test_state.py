@@ -194,3 +194,19 @@ def test_driver_frame_is_published_by_reference_and_can_be_cleared():
     assert state.driver_frame() is None
     state.set_driver_frame(None)
     assert state.driver_frame() is None
+
+
+def test_tracking_timing_is_published_clamped_and_in_status():
+    state = SharedState()
+    assert state.tracking_timing() == (0.0, 0.0)
+
+    state.set_tracking_timing(33.5, 59.5)
+    assert state.tracking_timing() == pytest.approx((33.5, 59.5))
+    status = state.status()
+    assert status.capture_age_ms == pytest.approx(33.5)
+    assert status.processed_fps == pytest.approx(59.5)
+
+    state.set_tracking_timing(5000.0, -12.0)
+    assert state.tracking_timing() == (1000.0, 0.0)
+    state.set_tracking_timing(float("nan"), float("inf"))
+    assert state.tracking_timing() == (0.0, 0.0)

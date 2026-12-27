@@ -467,6 +467,49 @@ def test_tracking_preview_mirrors_the_base_frame_and_keeps_camera_unmodified():
         worker.stop()
 
 
+def test_tracking_worker_publishes_smoothed_capture_age_and_timing():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    captured_at = time.monotonic() - 0.05
+    frame = CameraFrame(
+        image=image,
+        timestamp=captured_at,
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    worker = TrackingWorker(
+        state,
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and worker.frames_processed < 1:
+            time.sleep(0.005)
+        assert worker.frames_processed >= 1
+        # The first capture age is used directly; it includes elapsed
+        # processing time since the exact frame timestamp.
+        assert 50.0 <= worker.capture_age_ms < 500.0
+        age_ms, processed_fps = state.tracking_timing()
+        assert age_ms == pytest.approx(worker.capture_age_ms)
+        assert processed_fps == pytest.approx(worker.processed_fps)
+        status = state.status()
+        assert status.capture_age_ms == pytest.approx(worker.capture_age_ms)
+        assert status.processed_fps == pytest.approx(worker.processed_fps)
+    finally:
+        worker.stop()
+
+
 def test_tracking_worker_reports_visible_marker_counts_per_board():
     image = np.zeros((4, 6, 3), dtype=np.uint8)
     frame = CameraFrame(
@@ -746,13 +789,17 @@ def test_tracking_preview_passes_inference_model_to_hand_and_body_overlays():
 
 
 class _StubDriver:
-    def __init__(self, prediction_ms=35.0):
+    def __init__(self, prediction_ms=0.0):
         self.prediction_ms = prediction_ms
         self.frames = []
+        self.prediction_history = []
         self.stats_calls = 0
 
-    def update_frame(self, frame, stamp=None):
+    def update_frame(self, frame, stamp=None, prediction_ms=None):
         self.frames.append((frame, stamp))
+        if prediction_ms is not None:
+            self.prediction_ms = float(prediction_ms)
+            self.prediction_history.append(self.prediction_ms)
 
     def stats(self, now=None):
         self.stats_calls += 1
@@ -774,10 +821,13 @@ class _NoPredictionDriver:
         return DriverLinkStats(connected=False, send_packets=0)
 
 
-def test_fusion_worker_publishes_the_driver_frame_and_prediction_horizon():
+def test_fusion_worker_publishes_adaptive_prediction_horizon():
     config = AppConfig()
-    config.tracking.pose_prediction_ms = 35.0
+    config.camera.fps = 50
+    config.tracking.pose_prediction_strength = 100
     state = SharedState()
+    # 20 ms capture age + one 20 ms processed-frame interval = 40 ms.
+    state.set_tracking_timing(20.0, 50.0)
     driver = _StubDriver(prediction_ms=42.5)
     composer = PoseComposer(config.tracking)
     estimator = PhonePoseEstimator(neutral_position=config.tracking.manual_hmd_position)
@@ -790,11 +840,22 @@ def test_fusion_worker_publishes_the_driver_frame_and_prediction_horizon():
     published_frame, publish_time, prediction_ms = published
     assert published_frame is frame
     assert publish_time == 10.0
-    assert prediction_ms == 42.5
+    assert prediction_ms == pytest.approx(40.0)
+    assert worker.prediction_ms == pytest.approx(40.0)
     assert driver.frames and driver.frames[0][0] is frame
+    assert driver.prediction_ms == pytest.approx(40.0)
     status = state.status()
     assert status.driver_connected
     assert status.driver_packets == 1
+    assert status.prediction_ms == pytest.approx(40.0)
+
+    # Strength scales the derived horizon; zero is exactly zero.
+    config.tracking.pose_prediction_strength = 50
+    worker.step(now=10.004)
+    assert state.driver_frame()[2] == pytest.approx(20.0)
+    config.tracking.pose_prediction_strength = 0
+    worker.step(now=10.008)
+    assert state.driver_frame()[2] == 0.0
 
     # stop() is safe even when the thread was never started and clears the
     # preview publication so no stale pose survives shutdown.
@@ -802,9 +863,10 @@ def test_fusion_worker_publishes_the_driver_frame_and_prediction_horizon():
     assert state.driver_frame() is None
 
 
-def test_fusion_worker_falls_back_to_config_prediction_horizon():
+def test_fusion_worker_falls_back_to_camera_fps_until_rate_is_measured():
     config = AppConfig()
-    config.tracking.pose_prediction_ms = 27.5
+    config.camera.fps = 60
+    config.tracking.pose_prediction_strength = 100
     state = SharedState()
     driver = _NoPredictionDriver()
     composer = PoseComposer(config.tracking)
@@ -814,7 +876,7 @@ def test_fusion_worker_falls_back_to_config_prediction_horizon():
     published = state.driver_frame()
     assert published is not None
     _, _, prediction_ms = published
-    assert prediction_ms == 27.5
+    assert prediction_ms == pytest.approx(1000.0 / 60.0)
     worker.stop()
 
 

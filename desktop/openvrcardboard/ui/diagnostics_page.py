@@ -233,6 +233,12 @@ class DiagnosticsPage(QWidget):
             inference = float(camera.get("inference_ms") or 0.0)
             if inference:
                 detail += f" · inference {inference:.1f} ms"
+            processed = float(camera.get("processed_fps") or 0.0)
+            if processed:
+                detail += f" · processed {processed:.1f} fps"
+            capture_age = float(camera.get("capture_age_ms") or 0.0)
+            if capture_age:
+                detail += f" · capture age {capture_age:.1f} ms"
             if camera.get("auto_control"):
                 exposure = float(camera.get("exposure", -1.0))
                 gain = float(camera.get("gain", -1.0))
@@ -384,19 +390,29 @@ class DiagnosticsPage(QWidget):
             self._set_status("video", "stopped", "muted")
 
         link_status = status.driver_status or {}
+        driver_info = tracking.get("driver") or {}
+        prediction_detail = ""
+        prediction_ms = driver_info.get("prediction_ms")
+        if prediction_ms is not None:
+            prediction_detail = f" · prediction {float(prediction_ms):.1f} ms"
+            strength = driver_info.get("prediction_strength")
+            if strength is not None:
+                prediction_detail += f" ({int(strength)}%)"
         if status.driver_connected and link_status:
             self._set_status(
                 "driver",
                 f"connected · {link_status.get('device_count', '?')} devices · "
-                f"{status.driver_packets} state packets",
+                f"{status.driver_packets} state packets{prediction_detail}",
                 "ok",
             )
         elif status.driver_connected:
-            self._set_status("driver", "connected", "ok")
+            self._set_status(
+                "driver", f"connected{prediction_detail}", "ok"
+            )
         else:
             self._set_status(
                 "driver",
-                f"waiting · {status.driver_packets} packets sent",
+                f"waiting · {status.driver_packets} packets sent{prediction_detail}",
                 "warn",
             )
 

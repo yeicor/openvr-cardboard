@@ -110,6 +110,44 @@ def test_driver_link_sends_state_to_target():
         server.close()
 
 
+def test_driver_link_sends_the_per_frame_adaptive_prediction_horizon():
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(1.0)
+    link = DriverLink(port=server.getsockname()[1], prediction_ms=16.0)
+    try:
+        frame = ComposedFrame(hmd=make_pose(position=(0.0, 1.65, 0.0)))
+        link.update_frame(frame, now=1.0, prediction_ms=42.5)
+        assert link.prediction_ms == pytest.approx(42.5)
+        assert link.send_once(now=1.01)
+        state = unpack_state(server.recvfrom(4096)[0])
+        assert state.prediction_ms == pytest.approx(42.5)
+        assert link.stats(now=1.01).prediction_ms == pytest.approx(42.5)
+
+        # Zero strength must put an exact zero horizon on the wire, and the
+        # stored horizon travels with its frame even if the fallback changes.
+        link.update_frame(frame, now=1.02, prediction_ms=0.0)
+        link.set_prediction_ms(75.0)
+        assert link.send_once(now=1.03)
+        state = unpack_state(server.recvfrom(4096)[0])
+        assert state.prediction_ms == 0.0
+
+        # Two-argument callers keep using the current fallback horizon.
+        link.update_frame(frame, now=1.04)
+        assert link.send_once(now=1.05)
+        state = unpack_state(server.recvfrom(4096)[0])
+        assert state.prediction_ms == pytest.approx(75.0)
+
+        # Invalid dynamic horizons are sanitized instead of breaking the link.
+        link.update_frame(frame, now=1.06, prediction_ms=float("nan"))
+        assert link.prediction_ms == 0.0
+        link.update_frame(frame, now=1.07, prediction_ms=5000.0)
+        assert link.prediction_ms == pytest.approx(1000.0)
+    finally:
+        link.stop()
+        server.close()
+
+
 def test_driver_link_suppresses_stale_frames():
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))

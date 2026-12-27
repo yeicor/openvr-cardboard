@@ -9,6 +9,7 @@ and dispatches driver events to callbacks.
 from __future__ import annotations
 
 import logging
+import math
 import select
 import socket
 import threading
@@ -83,7 +84,7 @@ class DriverLink:
         self.port = int(port)
         self.rate_hz = max(1, int(rate_hz))
         self.stale_after_s = max(0.0, float(stale_after_s))
-        self.prediction_ms = max(0.0, min(1000.0, float(prediction_ms)))
+        self.prediction_ms = self._clamp_prediction(prediction_ms)
         self.on_haptic = on_haptic
         self.on_status = on_status
         self._socket_factory = socket_factory
@@ -98,6 +99,7 @@ class DriverLink:
         self._running = False
         self._frame: Optional[ComposedFrame] = None
         self._frame_time = 0.0
+        self._frame_prediction_ms = self.prediction_ms
         self._sequence = 0
 
         self._stats = DriverLinkStats()
@@ -211,18 +213,51 @@ class DriverLink:
     # ------------------------------------------------------------------
     # Sending
     # ------------------------------------------------------------------
-    def update_frame(self, frame: ComposedFrame, now: Optional[float] = None) -> None:
-        """Publish the newest composed frame to the sender thread."""
+    @staticmethod
+    def _clamp_prediction(value: float) -> float:
+        try:
+            horizon = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(horizon):
+            return 0.0
+        return max(0.0, min(1000.0, horizon))
+
+    def set_prediction_ms(self, prediction_ms: float) -> None:
+        """Update the fallback horizon used for subsequent frames."""
+        self.prediction_ms = self._clamp_prediction(prediction_ms)
+
+    def update_frame(
+        self,
+        frame: ComposedFrame,
+        now: Optional[float] = None,
+        prediction_ms: Optional[float] = None,
+    ) -> None:
+        """Publish the newest composed frame to the sender thread.
+
+        ``prediction_ms`` optionally carries the per-frame adaptive horizon;
+        each STATE packet uses the horizon that was stored with its frame so a
+        sender tick can never pair a frame with a different prediction.
+        """
         stamp = time.monotonic() if now is None else float(now)
         snapshot = frame.copy()
+        horizon = (
+            self.prediction_ms
+            if prediction_ms is None
+            else self._clamp_prediction(prediction_ms)
+        )
         with self._lock:
             self._frame = snapshot
             self._frame_time = stamp
+            self._frame_prediction_ms = horizon
+        if prediction_ms is not None:
+            self.prediction_ms = horizon
 
     def clear_frame(self) -> None:
         with self._lock:
             self._frame = None
             self._frame_time = 0.0
+            self._frame_prediction_ms = self.prediction_ms
 
     def send_once(self, now: Optional[float] = None) -> bool:
         """Serialise and send the current frame. Returns True on success."""
@@ -230,6 +265,7 @@ class DriverLink:
         with self._lock:
             frame = self._frame
             frame_time = self._frame_time
+            prediction_ms = self._frame_prediction_ms
             sequence = self._sequence
             self._sequence = (self._sequence + 1) & 0xFFFFFFFF
         if frame is None:
@@ -238,7 +274,7 @@ class DriverLink:
             return False
 
         try:
-            packet = build_state_packet(frame, sequence, stamp, self.prediction_ms)
+            packet = build_state_packet(frame, sequence, stamp, prediction_ms)
         except (TypeError, ValueError, OverflowError) as exc:
             LOGGER.warning("could not serialise driver state: %s", exc)
             self._bump("send_errors")

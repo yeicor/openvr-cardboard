@@ -426,7 +426,7 @@ rate.
 | Colour | Meaning |
 | --- | --- |
 | Amber/orange axes | `RAW`: the current frame's unsmoothed board PnP detection and marker corners. |
-| Cyan/blue axes | `DRIVER`: the actual smoothed, offset and predicted device pose published to the driver, extrapolated to the preview instant using the same wire velocity and the configured `pose_prediction_ms` horizon as OpenVR's `poseTimeOffset`. |
+| Cyan/blue axes | `DRIVER`: the actual smoothed, offset and predicted device pose published to the driver, extrapolated to the preview instant using the same wire velocity and the frame's adaptive `prediction_ms` horizon as OpenVR's `poseTimeOffset`. |
 | Magenta axes, connector arrow and circle | `STRONG`: the raw detection and driver pose differ by at least 12 mm or 2.0°. The arrow connects the two central-marker anchors so a lag, offset or bad solve is immediately visible. |
 | Dim blue-grey | The composed driver frame is stale (more than 0.5 s old); the overlay freezes its extrapolation and still reports the true frame age. |
 | Dim red `X` | The device is lost (`LOST`) or its driver pose is invalid. |
@@ -699,10 +699,12 @@ adapter, or use the address the DHCP server hands to the desktop.
 ## 8. Configuration reference
 
 Most fields are editable in the UI. The JSON file uses the same names grouped
-by section. This release uses configuration version 7, which introduced the
-custom 3×3 board dictionary and marker-aware camera control; an older
-`config.json` is ignored and the app starts from defaults rather than migrating
-older single-marker or body-marker settings. Paired phones are stored in
+by section. This release uses configuration version 8, which replaced the
+fixed `tracking.pose_prediction_ms` horizon with the adaptive
+`tracking.pose_prediction_strength` (0–100%). An older `config.json` is
+migrated with a warning; removed or unknown keys fall back to defaults (the
+new strength defaults to 100%) rather than preserving stale single-marker or
+fixed-horizon settings. Paired phones are stored in
 `phone_peers.json` next to `config.json` (stable `desktop_id`, `desktop_name`
 and trusted peer tokens); **Forget paired phones** on the Phone page clears
 that file's peers.
@@ -736,7 +738,7 @@ Configuration validation warns and disables discovery if
 | | `boards.*.object_position [0,0,0]`, `object_rotation [0,1,0,0]` | Board-to-object transform |
 | | `marker_offsets {}`, `marker_rotation_offsets {}` | Extra local translation and `x,y,z,w` quaternion applied to marker-sourced poses after the board transform |
 | | `tracker_roles [waist, chest, left_foot, right_foot, left_shoulder, right_shoulder]` | MediaPipe body joints exposed as trackers; no marker IDs |
-| | `pose_prediction_ms 35`, `marker_hold_s 0.22`, `marker_lost_s 1.0` | Driver-owned prediction horizon and state timeouts |
+| | `pose_prediction_strength 100`, `marker_hold_s 0.22`, `marker_lost_s 1.0` | Driver-owned adaptive prediction strength (0–100%) and state timeouts |
 | | `marker_reacquire_frames 3`, `marker_min_markers 3`, `marker_min_confidence 0.25` | Reacquisition and quality gates |
 | | `marker_process_noise 1.0`, `marker_angular_noise 2.0`, `marker_exposure_s 0.005` | Filter tuning and rolling-shutter model |
 | | `marker_adaptive_noise true`, `marker_static_noise_scale 0.2` | Quiet the filter while the board is still |
@@ -800,11 +802,13 @@ once. Selecting any value afterwards switches the preset to `Custom`.
 Comfort is the recommended starting point for users prone to motion sickness:
 it quiets the resting filter and adds a small amount of final smoothing.
 Responsive is for fast games where a little overshoot is preferable to lag.
-Prediction is separate: `tracking.pose_prediction_ms` (default 35 ms) is the
-single horizon sent to the driver and is not changed by a preset. The board
-filter itself should be tuned before adding output smoothing;
-`marker_output_smoothing_hz` is deliberately off by default because it adds
-latency.
+Prediction is separate: the desktop derives the single horizon sent to the
+driver from the measured capture-to-tracking age plus one interval of the
+actual processed pipeline frame rate, then scales it by
+`tracking.pose_prediction_strength` (default 100%; `0%` sends poses exactly as
+measured). Presets do not change it. The board filter itself should be tuned
+before adding output smoothing; `marker_output_smoothing_hz` is deliberately
+off by default because it adds latency.
 
 `marker_adaptive_noise` keeps the configured process noise while the board
 moves and scales the linear noise down to `marker_static_noise_scale` (default
@@ -814,7 +818,9 @@ the checkbox off when comparing fixed filter settings.
 If the image is jittery, fix the mechanical setup first: rigid camera and board
 mounts, short exposure, even lighting, a fresh calibration and a stable frame
 rate matter more than any filter value. If the image instead feels laggy or
-overshoots, lower `tracking.pose_prediction_ms` in 5–10 ms steps.
+overshoots, lower `tracking.pose_prediction_strength` (for example to 50–70%);
+`0%` is mainly for debugging because it increases perceived latency.
+**Diagnostics** shows the active horizon, processed FPS and capture age.
 
 ## 9. First run
 

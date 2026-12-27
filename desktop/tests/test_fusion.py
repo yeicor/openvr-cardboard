@@ -20,6 +20,7 @@ from openvrcardboard.fusion import (
     build_driver_previews,
     extrapolate_pose,
     pose_is_fresh,
+    prediction_horizon_ms,
 )
 from openvrcardboard.mathutil import (
     IDENTITY,
@@ -87,6 +88,39 @@ def phone_sample(
         accuracy=accuracy,
         received_at=1.0,
         screen_rotation=screen_rotation,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Adaptive prediction horizon
+# ---------------------------------------------------------------------------
+def test_prediction_horizon_combines_capture_age_and_processed_interval():
+    assert prediction_horizon_ms(20.0, 50.0) == pytest.approx(40.0)
+    assert prediction_horizon_ms(20.0, 50.0, 50.0) == pytest.approx(20.0)
+    assert prediction_horizon_ms(20.0, 50.0, 150.0) == pytest.approx(40.0)
+
+
+def test_prediction_horizon_zero_strength_is_exactly_zero():
+    assert prediction_horizon_ms(100.0, 30.0, 0.0) == 0.0
+    assert prediction_horizon_ms(100.0, 30.0, -25.0) == 0.0
+
+
+def test_prediction_horizon_falls_back_to_configured_fps_without_a_measurement():
+    assert prediction_horizon_ms(0.0, 0.0, fallback_fps=50.0) == pytest.approx(20.0)
+    assert prediction_horizon_ms(10.0, float("nan"), fallback_fps=80.0) == pytest.approx(
+        22.5
+    )
+    assert prediction_horizon_ms(10.0, -5.0, fallback_fps=0.0) == pytest.approx(10.0)
+
+
+def test_prediction_horizon_clamps_invalid_and_extreme_inputs():
+    assert prediction_horizon_ms(1e6, 60.0) == pytest.approx(1000.0)
+    assert prediction_horizon_ms(-50.0, 60.0) == pytest.approx(1000.0 / 60.0)
+    assert prediction_horizon_ms(float("nan"), float("inf"), fallback_fps=50.0) == (
+        pytest.approx(20.0)
+    )
+    assert prediction_horizon_ms("bad", object(), 100.0, fallback_fps=100.0) == (
+        pytest.approx(10.0)
     )
 
 
