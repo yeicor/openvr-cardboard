@@ -3481,3 +3481,57 @@ def test_main_window_preview_sliders_apply_live_and_persist(
         assert loaded.tracking.pose_prediction_strength == 40
     finally:
         window.close()
+
+
+def test_integration_dialog_lists_and_launches_generic_xr_apps(
+    app, integration_env, monkeypatch
+):
+    from openvrcardboard import xr_apps
+
+    sample = [
+        xr_apps.XRApplication("demo.desktop", "Demo XR", ("demo-xr", "--openxr")),
+        xr_apps.XRApplication("other.desktop", "Other XR", ("other-xr",)),
+    ]
+    monkeypatch.setattr(
+        xr_apps, "discover_xr_applications", lambda: sample
+    )
+    launched = []
+
+    def fake_launch(target, **kwargs):
+        launched.append((target, kwargs))
+        return SimpleNamespace(pid=4321)
+
+    monkeypatch.setattr(xr_apps, "launch_xr_application", fake_launch)
+    dialog = IntegrationDialog(
+        AppConfig(), integration_env.base_dir, platform="linux"
+    )
+    dialog.show()
+    app.processEvents()
+    try:
+        assert dialog.xr_app_combo.count() == 2
+        assert dialog.xr_app_combo.currentText() == "Demo XR"
+        assert "2 XR application(s) ready" in dialog.xr_app_status.text()
+        assert dialog.xr_launch_button.isEnabled()
+
+        dialog.xr_launch_button.click()
+        app.processEvents()
+        assert launched and launched[-1][0].id == "demo.desktop"
+        assert "pid 4321" in dialog.xr_app_status.text()
+
+        # Refreshing keeps the current selection when the app still exists.
+        dialog.xr_app_combo.setCurrentIndex(1)
+        sample.reverse()
+        dialog.xr_refresh_button.click()
+        app.processEvents()
+        assert dialog.xr_app_combo.currentText() == "Other XR"
+
+        # A scan failure is reported without replacing the prior state.
+        def fail():
+            raise RuntimeError("scan failed")
+
+        monkeypatch.setattr(xr_apps, "discover_xr_applications", fail)
+        dialog.xr_refresh_button.click()
+        app.processEvents()
+        assert "Could not scan XR applications" in dialog.xr_app_status.text()
+    finally:
+        dialog.close()

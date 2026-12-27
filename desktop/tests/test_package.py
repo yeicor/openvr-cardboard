@@ -76,5 +76,8 @@ def test_prepare_folder_openxr_launcher_sets_matching_icd(tmp_path):
         encoding="utf-8"
     )
     assert "--print-vulkan-icd" in openxr_text
+    assert "--print-openxr-vulkan-icd" in openxr_text
     assert "VK_DRIVER_FILES" in openxr_text
     assert "VK_ICD_FILENAMES" not in openxr_text
+    assert "__NV_PRIME_RENDER_OFFLOAD" in openxr_text
+    assert "__GLX_VENDOR_LIBRARY_NAME" in openxr_text

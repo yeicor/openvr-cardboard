@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -171,6 +172,7 @@ class Runtime:
         self._setup_cache: Optional[SetupReport] = None
         self._setup_cache_at = 0.0
         self._setup_cache_integration = False
+        self._xr_processes: list = []
 
     @classmethod
     def _construct(
@@ -305,6 +307,12 @@ class Runtime:
 
             if self.config.openxr.enabled:
                 try:
+                    integration.refresh_openxr_runtime(
+                        self.base_dir / "integration.json"
+                    )
+                except Exception:
+                    LOGGER.debug("could not refresh stable OpenXR runtime", exc_info=True)
+                try:
                     self.openxr.start()
                 except Exception as exc:
                     problems.append(f"OpenXR bridge: {exc}")
@@ -364,10 +372,23 @@ class Runtime:
                     self.adb_bridge.running,
                     self.driver.local_port,
                     self.video is not None,
+                    bool(self._xr_processes),
                 )
             ):
                 return
             self._running = False
+            processes = list(self._xr_processes)
+            self._xr_processes = []
+            for process in processes:
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3.0)
+                        except Exception:
+                            process.kill()
+                except Exception:
+                    LOGGER.debug("could not stop XR application", exc_info=True)
             self.stop_video()
             for name, component in (
                 ("USB bridge", self.adb_bridge),
@@ -832,6 +853,95 @@ class Runtime:
         """Return the integration record merged with the actual disk state."""
         return integration.status(self.base_dir / "integration.json")
 
+    # ------------------------------------------------------------------
+    # Generic OpenXR application launching
+    # ------------------------------------------------------------------
+    def xr_environment(self, env: Optional[dict] = None) -> dict[str, str]:
+        """Environment for any OpenXR application launched by this runtime."""
+        from . import xr_apps
+
+        base_env = dict(os.environ)
+        if env is not None:
+            base_env.update(env)
+        try:
+            service = getattr(self.openxr, "service", None)
+            getter = getattr(service, "client_runtime_directory", None)
+            if callable(getter):
+                base_env["XDG_RUNTIME_DIR"] = str(getter())
+        except Exception:
+            LOGGER.debug("could not resolve Monado runtime directory", exc_info=True)
+        return xr_apps.build_openxr_environment(
+            self.config,
+            base_env=base_env,
+            state_path=self.base_dir / "integration.json",
+        )
+
+    def launch_xr_application(
+        self,
+        target,
+        *,
+        wait: bool = False,
+        detach: bool = False,
+        log_path: Optional[Path | str] = None,
+    ):
+        """Launch any OpenXR application using the active runtime setup.
+
+        ``target`` may be a discovered :class:`~openvrcardboard.xr_apps.XRApplication`,
+        an application ID/name, or a freeform command line. Returns the child
+        process, or its exit code when ``wait`` is true.
+        """
+        from . import xr_apps
+
+        if not self.config.openxr.enabled:
+            raise xr_apps.XRLaunchError(
+                "OpenXR is disabled in Settings → OpenXR; enable it before "
+                "launching OpenXR applications"
+            )
+        if not self.running:
+            problems = self.start(start_tracking=True)
+            service_error = ""
+            try:
+                service_error = str(self.openxr.service.stats().last_error or "")
+            except Exception:
+                service_error = ""
+            if service_error:
+                raise xr_apps.XRLaunchError(
+                    f"OpenXR runtime service failed to start: {service_error}"
+                )
+            for problem in problems:
+                if "OpenXR" in problem or "tracking" in problem:
+                    raise xr_apps.XRLaunchError(problem)
+        env = self.xr_environment()
+        if wait:
+            return xr_apps.launch_xr_application(
+                target,
+                env=env,
+                wait=True,
+                log_path=log_path,
+            )
+        process = xr_apps.launch_xr_application(
+            target,
+            env=env,
+            wait=False,
+            log_path=log_path,
+            detach=detach,
+        )
+        self._xr_processes = [
+            item for item in self._xr_processes if item.poll() is None
+        ]
+        self._xr_processes.append(process)
+        return process
+
+    def xr_process_status(self) -> list[dict]:
+        """Snapshot of OpenXR applications launched by this runtime."""
+        self._xr_processes = [
+            item for item in self._xr_processes if item.poll() is None
+        ]
+        return [
+            {"pid": int(item.pid), "running": item.poll() is None}
+            for item in self._xr_processes
+        ]
+
     def diagnostics(self) -> dict:
         """JSON-safe snapshot used by ``--status-json`` and the E2E harness."""
         now = time.monotonic()
@@ -894,6 +1004,7 @@ class Runtime:
             "gamepad_inputs": inputs,
             "composed": composed,
             "integration": integration_payload,
+            "xr_applications": self.xr_process_status(),
             "setup": self.setup_report().to_dict(),
         }
 

@@ -82,6 +82,10 @@ def test_synthetic_script_pulses_both_triggers_above_grab_threshold():
     assert max(item["trigger"] for item in left) > 0.75
     assert max(item["trigger"] for item in right) > 0.75
     assert any("a" in item["pressed"] for item in left)
+    assert any("guide" in item["pressed"] for item in right)
+    assert any("left_stick" in item["pressed"] for item in left)
+    assert any("right_stick" in item["pressed"] for item in left)
+    assert any("right_stick" in item["pressed"] for item in right)
     assert any("grip" in item and item["grip"] > 0.0 for item in right)
     assert max(abs(item["left_stick"][0]) for item in left) > 0.3
     assert max(abs(item["right_stick"][1]) for item in right) > 0.3

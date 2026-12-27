@@ -191,3 +191,61 @@ def test_apply_vulkan_icd_environment_selects_and_preserves(tmp_path, monkeypatc
     empty = {}
     assert stack_module.apply_vulkan_icd_environment(empty) == ""
     assert empty == {}
+
+
+def test_apply_openxr_vulkan_environment_prefers_nvidia_on_hybrid(
+    tmp_path, monkeypatch
+):
+    directory = _make_icd_dir(tmp_path)
+    monkeypatch.setattr(stack_module, "_VULKAN_ICD_DIRS", (directory,))
+    monkeypatch.setattr(
+        stack_module, "_opengl_vendor", lambda: "intel open source technology center"
+    )
+    monkeypatch.setattr(stack_module, "_nvidia_gpu_present", lambda: True)
+    env = {}
+    assert stack_module.apply_openxr_vulkan_environment(env) == str(
+        directory / "nvidia_icd.json"
+    )
+    assert env["VK_DRIVER_FILES"] == str(directory / "nvidia_icd.json")
+    assert env["__NV_PRIME_RENDER_OFFLOAD"] == "1"
+    assert env["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
+
+
+def test_apply_openxr_vulkan_environment_respects_explicit_icd(
+    tmp_path, monkeypatch
+):
+    directory = _make_icd_dir(tmp_path)
+    monkeypatch.setattr(stack_module, "_VULKAN_ICD_DIRS", (directory,))
+    monkeypatch.setattr(stack_module, "_opengl_vendor", lambda: "intel")
+    monkeypatch.setattr(stack_module, "_nvidia_gpu_present", lambda: True)
+    explicit = str(directory / "intel_icd.json")
+    env = {"VK_DRIVER_FILES": explicit}
+    assert stack_module.apply_openxr_vulkan_environment(env) == explicit
+    assert env == {"VK_DRIVER_FILES": explicit}
+
+    # An explicitly selected NVIDIA ICD still enables PRIME so GL and Vulkan
+    # land on the same device on hybrid laptops.
+    nvidia = str(directory / "nvidia_icd.json")
+    env = {"VK_DRIVER_FILES": nvidia}
+    assert stack_module.apply_openxr_vulkan_environment(env) == nvidia
+    assert env["__NV_PRIME_RENDER_OFFLOAD"] == "1"
+    assert env["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
+
+
+def test_apply_openxr_vulkan_environment_matches_legacy_without_nvidia(
+    tmp_path, monkeypatch
+):
+    directory = _make_icd_dir(tmp_path)
+    monkeypatch.setattr(stack_module, "_VULKAN_ICD_DIRS", (directory,))
+    monkeypatch.setattr(stack_module, "_opengl_vendor", lambda: "intel")
+    monkeypatch.setattr(stack_module, "_nvidia_gpu_present", lambda: False)
+    env = {}
+    assert stack_module.apply_openxr_vulkan_environment(env) == str(
+        directory / "intel_icd.json"
+    )
+    assert env == {"VK_DRIVER_FILES": str(directory / "intel_icd.json")}
+
+    monkeypatch.setattr(stack_module, "choose_vulkan_icd", lambda: None)
+    empty = {}
+    assert stack_module.apply_openxr_vulkan_environment(empty) == ""
+    assert empty == {}

@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Optional
 
 from . import __version__
-from .config import AppConfig, load_config, save_config, validate_config
+from .config import (
+    AppConfig,
+    config_dir_for,
+    load_config,
+    save_config,
+    validate_config,
+)
 from .runtime import Runtime
 
 LOGGER = logging.getLogger(__name__)
@@ -87,6 +93,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--print-vulkan-icd",
         action="store_true",
         help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--print-openxr-vulkan-icd",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--list-xr-apps",
+        action="store_true",
+        help="list discovered XR applications that can be launched",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON for --list-xr-apps",
+    )
+    parser.add_argument(
+        "--launch-xr",
+        metavar="APP",
+        nargs=argparse.REMAINDER,
+        help=(
+            "launch any OpenXR application by installed app ID/name or a "
+            "freeform command; runtime, shim and Vulkan environment are set up "
+            "automatically"
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -368,6 +399,134 @@ def run_gui(runtime: Runtime, start_tracking: bool) -> int:
         runtime.stop()
 
 
+def run_list_xr_apps(as_json: bool = False) -> int:
+    from . import xr_apps
+
+    apps = xr_apps.discover_xr_applications()
+    if as_json:
+        print(
+            json.dumps(
+                {"applications": [item.to_dict() for item in apps]}, indent=2
+            )
+        )
+    elif apps:
+        print(xr_apps.format_application_list(apps))
+    else:
+        print(
+            "No XR applications found. Entries with X-XR-Plugin=true in "
+            "~/.local/share/applications or /usr/share/applications appear here.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _resolve_cli_xr_command(tokens: list[str]) -> tuple[str, ...]:
+    from . import xr_apps
+
+    values = list(tokens)
+    if values and values[0] == "--":
+        values = values[1:]
+    if not values:
+        raise xr_apps.XRLaunchError(
+            "usage: openvrcardboard --launch-xr APP [arguments...]"
+        )
+    if len(values) == 1 and any(char.isspace() for char in values[0]):
+        # A quoted freeform command (``--launch-xr "app --flag"``) arrives as
+        # one token; resolve/split it like any other command line.
+        command, app = xr_apps.resolve_launch_target(values[0])
+        if app is not None:
+            base = app.command
+            if command[: len(base)] == base:
+                return _merge_plugin_args(app, command[len(base) :])
+        return command
+    first = values[0]
+    app = None if "/" in first else xr_apps.find_xr_application(first)
+    if app is None:
+        return tuple(values)
+    if len(values) == 1:
+        return tuple(app.command)
+    return _merge_plugin_args(app, values[1:])
+
+
+def _merge_plugin_args(
+    app, extra: list[str] | tuple[str, ...]
+) -> tuple[str, ...]:
+    merged = list(app.command)
+    for argument in extra:
+        # Avoid duplicating flags already supplied by the desktop entry's
+        # plugin command (for example the ``--openxr`` launch mode).
+        if argument in app.command[1:] and argument in merged:
+            continue
+        merged.append(argument)
+    return tuple(merged)
+
+
+def run_xr_launch(
+    tokens: list[str], config: AppConfig, config_path: Optional[Path]
+) -> int:
+    from . import openxr as openxr_module
+    from . import xr_apps
+
+    command = _resolve_cli_xr_command(tokens)
+    if not config.openxr.enabled:
+        print(
+            "OpenXR is disabled in Settings → OpenXR; enable it before "
+            "launching XR applications.",
+            file=sys.stderr,
+        )
+        return 2
+    remote_open = openxr_module._port_is_open(
+        config.openxr.remote_host, config.openxr.remote_port
+    )
+    capture_open = openxr_module._port_is_open(
+        config.openxr.capture_host, config.openxr.capture_port
+    )
+    if remote_open and capture_open:
+        try:
+            state_path = (
+                config_dir_for(config_path) / "integration.json"
+                if config_path is not None
+                else None
+            )
+            env = xr_apps.build_openxr_environment(
+                config, state_path=state_path
+            )
+            result = xr_apps.launch_xr_application(
+                command, env=env, state_path=state_path, wait=True
+            )
+            return result if isinstance(result, int) else 0
+        except xr_apps.XRLaunchError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    runtime = Runtime(config, config_path)
+    for warning in runtime.warnings:
+        LOGGER.info("%s", warning)
+    try:
+        problems = runtime.start(start_tracking=True)
+        for problem in problems:
+            print(f"warning: {problem}", file=sys.stderr)
+        service = runtime.openxr.service.stats()
+        if service.last_error:
+            raise xr_apps.XRLaunchError(
+                f"OpenXR runtime service failed to start: {service.last_error}"
+            )
+        for problem in problems:
+            if "OpenXR" in problem or "tracking" in problem:
+                raise xr_apps.XRLaunchError(problem)
+        process = runtime.launch_xr_application(command)
+        if isinstance(process, int):
+            return process
+        return int(process.wait())
+    except xr_apps.XRLaunchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        runtime.stop()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -381,12 +540,31 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(icd)
         return 0
 
+    if args.print_openxr_vulkan_icd:
+        import os as _os
+
+        from .openxr_stack import apply_openxr_vulkan_environment
+
+        probe_env: dict[str, str] = {}
+        if _os.environ.get("VK_DRIVER_FILES"):
+            probe_env["VK_DRIVER_FILES"] = _os.environ["VK_DRIVER_FILES"]
+        selected = apply_openxr_vulkan_environment(probe_env)
+        if selected:
+            print(selected)
+        return 0
+
+    if args.list_xr_apps:
+        return run_list_xr_apps(args.json)
+
     if args.self_test:
         return run_self_test()
 
     config_path = Path(args.config).expanduser() if args.config else None
     config, warnings = load_config(config_path)
     apply_overrides(config, args)
+
+    if args.launch_xr is not None:
+        return run_xr_launch(args.launch_xr, config, config_path)
 
     for warning in warnings:
         LOGGER.warning("%s", warning)

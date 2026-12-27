@@ -108,6 +108,8 @@ for required in \
     bin/monado-service \
     bin/openxr-example \
     lib/libopenxr_monado.so \
+    lib/libmonado.so.25 \
+    lib/libmonado-real.so.25 \
     lib/libovrc_xr_capture.so \
     share/openxr/1/openxr_monado.json; do
     if [ ! -e "${STAGING}/${required}" ]; then
@@ -128,3 +130,4 @@ echo "  runtime manifest : ${PREFIX}/share/openxr/1/openxr_monado.json"
 echo "  service          : ${PREFIX}/bin/monado-service"
 echo "  example          : ${PREFIX}/bin/openxr-example"
 echo "  capture shim     : ${PREFIX}/lib/libovrc_xr_capture.so"
+echo "  libmonado compat : ${PREFIX}/lib/libmonado.so.25"

@@ -535,8 +535,12 @@ def evaluate_setup(
                     state=SETUP_STATE_OK,
                     summary="Print-ready 15-marker layout configured "
                     f"({cfg.camera.dictionary})",
-                    guidance="Print the HMD/controller boards at 100% / actual "
-                    "size and measure the printed scale before first use. "
+                    guidance="Print the HMD, left-controller and right-controller "
+                    "boards at 100% / actual size and measure the printed scale "
+                    "before first use. The left and right boards drive both "
+                    "controllers independently in 6DoF; marker IDs start at "
+                    f"{cfg.tracking.left_marker_id} (left) and "
+                    f"{cfg.tracking.right_marker_id} (right). "
                     f"Calibration target: {cfg.camera.calibration_board_cols}×"
                     f"{cfg.camera.calibration_board_rows} inner corners, "
                     f"{cfg.camera.calibration_square_mm:g} mm squares.",
@@ -819,7 +823,10 @@ def evaluate_setup(
                 title="Gamepad controllers",
                 state=SETUP_STATE_INFO,
                 summary="Gamepad emulation is off",
-                guidance="Markers, hands and the phone still work without gamepads.",
+                guidance="Marker boards and the phone still provide poses "
+                "without gamepads, and hand tracking can supply pinch "
+                "trigger/grip. Enable gamepad emulation for sticks, face "
+                "buttons, triggers, grip and haptics.",
                 action="settings_gamepad",
                 action_label="Gamepad settings…",
             )
@@ -866,8 +873,11 @@ def evaluate_setup(
                     title="Gamepad controllers",
                     state=SETUP_STATE_INFO,
                     summary="Optional — no Xbox-style pads detected",
-                    guidance="Connect one pad per hand, or use hand/marker "
-                    "tracking without gamepads.",
+                    guidance="Marker boards already track both controllers in "
+                    "6DoF. Connect one Xbox-style pad per hand for sticks, "
+                    "buttons, triggers, grip and haptics; they pair with the "
+                    "marker-tracked left and right controllers. Hand tracking "
+                    "can supply pinch trigger/grip without pads.",
                     action="settings_gamepad",
                     action_label="Gamepad settings…",
                 )

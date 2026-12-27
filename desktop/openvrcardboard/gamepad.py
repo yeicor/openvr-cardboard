@@ -166,6 +166,10 @@ def synthetic_gamepad_state(elapsed: float, side: str) -> dict:
     grip = 0.7 if 5.4 <= local <= 5.9 else 0.0
 
     pressed: set[str] = set()
+    if 0.2 <= local <= 0.4:
+        pressed.add("left_stick")
+    if 2.45 <= local <= 2.7:
+        pressed.add("guide")
     if 2.8 <= local <= 3.3:
         pressed.add("a")
     if 6.2 <= local <= 6.6:
@@ -176,6 +180,8 @@ def synthetic_gamepad_state(elapsed: float, side: str) -> dict:
         pressed.add("y")
     if 5.4 <= local <= 5.9:
         pressed.add("left_shoulder" if side == "left" else "right_shoulder")
+    if 6.55 <= local <= 7.35:
+        pressed.add("right_stick")
     if 7.0 <= local <= 7.3:
         pressed.add("dpad_left" if side == "left" else "dpad_right")
     if 4.4 <= local <= 4.6:

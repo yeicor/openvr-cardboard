@@ -667,3 +667,38 @@ def test_evaluate_setup_connected_phone_ok_with_discovery_disabled(tmp_path):
     assert phone is not None
     assert phone.state == SETUP_STATE_WARN
     assert "discovery is disabled" in phone.summary
+
+
+def test_evaluate_setup_marker_controller_guidance_is_generic(tmp_path):
+    config = _quiet_config()
+    config.tracking.markers_enabled = True
+    config.gamepad.enabled = True
+    config.phone.discovery_enabled = False
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+    )
+    item_ids = [item.id for item in report.items]
+    assert item_ids == [
+        "camera",
+        "calibration",
+        "boards",
+        "phone",
+        "phone_video",
+        "gamepads",
+    ]
+    boards = report.item("boards")
+    assert boards is not None and boards.state == SETUP_STATE_OK
+    assert "left-controller" in boards.guidance
+    assert "right-controller" in boards.guidance
+    assert str(config.tracking.left_marker_id) in boards.guidance
+    assert str(config.tracking.right_marker_id) in boards.guidance
+
+    gamepads = report.item("gamepads")
+    assert gamepads is not None and gamepads.state == SETUP_STATE_INFO
+    assert "Marker boards" in gamepads.guidance
+    assert "Xbox-style pad per hand" in gamepads.guidance
+    assert "6DoF" in gamepads.guidance

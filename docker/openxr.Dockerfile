@@ -58,6 +58,7 @@ WORKDIR /source
 
 COPY scripts/build-openxr.sh scripts/make-openxr-portable.sh /source/scripts/
 COPY shim/openxr_capture_shim.c /source/shim/openxr_capture_shim.c
+COPY shim/monado_reference_space_compat.c /source/shim/monado_reference_space_compat.c
 
 RUN chmod +x /source/scripts/build-openxr.sh /source/scripts/make-openxr-portable.sh \
     && /source/scripts/build-openxr.sh --prefix /opt/openxr --jobs "${JOBS}" \

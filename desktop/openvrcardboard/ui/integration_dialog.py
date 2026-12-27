@@ -16,6 +16,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -67,7 +68,9 @@ class IntegrationDialog(QDialog):
         self.setWindowTitle("SteamVR & OpenXR integration")
         self.resize(780, 680)
         self.setMinimumSize(640, 520)
+        self._xr_apps: list = []
         self._build_ui()
+        self._refresh_xr_apps()
 
         self.operation_finished.connect(self._on_operation_finished)
         self._refresh()
@@ -148,6 +151,38 @@ class IntegrationDialog(QDialog):
         files_card.add_widget(self._status_row("Bundled files", self.bundled_status))
         files_card.add_widget(self._status_row("Live link", self.connectivity_status))
         layout.addWidget(files_card)
+
+        xr_card = SectionCard(
+            "XR applications",
+            "Launch any installed OpenXR application with the same runtime, "
+            "capture shim and Vulkan setup. Applications that declare "
+            "X-XR-Plugin=true in a desktop entry appear here automatically.",
+        )
+        self.xr_app_combo = QComboBox()
+        self.xr_app_combo.setMinimumWidth(260)
+        self.xr_refresh_button = QPushButton("Scan")
+        self.xr_refresh_button.clicked.connect(self._refresh_xr_apps)
+        self.xr_launch_button = QPushButton("Launch")
+        self.xr_launch_button.setProperty("variant", "primary")
+        self.xr_launch_button.clicked.connect(self._launch_xr_app)
+        xr_row = QHBoxLayout()
+        xr_row.setContentsMargins(0, 0, 0, 0)
+        xr_row.setSpacing(8)
+        xr_row.addWidget(self.xr_app_combo, 1)
+        xr_row.addWidget(self.xr_refresh_button)
+        xr_row.addWidget(self.xr_launch_button)
+        xr_card.add_widget(
+            self._labelled_row(
+                "OpenXR application",
+                "Discovered from installed desktop entries, or launch any "
+                "command with: openvrcardboard --launch-xr <command>.",
+                xr_row,
+            )
+        )
+        self.xr_app_status = self._status_label("")
+        self.xr_app_status.setObjectName("settingDescription")
+        xr_card.add_widget(self.xr_app_status)
+        layout.addWidget(xr_card)
 
         location_card = SectionCard(
             "Installation options",
@@ -549,6 +584,79 @@ class IntegrationDialog(QDialog):
                 LOGGER.debug("runtime setup invalidation failed", exc_info=True)
 
     # ------------------------------------------------------------------
+    # Generic XR applications
+    # ------------------------------------------------------------------
+    def _refresh_xr_apps(self) -> None:
+        from .. import xr_apps
+
+        selected = self.xr_app_combo.currentData()
+        selected_id = getattr(selected, "id", "") if selected is not None else ""
+        try:
+            apps = xr_apps.discover_xr_applications()
+        except Exception as exc:  # pragma: no cover - defensive
+            # Keep the previous list usable if a rescan fails.
+            self.xr_app_status.setText(f"Could not scan XR applications: {exc}")
+            self._update_action_buttons()
+            return
+        self._xr_apps = list(apps)
+        self.xr_app_combo.clear()
+        for app in self._xr_apps:
+            self.xr_app_combo.addItem(app.name, app)
+        if selected_id:
+            for index in range(self.xr_app_combo.count()):
+                item = self.xr_app_combo.itemData(index)
+                if getattr(item, "id", "") == selected_id:
+                    self.xr_app_combo.setCurrentIndex(index)
+                    break
+        if self._xr_apps:
+            self.xr_app_status.setText(
+                f"{len(self._xr_apps)} XR application(s) ready to launch."
+            )
+        else:
+            self.xr_app_status.setText(
+                "No XR applications detected yet. Install an application that "
+                "registers an X-XR-Plugin desktop entry or use the CLI launcher."
+            )
+        self._update_action_buttons()
+
+    def _launch_xr_app(self) -> None:
+        if self._busy:
+            return
+        app = self.xr_app_combo.currentData()
+        if app is None:
+            self._show_result(
+                "No XR application selected. Install one or use the CLI "
+                "--launch-xr command.",
+                "warn",
+            )
+            return
+        from .. import xr_apps
+
+        try:
+            if self._runtime is not None and hasattr(
+                self._runtime, "launch_xr_application"
+            ):
+                result = self._runtime.launch_xr_application(app)
+            else:
+                result = xr_apps.launch_xr_application(
+                    app, config=self.config, state_path=self.state_path
+                )
+        except Exception as exc:
+            self._show_result(f"Could not launch {app.name}: {exc}", "error")
+            self.xr_app_status.setText(str(exc))
+            return
+        if isinstance(result, int):
+            self.xr_app_status.setText(
+                f"{app.name} finished with exit code {result}."
+            )
+        else:
+            pid = getattr(result, "pid", 0)
+            self.xr_app_status.setText(
+                f"{app.name} launched" + (f" (pid {pid})." if pid else ".")
+            )
+        self._show_result(f"Launched {app.name}.", "ok")
+
+    # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
     def _browse_steamvr(self) -> None:
@@ -568,6 +676,8 @@ class IntegrationDialog(QDialog):
             self.refresh_button,
             self.browse_button,
             self.close_button,
+            self.xr_refresh_button,
+            self.xr_launch_button,
         ):
             button.setEnabled(not busy)
         self.steamvr_path.setEnabled(not busy)
@@ -622,6 +732,10 @@ class IntegrationDialog(QDialog):
         self.openxr_button.setEnabled(
             not self._busy and bool(self._openxr_action_mode)
         )
+        if hasattr(self, "xr_launch_button"):
+            self.xr_launch_button.setEnabled(
+                not self._busy and bool(getattr(self, "_xr_apps", []))
+            )
 
     def _openxr_action_clicked(self) -> None:
         if self._busy:

@@ -553,9 +553,24 @@ OpenXR runtime, and the native driver supplies the devices to both OpenXR and
 SteamVR applications. Run `openxr-example.exe` from the packaged
 `openxr-simple-example-windows-x64.zip`.
 
+Launch any OpenXR application from the integration manager's **XR
+applications** card (installed desktop entries with `X-XR-Plugin=true` are
+discovered automatically) or from the CLI:
+
+```bash
+openvrcardboard --list-xr-apps
+openvrcardboard --launch-xr APP [args...]
+openvrcardboard --launch-xr "/path/to/openxr-application --flag"
+```
+
+Both marker controller boards are tracked independently, so an application
+sees two full 6DoF controllers. One gamepad per hand supplies triggers, grips,
+sticks, trackpad clicks, buttons and per-hand haptics; A/B clicks also report as
+touch for touch-modifier bindings.
+
 To stream another OpenXR application's rendered eyes to the phone, start the
-app with `phone.capture_source` set to `openxr` and launch the application
-through the wrapper:
+app with `phone.capture_source` set to `openxr`; the launcher above (or the
+packaged wrapper below) configures the runtime, capture shim and Vulkan:
 
 ```bash
 # Linux portable

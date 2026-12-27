@@ -28,8 +28,10 @@
 
 #define _GNU_SOURCE
 #define XR_USE_GRAPHICS_API_OPENGL 1
+#define XR_USE_GRAPHICS_API_VULKAN 1
 
 #include <openxr/openxr.h>
+#include <vulkan/vulkan.h>
 #include <openxr/openxr_platform.h>
 
 #include <arpa/inet.h>
@@ -72,6 +74,7 @@ typedef int GLsizei;
 #define GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
 
 #define MAX_SWAPCHAINS 16
+#define MAX_SESSIONS 8
 #define MAX_ACTIONS 128
 #define MAX_PATHS 512
 #define MAX_FRAMES 3
@@ -80,14 +83,44 @@ typedef int GLsizei;
 #define FRAME_HEADER_SIZE 12
 #define FRAME_PAYLOAD_HEADER 20
 
+struct vk_context
+{
+	VkDevice device;
+	VkQueue queue;
+	uint32_t queue_family;
+	VkCommandPool command_pool;
+	VkCommandBuffer command_buffer;
+	VkFence fence;
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	VkDeviceSize capacity;
+	int ready;
+};
+
+struct session_info
+{
+	XrSession handle;
+	int graphics_api; /* 0 unknown, 1 OpenGL, 2 Vulkan */
+	VkInstance instance;
+	VkPhysicalDevice physical_device;
+	VkDevice device;
+	uint32_t queue_family;
+	uint32_t queue_index;
+	struct vk_context vk;
+};
+
 struct swapchain_info
 {
 	XrSwapchain handle;
+	XrSession session;
 	uint32_t width;
 	uint32_t height;
 	uint32_t count;
 	uint32_t last_index;
+	uint32_t format;
 	GLuint *textures;
+	VkImage *images;
+	int is_vulkan;
 	int last_valid;
 };
 
@@ -95,6 +128,9 @@ struct action_info
 {
 	XrAction handle;
 	char name[XR_MAX_ACTION_NAME_SIZE];
+	char hand[8];
+	double last_debug_time;
+	float last_debug_value;
 };
 
 struct path_info
@@ -141,6 +177,10 @@ static int g_debug;
 static struct swapchain_info g_swapchains[MAX_SWAPCHAINS];
 static int g_swapchain_count;
 
+static struct session_info g_sessions[MAX_SESSIONS];
+static int g_session_count;
+static pthread_mutex_t g_vk_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static struct action_info g_actions[MAX_ACTIONS];
 static int g_action_count;
 
@@ -170,6 +210,42 @@ static PFN_glPixelStorei p_glPixelStorei;
 static PFN_glBindTexture p_glBindTexture;
 static PFN_glBindBuffer p_glBindBuffer;
 
+struct vk_api
+{
+	void *lib;
+	PFN_vkGetDeviceQueue get_device_queue;
+	PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties;
+	PFN_vkCreateCommandPool create_command_pool;
+	PFN_vkDestroyCommandPool destroy_command_pool;
+	PFN_vkAllocateCommandBuffers allocate_command_buffers;
+	PFN_vkResetCommandBuffer reset_command_buffer;
+	PFN_vkBeginCommandBuffer begin_command_buffer;
+	PFN_vkEndCommandBuffer end_command_buffer;
+	PFN_vkCmdPipelineBarrier cmd_pipeline_barrier;
+	PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer;
+	PFN_vkCreateBuffer create_buffer;
+	PFN_vkDestroyBuffer destroy_buffer;
+	PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements;
+	PFN_vkAllocateMemory allocate_memory;
+	PFN_vkFreeMemory free_memory;
+	PFN_vkMapMemory map_memory;
+	PFN_vkUnmapMemory unmap_memory;
+	PFN_vkBindBufferMemory bind_buffer_memory;
+	PFN_vkCreateFence create_fence;
+	PFN_vkDestroyFence destroy_fence;
+	PFN_vkWaitForFences wait_for_fences;
+	PFN_vkResetFences reset_fences;
+	PFN_vkQueueSubmit queue_submit;
+	PFN_vkQueueWaitIdle queue_wait_idle;
+};
+
+static struct vk_api g_vk;
+static int g_vk_attempted;
+static int g_vk_available;
+
+static XrResult (*real_xrGetInstanceProcAddr)(XrInstance, const char *, PFN_xrVoidFunction *);
+static XrResult (*real_xrCreateSession)(XrInstance, const XrSessionCreateInfo *, XrSession *);
+static XrResult (*real_xrDestroySession)(XrSession);
 static XrResult (*real_xrCreateSwapchain)(XrSession, const XrSwapchainCreateInfo *, XrSwapchain *);
 static XrResult (*real_xrDestroySwapchain)(XrSwapchain);
 static XrResult (*real_xrEnumerateSwapchainImages)(XrSwapchain, uint32_t, uint32_t *,
@@ -183,6 +259,14 @@ static XrResult (*real_xrGetActionStateFloat)(XrSession, const XrActionStateGetI
                                               XrActionStateFloat *);
 static XrResult (*real_xrApplyHapticFeedback)(XrSession, const XrHapticActionInfo *,
                                               const XrHapticBaseHeader *);
+static XrResult (*real_xrSuggestInteractionProfileBindings)(
+    XrInstance, const XrInteractionProfileSuggestedBinding *);
+static XrResult (*real_xrGetCurrentInteractionProfile)(
+    XrSession, XrPath, XrInteractionProfileState *);
+static XrResult (*real_xrGetActionStateBoolean)(
+    XrSession, const XrActionStateGetInfo *, XrActionStateBoolean *);
+static XrResult (*real_xrGetActionStateVector2f)(
+    XrSession, const XrActionStateGetInfo *, XrActionStateVector2f *);
 
 static double
 now_seconds(void)
@@ -203,6 +287,15 @@ static void *
 load_next_symbol(const char *name)
 {
 	void *symbol = dlsym(RTLD_NEXT, name);
+	if (symbol == NULL) {
+		void *loader = dlopen("libopenxr_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+		if (loader == NULL) {
+			loader = dlopen("libopenxr_loader.so.1", RTLD_LAZY);
+		}
+		if (loader != NULL) {
+			symbol = dlsym(loader, name);
+		}
+	}
 	if (symbol == NULL) {
 		char buffer[256];
 		snprintf(buffer, sizeof(buffer), "missing OpenXR symbol %s", name);
@@ -238,6 +331,68 @@ load_gl_symbols(void)
 		shim_log("libGL is missing texture readback entry points");
 		p_glGetTexImage = NULL;
 	}
+}
+
+static int
+load_vulkan_symbols(void)
+{
+	if (g_vk_attempted) {
+		return g_vk_available;
+	}
+	g_vk_attempted = 1;
+	g_vk.lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
+	if (g_vk.lib == NULL) {
+		g_vk.lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+	}
+	if (g_vk.lib == NULL) {
+		if (g_debug) {
+			shim_log("could not open libvulkan.so.1; Vulkan capture disabled");
+		}
+		return 0;
+	}
+	int ok = 1;
+#define LOAD_VK(name, field, type)                                                  \
+	do {                                                                         \
+		g_vk.field = (type)dlsym(g_vk.lib, name);                              \
+		if (g_vk.field == NULL) {                                              \
+			if (g_debug) {                                                    \
+				fprintf(stderr, "[ovrc-shim] missing Vulkan symbol %s\n", name); \
+			}                                                                 \
+			ok = 0;                                                             \
+		}                                                                      \
+	} while (0)
+	LOAD_VK("vkGetDeviceQueue", get_device_queue, PFN_vkGetDeviceQueue);
+	LOAD_VK("vkGetPhysicalDeviceMemoryProperties", get_physical_device_memory_properties,
+	        PFN_vkGetPhysicalDeviceMemoryProperties);
+	LOAD_VK("vkCreateCommandPool", create_command_pool, PFN_vkCreateCommandPool);
+	LOAD_VK("vkDestroyCommandPool", destroy_command_pool, PFN_vkDestroyCommandPool);
+	LOAD_VK("vkAllocateCommandBuffers", allocate_command_buffers, PFN_vkAllocateCommandBuffers);
+	LOAD_VK("vkResetCommandBuffer", reset_command_buffer, PFN_vkResetCommandBuffer);
+	LOAD_VK("vkBeginCommandBuffer", begin_command_buffer, PFN_vkBeginCommandBuffer);
+	LOAD_VK("vkEndCommandBuffer", end_command_buffer, PFN_vkEndCommandBuffer);
+	LOAD_VK("vkCmdPipelineBarrier", cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier);
+	LOAD_VK("vkCmdCopyImageToBuffer", cmd_copy_image_to_buffer, PFN_vkCmdCopyImageToBuffer);
+	LOAD_VK("vkCreateBuffer", create_buffer, PFN_vkCreateBuffer);
+	LOAD_VK("vkDestroyBuffer", destroy_buffer, PFN_vkDestroyBuffer);
+	LOAD_VK("vkGetBufferMemoryRequirements", get_buffer_memory_requirements,
+	        PFN_vkGetBufferMemoryRequirements);
+	LOAD_VK("vkAllocateMemory", allocate_memory, PFN_vkAllocateMemory);
+	LOAD_VK("vkFreeMemory", free_memory, PFN_vkFreeMemory);
+	LOAD_VK("vkMapMemory", map_memory, PFN_vkMapMemory);
+	LOAD_VK("vkUnmapMemory", unmap_memory, PFN_vkUnmapMemory);
+	LOAD_VK("vkBindBufferMemory", bind_buffer_memory, PFN_vkBindBufferMemory);
+	LOAD_VK("vkCreateFence", create_fence, PFN_vkCreateFence);
+	LOAD_VK("vkDestroyFence", destroy_fence, PFN_vkDestroyFence);
+	LOAD_VK("vkWaitForFences", wait_for_fences, PFN_vkWaitForFences);
+	LOAD_VK("vkResetFences", reset_fences, PFN_vkResetFences);
+	LOAD_VK("vkQueueSubmit", queue_submit, PFN_vkQueueSubmit);
+	LOAD_VK("vkQueueWaitIdle", queue_wait_idle, PFN_vkQueueWaitIdle);
+#undef LOAD_VK
+	g_vk_available = ok;
+	if (!ok) {
+		shim_log("Vulkan capture disabled: Vulkan loader entry points are incomplete");
+	}
+	return g_vk_available;
 }
 
 static void
@@ -563,6 +718,13 @@ initialize_once(void)
 	read_environment();
 	g_started_at = now_seconds();
 
+	real_xrGetInstanceProcAddr =
+	    (XrResult(*)(XrInstance, const char *, PFN_xrVoidFunction *))
+	        load_next_symbol("xrGetInstanceProcAddr");
+	real_xrCreateSession =
+	    (XrResult(*)(XrInstance, const XrSessionCreateInfo *, XrSession *))
+	        load_next_symbol("xrCreateSession");
+	real_xrDestroySession = (XrResult(*)(XrSession))load_next_symbol("xrDestroySession");
 	real_xrCreateSwapchain = (XrResult(*)(XrSession, const XrSwapchainCreateInfo *, XrSwapchain *))
 	    load_next_symbol("xrCreateSwapchain");
 	real_xrDestroySwapchain = (XrResult(*)(XrSwapchain))load_next_symbol("xrDestroySwapchain");
@@ -584,14 +746,95 @@ initialize_once(void)
 	real_xrApplyHapticFeedback =
 	    (XrResult(*)(XrSession, const XrHapticActionInfo *, const XrHapticBaseHeader *))
 	        load_next_symbol("xrApplyHapticFeedback");
+	real_xrSuggestInteractionProfileBindings =
+	    (XrResult(*)(XrInstance, const XrInteractionProfileSuggestedBinding *))
+	        load_next_symbol("xrSuggestInteractionProfileBindings");
+	real_xrGetCurrentInteractionProfile =
+	    (XrResult(*)(XrSession, XrPath, XrInteractionProfileState *))
+	        load_next_symbol("xrGetCurrentInteractionProfile");
+	real_xrGetActionStateBoolean =
+	    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateBoolean *))
+	        load_next_symbol("xrGetActionStateBoolean");
+	real_xrGetActionStateVector2f =
+	    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateVector2f *))
+	        load_next_symbol("xrGetActionStateVector2f");
 
 	load_gl_symbols();
+	load_vulkan_symbols();
 
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, sender_main, NULL) == 0) {
 		pthread_detach(thread);
 	}
 	shim_log("OpenXR capture shim active");
+}
+
+static struct session_info *
+find_session_locked(XrSession handle)
+{
+	for (int i = 0; i < g_session_count; i++) {
+		if (g_sessions[i].handle == handle) {
+			return &g_sessions[i];
+		}
+	}
+	return NULL;
+}
+
+static struct session_info *
+add_session_locked(XrSession handle)
+{
+	struct session_info *info = find_session_locked(handle);
+	if (info != NULL) {
+		return info;
+	}
+	if (g_session_count >= MAX_SESSIONS) {
+		return NULL;
+	}
+	info = &g_sessions[g_session_count++];
+	memset(info, 0, sizeof(*info));
+	info->handle = handle;
+	return info;
+}
+
+static void
+destroy_vk_context_locked(struct vk_context *ctx);
+
+static void
+remove_session_locked(XrSession handle)
+{
+	for (int i = 0; i < g_session_count; i++) {
+		if (g_sessions[i].handle != handle) {
+			continue;
+		}
+		destroy_vk_context_locked(&g_sessions[i].vk);
+		g_sessions[i] = g_sessions[g_session_count - 1];
+		g_session_count--;
+		return;
+	}
+}
+
+static void
+destroy_vk_context_locked(struct vk_context *ctx)
+{
+	if (!ctx->ready) {
+		memset(ctx, 0, sizeof(*ctx));
+		return;
+	}
+	if (g_vk_available) {
+		if (ctx->fence != VK_NULL_HANDLE) {
+			g_vk.destroy_fence(ctx->device, ctx->fence, NULL);
+		}
+		if (ctx->buffer != VK_NULL_HANDLE) {
+			g_vk.destroy_buffer(ctx->device, ctx->buffer, NULL);
+		}
+		if (ctx->memory != VK_NULL_HANDLE) {
+			g_vk.free_memory(ctx->device, ctx->memory, NULL);
+		}
+		if (ctx->command_pool != VK_NULL_HANDLE) {
+			g_vk.destroy_command_pool(ctx->device, ctx->command_pool, NULL);
+		}
+	}
+	memset(ctx, 0, sizeof(*ctx));
 }
 
 static struct swapchain_info *
@@ -606,12 +849,16 @@ find_swapchain(XrSwapchain handle)
 }
 
 static struct swapchain_info *
-add_swapchain(XrSwapchain handle, uint32_t width, uint32_t height)
+add_swapchain(XrSwapchain handle, XrSession session, uint32_t width, uint32_t height,
+              uint32_t format, int is_vulkan)
 {
 	struct swapchain_info *info = find_swapchain(handle);
 	if (info != NULL) {
+		info->session = session;
 		info->width = width;
 		info->height = height;
+		info->format = format;
+		info->is_vulkan = is_vulkan;
 		return info;
 	}
 	if (g_swapchain_count >= MAX_SWAPCHAINS) {
@@ -620,8 +867,11 @@ add_swapchain(XrSwapchain handle, uint32_t width, uint32_t height)
 	info = &g_swapchains[g_swapchain_count++];
 	memset(info, 0, sizeof(*info));
 	info->handle = handle;
+	info->session = session;
 	info->width = width;
 	info->height = height;
+	info->format = format;
+	info->is_vulkan = is_vulkan;
 	return info;
 }
 
@@ -633,6 +883,7 @@ remove_swapchain(XrSwapchain handle)
 			continue;
 		}
 		free(g_swapchains[i].textures);
+		free(g_swapchains[i].images);
 		g_swapchains[i] = g_swapchains[g_swapchain_count - 1];
 		g_swapchain_count--;
 		return;
@@ -667,6 +918,64 @@ hand_for_path(XrPath path)
 			return "right";
 		}
 		return "unknown";
+	}
+	return "unknown";
+}
+
+static int
+name_mentions(const char *name, const char *token)
+{
+	if (name == NULL || token == NULL) {
+		return 0;
+	}
+	size_t length = strlen(token);
+	for (const char *cursor = name; *cursor != '\0'; cursor++) {
+		int matched = 1;
+		for (size_t i = 0; i < length; i++) {
+			unsigned char left = (unsigned char)cursor[i];
+			if (left == '\0') {
+				matched = 0;
+				break;
+			}
+			if (left >= 'A' && left <= 'Z') {
+				left = (unsigned char)(left - 'A' + 'a');
+			}
+			unsigned char right = (unsigned char)token[i];
+			if (right >= 'A' && right <= 'Z') {
+				right = (unsigned char)(right - 'A' + 'a');
+			}
+			if (left != right) {
+				matched = 0;
+				break;
+			}
+		}
+		if (matched) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Resolve which hand an action targets. OpenXR apps commonly call
+ * xrApplyHapticFeedback with XR_NULL_PATH while each controller has its own
+ * vibration action, or rely on the action's suggested output binding. Check
+ * the explicit subaction path, the recorded binding path, and finally the
+ * action name so all of those patterns reach the right haptic device. */
+static const char *
+hand_for_action_locked(XrAction action)
+{
+	struct action_info *info = find_action(action);
+	if (info == NULL) {
+		return "unknown";
+	}
+	if (strcmp(info->hand, "left") == 0 || strcmp(info->hand, "right") == 0) {
+		return info->hand;
+	}
+	if (name_mentions(info->name, "left")) {
+		return "left";
+	}
+	if (name_mentions(info->name, "right")) {
+		return "right";
 	}
 	return "unknown";
 }
@@ -839,6 +1148,503 @@ read_texture_rgb(GLuint texture,
 	return 0;
 }
 
+static float
+vk_half_to_float(uint16_t value)
+{
+	uint32_t sign = (uint32_t)(value >> 15) << 31;
+	uint32_t exponent = (uint32_t)(value >> 10) & 0x1f;
+	uint32_t mantissa = (uint32_t)value & 0x03ff;
+	uint32_t bits;
+	if (exponent == 0) {
+		if (mantissa == 0) {
+			bits = sign;
+		} else {
+			exponent = 127 - 14;
+			while ((mantissa & 0x0400) == 0) {
+				mantissa <<= 1;
+				exponent--;
+			}
+			mantissa &= 0x03ff;
+			bits = sign | (exponent << 23) | (mantissa << 13);
+		}
+	} else if (exponent == 31) {
+		bits = sign | 0x7f800000u | (mantissa << 13);
+	} else {
+		bits = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
+	}
+	float result;
+	memcpy(&result, &bits, sizeof(result));
+	if (!isfinite(result)) {
+		return 0.0f;
+	}
+	return result;
+}
+
+static int
+vk_format_info(uint32_t format, int *bytes_per_pixel, int *is_bgra, int *is_srgb,
+               int *is_float)
+{
+	*is_bgra = 0;
+	*is_srgb = 0;
+	*is_float = 0;
+	switch (format) {
+	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_R8G8B8A8_SNORM:
+	case VK_FORMAT_R8G8B8A8_USCALED:
+	case VK_FORMAT_R8G8B8A8_SSCALED:
+	case VK_FORMAT_R8G8B8A8_UINT:
+	case VK_FORMAT_R8G8B8A8_SINT:
+		*bytes_per_pixel = 4;
+		return 0;
+	case VK_FORMAT_R8G8B8A8_SRGB:
+		*bytes_per_pixel = 4;
+		*is_srgb = 1;
+		return 0;
+	case VK_FORMAT_B8G8R8A8_UNORM:
+	case VK_FORMAT_B8G8R8A8_SNORM:
+	case VK_FORMAT_B8G8R8A8_USCALED:
+	case VK_FORMAT_B8G8R8A8_SSCALED:
+	case VK_FORMAT_B8G8R8A8_UINT:
+	case VK_FORMAT_B8G8R8A8_SINT:
+		*bytes_per_pixel = 4;
+		*is_bgra = 1;
+		return 0;
+	case VK_FORMAT_B8G8R8A8_SRGB:
+		*bytes_per_pixel = 4;
+		*is_bgra = 1;
+		*is_srgb = 1;
+		return 0;
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+		*bytes_per_pixel = 8;
+		*is_float = 1;
+		return 0;
+	case VK_FORMAT_R16G16B16A16_UNORM:
+	case VK_FORMAT_R16G16B16A16_SNORM:
+	case VK_FORMAT_R16G16B16A16_USCALED:
+	case VK_FORMAT_R16G16B16A16_SSCALED:
+	case VK_FORMAT_R16G16B16A16_UINT:
+	case VK_FORMAT_R16G16B16A16_SINT:
+		*bytes_per_pixel = 8;
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+static void
+vk_decode_pixel(const uint8_t *src, int bytes_per_pixel, int is_bgra, int is_float,
+                float rgb[3])
+{
+	if (is_float) {
+		uint16_t half[4];
+		memcpy(half, src, sizeof(half));
+		float r = vk_half_to_float(half[0]);
+		float g = vk_half_to_float(half[1]);
+		float b = vk_half_to_float(half[2]);
+		rgb[0] = r;
+		rgb[1] = g;
+		rgb[2] = b;
+		return;
+	}
+	if (bytes_per_pixel == 8) {
+		uint16_t channels[4];
+		memcpy(channels, src, sizeof(channels));
+		float r = (float)channels[0] / 65535.0f;
+		float g = (float)channels[1] / 65535.0f;
+		float b = (float)channels[2] / 65535.0f;
+		rgb[0] = r;
+		rgb[1] = g;
+		rgb[2] = b;
+		return;
+	}
+	if (is_bgra) {
+		rgb[0] = (float)src[2] / 255.0f;
+		rgb[1] = (float)src[1] / 255.0f;
+		rgb[2] = (float)src[0] / 255.0f;
+	} else {
+		rgb[0] = (float)src[0] / 255.0f;
+		rgb[1] = (float)src[1] / 255.0f;
+		rgb[2] = (float)src[2] / 255.0f;
+	}
+}
+
+static uint8_t
+vk_encode_channel(float value, int is_srgb, int is_float)
+{
+	if (!isfinite(value)) {
+		value = 0.0f;
+	}
+	if (value < 0.0f) {
+		value = 0.0f;
+	}
+	if (value > 1.0f) {
+		value = 1.0f;
+	}
+	if (is_srgb || !is_float) {
+		int index = (int)(value * 255.0f + 0.5f);
+		if (index < 0) {
+			index = 0;
+		}
+		if (index > 255) {
+			index = 255;
+		}
+		return is_srgb ? (uint8_t)index : g_gamma_lut[index];
+	}
+	float encoded = g_gamma > 0.0 ? powf(value, (float)(1.0 / g_gamma)) : value;
+	int index = (int)(encoded * 255.0f + 0.5f);
+	if (index < 0) {
+		index = 0;
+	}
+	if (index > 255) {
+		index = 255;
+	}
+	return (uint8_t)index;
+}
+
+static int
+ensure_vk_context_locked(struct session_info *session)
+{
+	struct vk_context *ctx = &session->vk;
+	if (ctx->ready) {
+		return 0;
+	}
+	if (session->graphics_api != 2 || session->device == VK_NULL_HANDLE) {
+		return -1;
+	}
+	if (!load_vulkan_symbols()) {
+		return -1;
+	}
+	ctx->device = session->device;
+	ctx->queue_family = session->queue_family;
+	g_vk.get_device_queue(ctx->device, session->queue_family, session->queue_index,
+	                      &ctx->queue);
+	if (ctx->queue == VK_NULL_HANDLE) {
+		shim_log("could not resolve the application's Vulkan queue");
+		memset(ctx, 0, sizeof(*ctx));
+		return -1;
+	}
+	VkCommandPoolCreateInfo pool_info = {0};
+	pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	pool_info.queueFamilyIndex = session->queue_family;
+	VkResult result =
+	    g_vk.create_command_pool(ctx->device, &pool_info, NULL, &ctx->command_pool);
+	if (result != VK_SUCCESS) {
+		shim_log("could not create Vulkan command pool for capture");
+		memset(ctx, 0, sizeof(*ctx));
+		return -1;
+	}
+	VkCommandBufferAllocateInfo buffer_info = {0};
+	buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	buffer_info.commandPool = ctx->command_pool;
+	buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	buffer_info.commandBufferCount = 1;
+	result = g_vk.allocate_command_buffers(ctx->device, &buffer_info, &ctx->command_buffer);
+	if (result != VK_SUCCESS) {
+		shim_log("could not allocate Vulkan command buffer for capture");
+		g_vk.destroy_command_pool(ctx->device, ctx->command_pool, NULL);
+		memset(ctx, 0, sizeof(*ctx));
+		return -1;
+	}
+	VkFenceCreateInfo fence_info = {0};
+	fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	result = g_vk.create_fence(ctx->device, &fence_info, NULL, &ctx->fence);
+	if (result != VK_SUCCESS) {
+		shim_log("could not create Vulkan fence for capture");
+		g_vk.destroy_command_pool(ctx->device, ctx->command_pool, NULL);
+		memset(ctx, 0, sizeof(*ctx));
+		return -1;
+	}
+	ctx->ready = 1;
+	return 0;
+}
+
+static int
+ensure_vk_buffer_locked(struct session_info *session, VkDeviceSize size)
+{
+	struct vk_context *ctx = &session->vk;
+	if (ctx->buffer != VK_NULL_HANDLE && ctx->capacity >= size) {
+		return 0;
+	}
+	if (ctx->buffer != VK_NULL_HANDLE) {
+		g_vk.destroy_buffer(ctx->device, ctx->buffer, NULL);
+		ctx->buffer = VK_NULL_HANDLE;
+	}
+	if (ctx->memory != VK_NULL_HANDLE) {
+		g_vk.free_memory(ctx->device, ctx->memory, NULL);
+		ctx->memory = VK_NULL_HANDLE;
+	}
+	ctx->capacity = 0;
+	VkBufferCreateInfo buffer_info = {0};
+	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buffer_info.size = size;
+	buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkResult result = g_vk.create_buffer(ctx->device, &buffer_info, NULL, &ctx->buffer);
+	if (result != VK_SUCCESS) {
+		shim_log("could not create Vulkan staging buffer for capture");
+		ctx->buffer = VK_NULL_HANDLE;
+		return -1;
+	}
+	VkMemoryRequirements requirements;
+	g_vk.get_buffer_memory_requirements(ctx->device, ctx->buffer, &requirements);
+	VkPhysicalDeviceMemoryProperties properties;
+	g_vk.get_physical_device_memory_properties(session->physical_device, &properties);
+	uint32_t memory_index = UINT32_MAX;
+	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
+		if ((requirements.memoryTypeBits & (1u << i)) != 0 &&
+		    (properties.memoryTypes[i].propertyFlags &
+		     (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+		        (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			memory_index = i;
+			break;
+		}
+	}
+	if (memory_index == UINT32_MAX) {
+		shim_log("no host-visible coherent Vulkan memory type for capture");
+		g_vk.destroy_buffer(ctx->device, ctx->buffer, NULL);
+		ctx->buffer = VK_NULL_HANDLE;
+		return -1;
+	}
+	VkMemoryAllocateInfo allocate_info = {0};
+	allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate_info.allocationSize = requirements.size;
+	allocate_info.memoryTypeIndex = memory_index;
+	result = g_vk.allocate_memory(ctx->device, &allocate_info, NULL, &ctx->memory);
+	if (result != VK_SUCCESS) {
+		shim_log("could not allocate Vulkan staging memory for capture");
+		g_vk.destroy_buffer(ctx->device, ctx->buffer, NULL);
+		ctx->buffer = VK_NULL_HANDLE;
+		ctx->memory = VK_NULL_HANDLE;
+		return -1;
+	}
+	result = g_vk.bind_buffer_memory(ctx->device, ctx->buffer, ctx->memory, 0);
+	if (result != VK_SUCCESS) {
+		shim_log("could not bind Vulkan staging memory for capture");
+		g_vk.free_memory(ctx->device, ctx->memory, NULL);
+		g_vk.destroy_buffer(ctx->device, ctx->buffer, NULL);
+		ctx->buffer = VK_NULL_HANDLE;
+		ctx->memory = VK_NULL_HANDLE;
+		return -1;
+	}
+	ctx->capacity = size;
+	return 0;
+}
+
+static int
+read_vulkan_image_rgb(const struct swapchain_info *info,
+                      uint32_t image_index,
+                      uint32_t array_index,
+                      uint8_t *out_rgb,
+                      int out_width,
+                      int out_height)
+{
+	int bytes_per_pixel = 4;
+	int is_bgra = 0;
+	int is_srgb = 0;
+	int is_float = 0;
+	if (info->is_vulkan == 0 || info->images == NULL || image_index >= info->count ||
+	    info->width == 0 || info->height == 0) {
+		return -1;
+	}
+	if (vk_format_info(info->format, &bytes_per_pixel, &is_bgra, &is_srgb, &is_float) != 0) {
+		if (g_debug) {
+			fprintf(stderr, "[ovrc-shim] unsupported Vulkan swapchain format %u\n",
+			        info->format);
+		}
+		return -1;
+	}
+	VkImage image = info->images[image_index];
+	if (image == VK_NULL_HANDLE) {
+		return -1;
+	}
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] vk read begin %ux%u fmt=%u index=%u\n",
+		        info->width, info->height, info->format, image_index);
+		fflush(stderr);
+	}
+
+	pthread_mutex_lock(&g_vk_lock);
+	struct session_info *session;
+	pthread_mutex_lock(&g_lock);
+	session = find_session_locked(info->session);
+	pthread_mutex_unlock(&g_lock);
+	if (session == NULL || ensure_vk_context_locked(session) != 0) {
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	struct vk_context *ctx = &session->vk;
+	VkDeviceSize size = (VkDeviceSize)info->width * info->height * (VkDeviceSize)bytes_per_pixel;
+	if (ensure_vk_buffer_locked(session, size) != 0) {
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	if (g_vk.reset_command_buffer(ctx->command_buffer, 0) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	VkCommandBufferBeginInfo begin_info = {0};
+	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (g_vk.begin_command_buffer(ctx->command_buffer, &begin_info) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	VkImageMemoryBarrier barrier = {0};
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = image;
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.baseArrayLayer = array_index;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.layerCount = 1;
+	g_vk.cmd_pipeline_barrier(ctx->command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+	                          &barrier);
+	VkBufferImageCopy copy_region = {0};
+	copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy_region.imageSubresource.baseArrayLayer = array_index;
+	copy_region.imageSubresource.layerCount = 1;
+	copy_region.imageExtent.width = info->width;
+	copy_region.imageExtent.height = info->height;
+	copy_region.imageExtent.depth = 1;
+	g_vk.cmd_copy_image_to_buffer(ctx->command_buffer, image,
+	                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ctx->buffer, 1,
+	                              &copy_region);
+	VkImageMemoryBarrier restore = barrier;
+	restore.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	restore.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	restore.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	g_vk.cmd_pipeline_barrier(ctx->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0,
+	                          NULL, 1, &restore);
+	if (g_vk.end_command_buffer(ctx->command_buffer) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	g_vk.reset_fences(ctx->device, 1, &ctx->fence);
+	VkSubmitInfo submit_info = {0};
+	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit_info.commandBufferCount = 1;
+	submit_info.pCommandBuffers = &ctx->command_buffer;
+	VkResult result = g_vk.queue_submit(ctx->queue, 1, &submit_info, ctx->fence);
+	if (result != VK_SUCCESS) {
+		if (g_debug) {
+			fprintf(stderr, "[ovrc-shim] Vulkan capture queue submit failed: %d\n",
+			        (int)result);
+		}
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] vk submit done, waiting fence\n");
+		fflush(stderr);
+	}
+	result = g_vk.wait_for_fences(ctx->device, 1, &ctx->fence, VK_TRUE, 2000000000ULL);
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] vk wait result=%d\n", (int)result);
+		fflush(stderr);
+	}
+	if (result != VK_SUCCESS) {
+		if (g_debug) {
+			fprintf(stderr, "[ovrc-shim] Vulkan capture fence wait failed: %d\n",
+			        (int)result);
+		}
+		g_vk.queue_wait_idle(ctx->queue);
+		g_vk.reset_fences(ctx->device, 1, &ctx->fence);
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	void *mapped = NULL;
+	result = g_vk.map_memory(ctx->device, ctx->memory, 0, size, 0, &mapped);
+	if (result != VK_SUCCESS || mapped == NULL) {
+		shim_log("could not map Vulkan staging buffer for capture");
+		pthread_mutex_unlock(&g_vk_lock);
+		return -1;
+	}
+	const uint8_t *source = (const uint8_t *)mapped;
+	const int source_width = (int)info->width;
+	const int source_height = (int)info->height;
+	if (source_width == out_width && source_height == out_height) {
+		for (int y = 0; y < out_height; y++) {
+			uint8_t *dst = out_rgb + (size_t)y * out_width * 3;
+			const uint8_t *src_row =
+			    source + (size_t)y * source_width * (size_t)bytes_per_pixel;
+			for (int x = 0; x < out_width; x++) {
+				float rgb[3];
+				vk_decode_pixel(src_row + (size_t)x * bytes_per_pixel,
+				                bytes_per_pixel, is_bgra, is_float, rgb);
+				dst[x * 3 + 0] = vk_encode_channel(rgb[0], is_srgb, is_float);
+				dst[x * 3 + 1] = vk_encode_channel(rgb[1], is_srgb, is_float);
+				dst[x * 3 + 2] = vk_encode_channel(rgb[2], is_srgb, is_float);
+			}
+		}
+	} else {
+		for (int y = 0; y < out_height; y++) {
+			float sy = ((float)y + 0.5f) * source_height / out_height - 0.5f;
+			if (sy < 0.0f) {
+				sy = 0.0f;
+			}
+			if (sy > source_height - 1.0f) {
+				sy = (float)(source_height - 1);
+			}
+			int y0 = (int)sy;
+			int y1 = y0 + 1 < source_height ? y0 + 1 : y0;
+			float fy = sy - (float)y0;
+			uint8_t *dst = out_rgb + (size_t)y * out_width * 3;
+			for (int x = 0; x < out_width; x++) {
+				float sx = ((float)x + 0.5f) * source_width / out_width - 0.5f;
+				if (sx < 0.0f) {
+					sx = 0.0f;
+				}
+				if (sx > source_width - 1.0f) {
+					sx = (float)(source_width - 1);
+				}
+				int x0 = (int)sx;
+				int x1 = x0 + 1 < source_width ? x0 + 1 : x0;
+				float fx = sx - (float)x0;
+				float rgb[3] = {0.0f, 0.0f, 0.0f};
+				for (int dy = 0; dy < 2; dy++) {
+					int yy = dy == 0 ? y0 : y1;
+					float wy = dy == 0 ? 1.0f - fy : fy;
+					for (int dx = 0; dx < 2; dx++) {
+						int xx = dx == 0 ? x0 : x1;
+						float wx = dx == 0 ? 1.0f - fx : fx;
+						float weight = wx * wy;
+						float sample_rgb[3];
+						const uint8_t *pixel =
+						    source + ((size_t)yy * source_width + (size_t)xx) *
+						                 (size_t)bytes_per_pixel;
+						vk_decode_pixel(pixel, bytes_per_pixel, is_bgra, is_float,
+						                sample_rgb);
+						for (int c = 0; c < 3; c++) {
+							rgb[c] += weight * sample_rgb[c];
+						}
+					}
+				}
+				dst[x * 3 + 0] = vk_encode_channel(rgb[0], is_srgb, is_float);
+				dst[x * 3 + 1] = vk_encode_channel(rgb[1], is_srgb, is_float);
+				dst[x * 3 + 2] = vk_encode_channel(rgb[2], is_srgb, is_float);
+			}
+		}
+	}
+	g_vk.unmap_memory(ctx->device, ctx->memory);
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] vk read done\n");
+		fflush(stderr);
+	}
+	pthread_mutex_unlock(&g_vk_lock);
+	return 0;
+}
+
 static void
 enqueue_frame(uint32_t sequence, double timestamp, int width, int height, uint8_t *rgb)
 {
@@ -897,8 +1703,14 @@ capture_frame(const XrCompositionLayerProjection *projection)
 			        info != NULL ? info->last_index : 0,
 			        info != NULL ? info->count : 0);
 		}
-		if (info == NULL || !info->last_valid || info->textures == NULL ||
-		    info->last_index >= info->count) {
+		if (info == NULL || !info->last_valid || info->last_index >= info->count) {
+			continue;
+		}
+		if (info->is_vulkan) {
+			if (info->images == NULL) {
+				continue;
+			}
+		} else if (info->textures == NULL) {
 			continue;
 		}
 		/* OpenXR mandates that projection view index 0 is the left eye and
@@ -909,8 +1721,18 @@ capture_frame(const XrCompositionLayerProjection *projection)
 		if (target == NULL) {
 			continue;
 		}
-		if (read_texture_rgb(info->textures[info->last_index], info->width, info->height,
-		                     target, g_eye_width, g_eye_height) == 0) {
+		int read_result;
+		if (info->is_vulkan) {
+			read_result = read_vulkan_image_rgb(
+			    info, info->last_index,
+			    projection->views[view].subImage.imageArrayIndex, target,
+			    g_eye_width, g_eye_height);
+		} else {
+			read_result = read_texture_rgb(info->textures[info->last_index], info->width,
+			                               info->height, target, g_eye_width,
+			                               g_eye_height);
+		}
+		if (read_result == 0) {
 			for (int y = 0; y < g_eye_height; y++) {
 				memcpy(rgb + ((size_t)y * out_width + target_x) * 3,
 				       target + (size_t)y * g_eye_width * 3,
@@ -949,11 +1771,279 @@ capture_frame(const XrCompositionLayerProjection *projection)
 	enqueue_frame(g_sequence++, now_seconds() - g_started_at, out_width, out_height, rgb);
 }
 
+struct capture_layer_ref
+{
+	XrSwapchain swapchain;
+	uint32_t array_index;
+	int rank;
+	uint64_t area;
+};
+
+static int
+layer_swapchain_ref(const XrCompositionLayerBaseHeader *layer,
+                    struct capture_layer_ref *ref)
+{
+	if (layer == NULL) {
+		return 0;
+	}
+	switch (layer->type) {
+	case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR: {
+		const XrCompositionLayerCylinderKHR *c =
+		    (const XrCompositionLayerCylinderKHR *)layer;
+		ref->swapchain = c->subImage.swapchain;
+		ref->array_index = c->subImage.imageArrayIndex;
+		ref->area = (uint64_t)c->subImage.imageRect.extent.width *
+		            (uint64_t)c->subImage.imageRect.extent.height;
+		ref->rank = 4;
+		return 1;
+	}
+	case XR_TYPE_COMPOSITION_LAYER_QUAD: {
+		const XrCompositionLayerQuad *q = (const XrCompositionLayerQuad *)layer;
+		ref->swapchain = q->subImage.swapchain;
+		ref->array_index = q->subImage.imageArrayIndex;
+		ref->area = (uint64_t)q->subImage.imageRect.extent.width *
+		            (uint64_t)q->subImage.imageRect.extent.height;
+		ref->rank = 3;
+		return 1;
+	}
+	case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR: {
+		const XrCompositionLayerEquirect2KHR *e =
+		    (const XrCompositionLayerEquirect2KHR *)layer;
+		ref->swapchain = e->subImage.swapchain;
+		ref->array_index = e->subImage.imageArrayIndex;
+		ref->area = (uint64_t)e->subImage.imageRect.extent.width *
+		            (uint64_t)e->subImage.imageRect.extent.height;
+		ref->rank = 2;
+		return 1;
+	}
+	case XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR: {
+		const XrCompositionLayerEquirectKHR *e =
+		    (const XrCompositionLayerEquirectKHR *)layer;
+		ref->swapchain = e->subImage.swapchain;
+		ref->array_index = e->subImage.imageArrayIndex;
+		ref->area = (uint64_t)e->subImage.imageRect.extent.width *
+		            (uint64_t)e->subImage.imageRect.extent.height;
+		ref->rank = 2;
+		return 1;
+	}
+	case XR_TYPE_COMPOSITION_LAYER_CUBE_KHR: {
+		const XrCompositionLayerCubeKHR *c =
+		    (const XrCompositionLayerCubeKHR *)layer;
+		ref->swapchain = c->swapchain;
+		ref->array_index = c->imageArrayIndex;
+		ref->area = 1024 * 1024;
+		ref->rank = 2;
+		return 1;
+	}
+	default:
+		return 0;
+	}
+}
+
+static int
+find_capture_layer(const XrFrameEndInfo *info, struct capture_layer_ref *best)
+{
+	int found = 0;
+	if (info == NULL || info->layers == NULL) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < info->layerCount; i++) {
+		struct capture_layer_ref ref;
+		memset(&ref, 0, sizeof(ref));
+		if (!layer_swapchain_ref(info->layers[i], &ref)) {
+			continue;
+		}
+		if (ref.swapchain == XR_NULL_HANDLE || ref.area <= 1) {
+			continue;
+		}
+		if (!found || ref.rank > best->rank ||
+		    (ref.rank == best->rank && ref.area > best->area)) {
+			*best = ref;
+			found = 1;
+		}
+	}
+	return found;
+}
+
+static int
+read_swapchain_view(const struct swapchain_info *info,
+                    uint32_t array_index,
+                    uint8_t *target)
+{
+	if (info == NULL || !info->last_valid || info->last_index >= info->count) {
+		return -1;
+	}
+	if (info->is_vulkan) {
+		if (info->images == NULL) {
+			return -1;
+		}
+		return read_vulkan_image_rgb(info, info->last_index, array_index, target,
+		                             g_eye_width, g_eye_height);
+	}
+	if (info->textures == NULL) {
+		return -1;
+	}
+	return read_texture_rgb(info->textures[info->last_index], info->width,
+	                        info->height, target, g_eye_width, g_eye_height);
+}
+
+static void
+capture_layer_swapchain(const struct capture_layer_ref *ref)
+{
+	XrSwapchain handle = ref->swapchain;
+	struct swapchain_info *info = find_swapchain(handle);
+	if (g_debug) {
+		fprintf(stderr,
+		        "[ovrc-shim] capture layer handle=%llu array=%u info=%s valid=%d "
+		        "index=%u count=%u vulkan=%d size=%ux%u\n",
+		        (unsigned long long)handle, ref->array_index,
+		        info != NULL ? "yes" : "no", info != NULL ? info->last_valid : -1,
+		        info != NULL ? info->last_index : 0, info != NULL ? info->count : 0,
+		        info != NULL ? info->is_vulkan : -1, info != NULL ? info->width : 0,
+		        info != NULL ? info->height : 0);
+		fflush(stderr);
+	}
+	if (info == NULL) {
+		return;
+	}
+	uint8_t *eye = (uint8_t *)malloc((size_t)g_eye_width * g_eye_height * 3);
+	if (eye == NULL) {
+		return;
+	}
+	if (read_swapchain_view(info, ref->array_index, eye) != 0) {
+		free(eye);
+		return;
+	}
+	int out_width = g_eye_width * 2;
+	uint8_t *stereo = (uint8_t *)malloc((size_t)out_width * g_eye_height * 3);
+	if (stereo == NULL) {
+		free(eye);
+		return;
+	}
+	for (int y = 0; y < g_eye_height; y++) {
+		uint8_t *row = stereo + (size_t)y * out_width * 3;
+		memcpy(row, eye + (size_t)y * g_eye_width * 3, (size_t)g_eye_width * 3);
+		memcpy(row + g_eye_width * 3, eye + (size_t)y * g_eye_width * 3,
+		       (size_t)g_eye_width * 3);
+	}
+	free(eye);
+	enqueue_frame(g_sequence++, now_seconds() - g_started_at, out_width, g_eye_height,
+	              stereo);
+}
+
 /*
  *
  * Interposed OpenXR entry points.
  *
  */
+
+static void
+record_graphics_binding(XrSession session, const XrSessionCreateInfo *create_info)
+{
+	if (session == XR_NULL_HANDLE || create_info == NULL) {
+		return;
+	}
+	int graphics_api = 0;
+	VkInstance vk_instance = VK_NULL_HANDLE;
+	VkPhysicalDevice vk_physical_device = VK_NULL_HANDLE;
+	VkDevice vk_device = VK_NULL_HANDLE;
+	uint32_t queue_family = 0;
+	uint32_t queue_index = 0;
+	const XrBaseInStructure *next =
+	    (const XrBaseInStructure *)create_info->next;
+	while (next != NULL) {
+		switch (next->type) {
+		case XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR: {
+			const XrGraphicsBindingVulkanKHR *binding =
+			    (const XrGraphicsBindingVulkanKHR *)next;
+			graphics_api = 2;
+			vk_instance = binding->instance;
+			vk_physical_device = binding->physicalDevice;
+			vk_device = binding->device;
+			queue_family = binding->queueFamilyIndex;
+			queue_index = binding->queueIndex;
+			break;
+		}
+		case XR_TYPE_GRAPHICS_BINDING_OPENGL_WAYLAND_KHR:
+		case XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR:
+		case XR_TYPE_GRAPHICS_BINDING_OPENGL_XCB_KHR:
+		case XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR:
+			graphics_api = 1;
+			break;
+		default:
+			break;
+		}
+		next = next->next;
+	}
+	pthread_mutex_lock(&g_lock);
+	struct session_info *info = add_session_locked(session);
+	if (info != NULL) {
+		info->graphics_api = graphics_api;
+		info->instance = vk_instance;
+		info->physical_device = vk_physical_device;
+		info->device = vk_device;
+		info->queue_family = queue_family;
+		info->queue_index = queue_index;
+	}
+	pthread_mutex_unlock(&g_lock);
+}
+
+static const char *
+path_string_locked(XrPath path)
+{
+	for (int i = 0; i < g_path_count; i++) {
+		if (g_paths[i].path == path) {
+			return g_paths[i].str;
+		}
+	}
+	return "";
+}
+
+OVRC_EXPORT XrResult
+xrCreateSession(XrInstance instance,
+                const XrSessionCreateInfo *create_info,
+                XrSession *session)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrCreateSession == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrCreateSession(instance, create_info, session);
+	if (XR_SUCCEEDED(result) && session != NULL) {
+		record_graphics_binding(*session, create_info);
+		if (g_debug) {
+			fprintf(stderr, "[ovrc-shim] xrCreateSession result=0 next=%p graphics_api=%d\n",
+			        create_info ? create_info->next : NULL,
+			        g_session_count > 0 ? g_sessions[g_session_count - 1].graphics_api : -1);
+			fflush(stderr);
+		}
+	}
+	return result;
+}
+
+OVRC_EXPORT XrResult
+xrDestroySession(XrSession session)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrDestroySession == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrDestroySession(session);
+	pthread_mutex_lock(&g_lock);
+	for (int i = 0; i < g_swapchain_count;) {
+		if (g_swapchains[i].session == session) {
+			free(g_swapchains[i].textures);
+			free(g_swapchains[i].images);
+			g_swapchains[i] = g_swapchains[g_swapchain_count - 1];
+			g_swapchain_count--;
+		} else {
+			i++;
+		}
+	}
+	remove_session_locked(session);
+	pthread_mutex_unlock(&g_lock);
+	return result;
+}
 
 OVRC_EXPORT XrResult
 xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *create_info, XrSwapchain *swapchain)
@@ -963,9 +2053,25 @@ xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *create_info, X
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
 	XrResult result = real_xrCreateSwapchain(session, create_info, swapchain);
-	if (XR_SUCCEEDED(result) && swapchain != NULL && *swapchain != XR_NULL_HANDLE) {
+	if (g_debug && create_info != NULL) {
+		fprintf(stderr, "[ovrc-shim] xrCreateSwapchain %ux%u fmt=%lld result=%d\n",
+		        create_info->width, create_info->height,
+		        (long long)create_info->format, (int)result);
+		fflush(stderr);
+	}
+	if (XR_SUCCEEDED(result) && swapchain != NULL && *swapchain != XR_NULL_HANDLE &&
+	    create_info != NULL) {
 		pthread_mutex_lock(&g_lock);
-		add_swapchain(*swapchain, create_info->width, create_info->height);
+		struct session_info *session_info = find_session_locked(session);
+		int is_vulkan = session_info != NULL && session_info->graphics_api == 2;
+		if (g_debug) {
+			fprintf(stderr, "[ovrc-shim] session found=%d graphics_api=%d vulkan=%d\n",
+			        session_info != NULL, session_info ? session_info->graphics_api : -1,
+			        is_vulkan);
+			fflush(stderr);
+		}
+		add_swapchain(*swapchain, session, create_info->width, create_info->height,
+		              (uint32_t)create_info->format, is_vulkan);
 		pthread_mutex_unlock(&g_lock);
 	}
 	return result;
@@ -1002,20 +2108,42 @@ xrEnumerateSwapchainImages(XrSwapchain swapchain,
 		struct swapchain_info *info = find_swapchain(swapchain);
 		if (info != NULL) {
 			uint32_t count = *image_count_output;
-			GLuint *textures = (GLuint *)calloc(count ? count : 1, sizeof(GLuint));
-			if (textures != NULL) {
-				for (uint32_t i = 0; i < count; i++) {
-					XrSwapchainImageBaseHeader *base = (XrSwapchainImageBaseHeader *)(
-					    (uint8_t *)images + i * sizeof(XrSwapchainImageOpenGLKHR));
-					if (base->type == XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR) {
-						textures[i] =
-						    ((XrSwapchainImageOpenGLKHR *)base)->image;
+			if (info->is_vulkan) {
+				VkImage *vk_images =
+				    (VkImage *)calloc(count ? count : 1, sizeof(VkImage));
+				if (vk_images != NULL) {
+					for (uint32_t i = 0; i < count; i++) {
+						XrSwapchainImageBaseHeader *base =
+						    (XrSwapchainImageBaseHeader *)((uint8_t *)images +
+						        i * sizeof(XrSwapchainImageVulkanKHR));
+						if (base->type == XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR) {
+							vk_images[i] =
+							    ((XrSwapchainImageVulkanKHR *)base)->image;
+						}
 					}
+					free(info->images);
+					info->images = vk_images;
+					info->count = count;
+					info->last_valid = 0;
 				}
-				free(info->textures);
-				info->textures = textures;
-				info->count = count;
-				info->last_valid = 0;
+			} else {
+				GLuint *textures =
+				    (GLuint *)calloc(count ? count : 1, sizeof(GLuint));
+				if (textures != NULL) {
+					for (uint32_t i = 0; i < count; i++) {
+						XrSwapchainImageBaseHeader *base =
+						    (XrSwapchainImageBaseHeader *)((uint8_t *)images +
+						        i * sizeof(XrSwapchainImageOpenGLKHR));
+						if (base->type == XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR) {
+							textures[i] =
+							    ((XrSwapchainImageOpenGLKHR *)base)->image;
+						}
+					}
+					free(info->textures);
+					info->textures = textures;
+					info->count = count;
+					info->last_valid = 0;
+				}
 			}
 		}
 		pthread_mutex_unlock(&g_lock);
@@ -1053,17 +2181,140 @@ xrEndFrame(XrSession session, const XrFrameEndInfo *frame_end_info)
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
 
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] xrEndFrame layers=%u\n",
+		        frame_end_info ? frame_end_info->layerCount : 0);
+	}
 	const XrCompositionLayerProjection *projection = find_projection_layer(frame_end_info);
 	double now = now_seconds();
-	if (projection != NULL && (g_last_capture <= 0.0 || now - g_last_capture >= 1.0 / g_fps)) {
-		g_last_capture = now;
-		/* The GL context is current on this thread; capture while the
-		 * textures are still guaranteed to be alive. Swapchain metadata is
-		 * only mutated on this thread, so no lock is needed here. */
-		capture_frame(projection);
+	if (g_last_capture <= 0.0 || now - g_last_capture >= 1.0 / g_fps) {
+		if (projection != NULL) {
+			g_last_capture = now;
+			/* The GL context is current on this thread; capture while the
+			 * textures are still guaranteed to be alive. Swapchain metadata is
+			 * only mutated on this thread, so no lock is needed here. */
+			capture_frame(projection);
+		} else {
+			struct capture_layer_ref layer;
+			if (find_capture_layer(frame_end_info, &layer)) {
+				g_last_capture = now;
+				capture_layer_swapchain(&layer);
+			}
+		}
 	}
 
 	return real_xrEndFrame(session, frame_end_info);
+}
+
+OVRC_EXPORT XrResult
+xrSuggestInteractionProfileBindings(
+    XrInstance instance, const XrInteractionProfileSuggestedBinding *suggested)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrSuggestInteractionProfileBindings == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrSuggestInteractionProfileBindings(instance, suggested);
+	if (suggested != NULL) {
+		pthread_mutex_lock(&g_lock);
+		for (uint32_t i = 0; i < suggested->countSuggestedBindings; i++) {
+			const XrActionSuggestedBinding *binding =
+			    &suggested->suggestedBindings[i];
+			struct action_info *action = find_action(binding->action);
+			if (action == NULL) {
+				continue;
+			}
+			const char *hand = hand_for_path(binding->binding);
+			if (strcmp(hand, "left") == 0 || strcmp(hand, "right") == 0) {
+				snprintf(action->hand, sizeof(action->hand), "%s", hand);
+			}
+		}
+		if (g_debug) {
+			const char *profile = path_string_locked(suggested->interactionProfile);
+			fprintf(stderr, "[ovrc-shim] suggest profile %s (%llu) count=%u result=%d\n",
+			        profile, (unsigned long long)suggested->interactionProfile,
+			        suggested->countSuggestedBindings, (int)result);
+		}
+		pthread_mutex_unlock(&g_lock);
+		if (g_debug) {
+			fflush(stderr);
+		}
+	}
+	return result;
+}
+
+OVRC_EXPORT XrResult
+xrGetCurrentInteractionProfile(
+    XrSession session, XrPath topLevelUserPath, XrInteractionProfileState *state)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrGetCurrentInteractionProfile == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result =
+	    real_xrGetCurrentInteractionProfile(session, topLevelUserPath, state);
+	if (g_debug) {
+		pthread_mutex_lock(&g_lock);
+		const char *user = path_string_locked(topLevelUserPath);
+		const char *profile =
+		    state != NULL ? path_string_locked(state->interactionProfile) : "";
+		fprintf(stderr, "[ovrc-shim] current profile user=%s profile=%s result=%d\n",
+		        user, profile, (int)result);
+		pthread_mutex_unlock(&g_lock);
+		fflush(stderr);
+	}
+	return result;
+}
+
+OVRC_EXPORT XrResult
+xrGetActionStateBoolean(XrSession session,
+                        const XrActionStateGetInfo *get_info,
+                        XrActionStateBoolean *state)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrGetActionStateBoolean == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrGetActionStateBoolean(session, get_info, state);
+	if (g_debug && XR_SUCCEEDED(result) && get_info != NULL && state != NULL &&
+	    state->currentState) {
+		pthread_mutex_lock(&g_lock);
+		struct action_info *action = find_action(get_info->action);
+		if (action != NULL) {
+			fprintf(stderr, "[ovrc-shim] action bool %s sub=%s = %d\n",
+			        action->name, path_string_locked(get_info->subactionPath),
+			        (int)state->currentState);
+			fflush(stderr);
+		}
+		pthread_mutex_unlock(&g_lock);
+	}
+	return result;
+}
+
+OVRC_EXPORT XrResult
+xrGetActionStateVector2f(XrSession session,
+                         const XrActionStateGetInfo *get_info,
+                         XrActionStateVector2f *state)
+{
+	pthread_once(&g_once, initialize_once);
+	if (real_xrGetActionStateVector2f == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrGetActionStateVector2f(session, get_info, state);
+	if (g_debug && XR_SUCCEEDED(result) && get_info != NULL && state != NULL &&
+	    state->isActive &&
+	    (fabsf(state->currentState.x) > 0.05f || fabsf(state->currentState.y) > 0.05f)) {
+		pthread_mutex_lock(&g_lock);
+		struct action_info *action = find_action(get_info->action);
+		if (action != NULL) {
+			fprintf(stderr, "[ovrc-shim] action vec2 %s sub=%s = %.2f,%.2f\n",
+			        action->name, path_string_locked(get_info->subactionPath),
+			        (double)state->currentState.x, (double)state->currentState.y);
+			fflush(stderr);
+		}
+		pthread_mutex_unlock(&g_lock);
+	}
+	return result;
 }
 
 OVRC_EXPORT XrResult
@@ -1078,8 +2329,18 @@ xrCreateAction(XrActionSet action_set, const XrActionCreateInfo *create_info, Xr
 		pthread_mutex_lock(&g_lock);
 		if (g_action_count < MAX_ACTIONS) {
 			struct action_info *info = &g_actions[g_action_count++];
+			memset(info, 0, sizeof(*info));
 			info->handle = *action;
 			snprintf(info->name, sizeof(info->name), "%s", create_info->actionName);
+			for (uint32_t i = 0; i < create_info->countSubactionPaths; i++) {
+				const char *hand =
+				    hand_for_path(create_info->subactionPaths[i]);
+				if (strcmp(hand, "left") == 0 ||
+				    strcmp(hand, "right") == 0) {
+					snprintf(info->hand, sizeof(info->hand), "%s", hand);
+					break;
+				}
+			}
 		}
 		pthread_mutex_unlock(&g_lock);
 	}
@@ -1125,6 +2386,22 @@ xrGetActionStateFloat(XrSession session,
 	if (XR_SUCCEEDED(result) && get_info != NULL && state != NULL) {
 		pthread_mutex_lock(&g_lock);
 		struct action_info *action = find_action(get_info->action);
+		if (g_debug && action != NULL && state->isActive) {
+			float value = state->currentState;
+			double now = now_seconds();
+			if (fabsf(value) > 0.05f &&
+			    (fabsf(value - action->last_debug_value) >= 0.05f ||
+			     now - action->last_debug_time >= 0.5)) {
+				fprintf(stderr,
+				        "[ovrc-shim] action float %s sub=%s = %.2f\n",
+				        action->name,
+				        path_string_locked(get_info->subactionPath),
+				        (double)value);
+				fflush(stderr);
+				action->last_debug_time = now;
+				action->last_debug_value = value;
+			}
+		}
 		if (action != NULL && strstr(action->name, "grab") != NULL) {
 			const char *hand = hand_for_path(get_info->subactionPath);
 			int index = hand_index(hand);
@@ -1161,11 +2438,18 @@ xrApplyHapticFeedback(XrSession session,
 		return XR_ERROR_FUNCTION_UNSUPPORTED;
 	}
 	XrResult result = real_xrApplyHapticFeedback(session, haptic_action_info, haptic_feedback);
+	if (g_debug) {
+		fprintf(stderr, "[ovrc-shim] xrApplyHapticFeedback result=%d\n", (int)result);
+		fflush(stderr);
+	}
 	if (XR_SUCCEEDED(result) && haptic_action_info != NULL && haptic_feedback != NULL &&
 	    haptic_feedback->type == XR_TYPE_HAPTIC_VIBRATION) {
 		const XrHapticVibration *vibration = (const XrHapticVibration *)haptic_feedback;
 		pthread_mutex_lock(&g_lock);
 		const char *hand = hand_for_path(haptic_action_info->subactionPath);
+		if (hand_index(hand) < 0) {
+			hand = hand_for_action_locked(haptic_action_info->action);
+		}
 		int index = hand_index(hand);
 		double now = now_seconds();
 		if (index >= 0 && (g_last_haptic[index] < 0.0 || now - g_last_haptic[index] >= 0.05)) {
@@ -1181,5 +2465,54 @@ xrApplyHapticFeedback(XrSession session,
 		}
 		pthread_mutex_unlock(&g_lock);
 	}
+	return result;
+}
+
+OVRC_EXPORT XrResult
+xrGetInstanceProcAddr(XrInstance instance, const char *name, PFN_xrVoidFunction *function)
+{
+	pthread_once(&g_once, initialize_once);
+	if (function == NULL) {
+		if (real_xrGetInstanceProcAddr != NULL) {
+			return real_xrGetInstanceProcAddr(instance, name, function);
+		}
+		return XR_ERROR_VALIDATION_FAILURE;
+	}
+	*function = NULL;
+	if (name == NULL) {
+		if (real_xrGetInstanceProcAddr != NULL) {
+			return real_xrGetInstanceProcAddr(instance, name, function);
+		}
+		return XR_ERROR_VALIDATION_FAILURE;
+	}
+	if (real_xrGetInstanceProcAddr == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	XrResult result = real_xrGetInstanceProcAddr(instance, name, function);
+	if (strcmp(name, "xrGetInstanceProcAddr") == 0) {
+		*function = (PFN_xrVoidFunction)xrGetInstanceProcAddr;
+		return XR_SUCCESS;
+	}
+#define HOOK_XR(func_name, symbol_name)                                             \
+	if (strcmp(name, symbol_name) == 0) {                                       \
+		*function = (PFN_xrVoidFunction)func_name;                          \
+		return XR_SUCCESS;                                                  \
+	}
+	HOOK_XR(xrCreateSession, "xrCreateSession");
+	HOOK_XR(xrDestroySession, "xrDestroySession");
+	HOOK_XR(xrCreateSwapchain, "xrCreateSwapchain");
+	HOOK_XR(xrDestroySwapchain, "xrDestroySwapchain");
+	HOOK_XR(xrEnumerateSwapchainImages, "xrEnumerateSwapchainImages");
+	HOOK_XR(xrAcquireSwapchainImage, "xrAcquireSwapchainImage");
+	HOOK_XR(xrEndFrame, "xrEndFrame");
+	HOOK_XR(xrCreateAction, "xrCreateAction");
+	HOOK_XR(xrStringToPath, "xrStringToPath");
+	HOOK_XR(xrGetActionStateFloat, "xrGetActionStateFloat");
+	HOOK_XR(xrApplyHapticFeedback, "xrApplyHapticFeedback");
+	HOOK_XR(xrSuggestInteractionProfileBindings, "xrSuggestInteractionProfileBindings");
+	HOOK_XR(xrGetCurrentInteractionProfile, "xrGetCurrentInteractionProfile");
+	HOOK_XR(xrGetActionStateBoolean, "xrGetActionStateBoolean");
+	HOOK_XR(xrGetActionStateVector2f, "xrGetActionStateVector2f");
+#undef HOOK_XR
 	return result;
 }

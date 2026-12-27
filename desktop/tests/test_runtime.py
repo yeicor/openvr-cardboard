@@ -977,3 +977,197 @@ def test_runtime_set_motion_tuning_updates_components_live_and_saves(tmp_path, m
         assert loaded.tracking.marker_output_smoothing_hz == pytest.approx(0.0)
     finally:
         runtime.stop()
+
+
+def _write_openxr_test_state(base: Path):
+    import json
+
+    from openvrcardboard import integration
+
+    runtime_dir = base / "openxr" / "runtime"
+    (runtime_dir / "lib").mkdir(parents=True)
+    (runtime_dir / "lib" / "libopenxr_monado.so").write_bytes(b"runtime")
+    (runtime_dir / "lib" / "libovrc_xr_capture.so").write_bytes(b"shim")
+    manifest = base / "openxr" / "openxr_monado.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps(
+            {
+                "runtime": {
+                    "name": "OpenVR Cardboard Monado",
+                    "library_path": str(runtime_dir / "lib" / "libopenxr_monado.so"),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = integration.InstallState(
+        openxr_runtime=str(runtime_dir),
+        openxr_manifest=str(manifest),
+    )
+    state.save(base / "integration.json")
+    return runtime_dir, manifest
+
+
+def test_runtime_xr_environment_merges_env_and_runtime_dir(tmp_path, monkeypatch):
+    import os
+
+    config = make_config()
+    config.openxr.enabled = True
+    config.driver.udp_port = 39410
+    config.phone.imu_port = 39411
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    runtime_dir, manifest = _write_openxr_test_state(tmp_path)
+    client_dir = tmp_path / "short-runtime"
+    client_dir.mkdir()
+    monkeypatch.setattr(
+        runtime.openxr.service, "client_runtime_directory", lambda: client_dir
+    )
+    try:
+        env = runtime.xr_environment({"CUSTOM_MARKER": "1"})
+        assert env["CUSTOM_MARKER"] == "1"
+        assert env["PATH"] == os.environ.get("PATH")
+        assert env["XR_RUNTIME_JSON"] == str(manifest)
+        assert env["LD_PRELOAD"].split(":", 1)[0] == str(
+            runtime_dir / "lib" / "libovrc_xr_capture.so"
+        )
+        assert env["XDG_RUNTIME_DIR"] == str(client_dir)
+        assert env["P_OVERRIDE_ACTIVE_CONFIG"] == "remote"
+    finally:
+        runtime.stop()
+
+
+def test_runtime_launch_xr_application_tracks_and_stops_process(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    import sys
+
+    from openvrcardboard import xr_apps
+
+    config = make_config()
+    config.openxr.enabled = True
+    config.driver.udp_port = 39412
+    config.phone.imu_port = 39413
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    _write_openxr_test_state(tmp_path)
+    runtime._running = True
+    captured = {}
+
+    def fake_launch(target, **kwargs):
+        captured["target"] = target
+        captured["env"] = kwargs.get("env", {})
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        )
+
+    monkeypatch.setattr(xr_apps, "launch_xr_application", fake_launch)
+    try:
+        process = runtime.launch_xr_application("example-xr --openxr")
+        assert captured["target"] == "example-xr --openxr"
+        assert "XR_RUNTIME_JSON" in captured["env"]
+        assert runtime.xr_process_status() == [
+            {"pid": process.pid, "running": True}
+        ]
+        runtime.stop()
+        assert process.poll() is not None
+        assert runtime.xr_process_status() == []
+    finally:
+        if "process" in locals() and process.poll() is None:
+            process.kill()
+        runtime.stop()
+
+
+def test_runtime_launch_xr_application_rejects_disabled_openxr(tmp_path):
+    from openvrcardboard import xr_apps
+
+    config = make_config()
+    config.openxr.enabled = False
+    config.driver.udp_port = 39414
+    config.phone.imu_port = 39415
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    try:
+        with pytest.raises(xr_apps.XRLaunchError, match="OpenXR is disabled"):
+            runtime.launch_xr_application("example-xr")
+    finally:
+        runtime.stop()
+
+
+def test_cli_xr_listing_and_command_resolution(tmp_path, monkeypatch, capsys):
+    import json
+
+    from openvrcardboard import app as app_module
+    from openvrcardboard import xr_apps
+
+    sample = [
+        xr_apps.XRApplication(
+            "samplexr.desktop", "Sample XR", ("sample-xr", "--openxr")
+        ),
+        xr_apps.XRApplication("other.desktop", "Other XR", ("other-xr",)),
+    ]
+    monkeypatch.setattr(
+        xr_apps, "discover_xr_applications", lambda: sample
+    )
+    monkeypatch.setattr(
+        xr_apps,
+        "find_xr_application",
+        lambda identifier, applications=None: next(
+            (
+                item
+                for item in sample
+                if identifier.lower()
+                in {item.id.lower(), item.name.lower(), item.executable.lower()}
+            ),
+            None,
+        ),
+    )
+    assert app_module.run_list_xr_apps(as_json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in payload["applications"]] == [
+        "samplexr.desktop",
+        "other.desktop",
+    ]
+
+    assert app_module._resolve_cli_xr_command(
+        ["Sample XR", "--openxr", "--fullscreen"]
+    ) == ("sample-xr", "--openxr", "--fullscreen")
+    assert app_module._resolve_cli_xr_command(
+        ["Sample XR --openxr --fullscreen"]
+    ) == ("sample-xr", "--openxr", "--fullscreen")
+    assert app_module._resolve_cli_xr_command(["/bin/custom", "--flag"]) == (
+        "/bin/custom",
+        "--flag",
+    )
+    assert app_module._resolve_cli_xr_command(["/bin/custom --flag"]) == (
+        "/bin/custom",
+        "--flag",
+    )
+
+
+def test_cli_print_openxr_vulkan_icd_and_disabled_launch(
+    tmp_path, monkeypatch, capsys
+):
+    from openvrcardboard import app as app_module
+    from openvrcardboard import openxr_stack
+
+    monkeypatch.setattr(
+        openxr_stack,
+        "apply_openxr_vulkan_environment",
+        lambda env: "/fake/nvidia_icd.json",
+    )
+    assert app_module.main(["--print-openxr-vulkan-icd"]) == 0
+    assert capsys.readouterr().out.strip() == "/fake/nvidia_icd.json"
+
+    config = make_config()
+    config.openxr.enabled = False
+    config_path = tmp_path / "config.json"
+    from openvrcardboard.config import save_config
+
+    save_config(config, config_path)
+    assert (
+        app_module.main(
+            ["--config", str(config_path), "--launch-xr", "/bin/true"]
+        )
+        == 2
+    )
+    assert "OpenXR is disabled" in capsys.readouterr().err

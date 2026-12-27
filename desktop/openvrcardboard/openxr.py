@@ -38,8 +38,8 @@ import numpy as np
 from .config import default_config_dir
 from .fusion import ComposedFrame
 from .mathutil import normalize
-from .monado_ipc import monado_socket_fits
-from .openxr_stack import apply_vulkan_icd_environment
+from .monado_ipc import discover_monado_runtime_directory, monado_socket_fits
+from .openxr_stack import apply_openxr_vulkan_environment
 from .protocol import Buttons, ControllerInput, DeviceId
 
 LOGGER = logging.getLogger(__name__)
@@ -136,9 +136,9 @@ def _pack_controller(pose, control: Optional[ControllerInput]) -> bytes:
         bool(buttons & Buttons.SYSTEM),
         False,  # system_touch
         bool(buttons & Buttons.A),
-        False,  # a_touch
+        bool(buttons & Buttons.A),  # a_touch: gamepad clicks imply touch
         bool(buttons & Buttons.B),
-        False,  # b_touch
+        bool(buttons & Buttons.B),  # b_touch: gamepad clicks imply touch
         bool(buttons & Buttons.TRIGGER_CLICK),
         bool(buttons & Buttons.TRIGGER_TOUCH) or trigger > 0.01,
         bool(buttons & Buttons.JOYSTICK_CLICK),
@@ -173,7 +173,7 @@ def _pack_controller(pose, control: Optional[ControllerInput]) -> bytes:
         grip,
         thumb_x,
         thumb_y,
-        0.0,
+        1.0 if buttons & Buttons.TRACKPAD_CLICK else 0.0,
         pad_x,
         pad_y,
         *booleans,
@@ -227,12 +227,87 @@ def find_monado_service() -> Optional[Path]:
     return None
 
 
+def _listening_sockets() -> list[tuple[int, int, int, bytes]]:
+    """Return ``(family, host_int, port, packed_host)`` for TCP listeners.
+
+    Reading ``/proc/net/tcp`` is non-destructive: unlike a connect/close probe
+    it never wakes the server or lets it observe a half-open peer. Monado's
+    remote driver treats a connection with no data as fatal (SIGPIPE), so a
+    readiness check must never connect to the service it is supervising.
+    """
+    listeners: list[tuple[int, int, int, bytes]] = []
+    for family, path, address_size in (
+        (socket.AF_INET, "/proc/net/tcp", 4),
+        (socket.AF_INET6, "/proc/net/tcp6", 16),
+    ):
+        try:
+            lines = Path(path).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != "0A":
+                continue
+            local = fields[1]
+            address_hex, _, port_hex = local.partition(":")
+            try:
+                port = int(port_hex, 16)
+                packed = bytes.fromhex(address_hex)
+            except ValueError:
+                continue
+            if len(packed) != address_size:
+                continue
+            # /proc prints each 32-bit word in host byte order on little-endian
+            # Linux. Reassemble the words in network order.
+            network = b"".join(
+                packed[offset : offset + 4][::-1]
+                if sys.byteorder == "little"
+                else packed[offset : offset + 4]
+                for offset in range(0, address_size, 4)
+            )
+            host_int = int.from_bytes(network, "big")
+            listeners.append((family, host_int, port, network))
+    return listeners
+
+
 def _port_is_open(host: str, port: int, timeout: float = 0.2) -> bool:
+    """Return whether something is listening on ``host:port``.
+
+    On Linux this inspects the kernel's listening sockets instead of opening a
+    TCP connection. The fallback keeps Windows behaviour without changing the
+    public signature.
+    """
+    _ = timeout
+    target_port = int(port)
+    listeners = _listening_sockets()
+    if not listeners or os.name != "posix":
+        try:
+            with socket.create_connection((host, target_port), timeout=timeout):
+                return True
+        except OSError:
+            return False
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
-            return True
+        addresses = socket.getaddrinfo(
+            host, target_port, type=socket.SOCK_STREAM
+        )
     except OSError:
-        return False
+        addresses = []
+    for family, _type, _proto, _canon, sockaddr in addresses:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        address = str(sockaddr[0])
+        try:
+            packed = socket.inet_pton(family, address)
+        except OSError:
+            continue
+        target_int = int.from_bytes(packed, "big")
+        for listen_family, listen_int, listen_port, listen_packed in listeners:
+            if listen_port != target_port or listen_family != family:
+                continue
+            wildcard = b"\x00" * len(listen_packed)
+            if listen_packed == wildcard or listen_int == target_int:
+                return True
+    return False
 
 
 class MonadoService:
@@ -266,6 +341,7 @@ class MonadoService:
         self._process: Optional[subprocess.Popen] = None
         self._external = False
         self._temporary_runtime_dir: Optional[Path] = None
+        self._runtime_dir_used: Optional[Path] = None
         self._error = ""
 
     @property
@@ -320,7 +396,26 @@ class MonadoService:
             )
         return temporary
 
+    def client_runtime_directory(self) -> Path:
+        """Return the ``XDG_RUNTIME_DIR`` clients must use to reach Monado.
+
+        Normally this is the caller's runtime directory, but when that path is
+        too long for Monado's Unix socket the service transparently falls back
+        to a short temporary directory. Launching clients need to inherit the
+        exact same directory.
+        """
+        if self._runtime_dir_used is not None:
+            return self._runtime_dir_used
+        discovered = discover_monado_runtime_directory()
+        if discovered is not None:
+            return discovered
+        cache_home = Path(
+            os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
+        ).expanduser()
+        return self._runtime_directory(cache_home)
+
     def _cleanup_temporary_runtime(self) -> None:
+        self._runtime_dir_used = None
         temporary = self._temporary_runtime_dir
         self._temporary_runtime_dir = None
         if temporary is not None:
@@ -373,13 +468,14 @@ class MonadoService:
                     pass
                 env["XDG_CACHE_HOME"] = str(cache_home)
                 env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+                self._runtime_dir_used = runtime_dir
                 env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
                 env["XRT_COMPOSITOR_NULL"] = "1"
                 env.setdefault("XRT_COMPOSITOR_NULL_FPS", "120")
                 # The null compositor shares textures with the client through
                 # the Vulkan driver. Use a GL-vendor-matching ICD rather than
                 # a hard-coded lavapipe path that may not even be installed.
-                apply_vulkan_icd_environment(env)
+                apply_openxr_vulkan_environment(env)
                 try:
                     self._process = subprocess.Popen(
                         [str(self.service)],

@@ -106,7 +106,7 @@ need() {
     done
 }
 
-need git cmake ninja cc pkg-config
+need git cmake ninja cc pkg-config patchelf
 
 clone_at() {
     local url="$1" revision="$2" target="$3"
@@ -239,10 +239,67 @@ build_shim() {
         -ljpeg -ldl -lpthread -lm
 }
 
+build_monado_compat() {
+    local source="${ROOT}/shim/monado_reference_space_compat.c"
+    local libdir="${PREFIX}/lib"
+    local wrapper="${libdir}/libmonado.so.25"
+    local real="${libdir}/libmonado-real.so.25.1.0"
+    local real_link="${libdir}/libmonado-real.so.25"
+
+    # Keep the unmodified libmonado under a distinct SONAME so the wrapper can
+    # depend on it without colliding with its own public filename. The
+    # wrapper is installed as libmonado.so.25 because that is what the runtime
+    # manifest's MND_libmonado_path points to.
+    local original=""
+    for candidate in "${libdir}"/libmonado.so.25.[0-9]*; do
+        if [ -f "${candidate}" ] && [ ! -L "${candidate}" ]; then
+            original="${candidate}"
+            break
+        fi
+    done
+    if [ -L "${wrapper}" ] && [ -e "${wrapper}" ]; then
+        local resolved
+        resolved="$(readlink -f "${wrapper}")"
+        case "$(basename "${resolved}")" in
+            libmonado-real.so.*) ;;
+            *)
+                if [ -z "${original}" ]; then
+                    original="${resolved}"
+                fi
+                ;;
+        esac
+    fi
+    if [ -n "${original}" ] && [ -f "${original}" ]; then
+        if [ ! -f "${real}" ] || [ "${original}" -nt "${real}" ]; then
+            cp -L --preserve=mode,timestamps "${original}" "${real}"
+        fi
+    fi
+    if [ ! -f "${real}" ]; then
+        echo "error: real libmonado library was not installed under ${libdir}" >&2
+        exit 1
+    fi
+    patchelf --set-soname libmonado-real.so.25 "${real}"
+    ln -sfn "$(basename "${real}")" "${real_link}"
+
+    echo "-- Building the Monado compatibility wrapper"
+    local temporary="${wrapper}.new"
+    rm -f "${temporary}"
+    cc -shared -fPIC -O2 -Wall -Wextra \
+        -I"${PREFIX}/include" \
+        -Wl,-soname,libovrc_monado_compat.so \
+        -Wl,-rpath,'$ORIGIN' \
+        -o "${temporary}" "${source}" \
+        -L"${libdir}" -l:libmonado-real.so.25 -ldl -lpthread
+    rm -f "${wrapper}"
+    mv "${temporary}" "${wrapper}"
+    ln -sfn libmonado.so.25 "${libdir}/libmonado.so"
+}
+
 build_monado
 build_loader
 build_example
 build_shim
+build_monado_compat
 
 cat <<EOF
 
@@ -252,6 +309,7 @@ OpenXR runtime ready in ${PREFIX}
   service          : ${PREFIX}/bin/monado-service
   example          : ${PREFIX}/bin/openxr-example
   capture shim     : ${PREFIX}/lib/libovrc_xr_capture.so
+  libmonado compat : ${PREFIX}/lib/libmonado.so.25
 
 Run the recorded emulator E2E with:
 

@@ -277,8 +277,25 @@ the desktop app is running therefore see the same tracked head and controllers.
 Set `openxr.manage_service` to `false` if another service already owns the
 runtime.
 
-To send another OpenXR application's rendered eyes to the phone, launch it
-through the packaged wrapper:
+Any installed OpenXR application can be launched from the integration
+manager's **XR applications** card, which discovers standard desktop entries
+that advertise `X-XR-Plugin=true`, or from the CLI:
+
+```bash
+openvrcardboard --list-xr-apps          # discover installed XR applications
+openvrcardboard --launch-xr APP [args...]
+openvrcardboard --launch-xr "/path/to/openxr-application --flag"
+```
+
+The CLI resolves an application ID/name or accepts any freeform command,
+starts the desktop runtime when needed, and gives the application the same
+runtime manifest, capture shim, Vulkan ICD, PRIME offload and capture settings.
+The stable runtime copy is refreshed automatically from the bundled build on
+startup, so upgraded shims and Monado wrappers take effect without reinstalling.
+
+To send another OpenXR application's rendered eyes to the phone, start the
+desktop app with `phone.capture_source` set to `openxr`; the generic launcher
+above (or the packaged wrapper) sets everything up:
 
 ```bash
 ./openvrcardboard-openxr /path/to/openxr-application
@@ -287,7 +304,14 @@ through the packaged wrapper:
 ```
 
 The wrapper preloads the capture shim and points the OpenXR loader at the
-bundled runtime. Set `phone.capture_source` to `openxr` on the desktop first.
+bundled runtime.
+
+Both marker boards are tracked independently, so holding one controller in each
+hand gives two independent 6DoF controllers to any OpenXR application. Connect
+one gamepad per hand for analog triggers, grips, sticks, trackpad clicks, face
+buttons, system/menu buttons and per-hand haptics; face-button clicks also
+present as A/B touch so applications that use touch modifiers work without
+capacitive hardware.
 
 The runtime is delivered prebuilt inside the AppImage and Linux portable
 package; no compiler or build environment is needed. The integration manager

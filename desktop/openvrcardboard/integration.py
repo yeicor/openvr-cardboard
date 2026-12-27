@@ -15,6 +15,7 @@ modified.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -661,6 +662,116 @@ def _copy_openxr_runtime(source: Path, destination: Path) -> None:
         raise
     if previous.exists():
         shutil.rmtree(previous, ignore_errors=True)
+
+
+def _runtime_file_fingerprint(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "unreadable"
+
+
+def _openxr_runtime_fingerprint(root: Path) -> Optional[dict[str, str]]:
+    """Fingerprint the runtime pieces that can change between builds.
+
+    Hashing every bundled shared library on every launch would be wasteful; the
+    capture shim, Monado library/wrapper, runtime library and service binary
+    are the files that are actually upgraded by this project.
+    """
+    if not root.is_dir():
+        return None
+    entries: dict[str, str] = {}
+    lib = root / "lib"
+    if lib.is_dir():
+        try:
+            candidates = sorted(lib.iterdir())
+        except OSError:
+            candidates = []
+        for path in candidates:
+            name = path.name
+            if not path.is_file():
+                continue
+            if (
+                name.startswith("libmonado")
+                or name.startswith("libovrc")
+                or name == "libopenxr_monado.so"
+            ):
+                entries[f"lib/{name}"] = _runtime_file_fingerprint(path)
+    binary = root / "bin" / "monado-service"
+    if binary.is_file():
+        entries["bin/monado-service"] = _runtime_file_fingerprint(binary)
+    return entries
+
+
+def refresh_openxr_runtime(
+    state_path: Optional[Path] = None,
+    openxr_prefix: Optional[Path] = None,
+) -> bool:
+    """Refresh the app-owned stable runtime copy from the bundled prefix.
+
+    The stable copy makes the active OpenXR registration independent of the
+    AppImage mount path. When a newer build ships an updated capture shim or
+    Monado compatibility wrapper, existing installations still point at the
+    old copy; this refreshes the copy and regenerates our manifest/registration
+    without touching backups or foreign runtimes.
+
+    Returns ``True`` when the stable runtime was updated.
+    """
+    state_file = (
+        Path(state_path).expanduser() if state_path else default_state_path()
+    )
+    state = InstallState.load(state_file)
+    runtime = (
+        Path(state.openxr_runtime).expanduser()
+        if state.openxr_runtime
+        else state_file.parent / "openxr" / OPENXR_RUNTIME_DIRNAME
+    )
+    if not runtime.is_dir():
+        return False
+    source: Optional[Path]
+    if openxr_prefix is not None:
+        source = Path(openxr_prefix).expanduser()
+    else:
+        try:
+            _driver, bundled = bundled_paths()
+        except Exception:
+            bundled = None
+        source = Path(bundled).expanduser() if bundled is not None else None
+    if source is None or not source.is_dir():
+        return False
+    try:
+        if source.resolve() == runtime.resolve():
+            return False
+        _pick_openxr_library(source)
+    except (OSError, IntegrationError):
+        return False
+    source_fingerprint = _openxr_runtime_fingerprint(source)
+    destination_fingerprint = _openxr_runtime_fingerprint(runtime)
+    if source_fingerprint is None or source_fingerprint == destination_fingerprint:
+        return False
+    _copy_openxr_runtime(source, runtime)
+
+    manifest_text = _runtime_manifest(runtime)
+    manifest_candidates: list[Path] = []
+    if state.openxr_manifest:
+        manifest_candidates.append(Path(state.openxr_manifest).expanduser())
+    default_manifest = state_file.parent / "openxr" / OPENXR_MANIFEST_NAME
+    if default_manifest not in manifest_candidates:
+        manifest_candidates.append(default_manifest)
+    for manifest_path in manifest_candidates:
+        if _path_present(manifest_path) and not _is_our_runtime_manifest(
+            manifest_path
+        ):
+            continue
+        if not _same_file_content(manifest_path, manifest_text):
+            _write_replacing(manifest_path, manifest_text)
+    if state.openxr_active_runtime:
+        active = Path(state.openxr_active_runtime).expanduser()
+        if _is_our_runtime_manifest(active) and not _same_file_content(
+            active, manifest_text
+        ):
+            _write_replacing(active, manifest_text)
+    return True
 
 
 def _install_openxr(

@@ -40,7 +40,13 @@ def test_pack_remote_data_layout_and_offsets():
         inputs={
             int(DeviceId.LEFT): ControllerInput(
                 device_id=DeviceId.LEFT,
-                buttons=Buttons.TRIGGER_CLICK | Buttons.A,
+                buttons=(
+                    Buttons.TRIGGER_CLICK
+                    | Buttons.A
+                    | Buttons.B
+                    | Buttons.SYSTEM
+                    | Buttons.TRACKPAD_CLICK
+                ),
                 trigger=0.8,
                 grip=0.4,
                 joystick_x=0.25,
@@ -64,9 +70,15 @@ def test_pack_remote_data_layout_and_offsets():
     assert struct.unpack_from("<f", packet, 136 + 72)[0] == pytest.approx(0.8)
     assert struct.unpack_from("<f", packet, 136 + 76)[0] == pytest.approx(0.4)
     assert struct.unpack_from("<2f", packet, 136 + 84) == pytest.approx((0.25, -0.5))
+    assert struct.unpack_from("<f", packet, 136 + 92)[0] == 1.0  # trackpad force
     assert packet[136 + 104] == 0  # hand tracking inactive
     assert packet[136 + 105] == 1  # controller active
+    assert packet[136 + 106] == 1  # system click
+    assert packet[136 + 107] == 0  # system touch
     assert packet[136 + 108] == 1  # A click
+    assert packet[136 + 109] == 1  # A touch mirrors click for gamepads
+    assert packet[136 + 110] == 1  # B click
+    assert packet[136 + 111] == 1  # B touch mirrors click for gamepads
     assert packet[136 + 112] == 1  # trigger click
     assert packet[136 + 113] == 1  # trigger touch
 
@@ -799,3 +811,77 @@ def test_remote_link_does_not_overlap_while_old_thread_is_stopping():
     assert link._thread is stuck
     assert not link.running
     assert link._stop.is_set()
+
+
+def test_port_is_open_detects_listeners_without_connecting():
+    from openvrcardboard.openxr import _port_is_open
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.setblocking(False)
+    port = int(listener.getsockname()[1])
+    try:
+        assert _port_is_open("127.0.0.1", port)
+        # A connect/close probe would have queued a connection for the server;
+        # inspecting /proc/net/tcp must leave the listener completely idle.
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+    finally:
+        listener.close()
+    assert not _port_is_open("127.0.0.1", port)
+
+
+def test_port_is_open_matches_wildcard_listener():
+    from openvrcardboard.openxr import _port_is_open
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+    try:
+        assert _port_is_open("127.0.0.1", port)
+    finally:
+        listener.close()
+
+
+def test_monado_ipc_discovers_socket_directory(tmp_path):
+    from openvrcardboard.monado_ipc import runtime_directory_from_proc_unix
+
+    runtime = tmp_path / "short-runtime"
+    runtime.mkdir()
+    proc_net_unix = (
+        "Num       RefCount Protocol Flags    Type St Inode Path\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 12345 "
+        f"{runtime / 'monado_comp_ipc'}\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 12346 "
+        "/run/user/1000/other.sock\n"
+    )
+    assert runtime_directory_from_proc_unix(proc_net_unix) == runtime
+    assert runtime_directory_from_proc_unix("Num RefCount Protocol\n") is None
+
+
+def test_monado_service_client_runtime_directory_prefers_active_socket(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard import openxr as openxr_module
+    from openvrcardboard.openxr import MonadoService
+
+    discovered = tmp_path / "external-runtime"
+    discovered.mkdir()
+    monkeypatch.setattr(
+        openxr_module, "discover_monado_runtime_directory", lambda: discovered
+    )
+    service = MonadoService(
+        service=tmp_path / "missing-service",
+        remote_port=4242,
+        log_path=tmp_path / "service.log",
+    )
+    assert service.client_runtime_directory() == discovered
+
+    managed = tmp_path / "managed-runtime"
+    managed.mkdir()
+    service._runtime_dir_used = managed
+    assert service.client_runtime_directory() == managed

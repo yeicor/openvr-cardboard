@@ -662,3 +662,122 @@ def test_directory_at_runtime_path_is_missing_not_foreign(tmp_path):
     assert not state.cleanup_available
     uninstall(state_path=state_path, config_home=config_home)
     assert active.is_dir()
+
+
+def _make_full_openxr(root: Path, marker: bytes = b"v1") -> Path:
+    prefix = root / "openxr-source"
+    (prefix / "lib").mkdir(parents=True, exist_ok=True)
+    (prefix / "bin").mkdir(parents=True, exist_ok=True)
+    (prefix / "lib" / "libopenxr_monado.so").write_bytes(b"runtime" + marker)
+    (prefix / "lib" / "libmonado.so.25").write_bytes(b"wrapper" + marker)
+    (prefix / "lib" / "libmonado-real.so.25").write_bytes(b"real" + marker)
+    (prefix / "lib" / "libovrc_xr_capture.so").write_bytes(b"shim" + marker)
+    (prefix / "bin" / "monado-service").write_bytes(b"service" + marker)
+    return prefix
+
+
+def test_refresh_openxr_runtime_updates_owned_copy_and_manifest(tmp_path):
+    from openvrcardboard.integration import refresh_openxr_runtime
+
+    source = _make_full_openxr(tmp_path)
+    state_path = tmp_path / "state" / "integration.json"
+    config_home = tmp_path / "xdg-config"
+    state = install(
+        driver_source=None,
+        openxr_prefix=source,
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    runtime = Path(state.openxr_runtime)
+    manifest = Path(state.openxr_manifest)
+    active = Path(state.openxr_active_runtime)
+    assert (runtime / "lib" / "libovrc_xr_capture.so").read_bytes() == b"shimv1"
+
+    # Unchanged trees do not get copied again.
+    assert refresh_openxr_runtime(state_path, source) is False
+
+    # Simulate a newer bundled build with an updated shim/wrapper.
+    new_source = _make_full_openxr(tmp_path, marker=b"v2")
+    # Corrupt our own manifest path to prove refresh rewrites it.
+    manifest.write_text(
+        json.dumps(
+            {
+                "file_format_version": "1.0.0",
+                "runtime": {
+                    "name": "OpenVR Cardboard Monado",
+                    "library_path": "/stale/libopenxr_monado.so",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert refresh_openxr_runtime(state_path, new_source) is True
+    assert (runtime / "lib" / "libovrc_xr_capture.so").read_bytes() == b"shimv2"
+    assert (runtime / "lib" / "libmonado.so.25").read_bytes() == b"wrapperv2"
+    assert (runtime / "lib" / "libmonado-real.so.25").read_bytes() == b"realv2"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    assert Path(payload["runtime"]["library_path"]) == (
+        runtime / "lib" / "libopenxr_monado.so"
+    )
+    assert Path(payload["runtime"]["MND_libmonado_path"]) == (
+        runtime / "lib" / "libmonado.so.25"
+    )
+    assert json.loads(active.read_text(encoding="utf-8")) == payload
+    assert refresh_openxr_runtime(state_path, new_source) is False
+
+
+def test_refresh_openxr_runtime_leaves_foreign_files_untouched(tmp_path):
+    from openvrcardboard.integration import refresh_openxr_runtime
+
+    source = _make_full_openxr(tmp_path)
+    state_path = tmp_path / "state" / "integration.json"
+    config_home = tmp_path / "xdg-config"
+    state = install(
+        driver_source=None,
+        openxr_prefix=source,
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    runtime = Path(state.openxr_runtime)
+    foreign_active = Path(state.openxr_active_runtime)
+    foreign_active.write_text('{"runtime": {"name": "SteamVR"}}', encoding="utf-8")
+    foreign_manifest = tmp_path / "foreign-manifest.json"
+    foreign_manifest.write_text('{"runtime": {"name": "SteamVR"}}', encoding="utf-8")
+    state.openxr_manifest = str(foreign_manifest)
+    state.save(state_path)
+
+    new_source = _make_full_openxr(tmp_path, marker=b"v2")
+    assert refresh_openxr_runtime(state_path, new_source) is True
+    assert (runtime / "lib" / "libovrc_xr_capture.so").read_bytes() == b"shimv2"
+    # Foreign registration/manifest files are never overwritten.
+    assert foreign_active.read_text(encoding="utf-8") == (
+        '{"runtime": {"name": "SteamVR"}}'
+    )
+    assert foreign_manifest.read_text(encoding="utf-8") == (
+        '{"runtime": {"name": "SteamVR"}}'
+    )
+
+
+def test_refresh_openxr_runtime_handles_missing_runtime_and_same_path(tmp_path):
+    from openvrcardboard.integration import refresh_openxr_runtime
+
+    source = _make_full_openxr(tmp_path)
+    state_path = tmp_path / "state" / "integration.json"
+    assert refresh_openxr_runtime(state_path, source) is False
+
+    config_home = tmp_path / "xdg-config"
+    state = install(
+        driver_source=None,
+        openxr_prefix=source,
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    runtime = Path(state.openxr_runtime)
+    assert refresh_openxr_runtime(state_path, runtime) is False
+    assert refresh_openxr_runtime(state_path, tmp_path / "missing") is False

@@ -28,3 +28,43 @@ def monado_socket_fits(runtime_dir: str | Path) -> bool:
         return True
     socket_path = Path(runtime_dir) / MONADO_SOCKET_FILENAME
     return len(os.fsencode(str(socket_path))) < UNIX_SOCKET_PATH_LIMIT
+
+
+def runtime_directory_from_proc_unix(text: str) -> Path | None:
+    """Parse ``/proc/net/unix`` content for a bound Monado IPC socket."""
+    suffix = os.sep + MONADO_SOCKET_FILENAME
+    for line in reversed(str(text or "").splitlines()[1:]):
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        path = fields[-1]
+        if not path.endswith(suffix):
+            continue
+        return Path(path[: -len(suffix)])
+    return None
+
+
+def discover_monado_runtime_directory() -> Path | None:
+    """Find the runtime directory of an already running Monado service.
+
+    A service may have fallen back to a short temporary directory because the
+    desktop session's ``XDG_RUNTIME_DIR`` was too long for a Unix socket.
+    Clients launched from a separate process still need to inherit that exact
+    directory. Linux exposes the bound socket path in ``/proc/net/unix``; using
+    it avoids guessing and works for services started by another launcher.
+    """
+    if os.name == "nt":
+        return None
+    try:
+        text = Path("/proc/net/unix").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    directory = runtime_directory_from_proc_unix(text)
+    if directory is None:
+        return None
+    try:
+        return directory if directory.is_dir() else None
+    except OSError:
+        return None

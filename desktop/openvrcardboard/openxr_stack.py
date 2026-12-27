@@ -121,6 +121,72 @@ def apply_vulkan_icd_environment(
     return value
 
 
+def _nvidia_gpu_present() -> bool:
+    """Return True when this machine has a usable NVIDIA GPU/driver.
+
+    Hybrid laptops commonly expose their panels through the integrated GPU, so
+    the default GLX vendor is Intel/AMD even though the discrete NVIDIA GPU is
+    the one that should render OpenXR content. Detecting the driver keeps this
+    decision independent of the desktop session's default GLX selection.
+    """
+    for path in (
+        "/proc/driver/nvidia/version",
+        "/sys/module/nvidia",
+        "/dev/nvidiactl",
+    ):
+        try:
+            if Path(path).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _apply_nvidia_prime_environment(env: MutableMapping[str, str]) -> None:
+    """Make GL/GLX and Vulkan both pick the discrete NVIDIA GPU."""
+    env.setdefault("__NV_PRIME_RENDER_OFFLOAD", "1")
+    env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+
+
+def apply_openxr_vulkan_environment(
+    env: MutableMapping[str, str],
+) -> str:
+    """Select the Vulkan driver for an OpenXR service/client pair.
+
+    The public :func:`apply_vulkan_icd_environment` contract is intentionally
+    left untouched for callers that only want a GL-vendor match. This helper
+    adds the hybrid-laptop policy on top of it:
+
+    * An explicit ``VK_DRIVER_FILES`` is always respected.
+    * On a machine with an NVIDIA GPU, prefer the NVIDIA ICD and enable PRIME
+      offload plus NVIDIA GLX so OpenGL applications and Monado's Vulkan
+      compositor land on the same device. Without this, an Intel/AMD default
+      GLX vendor selects the integrated ICD while the application renders on
+      the discrete GPU, which crashes texture sharing.
+    * Otherwise behave exactly like :func:`apply_vulkan_icd_environment`.
+
+    Returns the selected ICD path, or ``""`` when none is available.
+    """
+    existing = str(env.get("VK_DRIVER_FILES") or "").strip()
+    selected = apply_vulkan_icd_environment(env)
+    if not selected:
+        return ""
+
+    name = Path(selected).name.lower()
+    if not existing and not name.startswith("nvidia_icd") and _nvidia_gpu_present():
+        nvidia = _find_vulkan_icd(("nvidia_icd",))
+        if nvidia is not None:
+            selected = str(nvidia)
+            env["VK_DRIVER_FILES"] = selected
+            name = Path(selected).name.lower()
+
+    if name.startswith("nvidia_icd") and (
+        _nvidia_gpu_present() or "nvidia" in _opengl_vendor()
+    ):
+        _apply_nvidia_prime_environment(env)
+    return selected
+
+
 def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
@@ -325,7 +391,7 @@ class OpenXRStack:
         env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
         if self.display:
             env["DISPLAY"] = self.display
-        apply_vulkan_icd_environment(env)
+        apply_openxr_vulkan_environment(env)
         return env
 
     # ------------------------------------------------------------------
