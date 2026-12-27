@@ -918,3 +918,62 @@ def test_apply_config_restore_branch_surfaces_start_warnings(monkeypatch):
         assert "driver link: simulated failure" in warnings
     finally:
         runtime.stop()
+
+
+def test_runtime_set_motion_tuning_updates_components_live_and_saves(tmp_path, monkeypatch):
+    class FakeMarkers:
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def set_process_noise(self, process_noise, angular_noise):
+            self.calls.append((float(process_noise), float(angular_noise)))
+
+        def close(self):
+            self.closed = True
+
+    config = make_config()
+    config_path = tmp_path / "config.json"
+    runtime = Runtime(config, config_path=config_path)
+    markers = FakeMarkers()
+    runtime.tracking.markers = markers
+    monkeypatch.setattr(
+        runtime,
+        "apply_config",
+        lambda config: (_ for _ in ()).throw(AssertionError("restarted runtime")),
+    )
+    try:
+        assert runtime.motion_tuning() == (100, 50)
+        # Prediction strength updates only its independent field.
+        assert runtime.set_motion_tuning(prediction_strength=35) == (35, 50)
+        assert runtime.config.tracking.pose_prediction_strength == 35
+        assert runtime.config.tracking.marker_process_noise == pytest.approx(1.0)
+        assert runtime.config.tracking.marker_angular_noise == pytest.approx(2.0)
+        assert markers.calls == []
+
+        # Movement smoothness updates board filter fields and the live tracker.
+        assert runtime.set_motion_tuning(smoothness=100) == (35, 100)
+        assert runtime.config.tracking.pose_prediction_strength == 35
+        assert runtime.config.tracking.marker_process_noise == pytest.approx(0.5)
+        assert runtime.config.tracking.marker_angular_noise == pytest.approx(1.0)
+        assert runtime.config.tracking.marker_output_smoothing_hz == pytest.approx(6.0)
+        assert markers.calls == [(0.5, 1.0)]
+
+        assert runtime.set_motion_tuning(prediction_strength=500, smoothness=-4) == (
+            100,
+            0,
+        )
+        assert markers.calls[-1] == (2.0, 4.0)
+        # The fusion worker and composer share the mutated config object.
+        assert runtime.fusion.config is runtime.config
+        assert runtime.composer.tracking is runtime.config.tracking
+
+        runtime.save()
+        loaded, warnings = load_config(config_path)
+        assert warnings == []
+        assert loaded.tracking.pose_prediction_strength == 100
+        assert loaded.tracking.marker_process_noise == pytest.approx(2.0)
+        assert loaded.tracking.marker_angular_noise == pytest.approx(4.0)
+        assert loaded.tracking.marker_output_smoothing_hz == pytest.approx(0.0)
+    finally:
+        runtime.stop()

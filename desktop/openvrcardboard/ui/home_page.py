@@ -17,7 +17,12 @@ from PySide6.QtWidgets import (
 )
 
 from ..setup_guide import SETUP_STATE_BAD, SETUP_STATE_WARN, SetupReport
-from .components import IssueRow, PreviewWidget
+from ..tuning import (
+    PREDICTION_STRENGTH_DEFAULT,
+    SMOOTHNESS_DEFAULT,
+    smoothness_label,
+)
+from .components import IssueRow, PreviewWidget, SliderField
 
 
 def _numpy_to_qimage(
@@ -73,6 +78,9 @@ class HomePage(QWidget):
 
     setup_action = Signal(str)
     recenter_requested = Signal()
+    prediction_changed = Signal(int)
+    smoothness_changed = Signal(int)
+    tuning_committed = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -93,6 +101,43 @@ class HomePage(QWidget):
 
         self.preview_widget = PreviewWidget()
         layout.addWidget(self.preview_widget, 1)
+
+        self.tuning_bar = QFrame()
+        self.tuning_bar.setObjectName("tuningBar")
+        tuning_layout = QHBoxLayout(self.tuning_bar)
+        tuning_layout.setContentsMargins(14, 7, 14, 9)
+        tuning_layout.setSpacing(24)
+        self.prediction_slider = SliderField(
+            "Prediction strength",
+            0,
+            100,
+            "%",
+            value=PREDICTION_STRENGTH_DEFAULT,
+        )
+        self.prediction_slider.setToolTip(
+            "Scales the adaptive driver prediction horizon from 0% (poses "
+            "sent exactly as measured) to 100%."
+        )
+        self.prediction_slider.valueChanged.connect(self.prediction_changed.emit)
+        self.prediction_slider.sliderReleased.connect(self.tuning_committed.emit)
+        tuning_layout.addWidget(self.prediction_slider, 1)
+        self.smoothness_slider = SliderField(
+            "Movement smoothness",
+            0,
+            100,
+            "%",
+            value=SMOOTHNESS_DEFAULT,
+            value_formatter=smoothness_label,
+        )
+        self.smoothness_slider.setToolTip(
+            "Smooths tracked board movement: 0% Responsive, 50% Balanced "
+            "(default), 100% Comfort. Lower is more responsive; higher is steadier."
+        )
+        self.smoothness_slider.valueChanged.connect(self.smoothness_changed.emit)
+        self.smoothness_slider.sliderReleased.connect(self.tuning_committed.emit)
+        tuning_layout.addWidget(self.smoothness_slider, 1)
+        layout.addSpacing(10)
+        layout.addWidget(self.tuning_bar)
 
         self.issue_overlay = QFrame()
         self.issue_overlay.setObjectName("previewIssues")
@@ -273,6 +318,23 @@ class HomePage(QWidget):
         for row in self.issue_rows.values():
             row.set_enabled(not self._busy)
         self.recenter_button.setEnabled(not self._busy)
+        self.prediction_slider.setEnabled(not self._busy)
+        self.smoothness_slider.setEnabled(not self._busy)
+
+    def sync_tuning(self, prediction_strength: int, smoothness: int) -> None:
+        """Sync the preview sliders with runtime config without re-emitting."""
+        for slider, value in (
+            (self.prediction_slider, prediction_strength),
+            (self.smoothness_slider, smoothness),
+        ):
+            target = max(slider.minimum(), min(slider.maximum(), int(value)))
+            if slider.value() == target:
+                continue
+            previous = slider.blockSignals(True)
+            try:
+                slider.setValue(target)
+            finally:
+                slider.blockSignals(previous)
 
     # ------------------------------------------------------------------
     # Live status

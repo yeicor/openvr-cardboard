@@ -1130,6 +1130,21 @@ class TrackedObject:
         with self._lock:
             return self._accepted_count
 
+    def set_process_noise(
+        self, process_noise: float, angular_process_noise: float
+    ) -> None:
+        """Retune the EKF process noise live without resetting filter state."""
+        try:
+            process = float(process_noise)
+            angular = float(angular_process_noise)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(process) and math.isfinite(angular)):
+            return
+        with self._lock:
+            self.filter.linear_acceleration_noise = max(1e-3, process)
+            self.filter.angular_acceleration_noise = max(1e-3, angular)
+
     def _mark_accepted(self, capture: float, stamp: float) -> None:
         self._accepted_count += 1
         if capture > self.last_detection_time:

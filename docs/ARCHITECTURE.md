@@ -341,7 +341,12 @@ per-frame adaptive `prediction_ms` horizon. That horizon is the smoothed
 capture age plus one processed-frame interval from the actual processed FPS,
 scaled by `tracking.pose_prediction_strength` (0–100%, default 100%) and
 clamped to 0–1000 ms. Setting `marker_output_smoothing_hz` above zero
-explicitly enables a second comfort stage. Hand and body poses use One-Euro
+explicitly enables a second comfort stage. The preview and Settings sliders go
+through `Runtime.set_motion_tuning()` / `tuning.py`: prediction strength
+mutates the shared tracking config read by each fusion step, and movement
+smoothness rewrites the three board filter fields, updates live EKF process
+noise and invalidates the composer's output-smoother cache without restarting
+workers. Hand and body poses use One-Euro
 (`smoothing_min_cutoff` default 2.0 Hz, `smoothing_beta` default 0.25 and
 `orientation_cutoff` default 4.0 Hz) and their landmarks are filtered before
 composition. Smoothing is cached by source timestamp, so the 250 Hz loop does

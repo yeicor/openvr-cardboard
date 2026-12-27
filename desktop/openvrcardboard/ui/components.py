@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -128,6 +129,99 @@ class ToggleSwitch(QCheckBox):
                 self.HEIGHT / 2.0,
             )
         painter.end()
+
+
+class SliderField(QWidget):
+    """Labelled integer slider with a live value readout.
+
+    Exposes the same ``minimum()``/``maximum()``/``value()``/``setValue()``
+    surface as Qt's numeric inputs so it can be used directly in the settings
+    binding table as well as in the compact preview tuning bar.
+    """
+
+    valueChanged = Signal(int)
+    sliderReleased = Signal()
+
+    def __init__(
+        self,
+        label: str = "",
+        minimum: int = 0,
+        maximum: int = 100,
+        suffix: str = "%",
+        *,
+        value: Optional[int] = None,
+        value_formatter=None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._minimum = int(minimum)
+        self._maximum = max(self._minimum, int(maximum))
+        self._suffix = str(suffix)
+        self._formatter = value_formatter
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.label = QLabel(str(label))
+        self.label.setObjectName("tuningTitle")
+        self.label.setVisible(bool(label))
+        header.addWidget(self.label)
+        header.addStretch(1)
+        self.value_label = QLabel("")
+        self.value_label.setObjectName("tuningValue")
+        self.value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        header.addWidget(self.value_label)
+        layout.addLayout(header)
+        self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider.setObjectName("tuningSlider")
+        self.slider.setRange(self._minimum, self._maximum)
+        span = max(1, self._maximum - self._minimum)
+        self.slider.setSingleStep(1)
+        self.slider.setPageStep(max(1, span // 10))
+        self.slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        if label:
+            self.slider.setAccessibleName(str(label))
+        layout.addWidget(self.slider)
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        self.slider.sliderReleased.connect(self.sliderReleased.emit)
+        if value is not None:
+            self.slider.setValue(int(value))
+        self._update_value_label(self.slider.value())
+
+    # -- Numeric-input compatibility -------------------------------
+    def minimum(self) -> int:
+        return self._minimum
+
+    def maximum(self) -> int:
+        return self._maximum
+
+    def value(self) -> int:
+        return int(self.slider.value())
+
+    def setValue(self, value: int) -> None:  # noqa: N802 - Qt naming
+        self.slider.setValue(int(value))
+
+    def setToolTip(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setToolTip(text)
+        slider = getattr(self, "slider", None)
+        if slider is not None:
+            slider.setToolTip(text)
+
+    # -- Internals -------------------------------------------------
+    def _update_value_label(self, value: int) -> None:
+        if self._formatter is not None:
+            text = self._formatter(int(value))
+        else:
+            text = f"{int(value)}{self._suffix}"
+        self.value_label.setText(text)
+
+    def _on_slider_changed(self, value: int) -> None:
+        self._update_value_label(int(value))
+        self.valueChanged.emit(int(value))
 
 
 class BrandMark(QWidget):

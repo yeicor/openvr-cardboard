@@ -36,8 +36,14 @@ from PySide6.QtWidgets import (
 from ..camera_probe import format_camera_mode, probe_camera_modes
 from ..config import ARUCO_DICTIONARIES, AppConfig, validate_config
 from ..runtime import Runtime
+from ..tuning import (
+    BOARD_PRESETS,
+    smoothness_from_params,
+    smoothness_label,
+    smoothness_params,
+)
 from . import theme
-from .components import SectionCard, ToggleSwitch
+from .components import SectionCard, SliderField, ToggleSwitch
 
 CUSTOM_CAMERA_MODE_LABEL = "Custom…"
 
@@ -45,13 +51,6 @@ SMOOTHING_PRESETS = {
     "Responsive": (4.0, 0.4, 7.0),
     "Balanced": (2.0, 0.25, 4.0),
     "Stable": (1.0, 0.15, 2.0),
-}
-
-# Board preset: (process noise, rotation noise, optional output smoothing).
-BOARD_PRESETS = {
-    "Comfort": (0.5, 1.0, 6.0),
-    "Balanced": (1.0, 2.0, 0.0),
-    "Responsive": (2.0, 4.0, 0.0),
 }
 
 SECTION_DEFINITIONS: tuple[tuple[str, str], ...] = (
@@ -197,6 +196,7 @@ class SettingsDialog(QDialog):
         self._updating_camera_mode = False
         self._updating_smoothing = False
         self._updating_board = False
+        self._updating_motion_smoothing = False
 
         self.setWindowTitle("Settings — OpenVR Cardboard")
         self.resize(1020, 740)
@@ -1198,9 +1198,39 @@ class SettingsDialog(QDialog):
 
         smoothing = section(
             "Pose smoothing & prediction",
-            "Presets set the filter below. The driver owns the single prediction "
-            "horizon, derived adaptively from measured capture latency and the "
-            "actual processed frame rate.",
+            "Prediction strength and movement smoothness are independent. "
+            "The driver owns the single prediction horizon, derived adaptively "
+            "from measured capture latency and the actual processed frame rate.",
+        )
+        self.prediction_strength_slider = SliderField("", 0, 100, "%")
+        self.prediction_strength_slider.setMinimumWidth(240)
+        self._bind(
+            "tracking.pose_prediction_strength",
+            self.prediction_strength_slider,
+            "int",
+        )
+        smoothing.row(
+            "Prediction strength",
+            self.prediction_strength_slider,
+            "Scales the adaptive latency/frame-rate horizon from 0% (poses "
+            "sent exactly as measured) to 100%.",
+        )
+        self.motion_smoothness_slider = SliderField(
+            "", 0, 100, "%", value_formatter=smoothness_label
+        )
+        self.motion_smoothness_slider.setMinimumWidth(240)
+        self.motion_smoothness_slider.setToolTip(
+            "0% Responsive, 50% Balanced, 100% Comfort. Maps to the board "
+            "filter below; also adjustable live from the Preview page."
+        )
+        self.motion_smoothness_slider.valueChanged.connect(
+            self._apply_motion_smoothness
+        )
+        smoothing.row(
+            "Movement smoothness",
+            self.motion_smoothness_slider,
+            "Lower is more responsive; higher is steadier. Also adjustable "
+            "live from the Preview page.",
         )
         self.smoothing_preset = QComboBox()
         self.smoothing_preset.addItems(["Balanced", "Responsive", "Stable", "Custom"])
@@ -1214,13 +1244,6 @@ class SettingsDialog(QDialog):
             "Camera smoothing preset",
             self.smoothing_preset,
             "Applies to MediaPipe hand/body poses only.",
-        )
-        smoothing.row(
-            "Pose prediction strength",
-            self._int_field("tracking.pose_prediction_strength", 0, 100, " %"),
-            "Scales the adaptive latency/frame-rate horizon from 0% (poses "
-            "sent exactly as measured) to 100%.",
-            advanced=True,
         )
         self.track_smoothing = self._double_field(
             "tracking.smoothing_min_cutoff", 0.0, 100.0, " Hz", 2
@@ -1251,7 +1274,8 @@ class SettingsDialog(QDialog):
         smoothing.row(
             "Board tracking preset",
             self.board_preset,
-            "A calmer image versus lower latency for fast motion.",
+            "Quick anchors for the movement smoothness slider: Comfort (100%), "
+            "Balanced (50%) and Responsive (0%).",
         )
         self.track_marker_process = self._double_field(
             "tracking.marker_process_noise", 0.05, 100.0, decimals=2
@@ -1515,6 +1539,59 @@ class SettingsDialog(QDialog):
             _set_combo(self.board_preset, board_name)
         finally:
             self._updating_board = False
+        self._sync_motion_smoothness()
+
+    def _set_board_fields(
+        self, process_noise: float, angular_noise: float, output_hz: float
+    ) -> None:
+        for widget, value in (
+            (self.track_marker_process, process_noise),
+            (self.track_marker_angular, angular_noise),
+            (self.track_marker_output, output_hz),
+        ):
+            previous = widget.blockSignals(True)
+            try:
+                widget.setValue(float(value))
+            finally:
+                widget.blockSignals(previous)
+
+    def _apply_motion_smoothness(self, value: int) -> None:
+        if self._loading or self._updating_motion_smoothing:
+            return
+        self._updating_motion_smoothing = True
+        try:
+            process, angular, output = smoothness_params(value)
+            self._set_board_fields(process, angular, output)
+            self._updating_board = True
+            try:
+                _set_combo(
+                    self.board_preset,
+                    _board_preset(process, angular, output),
+                )
+            finally:
+                self._updating_board = False
+        finally:
+            self._updating_motion_smoothing = False
+
+    def _sync_motion_smoothness(self) -> None:
+        if self._updating_motion_smoothing:
+            return
+        value = smoothness_from_params(
+            self.track_marker_process.value(),
+            self.track_marker_angular.value(),
+            self.track_marker_output.value(),
+        )
+        if self.motion_smoothness_slider.value() == value:
+            return
+        self._updating_motion_smoothing = True
+        try:
+            previous = self.motion_smoothness_slider.blockSignals(True)
+            try:
+                self.motion_smoothness_slider.setValue(value)
+            finally:
+                self.motion_smoothness_slider.blockSignals(previous)
+        finally:
+            self._updating_motion_smoothing = False
 
     def _apply_smoothing_preset(self, name: str) -> None:
         if self._loading or self._updating_smoothing:
@@ -1555,17 +1632,10 @@ class SettingsDialog(QDialog):
             return
         self._updating_board = True
         try:
-            for widget, value in zip(
-                (
-                    self.track_marker_process,
-                    self.track_marker_angular,
-                    self.track_marker_output,
-                ),
-                values,
-            ):
-                widget.setValue(value)
+            self._set_board_fields(*values)
         finally:
             self._updating_board = False
+        self._sync_motion_smoothness()
 
     def _board_edited(self, _value=None) -> None:
         if self._loading or self._updating_board:
@@ -1581,6 +1651,7 @@ class SettingsDialog(QDialog):
                 _set_combo(self.board_preset, name)
             finally:
                 self._updating_board = False
+        self._sync_motion_smoothness()
 
     # ------------------------------------------------------------------
     # Phone page

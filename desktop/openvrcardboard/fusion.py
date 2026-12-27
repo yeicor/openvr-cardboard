@@ -583,6 +583,9 @@ class PoseComposer:
         self._board_smoothers: dict[
             int, tuple[OneEuroVec3, AdaptiveQuaternionFilter]
         ] = {}
+        self._board_smoothing_cutoff = max(
+            0.0, float(getattr(self.tracking, "marker_output_smoothing_hz", 0.0) or 0.0)
+        )
         self._ever_tracked_hmd = False
         self._ever_tracked_controller = {"left": False, "right": False}
         self._last_hmd: Optional[Pose] = None
@@ -635,7 +638,15 @@ class PoseComposer:
         second stage is explicit, off by default and never replaces the
         source-level filter tuning.
         """
-        cutoff = float(self.tracking.marker_output_smoothing_hz)
+        cutoff = max(
+            0.0, float(getattr(self.tracking, "marker_output_smoothing_hz", 0.0) or 0.0)
+        )
+        if abs(cutoff - self._board_smoothing_cutoff) > 1e-9:
+            # The configuration can be retuned live from the preview sliders.
+            # Reset the second-stage filters in the fusion thread so a changed
+            # cutoff never reuses state from the previous filter.
+            self._board_smoothing_cutoff = cutoff
+            self._board_smoothers.clear()
         if cutoff <= 0.0 or pose.timestamp <= 0.0:
             return pose
         smoother = self._board_smoothers.get(int(marker_id))

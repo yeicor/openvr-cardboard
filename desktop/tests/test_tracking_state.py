@@ -636,3 +636,25 @@ def test_pose_at_rejects_non_finite_timestamps_without_mutating_state():
     assert tracked.pose_at(float("-inf")) is None
     assert tracked.state == state_before
     assert tracked._last_output is last_output
+
+
+def test_set_process_noise_retunes_live_filter_without_resetting_state():
+    tracked = tracker()
+    assert tracked.observe(measurement(10.0, (0.0, 1.5, 0.0))) == TrackingState.TRACKING
+    covariance = tracked.filter.covariance.copy()
+    updates = tracked.filter.update_count
+    tracked.set_process_noise(2.0, 4.0)
+    assert tracked.filter.linear_acceleration_noise == pytest.approx(2.0)
+    assert tracked.filter.angular_acceleration_noise == pytest.approx(4.0)
+    assert tracked.filter.covariance == pytest.approx(covariance)
+    assert tracked.filter.update_count == updates
+    assert tracked.state == TrackingState.TRACKING
+
+    tracked.set_process_noise("bad", 1.0)
+    tracked.set_process_noise(float("nan"), 1.0)
+    assert tracked.filter.linear_acceleration_noise == pytest.approx(2.0)
+    assert tracked.filter.angular_acceleration_noise == pytest.approx(4.0)
+
+    tracked.set_process_noise(-5.0, 0.0)
+    assert tracked.filter.linear_acceleration_noise == pytest.approx(1e-3)
+    assert tracked.filter.angular_acceleration_noise == pytest.approx(1e-3)

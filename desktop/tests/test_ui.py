@@ -44,6 +44,7 @@ from openvrcardboard.camera_modes import CameraMode  # noqa: E402
 from openvrcardboard.config import (  # noqa: E402
     AppConfig,
     CameraConfig,
+    load_config,
     validate_config,
 )
 from openvrcardboard.discovery import PairRequest  # noqa: E402
@@ -3319,3 +3320,164 @@ def test_main_window_busy_gates_navigation_menus_and_actions(
     for action in window._menu_actions:
         assert action.isEnabled()
     assert window.diagnostics_page.copy_button.isEnabled()
+
+
+def test_settings_tracking_sliders_sync_with_board_presets(app):
+    dialog = _dialog(app)
+    try:
+        assert dialog.prediction_strength_slider.value() == 100
+        assert dialog.prediction_strength_slider.value_label.text() == "100%"
+        assert dialog.motion_smoothness_slider.value() == 50
+        assert dialog.motion_smoothness_slider.value_label.text() == "Balanced · 50%"
+
+        dialog.prediction_strength_slider.setValue(35)
+        dialog.motion_smoothness_slider.setValue(100)
+        assert dialog.board_preset.currentText() == "Comfort"
+        assert dialog.track_marker_process.value() == pytest.approx(0.5)
+        assert dialog.track_marker_angular.value() == pytest.approx(1.0)
+        assert dialog.track_marker_output.value() == pytest.approx(6.0)
+        assert dialog.motion_smoothness_slider.value_label.text() == "Comfort · 100%"
+
+        cfg = dialog.result_config()
+        assert cfg.tracking.pose_prediction_strength == 35
+        assert cfg.tracking.marker_process_noise == pytest.approx(0.5)
+        assert cfg.tracking.marker_angular_noise == pytest.approx(1.0)
+        assert cfg.tracking.marker_output_smoothing_hz == pytest.approx(6.0)
+
+        # Presets and manual spin-box edits stay synchronized with the slider.
+        dialog.board_preset.setCurrentText("Responsive")
+        assert dialog.motion_smoothness_slider.value() == 0
+        assert dialog.motion_smoothness_slider.value_label.text() == "Responsive · 0%"
+        dialog.board_preset.setCurrentText("Comfort")
+        assert dialog.motion_smoothness_slider.value() == 100
+        for widget, value in (
+            (dialog.track_marker_process, 1.0),
+            (dialog.track_marker_angular, 2.0),
+            (dialog.track_marker_output, 0.0),
+        ):
+            widget.setValue(value)
+        assert dialog.board_preset.currentText() == "Balanced"
+        assert dialog.motion_smoothness_slider.value() == 50
+        assert dialog.motion_smoothness_slider.value_label.text() == "Balanced · 50%"
+
+        dialog.motion_smoothness_slider.setValue(25)
+        assert dialog.board_preset.currentText() == "Custom"
+        assert dialog.motion_smoothness_slider.value_label.text() == "25%"
+        cfg = dialog.result_config()
+        assert cfg.tracking.marker_process_noise == pytest.approx(1.41)
+        assert cfg.tracking.marker_angular_noise == pytest.approx(2.83)
+        assert cfg.tracking.marker_output_smoothing_hz == pytest.approx(0.0)
+
+        dialog.reset_button.click()
+        app.processEvents()
+        assert dialog.prediction_strength_slider.value() == 100
+        assert dialog.motion_smoothness_slider.value() == 50
+        assert dialog.board_preset.currentText() == "Balanced"
+    finally:
+        dialog.close()
+
+
+def test_preview_quick_sliders_are_separate_and_busy_gated(app, make_window):
+    runtime, window = make_window()
+    try:
+        home = window.home_page
+        assert home.prediction_slider.minimum() == 0
+        assert home.prediction_slider.maximum() == 100
+        assert home.smoothness_slider.minimum() == 0
+        assert home.smoothness_slider.maximum() == 100
+        assert home.prediction_slider.value() == 100
+        assert home.smoothness_slider.value() == 50
+        assert home.prediction_slider.value_label.text() == "100%"
+        assert home.smoothness_slider.value_label.text() == "Balanced · 50%"
+        assert (
+            home.prediction_slider.slider.accessibleName() == "Prediction strength"
+        )
+        assert (
+            home.smoothness_slider.slider.accessibleName() == "Movement smoothness"
+        )
+        assert home.tuning_bar.isVisibleTo(window)
+        assert home.preview_widget.isVisibleTo(window)
+        assert home.recenter_button.isVisibleTo(window)
+
+        events: list[tuple[str, int]] = []
+        home.prediction_changed.connect(lambda value: events.append(("p", value)))
+        home.smoothness_changed.connect(lambda value: events.append(("s", value)))
+        home.sync_tuning(20, 100)
+        assert home.prediction_slider.value() == 20
+        assert home.smoothness_slider.value() == 100
+        assert home.prediction_slider.value_label.text() == "20%"
+        assert home.smoothness_slider.value_label.text() == "Comfort · 100%"
+        assert events == []
+
+        home.sync_tuning(-50, 999)
+        assert home.prediction_slider.value() == 0
+        assert home.smoothness_slider.value() == 100
+        home.prediction_slider.setValue(30)
+        home.smoothness_slider.setValue(0)
+        assert events == [("p", 30), ("s", 0)]
+        assert home.smoothness_slider.value_label.text() == "Responsive · 0%"
+
+        home.set_busy(True)
+        assert not home.prediction_slider.isEnabled()
+        assert not home.smoothness_slider.isEnabled()
+        assert not home.recenter_button.isEnabled()
+        home.set_busy(False)
+        assert home.prediction_slider.isEnabled()
+        assert home.smoothness_slider.isEnabled()
+        assert home.recenter_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_main_window_preview_sliders_apply_live_and_persist(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        home = window.home_page
+        tracking_worker = runtime.tracking
+        fusion_worker = runtime.fusion
+        monkeypatch.setattr(
+            runtime,
+            "apply_config",
+            lambda config: (_ for _ in ()).throw(
+                AssertionError("sliders must not restart the runtime")
+            ),
+        )
+
+        home.smoothness_slider.setValue(100)
+        app.processEvents()
+        assert runtime.config.tracking.marker_process_noise == pytest.approx(0.5)
+        assert runtime.config.tracking.marker_angular_noise == pytest.approx(1.0)
+        assert runtime.config.tracking.marker_output_smoothing_hz == pytest.approx(6.0)
+        assert runtime.config.tracking.pose_prediction_strength == 100
+        assert runtime.motion_tuning() == (100, 100)
+        assert home.smoothness_slider.value_label.text() == "Comfort · 100%"
+
+        # Prediction strength is independent from movement smoothness.
+        home.prediction_slider.setValue(25)
+        app.processEvents()
+        assert runtime.motion_tuning() == (25, 100)
+        assert runtime.config.tracking.marker_process_noise == pytest.approx(0.5)
+        assert runtime.tracking is tracking_worker
+        assert runtime.fusion is fusion_worker
+        assert window._tuning_save_timer.isActive()
+
+        window._flush_tuning_save()
+        assert not window._tuning_save_timer.isActive()
+        loaded, warnings = load_config(runtime.config_path)
+        assert warnings == []
+        assert loaded.tracking.pose_prediction_strength == 25
+        assert loaded.tracking.marker_process_noise == pytest.approx(0.5)
+        assert loaded.tracking.marker_angular_noise == pytest.approx(1.0)
+        assert loaded.tracking.marker_output_smoothing_hz == pytest.approx(6.0)
+
+        # Releasing a slider commits immediately without waiting for debounce.
+        home.prediction_slider.setValue(40)
+        assert window._tuning_save_timer.isActive()
+        home.prediction_slider.sliderReleased.emit()
+        assert not window._tuning_save_timer.isActive()
+        loaded, _ = load_config(runtime.config_path)
+        assert loaded.tracking.pose_prediction_strength == 40
+    finally:
+        window.close()

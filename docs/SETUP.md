@@ -790,25 +790,34 @@ marker; `+X` is right, `+Y` is up and `+Z` points out of the printed face.
 
 ### Tracking comfort
 
-The **Board tracking preset** in **Settings → Tracking** sets three fields at
-once. Selecting any value afterwards switches the preset to `Custom`.
+The **Preview** page has two separate sliders that apply immediately without
+restarting tracking: **Prediction strength** and **Movement smoothness**
+(0–100%). Both are also available in **Settings → Tracking**; changes made on
+the Preview page persist automatically. The **Board tracking preset** and the
+advanced spin boxes set the same three board filter fields:
 
-| Preset | Process noise | Rotation noise | Output smoothing |
-| --- | ---: | ---: | ---: |
-| Comfort | 0.5 | 1.0 | 6 Hz |
-| Balanced | 1.0 | 2.0 | off |
-| Responsive | 2.0 | 4.0 | off |
+| Preset | Slider | Process noise | Rotation noise | Output smoothing |
+| --- | ---: | ---: | ---: | ---: |
+| Comfort | 100% | 0.5 | 1.0 | 6 Hz |
+| Balanced | 50% | 1.0 | 2.0 | off |
+| Responsive | 0% | 2.0 | 4.0 | off |
 
-Comfort is the recommended starting point for users prone to motion sickness:
-it quiets the resting filter and adds a small amount of final smoothing.
-Responsive is for fast games where a little overshoot is preferable to lag.
-Prediction is separate: the desktop derives the single horizon sent to the
-driver from the measured capture-to-tracking age plus one interval of the
-actual processed pipeline frame rate, then scales it by
+Intermediate slider positions interpolate the process/rotation noise, with
+output smoothing fading in above 50%. Comfort is the recommended starting
+point for users prone to motion sickness: it quiets the resting filter and
+adds a small amount of final smoothing. Responsive is for fast games where a
+little overshoot is preferable to lag. Selecting or editing board values
+switches the preset to `Custom` and moves the smoothness slider back to the
+nearest matching position.
+
+Prediction is separate and independent: the desktop derives the single horizon
+sent to the driver from the measured capture-to-tracking age plus one interval
+of the actual processed pipeline frame rate, then scales it by
 `tracking.pose_prediction_strength` (default 100%; `0%` sends poses exactly as
-measured). Presets do not change it. The board filter itself should be tuned
-before adding output smoothing; `marker_output_smoothing_hz` is deliberately
-off by default because it adds latency.
+measured). Neither the board preset nor movement smoothness changes it. The
+board filter itself should be tuned before adding output smoothing;
+`marker_output_smoothing_hz` is deliberately off by default because it adds
+latency.
 
 `marker_adaptive_noise` keeps the configured process noise while the board
 moves and scales the linear noise down to `marker_static_noise_scale` (default

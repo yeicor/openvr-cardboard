@@ -37,6 +37,12 @@ from .pipeline import FusionWorker, TrackingWorker, gpu_artifact_rates
 from .protocol import DeviceId
 from .setup_guide import SetupReport, evaluate_setup
 from .state import SharedState
+from .tuning import (
+    PREDICTION_STRENGTH_DEFAULT,
+    apply_smoothness,
+    clamp_prediction_strength,
+    motion_smoothness,
+)
 from .types import PhoneSample, RuntimeStatus
 from .video import VideoError
 from .video_server import VideoStreamServer
@@ -598,6 +604,50 @@ class Runtime:
         target = save_config(self.config, self.config_path)
         self.state.add_note(f"configuration saved to {target}")
         return target
+
+    def motion_tuning(self) -> tuple[int, int]:
+        """Return ``(prediction_strength, movement_smoothness)`` percentages."""
+        tracking = self.config.tracking
+        return (
+            clamp_prediction_strength(
+                getattr(
+                    tracking,
+                    "pose_prediction_strength",
+                    PREDICTION_STRENGTH_DEFAULT,
+                )
+            ),
+            motion_smoothness(tracking),
+        )
+
+    def set_motion_tuning(
+        self,
+        *,
+        prediction_strength: Optional[float] = None,
+        smoothness: Optional[float] = None,
+    ) -> tuple[int, int]:
+        """Apply live tracking-feel changes without restarting components.
+
+        Prediction strength is read by the fusion worker on every frame, so
+        updating the shared tracking config takes effect immediately.  The
+        smoothness slider rewrites the board filter fields and pushes the new
+        process noise into an already running board tracker; when tracking is
+        stopped the next start picks the fields up normally.
+        """
+        tracking = self.config.tracking
+        if prediction_strength is not None:
+            tracking.pose_prediction_strength = clamp_prediction_strength(
+                prediction_strength
+            )
+        if smoothness is not None:
+            apply_smoothness(tracking, smoothness)
+            markers = getattr(getattr(self, "tracking", None), "markers", None)
+            update_noise = getattr(markers, "set_process_noise", None)
+            if callable(update_noise):
+                update_noise(
+                    tracking.marker_process_noise,
+                    tracking.marker_angular_noise,
+                )
+        return self.motion_tuning()
 
     def apply_config(self, config: AppConfig) -> list[str]:
         """Replace config and restart components so changes take effect."""

@@ -305,6 +305,16 @@ who prefer a softer image and accept the latency. It is off by default and is
 documented as a comfort control, not as a substitute for detector or filter
 tuning.
 
+The Preview page exposes two independent live controls implemented in
+`tuning.py`: **Prediction strength** scales the adaptive driver horizon, while
+**Movement smoothness** maps 0–100% onto the board filter fields (0%
+Responsive, 50% Balanced, 100% Comfort, with two-decimal rounding in the
+advanced spin boxes). Prediction strength is read on every fusion tick;
+smoothness updates the EKF process noise in place under the tracker lock and
+clears the composer's optional output-smoothing cache when its cutoff changes.
+Neither control resets tracking state or restarts workers, and both persist to
+`config.json` with a short debounce.
+
 The correction policy is:
 
 1. Detect all markers at full resolution.

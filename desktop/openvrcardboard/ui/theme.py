@@ -365,6 +365,62 @@ def stylesheet(dark: bool = True) -> str:
         border: 1px solid {p['border']};
         border-radius: 12px;
     }}
+    QFrame#tuningBar {{
+        background: {p['surface']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
+    }}
+    QLabel#tuningTitle {{
+        font-size: 11px;
+        font-weight: 600;
+        color: {p['text_muted']};
+    }}
+    QLabel#tuningValue {{
+        font-size: 11px;
+        font-weight: 650;
+        color: {p['accent']};
+    }}
+    QSlider#tuningSlider {{
+        min-height: 18px;
+    }}
+    QSlider#tuningSlider::groove:horizontal {{
+        height: 4px;
+        background: {p['input']};
+        border: 1px solid {p['border']};
+        border-radius: 3px;
+        margin: 0px 2px;
+    }}
+    QSlider#tuningSlider::sub-page:horizontal {{
+        background: {p['accent']};
+        border: 1px solid {p['accent']};
+        border-radius: 3px;
+        margin: 0px 2px;
+    }}
+    QSlider#tuningSlider::add-page:horizontal {{
+        background: {p['input']};
+        border: 1px solid {p['border']};
+        border-radius: 3px;
+        margin: 0px 2px;
+    }}
+    QSlider#tuningSlider::handle:horizontal {{
+        background: {p['on_accent']};
+        border: 2px solid {p['accent']};
+        width: 12px;
+        margin: -6px 0px;
+        border-radius: 8px;
+    }}
+    QSlider#tuningSlider::handle:horizontal:hover,
+    QSlider#tuningSlider:focus::handle:horizontal {{
+        border-color: {p['accent_hover']};
+    }}
+    QSlider#tuningSlider::handle:horizontal:disabled {{
+        background: {p['surface_hover']};
+        border-color: {p['border_strong']};
+    }}
+    QSlider#tuningSlider:disabled::sub-page:horizontal {{
+        background: {p['border_strong']};
+        border-color: {p['border_strong']};
+    }}
     QFrame#previewIssues {{
         background: {p['preview_issue_bg']};
         border: 1px solid {p['border']};

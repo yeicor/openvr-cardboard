@@ -346,11 +346,15 @@ to the phone.
   and the horizon is clamped to 0–1000 ms. The per-frame `prediction_ms` value
   is carried in the STATE packet and mapped by the driver to
   `poseTimeOffset`. No tracker or composer adds a hidden second lead.
-- **Comfort presets** — **Settings → Tracking → Board tracking preset** offers
-  `Comfort`, `Balanced` and `Responsive`, plus `Custom`. Comfort lowers the
-  board filter noise (0.5 linear, 1.0 angular) and applies 6 Hz output
-  smoothing; Responsive raises the noise to 2.0/4.0 for fast games. Prediction
-  is the separate driver horizon above and is not changed by a preset.
+- **Comfort presets** — the **Preview** page has independent **Prediction
+  strength** and **Movement smoothness** sliders with live effect and no
+  restart; both are also in **Settings → Tracking**. Movement smoothness maps
+  0–100% onto `Responsive` (0%), `Balanced` (50%) and `Comfort` (100%): Comfort
+  lowers the board filter noise (0.5 linear, 1.0 angular) and applies 6 Hz
+  output smoothing; Responsive raises the noise to 2.0/4.0 for fast games.
+  Prediction strength only scales the separate driver horizon above, so the
+  two controls can be tuned independently. Advanced settings expose the raw
+  board fields and the presets as before.
 - **Filter tuning** — `marker_process_noise` and `marker_angular_noise` control
   how quickly the board filter follows measurements. With
   `marker_adaptive_noise` enabled, the linear noise is scaled down to
@@ -373,13 +377,16 @@ to the phone.
 
 ### Comfort and motion sickness
 
-Start with the `Comfort` preset. It trades a little responsiveness for a calmer
-image: lower process noise removes resting jitter, and a small amount of output
-smoothing softens residual motion. Prediction is the separate driver horizon
-above, so it is not changed by the preset; lower it if the view overshoots
-during direction changes. If the virtual world feels laggy instead, move to
-`Balanced`, then `Responsive`. Every preset value can be edited individually,
-so the preset becomes `Custom` as soon as a field changes.
+Start with the **Movement smoothness** slider at 50% (`Balanced`) or 100%
+(`Comfort`). It trades a little responsiveness for a calmer image: lower
+process noise removes resting jitter, and a small amount of output smoothing
+softens residual motion. **Prediction strength** is the separate driver horizon
+above, so moving the smoothness slider does not change it; lower prediction
+strength if the view overshoots during direction changes. If the virtual world
+feels laggy instead, lower movement smoothness toward 0% (`Responsive`) and
+raise prediction strength. Adjust both live from the **Preview** page; every
+preset value can still be edited individually in Settings, where the preset
+becomes `Custom`.
 
 Other settings that matter more than smoothing:
 

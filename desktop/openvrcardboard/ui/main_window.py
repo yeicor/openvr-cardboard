@@ -208,6 +208,10 @@ class MainWindow(QMainWindow):
         self._preview_timer = QTimer(self)
         self._preview_timer.timeout.connect(self._refresh_preview)
         self._configure_preview_timer()
+        self._tuning_save_timer = QTimer(self)
+        self._tuning_save_timer.setSingleShot(True)
+        self._tuning_save_timer.setInterval(400)
+        self._tuning_save_timer.timeout.connect(self._persist_tuning_config)
         QTimer.singleShot(0, self._initial_start)
         QTimer.singleShot(0, self._refresh_setup)
 
@@ -324,6 +328,13 @@ class MainWindow(QMainWindow):
     def _connect_page_signals(self) -> None:
         self.home_page.setup_action.connect(self._run_setup_action)
         self.home_page.recenter_requested.connect(self._recenter_clicked)
+        self.home_page.prediction_changed.connect(
+            self._prediction_tuning_changed
+        )
+        self.home_page.smoothness_changed.connect(
+            self._smoothness_tuning_changed
+        )
+        self.home_page.tuning_committed.connect(self._flush_tuning_save)
 
         self.phone_page.video_toggle_requested.connect(self._toggle_video)
         self.phone_page.recenter_requested.connect(self._recenter_clicked)
@@ -634,6 +645,53 @@ class MainWindow(QMainWindow):
             return
         self.runtime.recenter()
         self.statusBar().showMessage("Recentered phone view", 2000)
+
+    # ------------------------------------------------------------------
+    # Live tracking feel (preview sliders)
+    # ------------------------------------------------------------------
+    def _prediction_tuning_changed(self, value: int) -> None:
+        self._set_motion_tuning(prediction_strength=value)
+
+    def _smoothness_tuning_changed(self, value: int) -> None:
+        self._set_motion_tuning(smoothness=value)
+
+    def _set_motion_tuning(
+        self,
+        *,
+        prediction_strength: Optional[int] = None,
+        smoothness: Optional[int] = None,
+    ) -> None:
+        if self._closing:
+            return
+        try:
+            prediction_value, smoothness_value = self.runtime.set_motion_tuning(
+                prediction_strength=prediction_strength,
+                smoothness=smoothness,
+            )
+        except Exception:
+            LOGGER.exception("could not apply tracking tuning")
+            return
+        self.home_page.sync_tuning(prediction_value, smoothness_value)
+        self._tuning_save_timer.start()
+
+    def _flush_tuning_save(self) -> None:
+        if not self._tuning_save_timer.isActive():
+            return
+        self._tuning_save_timer.stop()
+        self._persist_tuning_config()
+
+    def _persist_tuning_config(self, announce: bool = True) -> None:
+        try:
+            self.runtime.save()
+        except Exception as exc:
+            LOGGER.warning("could not save tracking tuning: %s", exc)
+            if announce:
+                self.statusBar().showMessage(
+                    f"Could not save tracking tuning: {exc}", 4000
+                )
+            return
+        if announce:
+            self.statusBar().showMessage("Saved tracking tuning", 2000)
 
     def _calibrate_camera(self) -> None:
         if self._reject_if_busy():
@@ -1074,6 +1132,12 @@ class MainWindow(QMainWindow):
             self.tracking_pill.set_status("Tracking paused", "muted")
 
         self.home_page.update_status(status, tracking, self.runtime)
+        try:
+            prediction, smoothness = self.runtime.motion_tuning()
+        except Exception:
+            pass
+        else:
+            self.home_page.sync_tuning(prediction, smoothness)
         self.phone_page.update_status(status, tracking, self.runtime)
         self.diagnostics_page.update_status(status, tracking, self.runtime)
 
@@ -1164,6 +1228,9 @@ class MainWindow(QMainWindow):
         self._timer.stop()
         self._setup_timer.stop()
         self._preview_timer.stop()
+        if self._tuning_save_timer.isActive():
+            self._tuning_save_timer.stop()
+            self._persist_tuning_config(announce=False)
         # run_gui() stops the runtime after the event loop exits. Do it here
         # as well, off the GUI thread, so links close promptly without making
         # the window wait on a slow camera or startup action.

@@ -433,6 +433,13 @@ class BoardTracker:
             self.objects[board.primary_id] = tracker
             self.object_names[name] = tracker
 
+    def set_process_noise(
+        self, process_noise: float, angular_process_noise: float
+    ) -> None:
+        """Retune every board filter live (used by the preview smoothness slider)."""
+        for tracker in tuple(self.objects.values()):
+            tracker.set_process_noise(process_noise, angular_process_noise)
+
     # ------------------------------------------------------------------
     # OpenCV plumbing
     # ------------------------------------------------------------------

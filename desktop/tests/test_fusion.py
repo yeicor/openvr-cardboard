@@ -977,3 +977,29 @@ def test_filters_hold_last_value_for_non_finite_timestamp():
         result = quaternion.filter(target, index * 0.01)
     held = quaternion.filter(from_euler_zyx_deg(170.0, 0.0, 0.0), float("nan"))
     assert angle_between(held, result) < 1e-9
+
+
+def test_composer_retunes_board_output_smoothing_live():
+    config = TrackingConfig(markers_enabled=True)
+    config.marker_output_smoothing_hz = 4.0
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.tracked_objects[5] = make_tracked_object((0.0, 0.0, 0.0), 10.0)
+    composer.update(snapshot, now=10.01)
+    first = composer._board_smoothers[5]
+
+    # Turning output smoothing off from the preview slider must drop the
+    # second-stage filters immediately instead of holding their old state.
+    config.marker_output_smoothing_hz = 0.0
+    moved = TrackingSnapshot()
+    moved.tracked_objects[5] = make_tracked_object((1.0, 0.0, 0.0), 10.02)
+    frame = composer.update(moved, now=10.03)
+    assert frame.left_controller is not None
+    assert frame.left_controller.position == pytest.approx([1.0, 0.0, 0.0])
+    assert composer._board_smoothers == {}
+
+    # Changing to a different cutoff starts fresh filters.
+    config.marker_output_smoothing_hz = 6.0
+    composer.update(snapshot, now=10.04)
+    assert 5 in composer._board_smoothers
+    assert composer._board_smoothers[5] is not first
