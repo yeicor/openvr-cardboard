@@ -1129,6 +1129,54 @@ def test_home_page_preview_downscales_to_configured_width(app):
     assert (gray_scaled.width(), gray_scaled.height()) == (20, 15)
 
 
+@pytest.mark.parametrize("channels", [3, 1])
+def test_numpy_to_qimage_copy_false_detaches_converted_buffers(
+    app, monkeypatch, channels
+):
+    from openvrcardboard.ui import home_page as home_page_module
+
+    if channels == 3:
+        source = np.empty((8, 6, 3), dtype=np.uint8)
+        source[..., 0] = 11
+        source[..., 1] = 22
+        source[..., 2] = 33
+        view = source[:, ::2, :]
+        expected = (3, 8)
+    else:
+        source = np.full((8, 6), 17, dtype=np.uint8)
+        view = source[:, ::2]
+        expected = (3, 8)
+
+    original_ascontiguousarray = np.ascontiguousarray
+    converted: list[np.ndarray] = []
+
+    def track_conversion(value, *args, **kwargs):
+        result = original_ascontiguousarray(value, *args, **kwargs)
+        converted.append(result)
+        return result
+
+    monkeypatch.setattr(
+        home_page_module.np, "ascontiguousarray", track_conversion
+    )
+    image = _numpy_to_qimage(view, copy=False)
+    assert image is not None
+    assert (image.width(), image.height()) == expected
+    color = image.pixelColor(0, 0)
+    if channels == 3:
+        assert (color.red(), color.green(), color.blue()) == (33, 22, 11)
+    else:
+        assert (color.red(), color.green(), color.blue()) == (17, 17, 17)
+
+    assert converted
+    for buffer in converted:
+        buffer.fill(255)
+    color = image.pixelColor(0, 0)
+    if channels == 3:
+        assert (color.red(), color.green(), color.blue()) == (33, 22, 11)
+    else:
+        assert (color.red(), color.green(), color.blue()) == (17, 17, 17)
+
+
 def test_main_window_preview_timer_follows_preview_config(
     app, make_window, monkeypatch
 ):

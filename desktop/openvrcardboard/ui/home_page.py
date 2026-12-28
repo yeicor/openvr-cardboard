@@ -31,9 +31,12 @@ def _numpy_to_qimage(
     array = np.asarray(array)
     if array.ndim == 3 and array.shape[2] == 3:
         height, width = array.shape[:2]
-        contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
         bgr_format = getattr(QImage.Format, "Format_BGR888", None)
+        converted = not array.flags.c_contiguous or bgr_format is None
         if bgr_format is not None:
+            contiguous = (
+                array if array.flags.c_contiguous else np.ascontiguousarray(array)
+            )
             image = QImage(
                 contiguous.data,
                 width,
@@ -54,9 +57,15 @@ def _numpy_to_qimage(
             return image.scaledToWidth(
                 max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
             )
-        return image.copy() if copy else image
+        # QImage does not own caller-provided buffers. When a contiguous or
+        # channel-swapped copy was required, detach before the temporary
+        # NumPy array goes out of scope.
+        return image.copy() if copy or converted else image
     if array.ndim == 2:
-        contiguous = np.ascontiguousarray(array)
+        converted = not array.flags.c_contiguous
+        contiguous = (
+            array if array.flags.c_contiguous else np.ascontiguousarray(array)
+        )
         height, width = contiguous.shape[:2]
         image = QImage(
             contiguous.data,
@@ -69,7 +78,7 @@ def _numpy_to_qimage(
             return image.scaledToWidth(
                 max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
             )
-        return image.copy() if copy else image
+        return image.copy() if copy or converted else image
     return None
 
 
