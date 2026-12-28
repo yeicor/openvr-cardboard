@@ -767,6 +767,41 @@ def test_settings_presets_and_advanced_disclosure(app):
         dialog.close()
 
 
+def test_settings_choices_and_ranges_match_tracking_and_validation(app):
+    dialog = _dialog(app)
+    try:
+        hmd_source = dialog.field("tracking.hmd_source")
+        assert [hmd_source.itemText(i) for i in range(hmd_source.count())] == [
+            "auto",
+            "markers",
+            "body",
+            "phone",
+            "manual",
+        ]
+        for path in ("tracking.left_source", "tracking.right_source"):
+            combo = dialog.field(path)
+            assert [
+                combo.itemText(i) for i in range(combo.count())
+            ] == ["auto", "markers", "hands", "body", "synthetic"]
+
+        error = dialog.field("camera.max_reprojection_error")
+        assert error.maximum() == pytest.approx(100.0)
+        error.setValue(100.0)
+        bitrate = dialog.field("phone.bitrate_mbps")
+        assert bitrate.minimum() == pytest.approx(1.0)
+        assert bitrate.maximum() == pytest.approx(200.0)
+        bitrate.setValue(200.0)
+
+        cfg = dialog.result_config()
+        assert cfg.camera.max_reprojection_error == pytest.approx(100.0)
+        assert cfg.phone.bitrate_mbps == pytest.approx(200.0)
+        assert validate_config(cfg) == []
+        assert cfg.camera.max_reprojection_error == pytest.approx(100.0)
+        assert cfg.phone.bitrate_mbps == pytest.approx(200.0)
+    finally:
+        dialog.close()
+
+
 def test_settings_phone_controls(app):
     dialog = _dialog(app)
     try:

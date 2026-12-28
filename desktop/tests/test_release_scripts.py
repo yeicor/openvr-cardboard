@@ -177,6 +177,39 @@ def test_calibrate_camera_rejects_non_positive_capture_dimensions():
         calibrate_camera.main(["--fps", "0"])
 
 
+def test_calibrate_camera_writes_calibration_atomically(tmp_path, monkeypatch):
+    calibrate_camera = _load("calibrate_camera")
+    target = tmp_path / "nested" / "camera_calibration.json"
+    matrix = [[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]]
+    distortion = [0.1, -0.2, 0.0, 0.0, 0.0]
+
+    assert (
+        calibrate_camera.write_calibration(
+            target, 640, 480, matrix, distortion
+        )
+        == target
+    )
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload["width"] == 640
+    assert payload["height"] == 480
+    assert payload["camera_matrix"] == matrix
+    assert payload["distortion_coefficients"] == distortion
+    assert list(target.parent.iterdir()) == [target]
+
+    target.write_text("previous\n", encoding="utf-8")
+
+    def fail_replace(source, destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(calibrate_camera.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        calibrate_camera.write_calibration(
+            target, 640, 480, matrix, distortion
+        )
+    assert target.read_text(encoding="utf-8") == "previous\n"
+    assert list(target.parent.iterdir()) == [target]
+
+
 def test_sbom_main_writes_json_and_rejects_a_missing_lock(tmp_path, capsys):
     lock = tmp_path / "uv.lock"
     lock.write_text(

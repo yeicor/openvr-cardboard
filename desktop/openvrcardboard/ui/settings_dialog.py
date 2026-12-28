@@ -927,7 +927,7 @@ class SettingsDialog(QDialog):
         markers.row(
             "Maximum reprojection error",
             self._double_field(
-                "camera.max_reprojection_error", 0.1, 50.0, " px", 1
+                "camera.max_reprojection_error", 0.1, 100.0, " px", 1
             ),
             advanced=True,
         )
@@ -1237,7 +1237,7 @@ class SettingsDialog(QDialog):
             "HMD source",
             self._choice_field(
                 "tracking.hmd_source",
-                ["auto", "markers", "hands", "body", "phone", "manual"],
+                ["auto", "markers", "body", "phone", "manual"],
             ),
         )
         modes.row(
@@ -1840,7 +1840,7 @@ class SettingsDialog(QDialog):
         )
         stream.row(
             "Target bitrate",
-            self._double_field("phone.bitrate_mbps", 2.0, 400.0, " Mbps", 1),
+            self._double_field("phone.bitrate_mbps", 1.0, 200.0, " Mbps", 1),
             "Desktop-to-phone bitrate. Raise for USB, lower for congested Wi‑Fi.",
             advanced=True,
         )

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Calibrate a webcam for marker tracking.
 
-The app falls back to a 60° horizontal field-of-view estimate when no
+The app falls back to a 65° horizontal field-of-view estimate when no
 calibration exists. A real chessboard calibration improves marker depth and
 off-centre accuracy, especially for wide-angle webcams.
 
@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -61,9 +63,26 @@ def write_calibration(path: Path, width: int, height: int, matrix, distortion) -
         "distortion_coefficients": np.asarray(distortion, dtype=float).reshape(-1).tolist(),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(temporary, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
