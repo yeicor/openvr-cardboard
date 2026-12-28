@@ -661,69 +661,56 @@ class GamepadManager:
     def _read_pad(self, pad: _Pad, device_id: int) -> ControllerInput:
         pygame = self._pygame
         joystick = pad.joystick
-        axes = pygame.CONTROLLER_AXIS
-        buttons = pygame.CONTROLLER_BUTTON
 
         def axis(name: str, fallback: int) -> float:
-            value = getattr(axes, name, None)
-            if value is None:
-                try:
-                    return float(joystick.get_axis(fallback))
-                except Exception:
-                    return 0.0
+            value = getattr(pygame, f"CONTROLLER_AXIS_{name}", None)
+            index = fallback if value is None else value
             try:
-                return float(joystick.get_axis(value))
+                return float(joystick.get_axis(index))
             except Exception:
                 return 0.0
 
         left_stick = (axis("LEFTX", 0), axis("LEFTY", 1))
         right_stick = (axis("RIGHTX", 2), axis("RIGHTY", 3))
-        trigger = normalize_trigger(axis("TRIGGERLEFT" if pad.side == "left" else "TRIGGERRIGHT", 4 if pad.side == "left" else 5))
-        shoulder_name = "LEFTSHOULDER" if pad.side == "left" else "RIGHTSHOULDER"
-        shoulder_button = getattr(buttons, shoulder_name, None)
+        trigger = normalize_trigger(
+            axis(
+                "TRIGGERLEFT" if pad.side == "left" else "TRIGGERRIGHT",
+                4 if pad.side == "left" else 5,
+            )
+        )
 
         pressed: set[str] = set()
 
         def pressed_button(name: str, fallback: int) -> bool:
-            value = getattr(buttons, name, None)
-            if value is None:
-                value = fallback
+            value = getattr(pygame, f"CONTROLLER_BUTTON_{name}", None)
+            index = fallback if value is None else value
             try:
-                return bool(joystick.get_button(value))
+                return bool(joystick.get_button(index))
             except Exception:
                 return False
 
-        if pressed_button("A", 0):
-            pressed.add("a")
-        if pressed_button("B", 1):
-            pressed.add("b")
-        if pressed_button("X", 2):
-            pressed.add("x")
-        if pressed_button("Y", 3):
-            pressed.add("y")
-        if shoulder_button is not None and pressed_button(shoulder_name, 9 if pad.side == "left" else 10):
-            pressed.add(shoulder_name.lower())
-        # The other shoulder and the stick clicks are still useful bindings.
-        other_shoulder = "RIGHTSHOULDER" if pad.side == "left" else "LEFTSHOULDER"
-        if pressed_button(other_shoulder, 10 if pad.side == "left" else 9):
-            pressed.add(other_shoulder.lower())
-        if pressed_button("LEFTSTICK", 7):
-            pressed.add("left_stick")
-        if pressed_button("RIGHTSTICK", 8):
-            pressed.add("right_stick")
-        for name in (
-            "DPAD_UP",
-            "DPAD_DOWN",
-            "DPAD_LEFT",
-            "DPAD_RIGHT",
-            "START",
-            "BACK",
-            "GUIDE",
-        ):
-            if pressed_button(name, -1):
-                pressed.add(name.lower())
+        bindings = (
+            ("A", 0, "a"),
+            ("B", 1, "b"),
+            ("X", 2, "x"),
+            ("Y", 3, "y"),
+            ("BACK", 4, "back"),
+            ("GUIDE", 5, "guide"),
+            ("START", 6, "start"),
+            ("LEFTSTICK", 7, "left_stick"),
+            ("RIGHTSTICK", 8, "right_stick"),
+            ("LEFTSHOULDER", 9, "left_shoulder"),
+            ("RIGHTSHOULDER", 10, "right_shoulder"),
+            ("DPAD_UP", 11, "dpad_up"),
+            ("DPAD_DOWN", 12, "dpad_down"),
+            ("DPAD_LEFT", 13, "dpad_left"),
+            ("DPAD_RIGHT", 14, "dpad_right"),
+        )
+        for name, fallback, binding in bindings:
+            if pressed_button(name, fallback):
+                pressed.add(binding)
 
-        grip = 1.0 if shoulder_name.lower() in pressed else 0.0
+        grip = 1.0 if f"{pad.side}_shoulder" in pressed else 0.0
         return map_gamepad(
             device_id,
             self.config,

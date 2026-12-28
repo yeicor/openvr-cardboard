@@ -37,6 +37,30 @@ class GameInput:
     trigger: float = 0.0
 
 
+def _clamped(value: float, low: float, high: float) -> float:
+    """Clamp an axis value to *low..high*; non-finite samples yield neutral."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return low if number < low else high if number > high else number
+
+
+def _finite_quaternion(value) -> Optional[np.ndarray]:
+    """Return a normalized orientation, or ``None`` for malformed samples."""
+    if value is None:
+        return None
+    try:
+        raw = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if raw.size != 4 or not bool(np.all(np.isfinite(raw))):
+        return None
+    return normalize(raw)
+
+
 def _font(size: int, bold: bool = False):
     candidates = [
         (
@@ -228,12 +252,11 @@ class StereoGameSource(VideoSource):
             except Exception:
                 game_input = None
             if game_input is not None:
-                self._steer[0] = float(np.clip(game_input.steer_x, -1.0, 1.0))
-                self._steer[1] = float(np.clip(game_input.steer_y, -1.0, 1.0))
-                self._trigger = float(np.clip(game_input.trigger, 0.0, 1.0))
-                quaternion = game_input.orientation
+                self._steer[0] = _clamped(game_input.steer_x, -1.0, 1.0)
+                self._steer[1] = _clamped(game_input.steer_y, -1.0, 1.0)
+                self._trigger = _clamped(game_input.trigger, 0.0, 1.0)
+                quaternion = _finite_quaternion(game_input.orientation)
                 if quaternion is not None:
-                    quaternion = normalize(quaternion)
                     if self._reference is None:
                         self._reference = quaternion
                     relative = multiply(inverse(self._reference), quaternion)

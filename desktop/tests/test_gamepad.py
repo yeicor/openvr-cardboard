@@ -388,6 +388,90 @@ def test_gamepad_without_event_support_keeps_periodic_rescans(monkeypatch):
         manager.stop()
 
 
+def test_gamepad_reads_module_level_pygame_controller_constants():
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    class FakeJoystick:
+        def __init__(self, axes, buttons):
+            self.axes = axes
+            self.buttons = buttons
+
+        def get_axis(self, index):
+            return self.axes.get(index, 0.0)
+
+        def get_button(self, index):
+            return index in self.buttons
+
+    # pygame exposes CONTROLLER_AXIS_*/CONTROLLER_BUTTON_* at module level;
+    # there is no pygame.CONTROLLER_AXIS namespace.
+    pygame = SimpleNamespace(
+        CONTROLLER_AXIS_LEFTX=0,
+        CONTROLLER_AXIS_LEFTY=1,
+        CONTROLLER_AXIS_RIGHTX=2,
+        CONTROLLER_AXIS_RIGHTY=3,
+        CONTROLLER_AXIS_TRIGGERLEFT=4,
+        CONTROLLER_AXIS_TRIGGERRIGHT=5,
+        CONTROLLER_BUTTON_A=0,
+        CONTROLLER_BUTTON_B=1,
+        CONTROLLER_BUTTON_BACK=4,
+        CONTROLLER_BUTTON_GUIDE=5,
+        CONTROLLER_BUTTON_START=6,
+        CONTROLLER_BUTTON_LEFTSTICK=7,
+        CONTROLLER_BUTTON_RIGHTSTICK=8,
+        CONTROLLER_BUTTON_LEFTSHOULDER=9,
+        CONTROLLER_BUTTON_RIGHTSHOULDER=10,
+        CONTROLLER_BUTTON_DPAD_UP=11,
+    )
+    manager = GamepadManager(
+        SharedState(),
+        GamepadConfig(deadzone=0.0, trigger_threshold=0.5, invert_left_y=True),
+    )
+    manager._pygame = pygame
+    left = SimpleNamespace(
+        side="left",
+        name="Left Pad",
+        joystick=FakeJoystick(
+            {0: 0.5, 1: 0.8, 2: -0.4, 3: 0.2, 4: 1.0},
+            {0, 4, 9, 11},
+        ),
+    )
+    item = manager._read_pad(left, int(DeviceId.LEFT))
+    assert item.device_id == DeviceId.LEFT
+    assert item.joystick_x == pytest.approx(0.5)
+    assert item.joystick_y == pytest.approx(-0.8)
+    assert item.trackpad_x == pytest.approx(-0.4)
+    assert item.trackpad_y == pytest.approx(-0.2)
+    assert item.trigger == pytest.approx(1.0)
+    assert item.grip == pytest.approx(1.0)
+    for button in (
+        Buttons.A,
+        Buttons.TRIGGER_CLICK,
+        Buttons.TRIGGER_TOUCH,
+        Buttons.GRIP_CLICK,
+        Buttons.GRIP_TOUCH,
+        Buttons.SELECT,
+        Buttons.DPAD_UP,
+    ):
+        assert int(item.buttons) & int(button)
+
+    right = SimpleNamespace(
+        side="right",
+        name="Right Pad",
+        joystick=FakeJoystick({2: 0.25, 5: 0.3}, {1, 6, 10}),
+    )
+    item = manager._read_pad(right, int(DeviceId.RIGHT))
+    assert item.device_id == DeviceId.RIGHT
+    assert item.trigger == pytest.approx(0.3)
+    assert item.grip == pytest.approx(1.0)
+    assert int(item.buttons) & int(Buttons.B)
+    assert int(item.buttons) & int(Buttons.START)
+    assert int(item.buttons) & int(Buttons.GRIP_CLICK)
+    assert not int(item.buttons) & int(Buttons.TRIGGER_CLICK)
+
+
 def test_gamepad_manager_does_not_overlap_after_stop_timeout():
     from openvrcardboard.gamepad import GamepadManager
     from openvrcardboard.state import SharedState

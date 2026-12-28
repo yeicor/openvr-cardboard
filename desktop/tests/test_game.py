@@ -113,6 +113,71 @@ def test_game_uses_gamepad_steering_and_boost():
     source.close()
 
 
+def test_game_sanitizes_nonfinite_inputs():
+    for kwargs in (
+        {"steer_x": float("nan")},
+        {"steer_y": float("inf")},
+        {"steer_x": float("-inf"), "steer_y": float("nan")},
+        {"trigger": float("nan")},
+        {"trigger": float("inf")},
+    ):
+        source = StereoGameSource(
+            "mono",
+            160,
+            180,
+            view_provider=lambda values=kwargs: GameInput(**values),
+        )
+        source.open()
+        image = source.read()
+        assert image.size == (160, 180)
+        assert np.all(np.isfinite(source._steer))
+        assert source._steer == pytest.approx([0.0, 0.0])
+        assert source._trigger == 0.0
+        assert math.isfinite(source._yaw)
+        assert math.isfinite(source._pitch)
+        source.close()
+
+
+def test_game_clamps_out_of_range_axes():
+    source = StereoGameSource(
+        "mono",
+        160,
+        180,
+        view_provider=lambda: GameInput(steer_x=2.5, steer_y=-3.0, trigger=4.0),
+    )
+    source.open()
+    source.read()
+    assert source._steer == pytest.approx([1.0, -1.0])
+    assert source._trigger == 1.0
+    source.close()
+
+
+@pytest.mark.parametrize(
+    "orientation",
+    (
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0, 0.0],
+        [float("nan"), 0.0, 0.0, 1.0],
+        [float("inf"), 0.0, 0.0, 1.0],
+        "not a quaternion",
+    ),
+)
+def test_game_ignores_malformed_orientation_samples(orientation):
+    source = StereoGameSource(
+        "mono",
+        160,
+        180,
+        view_provider=lambda: GameInput(orientation=orientation),
+    )
+    source.open()
+    image = source.read()
+    assert image.size == (160, 180)
+    assert source._reference is None
+    assert math.isfinite(source._yaw)
+    assert math.isfinite(source._pitch)
+    source.close()
+
+
 def test_create_source_selects_the_game():
     config = PhoneConfig()
     config.capture_source = "game"
