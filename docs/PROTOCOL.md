@@ -95,8 +95,10 @@ input_count × ControllerInput  36 each
 It changes per frame: the desktop derives it from the measured
 capture-to-tracking age plus one processed-frame interval, scaled by
 `tracking.pose_prediction_strength` (0–100%; 0 sends exactly 0 ms), and clamps
-it to 0…1000 ms. The driver maps it to `poseTimeOffset` and never predicts a
-second time. State packets are also sequence-numbered: a driver
+it to 0…1000 ms. Receivers reject a non-finite timestamp and clamp a
+non-finite or out-of-range `prediction_ms` to 0…1000 ms. The driver maps it to
+`poseTimeOffset` and never predicts a second time. State packets are also
+sequence-numbered: a driver
 must reject duplicate or older sequences from the same sender, using signed
 32-bit comparison so wraparound is handled, and may reset the comparison when
 the sender address changes.
@@ -187,8 +189,10 @@ float  frequency_hz      4
 float  duration_seconds  4
 ```
 
-Total: 28 bytes. `device_id` is `1` or `2`. The desktop app may use this to
-drive gamepad rumble. Events with a zero amplitude are ignored.
+Total: 28 bytes. `device_id` is `1` or `2`. The desktop receiver drops packets
+with another device id or with a non-finite amplitude, frequency or duration.
+The desktop app may use valid events to drive gamepad rumble. Events with a
+zero amplitude are ignored.
 
 ## 5. STATUS (`0x03`)
 
@@ -285,7 +289,7 @@ double server_time   8    desktop monotonic seconds at reception
 
 The phone computes `offset = server_time - (client_time + rtt / 2)` from a
 number of samples and can use the median offset to stamp IMU packets in
-desktop time. The desktop does not depend on that: `PhoneImuReceiver` estimates
+desktop time. Ping and pong packets with non-finite timestamps are ignored. The desktop does not depend on that: `PhoneImuReceiver` estimates
 its own robust phone-to-desktop offset from the minimum observed one-way delay
 and the `TIME_PING` candidates, converts every sensor timestamp to desktop
 monotonic time, and buffers one sample for up to 20 ms to undo network

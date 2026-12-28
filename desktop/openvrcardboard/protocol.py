@@ -250,6 +250,13 @@ def unpack_state(data: bytes) -> StatePacket:
     offset = HEADER.size
     timestamp, device_count, prediction_ms = struct.unpack_from("<dB3xf", data, offset)
     offset += 16
+    if not math.isfinite(timestamp):
+        raise ProtocolError("non-finite STATE timestamp")
+    prediction_ms = float(prediction_ms)
+    if not math.isfinite(prediction_ms) or prediction_ms < 0.0:
+        prediction_ms = 0.0
+    elif prediction_ms > 1000.0:
+        prediction_ms = 1000.0
     if device_count > 16:
         raise ProtocolError("too many devices")
     needed = offset + device_count * DEVICE_POSE.size + 4
@@ -308,7 +315,7 @@ def unpack_state(data: bytes) -> StatePacket:
         timestamp=timestamp,
         devices=devices,
         inputs=inputs,
-        prediction_ms=float(prediction_ms) if math.isfinite(prediction_ms) else 0.0,
+        prediction_ms=prediction_ms,
     )
 
 
@@ -325,6 +332,10 @@ def unpack_haptic(data: bytes) -> HapticEvent:
     if magic != MAGIC or version != VERSION or packet_type != PacketType.HAPTIC:
         raise ProtocolError("not a HAPTIC packet")
     device_id, amplitude, frequency, duration = HAPTIC.unpack_from(data, HEADER.size)
+    if device_id not in (DeviceId.LEFT, DeviceId.RIGHT):
+        raise ProtocolError(f"invalid haptic device id {device_id}")
+    if not all(math.isfinite(value) for value in (amplitude, frequency, duration)):
+        raise ProtocolError("non-finite HAPTIC field")
     return HapticEvent(sequence, device_id, amplitude, frequency, duration)
 
 
@@ -373,7 +384,7 @@ def pack_imu(
 ) -> bytes:
     if len(quaternion) != 4 or len(gyroscope) != 3 or len(acceleration) != 3:
         raise ValueError("invalid IMU vector length")
-    tail = (int(accuracy) & 0xFF) | ((int(screen_rotation) & 0x03) << 2)
+    tail = (int(accuracy) & 0x03) | ((int(screen_rotation) & 0x03) << 2)
     packet = _header(PacketType.IMU, sequence) + IMU.pack(
         float(timestamp),
         *map(float, quaternion),
@@ -420,6 +431,8 @@ def unpack_time_ping(data: bytes) -> TimePing:
     if magic != MAGIC or version != VERSION or packet_type != PacketType.TIME_PING:
         raise ProtocolError("not a TIME_PING packet")
     (client_time,) = TIME_PING.unpack_from(data, HEADER.size)
+    if not math.isfinite(client_time):
+        raise ProtocolError("non-finite TIME_PING timestamp")
     auth_offset = HEADER.size + TIME_PING.size
     return TimePing(
         sequence=sequence,
@@ -439,6 +452,8 @@ def unpack_time_pong(data: bytes) -> TimePong:
     if magic != MAGIC or version != VERSION or packet_type != PacketType.TIME_PONG:
         raise ProtocolError("not a TIME_PONG packet")
     client_time, server_time = TIME_PONG.unpack_from(data, HEADER.size)
+    if not (math.isfinite(client_time) and math.isfinite(server_time)):
+        raise ProtocolError("non-finite TIME_PONG timestamp")
     return TimePong(sequence=sequence, client_time=client_time, server_time=server_time)
 
 
