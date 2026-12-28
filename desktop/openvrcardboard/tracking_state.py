@@ -222,9 +222,11 @@ class ObjectMeasurement:
                             dtype=np.float64,
                         )
                     else:
-                        self.rotation = np.array(
-                            [0.0, 0.0, 0.0, 1.0], dtype=np.float64
-                        )
+                        # Huge finite components overflow the squared norm;
+                        # keep the orientation invalid instead of silently
+                        # turning it into identity.
+                        self.rotation = np.full(4, np.nan, dtype=np.float64)
+                        valid = False
                 else:
                     self.rotation = np.full(4, np.nan, dtype=np.float64)
                     valid = False

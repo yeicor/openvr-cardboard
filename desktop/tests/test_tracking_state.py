@@ -656,6 +656,7 @@ def test_corrupt_measurement_fields_are_dropped_without_mutating_tracking():
         {"position": (float("nan"), 1.5, 0.0)},
         {"rotation": (float("nan"), 0.0, 0.0, 1.0)},
         {"rotation": (0.0, 0.0, 0.0, 0.0)},
+        {"rotation": (1e200, 0.0, 0.0, 0.0)},
         {"position_covariance": np.full((3, 3), np.nan)},
         {"orientation_covariance": np.full((3, 3), np.inf)},
         {"confidence": float("nan")},
