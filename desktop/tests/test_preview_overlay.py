@@ -523,6 +523,56 @@ def test_label_layout_keeps_its_slot_stable_across_nearby_frames():
         first_frame = second
 
 
+def test_label_layout_ignores_non_finite_anchors_without_freezing():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    layout = LabelLayout()
+    text = "BOARD HMD"
+    layout.begin_frame(1.0, 800, 600)
+    first = layout.place_text(
+        ("board",),
+        (float("nan"), float("inf")),
+        text,
+        metrics,
+        style,
+        font_scale=0.8,
+        thickness=2,
+        now=1.0,
+    )
+    assert 0 <= first[0] < 800
+    assert 0 <= first[1] < 600
+
+    stamp = 1.0 + 1.0 / 30.0
+    layout.begin_frame(stamp, 800, 600)
+    moved = layout.place_text(
+        ("board",),
+        (500, 300),
+        text,
+        metrics,
+        style,
+        font_scale=0.8,
+        thickness=2,
+        now=stamp,
+    )
+    assert moved[0] > first[0]
+
+    for _ in range(120):
+        stamp += 1.0 / 30.0
+        layout.begin_frame(stamp, 800, 600)
+        settled = layout.place_text(
+            ("board",),
+            (500, 300),
+            text,
+            metrics,
+            style,
+            font_scale=0.8,
+            thickness=2,
+            now=stamp,
+        )
+    assert settled[0] == pytest.approx(500, abs=3)
+    assert settled[1] == pytest.approx(300, abs=3)
+
+
 def test_overlay_scale_is_resolution_aware_and_text_stays_in_bounds():
     assert overlay_scale(1280, 720) == pytest.approx(1.0)
     assert overlay_scale(640, 360) == pytest.approx(1.0)

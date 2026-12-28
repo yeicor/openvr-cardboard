@@ -194,6 +194,19 @@ def test_ts_demuxer_resynchronises_after_a_lost_byte():
     assert flushed[0][0].startswith(third_frame)
 
 
+def test_ts_demuxer_rejects_a_malformed_section_length():
+    demuxer = TsDemuxer()
+    # A zero section_length must not be interpreted as a negative slice that
+    # lets arbitrary trailing payload bytes masquerade as a PAT program entry.
+    malformed_pat = b"\x00\xB0\x00" + b"\x00" * 5 + b"\x00\x01\xE0\x00"
+    pat = _ts_packet(0, b"\x00" + malformed_pat, True, 0)
+    pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
+    video = b"\x00\x00\x00\x01\x26\x01\xAA"
+    packet = _ts_packet(0x0101, _pes(video), True, 0, random_access=True)
+    assert demuxer.feed(pat + pmt + packet) == []
+    assert demuxer.flush() == []
+
+
 def test_ivf_demuxer_handles_partial_frames():
     header = b"DKIF" + (0).to_bytes(2, "little") + (32).to_bytes(2, "little")
     header += b"AV01" + bytes(20)

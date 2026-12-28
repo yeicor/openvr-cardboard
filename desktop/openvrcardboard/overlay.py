@@ -299,9 +299,13 @@ class LabelLayout:
         )
         box_height = max(1.0, float(box_bottom - box_top))
 
+        state = self._states.get(key)
         raw_x = float(anchor[0])
         raw_y = float(anchor[1])
-        state = self._states.get(key)
+        if not math.isfinite(raw_x):
+            raw_x = float(state.anchor[0]) if state is not None else margin
+        if not math.isfinite(raw_y):
+            raw_y = float(state.anchor[1]) if state is not None else margin
         if state is None:
             smooth_x, smooth_y = raw_x, raw_y
             previous_offset = (0.0, 0.0)

@@ -190,6 +190,8 @@ class TsDemuxer:
         if len(section) < 3:
             return None
         length = ((section[1] & 0x0F) << 8) | section[2]
+        if length < 4:
+            return None
         end = 3 + length - 4  # exclude CRC32
         if len(section) < end:
             # A section spanning several TS packets is rare for PAT/PMT at the
