@@ -9,7 +9,7 @@ from openvrcardboard.calibration import CameraModel, camera_pose
 from openvrcardboard.config import CameraConfig
 from openvrcardboard.filters import LandmarkSmoother
 from openvrcardboard.mathutil import rotate
-from openvrcardboard.pose_geometry import normalize_vector
+from openvrcardboard.pose_geometry import _yaw_from_direction, normalize_vector
 from openvrcardboard.pose_tracking import (
     HAND_CONNECTIONS,
     BodyTracker,
@@ -186,6 +186,14 @@ def test_body_yaw_follows_shoulder_line(camera):
     forward = rotate(observation.rotations["hips"], np.array([0.0, 0.0, -1.0]))
     assert abs(forward[1]) < 1e-6 or abs(forward[1]) < 1e-9
     assert np.linalg.norm(forward) == pytest.approx(1.0)
+
+
+def test_yaw_from_direction_does_not_mutate_or_require_writeable_input():
+    source = np.array([1.0, 2.0, -3.0], dtype=np.float64)
+    expected = _yaw_from_direction(source)
+    assert np.allclose(source, [1.0, 2.0, -3.0])
+    source.flags.writeable = False
+    assert np.allclose(_yaw_from_direction(source), expected)
 
 
 def test_landmark_smoother_reduces_subpixel_jitter():

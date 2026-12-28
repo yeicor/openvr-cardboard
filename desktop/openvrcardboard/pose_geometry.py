@@ -494,11 +494,10 @@ def _body_depth(
 
 
 def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
-    direction = np.asarray(direction, dtype=np.float64).reshape(3)
-    direction[1] = 0.0
-    if np.linalg.norm(direction) < 1e-8:
+    horizontal = _horizontal(direction)
+    if np.linalg.norm(horizontal) < 1e-8:
         return normalize(np.array([0.0, 0.0, 0.0, 1.0]))
-    return yaw_only(from_two_vectors(forward, normalize_vector(direction)))
+    return yaw_only(from_two_vectors(forward, normalize_vector(horizontal)))
 
 
 def body_pose_from_landmarks(
