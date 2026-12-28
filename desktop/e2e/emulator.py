@@ -186,6 +186,19 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+def _video_probe_time(duration: float, active_at: float = 0.0) -> float:
+    """Pick a frame time inside the verified active streaming window.
+
+    Screen recording starts before the slow Android app launch, so the first
+    seconds of an emulator recording can still be black. When the harness knows
+    when the phone started displaying frames, sample that point instead of a
+    fixed opening offset, while staying inside the recording bounds.
+    """
+    if active_at > 0.0:
+        return min(max(0.5, active_at), max(0.5, duration - 0.5))
+    return max(0.5, min(duration * 0.5, 5.0))
+
+
 class EmulatorE2E:
     """Drive one complete desktop + OpenXR + emulator session."""
 
@@ -1482,7 +1495,10 @@ class EmulatorE2E:
     def _probe_and_verify_video(self, path: Path, frame_name: str) -> dict:
         info = self._probe_video(path)
         frame = self.artifact_dir / frame_name
-        at = max(0.5, min(info["duration"] * 0.5, 5.0))
+        active_at = 0.0
+        if self._frames_ready_at > 0.0 and self._record_started > 0.0:
+            active_at = self._frames_ready_at - self._record_started
+        at = _video_probe_time(float(info["duration"]), active_at)
         result = self._exec(
             [
                 "ffmpeg",

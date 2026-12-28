@@ -813,6 +813,10 @@ def test_remote_link_does_not_overlap_while_old_thread_is_stopping():
     assert link._stop.is_set()
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="non-connecting /proc socket inspection is Linux-only",
+)
 def test_port_is_open_detects_listeners_without_connecting():
     from openvrcardboard.openxr import _port_is_open
 

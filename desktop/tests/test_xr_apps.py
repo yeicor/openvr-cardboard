@@ -230,6 +230,10 @@ def test_build_openxr_environment_preserves_explicit_runtime_and_errors(
         xr_apps.build_openxr_environment(None, prefix=no_shim, base_env={})
 
 
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="Monado's Unix socket path limit does not apply on Windows",
+)
 def test_build_openxr_environment_discovers_short_monado_runtime_dir(
     tmp_path, monkeypatch
 ):
@@ -315,7 +319,7 @@ def test_launch_xr_application_reports_unusable_log_path(tmp_path):
     blocker.write_text("not a directory", encoding="utf-8")
     with pytest.raises(XRLaunchError, match="could not open launch log"):
         xr_apps.launch_xr_application(
-            "/bin/true",
+            [sys.executable, "-c", "pass"],
             prefix=_fake_openxr_prefix(tmp_path),
             log_path=blocker / "launch.log",
         )

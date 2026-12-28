@@ -1189,8 +1189,9 @@ def test_runtime_xr_environment_merges_env_and_runtime_dir(tmp_path, monkeypatch
         assert env["CUSTOM_MARKER"] == "1"
         assert env["PATH"] == os.environ.get("PATH")
         assert env["XR_RUNTIME_JSON"] == str(manifest)
-        assert env["LD_PRELOAD"].split(":", 1)[0] == str(
-            runtime_dir / "lib" / "libovrc_xr_capture.so"
+        shim = runtime_dir / "lib" / "libovrc_xr_capture.so"
+        assert env["LD_PRELOAD"] == str(shim) or env["LD_PRELOAD"].startswith(
+            f"{shim}:"
         )
         assert env["XDG_RUNTIME_DIR"] == str(client_dir)
         assert env["P_OVERRIDE_ACTIVE_CONFIG"] == "remote"

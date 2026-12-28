@@ -43,16 +43,24 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _free_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
+def _free_udp_tcp_port() -> int:
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("0.0.0.0", 0))
+            port = int(udp.getsockname()[1])
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                    tcp.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("could not find a free TCP/UDP port")
 
 
 def _config(remote_port: int, capture_port: int) -> AppConfig:
     config = AppConfig()
     config.driver.udp_port = _free_port()
-    config.phone.imu_port = _free_udp_port()
+    config.phone.imu_port = _free_udp_tcp_port()
     config.phone.video_enabled = False
     config.phone.capture_source = "openxr"
     config.camera.source = "synthetic"

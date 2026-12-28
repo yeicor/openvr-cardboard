@@ -187,6 +187,15 @@ def test_harness_uses_an_explicit_apk(monkeypatch, tmp_path):
     assert harness.apk == apk
 
 
+def test_harness_probe_time_samples_active_streaming_window():
+    from e2e.emulator import _video_probe_time
+
+    assert _video_probe_time(85.0, 69.0) == 69.0
+    assert _video_probe_time(4.0, 100.0) == 3.5
+    assert _video_probe_time(85.0) == 5.0
+    assert _video_probe_time(1.0) == 0.5
+
+
 def test_harness_writes_summary_and_result(tmp_path):
     harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
     harness.markers_seen = {10, 0, 5}

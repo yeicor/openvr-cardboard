@@ -116,18 +116,26 @@ def _dialog(app, config=None, **kwargs):
     return dialog
 
 
-def _free_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _free_port() -> int:
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("0.0.0.0", 0))
+            port = int(udp.getsockname()[1])
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                    tcp.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("could not find a free TCP/UDP port")
 
 
 def _make_runtime(tmp_path, config=None):
     cfg = copy.deepcopy(config) if config is not None else AppConfig()
-    cfg.driver.udp_port = _free_udp_port()
-    cfg.phone.imu_port = _free_udp_port()
+    cfg.driver.udp_port = _free_port()
+    cfg.phone.imu_port = _free_port()
     while cfg.phone.imu_port == cfg.driver.udp_port:
-        cfg.phone.imu_port = _free_udp_port()
+        cfg.phone.imu_port = _free_port()
     return Runtime(cfg, config_path=tmp_path / "config.json")
 
 
