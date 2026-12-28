@@ -346,6 +346,80 @@ def test_calibration_store_revision_tracks_unreadable_files(tmp_path):
     assert store.get("phone:Rev:0", 1280, 720) is None
 
 
+def test_calibration_store_transient_read_error_preserves_entries(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "phone_calibrations.json"
+    store = CameraCalibrationStore(path)
+    store.save(
+        "phone:One:0",
+        CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0),
+    )
+    store.save(
+        "phone:Two:1",
+        CameraModel(1280, 720, 1000.0, 1000.0, 640.0, 360.0),
+    )
+    original_read_text = Path.read_text
+    failures = {"remaining": 1}
+
+    def flaky_read_text(self, *args, **kwargs):
+        if self == path and failures["remaining"] > 0:
+            failures["remaining"] -= 1
+            raise OSError("temporary I/O failure")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert store.count() == 0
+    assert failures["remaining"] == 0
+    # The store does not cache the failed read, so the next access retries
+    # and recovers the existing entries without moving the file aside.
+    assert store.count() == 2
+    store.save(
+        "phone:Three:2",
+        CameraModel(1280, 720, 1100.0, 1100.0, 640.0, 360.0),
+    )
+    assert not list(tmp_path.glob("phone_calibrations.json.corrupt-*"))
+    reloaded = CameraCalibrationStore(path)
+    assert reloaded.count() == 3
+    for key, fx in (
+        ("phone:One:0", 900.0),
+        ("phone:Two:1", 1000.0),
+        ("phone:Three:2", 1100.0),
+    ):
+        model = reloaded.get(key, 1280, 720)
+        assert model is not None and model.fx == pytest.approx(fx)
+
+
+def test_calibration_store_unreadable_file_refuses_save(tmp_path, monkeypatch):
+    path = tmp_path / "phone_calibrations.json"
+    store = CameraCalibrationStore(path)
+    store.save(
+        "phone:One:0",
+        CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0),
+    )
+    original_bytes = path.read_bytes()
+    original_read_text = Path.read_text
+
+    def failing_read_text(self, *args, **kwargs):
+        if self == path:
+            raise OSError("permission denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert store.count() == 0
+    with pytest.raises(OSError, match="permission denied"):
+        store.save(
+            "phone:Two:1",
+            CameraModel(1280, 720, 1000.0, 1000.0, 640.0, 360.0),
+        )
+    assert path.read_bytes() == original_bytes
+    assert not list(tmp_path.glob("phone_calibrations.json.corrupt-*"))
+
+
 def test_calibration_store_moves_a_corrupt_file_aside(tmp_path):
     path = tmp_path / "phone_calibrations.json"
     path.write_text("{not json", encoding="utf-8")

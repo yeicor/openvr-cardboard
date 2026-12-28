@@ -76,6 +76,13 @@ def test_fourcc_roundtrip():
     assert _fourcc_value(None, "bad") == 0
 
 
+def test_frame_rate_meter_accepts_zero_start_time():
+    meter = FrameRateMeter(window_s=0.5)
+    assert meter.update(0.0) == pytest.approx(0.0)
+    assert meter.update(0.25) == pytest.approx(0.0)
+    assert meter.update(0.5) == pytest.approx(4.0)
+
+
 def test_frame_rate_meter_stays_bounded_under_bursty_delivery():
     meter = FrameRateMeter(window_s=0.5)
     now = 100.0

@@ -39,12 +39,12 @@ class FrameRateMeter:
     def __init__(self, window_s: float = 0.5) -> None:
         self.window_s = max(0.05, float(window_s))
         self._times: deque[float] = deque()
-        self._started = 0.0
+        self._started: Optional[float] = None
         self._rate = 0.0
 
     def reset(self) -> None:
         self._times.clear()
-        self._started = 0.0
+        self._started = None
         self._rate = 0.0
 
     @property
@@ -53,7 +53,7 @@ class FrameRateMeter:
 
     def update(self, now: float) -> float:
         stamp = float(now)
-        if self._started == 0.0:
+        if self._started is None:
             self._started = stamp
         times = self._times
         times.append(stamp)

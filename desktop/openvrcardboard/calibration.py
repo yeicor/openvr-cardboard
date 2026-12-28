@@ -452,6 +452,7 @@ class CameraCalibrationStore:
         self._loaded = False
         self._revision = 0
         self._parse_error = ""
+        self._read_error: Optional[OSError] = None
 
     @property
     def revision(self) -> int:
@@ -514,6 +515,8 @@ class CameraCalibrationStore:
             raise ValueError("camera key is empty")
         with self._lock:
             self._refresh_locked()
+            if self._read_error is not None and self.path.exists():
+                raise self._read_error
             if self._parse_error and self.path.exists():
                 self._backup_corrupt_locked()
             entry = model.to_dict()
@@ -552,6 +555,8 @@ class CameraCalibrationStore:
     def _refresh_locked(self) -> None:
         signature = self._stat_signature()
         if signature is None:
+            self._parse_error = ""
+            self._read_error = None
             if self._loaded and self._signature is not None:
                 self._entries = {}
                 self._parsed_models.clear()
@@ -564,40 +569,71 @@ class CameraCalibrationStore:
             return
         self._load_locked(signature)
 
+    def _record_corrupt_locked(
+        self, message: str, signature: tuple[int, int, int, int]
+    ) -> None:
+        self._read_error = None
+        self._parse_error = message
+        LOGGER.warning("%s", message)
+        self._entries = {}
+        self._parsed_models.clear()
+        self._scaled_models.clear()
+        self._signature = signature
+        self._loaded = True
+        self._revision += 1
+
+    def _record_read_error_locked(self, exc: OSError) -> None:
+        message = f"could not read {self.path}: {exc}"
+        if self._read_error is None or str(self._read_error) != str(exc):
+            LOGGER.warning("%s", message)
+        self._read_error = exc
+        self._parse_error = ""
+        self._parsed_models.clear()
+        self._scaled_models.clear()
+        # Do not cache the stat signature: the next access retries the read so
+        # a transient failure cannot hide the file or lead a later save to
+        # treat it as corrupt and move it aside.
+        self._signature = None
+        if self._entries:
+            self._entries = {}
+            self._revision += 1
+
     def _load_locked(self, signature: tuple[int, int, int, int]) -> None:
         self._parsed_models.clear()
         self._scaled_models.clear()
         try:
-            values = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            self._parse_error = f"could not read {self.path}: {exc}"
-            LOGGER.warning("%s", self._parse_error)
-            self._entries = {}
-            self._signature = signature
-            self._loaded = True
-            self._revision += 1
+            text = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
+            self._record_read_error_locked(exc)
+            return
+        except UnicodeError as exc:
+            self._record_corrupt_locked(
+                f"could not decode {self.path}: {exc}", signature
+            )
+            return
+        self._read_error = None
+        try:
+            values = json.loads(text)
+        except ValueError as exc:
+            self._record_corrupt_locked(
+                f"could not parse {self.path}: {exc}", signature
+            )
             return
         if not isinstance(values, dict):
-            self._parse_error = f"calibration store root is not an object: {self.path}"
-            LOGGER.warning("%s", self._parse_error)
-            self._entries = {}
-            self._signature = signature
-            self._loaded = True
-            self._revision += 1
+            self._record_corrupt_locked(
+                f"calibration store root is not an object: {self.path}",
+                signature,
+            )
             return
         try:
             version = int(values.get("version", CALIBRATION_STORE_VERSION))
         except (TypeError, ValueError):
             version = 0
         if version != CALIBRATION_STORE_VERSION:
-            self._parse_error = (
-                f"unsupported calibration store version {version} in {self.path}"
+            self._record_corrupt_locked(
+                f"unsupported calibration store version {version} in {self.path}",
+                signature,
             )
-            LOGGER.warning("%s", self._parse_error)
-            self._entries = {}
-            self._signature = signature
-            self._loaded = True
-            self._revision += 1
             return
         cameras = values.get("cameras", {})
         entries: dict[str, dict] = {}
@@ -643,6 +679,7 @@ class CameraCalibrationStore:
         self._parsed_models.clear()
         self._scaled_models.clear()
         self._parse_error = ""
+        self._read_error = None
         self._signature = None
 
     def _write_locked(self) -> None:
@@ -660,6 +697,7 @@ class CameraCalibrationStore:
         self._signature = self._stat_signature()
         self._loaded = True
         self._parse_error = ""
+        self._read_error = None
 
 
 def camera_model_for_config(

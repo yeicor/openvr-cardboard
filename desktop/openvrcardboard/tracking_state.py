@@ -1375,12 +1375,13 @@ class TrackedObject:
         self.filter.noise_gain = round(gain * 4.0) / 4.0
 
     def _mark_accepted(self, capture: float, stamp: float) -> None:
+        first = self._accepted_count == 0
         self._accepted_count += 1
-        if capture > self.last_detection_time:
+        if first or capture > self.last_detection_time:
             self.last_detection_time = capture
-        if capture > self.last_capture_time:
+        if first or capture > self.last_capture_time:
             self.last_capture_time = capture
-        if stamp > self.last_update_time:
+        if first or stamp > self.last_update_time:
             self.last_update_time = stamp
 
     # ------------------------------------------------------------------
@@ -1417,7 +1418,7 @@ class TrackedObject:
                 return self.state
             gap = (
                 capture - self.last_detection_time
-                if self.last_detection_time > 0.0
+                if self._accepted_count > 0
                 else math.inf
             )
             previous_state = self.state

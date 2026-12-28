@@ -77,6 +77,18 @@ def test_first_measurement_acquires_tracking():
     assert np.linalg.norm(pose.position - [0.0, 1.5, 0.0]) < 1e-6
 
 
+def test_first_measurement_at_zero_does_not_force_reacquisition():
+    tracked = tracker()
+    assert tracked.observe(measurement(0.0, (0.0, 1.5, 0.0))) == TrackingState.TRACKING
+    assert (
+        tracked.observe(measurement(1.0 / 30.0, (0.0, 1.5, 0.0)))
+        == TrackingState.TRACKING
+    )
+    assert tracked.reacquire_streak == 0
+    assert tracked.accepted_count == 2
+    assert tracked.last_detection_time == pytest.approx(1.0 / 30.0)
+
+
 def test_constant_velocity_is_estimated_from_pose_measurements():
     tracked = tracker()
     times = np.arange(0.0, 1.0, 1.0 / 30.0)
