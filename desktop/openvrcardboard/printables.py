@@ -192,6 +192,19 @@ def _write_pdf(path: Path, pages: list[_PdfPage], title: str) -> Path:
     return path
 
 
+def _dictionary_capacity(dictionary) -> int:
+    capacity_bytes = getattr(dictionary, "bytesList", None)
+    return int(capacity_bytes.shape[0]) if capacity_bytes is not None else 0
+
+
+def _validate_marker_id(marker_id: int, dictionary_name: str, capacity: int) -> None:
+    if marker_id < 0 or (capacity and marker_id >= capacity):
+        raise PrintableError(
+            f"marker ID {marker_id} is outside {dictionary_name} "
+            f"(valid range 0-{capacity - 1})"
+        )
+
+
 def _marker_grid(cv2, dictionary, marker_id: int) -> list[list[bool]]:
     """Return the full marker grid (border included), True where white."""
     marker_cells = int(getattr(dictionary, "markerSize", 3)) + 2
@@ -565,10 +578,12 @@ def _write_marker_pdf(
     cv2,
     dictionary,
 ) -> Path:
+    capacity = _dictionary_capacity(dictionary)
     grids: dict[int, list[list[bool]]] = {}
     for board in boards.values():
         for marker in board.markers:
             marker_id = int(marker.marker_id)
+            _validate_marker_id(marker_id, dictionary_name, capacity)
             if marker_id not in grids:
                 grids[marker_id] = _marker_grid(cv2, dictionary, marker_id)
     standard = (
@@ -731,8 +746,7 @@ def generate_boards(
         dictionary = get_dictionary(cv2, dictionary_name)
     except ValueError as exc:
         raise PrintableError(str(exc)) from exc
-    capacity_bytes = getattr(dictionary, "bytesList", None)
-    capacity = int(capacity_bytes.shape[0]) if capacity_bytes is not None else 0
+    capacity = _dictionary_capacity(dictionary)
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -740,11 +754,7 @@ def generate_boards(
     for board in boards.values():
         for marker in board.markers:
             marker_id = int(marker.marker_id)
-            if marker_id < 0 or (capacity and marker_id >= capacity):
-                raise PrintableError(
-                    f"marker ID {marker_id} is outside {dictionary_name} "
-                    f"(valid range 0-{capacity - 1})"
-                )
+            _validate_marker_id(marker_id, dictionary_name, capacity)
             size_mm = float(marker.size_m) * 1000.0
             pixels = max(64, int(math.ceil(size_mm / 25.4 * dpi)))
             image = marker_image(cv2, dictionary, marker_id, pixels)

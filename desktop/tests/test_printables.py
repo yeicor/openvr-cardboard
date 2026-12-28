@@ -1,9 +1,15 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from openvrcardboard.config import AppConfig
-from openvrcardboard.printables import generate_boards, generate_calibration_board
+from openvrcardboard.printables import (
+    PrintableError,
+    generate_boards,
+    generate_boards_pdf,
+    generate_calibration_board,
+)
 
 cv2 = pytest.importorskip("cv2")
 if not hasattr(cv2, "aruco"):
@@ -33,6 +39,30 @@ def test_generate_boards_writes_printable_sheets(tmp_path: Path):
     readme = (tmp_path / "markers" / "README.txt").read_text(encoding="utf-8")
     assert "A4 portrait" in readme
     assert "DICT_3X3_15" in readme
+
+
+def test_board_generators_reject_marker_ids_outside_the_dictionary(tmp_path: Path):
+    from openvrcardboard.boards import boards_from_config
+
+    config = AppConfig()
+    boards = boards_from_config(config.tracking)
+    hmd = boards["hmd"]
+    invalid_marker = replace(hmd.central, marker_id=99)
+    boards["hmd"] = replace(
+        hmd,
+        markers=tuple(
+            invalid_marker if marker is hmd.central else marker
+            for marker in hmd.markers
+        ),
+    )
+    with pytest.raises(PrintableError, match="marker ID 99 is outside"):
+        generate_boards(tmp_path / "markers", boards, config.camera.dictionary)
+    with pytest.raises(PrintableError, match="marker ID 99 is outside"):
+        generate_boards_pdf(
+            tmp_path / "markers" / "boards.pdf",
+            boards,
+            config.camera.dictionary,
+        )
 
 
 def test_generate_calibration_board_uses_configured_geometry(tmp_path: Path):

@@ -34,10 +34,12 @@ def runtime_directory_from_proc_unix(text: str) -> Path | None:
     """Parse ``/proc/net/unix`` content for a bound Monado IPC socket."""
     suffix = os.sep + MONADO_SOCKET_FILENAME
     for line in reversed(str(text or "").splitlines()[1:]):
-        fields = line.split()
+        # The path is the final field and may itself contain spaces.  Split
+        # only the fixed numeric columns so the directory stays intact.
+        fields = line.split(maxsplit=7)
         if len(fields) < 8:
             continue
-        path = fields[-1]
+        path = fields[7]
         if not path.endswith(suffix):
             continue
         return Path(path[: -len(suffix)])

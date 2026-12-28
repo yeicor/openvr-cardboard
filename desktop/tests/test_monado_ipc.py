@@ -27,6 +27,21 @@ def test_socket_path_limit_detection(tmp_path):
     assert not monado_socket_fits(tmp_path / TOO_LONG)
 
 
+def test_runtime_directory_parsing_preserves_spaces_in_path(tmp_path):
+    from openvrcardboard.monado_ipc import runtime_directory_from_proc_unix
+
+    runtime = tmp_path / "run dir"
+    runtime.mkdir()
+    proc_net_unix = (
+        "Num       RefCount Protocol Flags    Type St Inode Path\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 12345 "
+        f"{runtime / 'monado_comp_ipc'}\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 12346 "
+        "/run/user/1000/other.sock\n"
+    )
+    assert runtime_directory_from_proc_unix(proc_net_unix) == runtime
+
+
 def test_openxr_stack_uses_a_short_runtime_dir(tmp_path):
     work_dir = tmp_path / TOO_LONG
     stack = OpenXRStack(prefix=tmp_path / "prefix", work_dir=work_dir)

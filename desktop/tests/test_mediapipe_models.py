@@ -105,6 +105,28 @@ def test_download_model_uses_a_progress_callback_and_publishes_atomically(
     assert not (tmp_path / (spec.filename + ".part")).exists()
 
 
+def test_download_model_cleans_up_unique_staging_files(monkeypatch, tmp_path):
+    payload = b"staged"
+    spec = _spec(payload)
+    monkeypatch.setattr(
+        models.urllib.request,
+        "urlopen",
+        lambda request, timeout: FakeResponse(payload),
+    )
+    models.download_model(spec, tmp_path)
+    assert list(tmp_path.glob("*.part")) == []
+
+    corrupt_dir = tmp_path / "corrupt"
+    monkeypatch.setattr(
+        models.urllib.request,
+        "urlopen",
+        lambda request, timeout: FakeResponse(b"wrong"),
+    )
+    with pytest.raises(models.ModelUnavailable, match="SHA-256"):
+        models.download_model(spec, corrupt_dir)
+    assert list(corrupt_dir.glob("*.part")) == []
+
+
 def test_download_model_skips_an_existing_valid_file(monkeypatch, tmp_path):
     payload = b"already-there"
     spec = _spec(payload)

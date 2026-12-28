@@ -18,6 +18,7 @@ import logging
 import os
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -261,7 +262,13 @@ def download_model(
     if verify_model(target, spec):
         return target
 
-    partial = directory / (spec.filename + ".part")
+    # Stage each transfer in its own temporary file so two processes or
+    # threads fetching the same model cannot truncate or unlink each other's
+    # in-progress download.  Only a verified file is published atomically.
+    fd, partial_name = tempfile.mkstemp(
+        prefix=spec.filename + ".", suffix=".part", dir=directory
+    )
+    partial = Path(partial_name)
     callback = progress or _progress_printer(spec)
     LOGGER.info("fetching MediaPipe model %s", spec.url)
     request = urllib.request.Request(
@@ -270,10 +277,11 @@ def download_model(
     )
     try:
         try:
-            with _open_url(request, timeout) as response:
-                total = int(response.headers.get("Content-Length") or spec.size)
-                received = 0
-                with partial.open("wb") as handle:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                with _open_url(request, timeout) as response:
+                    total = int(response.headers.get("Content-Length") or spec.size)
+                    received = 0
                     while True:
                         chunk = response.read(1 << 20)
                         if not chunk:
@@ -298,6 +306,11 @@ def download_model(
             )
         os.replace(partial, target)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             partial.unlink(missing_ok=True)
         except OSError:
