@@ -1620,6 +1620,64 @@ def test_diagnostics_phone_telemetry_marks_low_accuracy_as_warning(app, make_win
     assert theme.color("warn") in row.dot.styleSheet()
 
 
+def test_stat_cards_and_telemetry_rows_skip_unchanged_tone_styles(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        page = window.diagnostics_page
+        status = _status(
+            driver_connected=True,
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=time.monotonic(),
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+        )
+        tracking = {
+            "running": True,
+            "camera": {
+                "opened": True,
+                "source": "webcam",
+                "width": 1920,
+                "height": 1080,
+                "fps": 60.0,
+                "mode_ok": True,
+            },
+            "phone_camera": {"enabled": True},
+        }
+        page.update_status(status, tracking, runtime)
+
+        card_styles: list[str] = []
+        row_styles: list[str] = []
+        original_card_style = page.camera_stat.dot.setStyleSheet
+        original_row_style = page.rows["camera"].dot.setStyleSheet
+
+        def record_card_style(css):
+            card_styles.append(css)
+            return original_card_style(css)
+
+        def record_row_style(css):
+            row_styles.append(css)
+            return original_row_style(css)
+
+        monkeypatch.setattr(page.camera_stat.dot, "setStyleSheet", record_card_style)
+        monkeypatch.setattr(page.rows["camera"].dot, "setStyleSheet", record_row_style)
+
+        tracking["camera"]["fps"] = 61.0
+        page.update_status(status, tracking, runtime)
+        assert page.camera_stat.value.text() == "61 fps"
+        assert page.rows["camera"].value_label.text().startswith("webcam")
+        assert card_styles == []
+        assert row_styles == []
+
+        tracking["camera"]["mode_ok"] = False
+        page.update_status(status, tracking, runtime)
+        assert len(card_styles) == 1
+        assert len(row_styles) == 1
+    finally:
+        window.close()
+
+
 def test_repeated_status_refreshes_skip_unchanged_widget_writes(
     app, make_window, monkeypatch
 ):

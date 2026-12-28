@@ -362,6 +362,7 @@ class StatCard(QFrame):
         layout.addWidget(self.detail)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._value_cache: Optional[tuple[str, str, str]] = None
+        self._tone_color = ""
         self.set_value("—", "", "muted")
 
     def set_value(self, value: str, detail: str = "", tone: str = "muted") -> None:
@@ -374,7 +375,9 @@ class StatCard(QFrame):
             self.value.setText(value)
         if self.detail.text() != detail:
             self.detail.setText(detail)
-        self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        if color != self._tone_color:
+            self._tone_color = color
+            self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
 
 
 class _PreviewCanvas(QLabel):

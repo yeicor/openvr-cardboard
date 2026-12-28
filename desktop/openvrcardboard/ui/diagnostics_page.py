@@ -54,6 +54,7 @@ class TelemetryRow(QFrame):
         )
         layout.addWidget(self.value_label, 1)
         self._value_cache: Optional[tuple[str, str]] = None
+        self._tone_color = ""
         self.set_value("—", "muted")
 
     def set_value(self, text: str, tone: str = "muted") -> None:
@@ -64,7 +65,9 @@ class TelemetryRow(QFrame):
         self._value_cache = key
         if self.value_label.text() != text:
             self.value_label.setText(text)
-        self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        if color != self._tone_color:
+            self._tone_color = color
+            self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
 
 
 class DiagnosticsPage(QWidget):

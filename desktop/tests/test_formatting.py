@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 from openvrcardboard.ui.formatting import (
     board_state_text,
     camera_summary,
     link_summary,
+    phone_summary,
     tracker_summary,
 )
 
@@ -101,3 +103,39 @@ def test_camera_link_and_board_formatting():
     assert board_state_text(
         {"boards": [{"name": "hmd", "state": "TRACKING"}]}
     ) == "HMD: TRACKING"
+
+
+def test_phone_summary_marks_low_rate_or_accuracy_as_warning():
+    now = time.monotonic()
+    accurate = phone_summary(
+        _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+        )
+    )
+    assert accurate.value == "72 Hz"
+    assert accurate.detail == "192.168.1.9:5555 · accurate"
+    assert accurate.tone == "ok"
+
+    slow = phone_summary(
+        _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=4.0,
+            phone_accurate=True,
+        )
+    )
+    assert slow.tone == "warn"
+
+    inaccurate = phone_summary(
+        _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=72.0,
+            phone_accurate=False,
+        )
+    )
+    assert "low accuracy" in inaccurate.detail
+    assert inaccurate.tone == "warn"

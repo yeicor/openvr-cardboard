@@ -484,10 +484,11 @@ class CalibrationDialog(QDialog):
             except Exception:
                 stats = None
             if stats is not None and stats.last_error:
-                self.status.setText(stats.last_error)
+                if self.status.text() != stats.last_error:
+                    self.status.setText(stats.last_error)
                 self.status_pill.set_status("Camera error", "bad")
                 self.preview.set_badge("ERROR", "bad")
-            elif self._waiting_message:
+            elif self._waiting_message and self.status.text() != self._waiting_message:
                 self.status.setText(self._waiting_message)
             return
         image = frame.image

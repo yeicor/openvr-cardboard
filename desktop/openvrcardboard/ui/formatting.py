@@ -100,8 +100,9 @@ def phone_summary(status, runtime=None) -> Summary:
     if phone_is_connected(status):
         address = str(status.phone_address)
         rate = float(status.phone_rate_hz or 0.0)
-        accuracy = "accurate" if status.phone_accurate else "low accuracy"
-        tone = "ok" if getattr(status, "phone_accurate", True) else "warn"
+        accurate = bool(getattr(status, "phone_accurate", True))
+        accuracy = "accurate" if accurate else "low accuracy"
+        tone = "ok" if rate > 5.0 and accurate else "warn"
         return Summary(f"{rate:.0f} Hz", f"{address} · {accuracy}", tone)
     paired = 0
     store = getattr(runtime, "pairing_store", None)
