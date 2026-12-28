@@ -632,6 +632,37 @@ def test_settings_every_binding_round_trips_and_units(app):
         dialog.close()
 
 
+def test_settings_board_markers_accept_full_validated_range(app):
+    config = AppConfig()
+    for name in ("hmd", "left", "right"):
+        board = getattr(config.tracking.boards, name)
+        board.width_m = 1.2
+        board.height_m = 1.0
+        board.central_marker_m = 0.6
+        board.peripheral_marker_m = 0.2
+        board.peripheral_x_m = 0.45
+        board.peripheral_y_m = 0.35
+    assert validate_config(copy.deepcopy(config)) == []
+
+    dialog = _dialog(app, config)
+    try:
+        for name in ("hmd", "left", "right"):
+            central = dialog.field(f"tracking.boards.{name}.central_marker_m")
+            peripheral = dialog.field(f"tracking.boards.{name}.peripheral_marker_m")
+            assert central.maximum() == pytest.approx(2000.0)
+            assert peripheral.maximum() == pytest.approx(2000.0)
+            assert central.value() == pytest.approx(600.0)
+            assert peripheral.value() == pytest.approx(200.0)
+        cfg = dialog.result_config()
+        for name in ("hmd", "left", "right"):
+            board = getattr(cfg.tracking.boards, name)
+            assert board.central_marker_m == pytest.approx(0.6)
+            assert board.peripheral_marker_m == pytest.approx(0.2)
+        assert validate_config(cfg) == []
+    finally:
+        dialog.close()
+
+
 def test_settings_camera_mode_probe_and_custom(app, monkeypatch):
     probed = [
         CameraMode(1920, 1080, 60),

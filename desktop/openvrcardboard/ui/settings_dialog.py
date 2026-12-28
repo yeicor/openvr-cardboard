@@ -1143,7 +1143,7 @@ class SettingsDialog(QDialog):
                 self._double_field(
                     f"tracking.boards.{name}.central_marker_m",
                     5.0,
-                    500.0,
+                    2000.0,
                     " mm",
                     1,
                     scale=1000.0,
@@ -1155,7 +1155,7 @@ class SettingsDialog(QDialog):
                 self._double_field(
                     f"tracking.boards.{name}.peripheral_marker_m",
                     4.0,
-                    500.0,
+                    2000.0,
                     " mm",
                     1,
                     scale=1000.0,
