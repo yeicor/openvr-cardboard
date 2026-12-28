@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -76,7 +76,21 @@ video or stream its rear/front camera as the desktop tracking camera.
 OpenXR: leave the bundled OpenXR integration enabled to run OpenXR \
 applications through Monado on Linux. SteamVR games use the native OpenVR \
 driver installed or removed from the integration manager in Settings.
+
+Shortcuts: Ctrl+1 Preview, Ctrl+2 Phone, Ctrl+3 Diagnostics, Ctrl+T start/stop \
+tracking, Ctrl+, Settings, Ctrl+S save configuration, F1 help, Ctrl+Q quit.
 """
+
+
+NAV_SHORTCUTS = {
+    "preview": "Ctrl+1",
+    "phone": "Ctrl+2",
+    "diagnostics": "Ctrl+3",
+}
+
+TRACKING_SHORTCUT = "Ctrl+T"
+SETTINGS_SHORTCUT = "Ctrl+,"
+HELP_SHORTCUT = "F1"
 
 
 class PairingDialog(QDialog):
@@ -189,6 +203,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(960, 640)
         self._build_ui()
         self._build_menu()
+        self._build_shortcuts()
 
         self.action_finished.connect(self._on_action_finished)
         self.pairing_requested.connect(self._present_pair_request)
@@ -293,6 +308,16 @@ class MainWindow(QMainWindow):
             button.setProperty("topTab", "true")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            shortcut = NAV_SHORTCUTS.get(key, "")
+            button.setToolTip(
+                f"Show the {label.lower()} page ({shortcut})"
+                if shortcut
+                else f"Show the {label.lower()} page"
+            )
+            button.setAccessibleName(f"{label} page")
+            button.setAccessibleDescription(
+                f"Switch to the {label.lower()} page"
+            )
             button.clicked.connect(
                 lambda _checked=False, page_key=key: self.select_page(page_key)
             )
@@ -310,12 +335,18 @@ class MainWindow(QMainWindow):
 
         self.tracking_button = QPushButton("Start tracking")
         self.tracking_button.setProperty("variant", "primary")
-        self.tracking_button.setToolTip("Start or stop camera tracking")
+        self.tracking_button.setToolTip(
+            f"Start or stop camera tracking ({TRACKING_SHORTCUT})"
+        )
+        self.tracking_button.setAccessibleName("Toggle camera tracking")
         self.tracking_button.clicked.connect(self._toggle_tracking_clicked)
         layout.addWidget(self.tracking_button)
 
         self.settings_button = QPushButton("Settings")
-        self.settings_button.setToolTip("Configure cameras, tracking, phone and VR")
+        self.settings_button.setToolTip(
+            f"Configure cameras, tracking, phone and VR ({SETTINGS_SHORTCUT})"
+        )
+        self.settings_button.setAccessibleName("Open settings")
         self.settings_button.clicked.connect(lambda: self._open_settings())
         layout.addWidget(self.settings_button)
 
@@ -360,6 +391,7 @@ class MainWindow(QMainWindow):
         menu.addAction(save_action)
 
         about_action = QAction("About OpenVR Cardboard", self)
+        about_action.setShortcut(HELP_SHORTCUT)
         about_action.triggered.connect(self._about)
         menu.addAction(about_action)
         menu.addSeparator()
@@ -377,6 +409,41 @@ class MainWindow(QMainWindow):
         self._quit_action = quit_action
         self._menu_actions = [save_action, about_action]
         self.more_button.setMenu(menu)
+
+    def _build_shortcuts(self) -> None:
+        """Register window-level keyboard shortcuts for fast navigation."""
+        actions: list[QAction] = []
+        self.page_shortcut_actions: dict[str, QAction] = {}
+        for key, label in (
+            ("preview", "Preview"),
+            ("phone", "Phone"),
+            ("diagnostics", "Diagnostics"),
+        ):
+            action = QAction(f"Show {label}", self)
+            action.setShortcut(NAV_SHORTCUTS[key])
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.setToolTip(f"Show the {label.lower()} page")
+            action.triggered.connect(
+                lambda _checked=False, page_key=key: self.select_page(page_key)
+            )
+            self.addAction(action)
+            self.page_shortcut_actions[key] = action
+            actions.append(action)
+        settings_action = QAction("Open settings", self)
+        settings_action.setShortcut(SETTINGS_SHORTCUT)
+        settings_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        settings_action.triggered.connect(lambda: self._open_settings())
+        self.addAction(settings_action)
+        actions.append(settings_action)
+        tracking_action = QAction("Toggle tracking", self)
+        tracking_action.setShortcut(TRACKING_SHORTCUT)
+        tracking_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        tracking_action.triggered.connect(self._toggle_tracking_clicked)
+        self.addAction(tracking_action)
+        actions.append(tracking_action)
+        self.settings_shortcut_action = settings_action
+        self.tracking_shortcut_action = tracking_action
+        self._shortcut_actions = actions
 
     # ------------------------------------------------------------------
     # Navigation
@@ -618,6 +685,8 @@ class MainWindow(QMainWindow):
         self.settings_button.setEnabled(not self._busy)
         self.more_button.setEnabled(not self._busy)
         for action in getattr(self, "_menu_actions", []):
+            action.setEnabled(not self._busy)
+        for action in getattr(self, "_shortcut_actions", []):
             action.setEnabled(not self._busy)
         self._set_top_buttons_enabled(not self._busy)
 
@@ -1180,6 +1249,11 @@ class MainWindow(QMainWindow):
     def _refresh_preview(self) -> None:
         if self._closing or self.pages.currentWidget() is not self.home_page:
             return
+        # Minimized or hidden windows cannot show the preview.  Skip the
+        # QImage/QPixmap conversion until the window is visible again so a
+        # backgrounded app does not burn CPU scaling 30 preview frames/s.
+        if not self.isVisible() or self.isMinimized():
+            return
         state = self.runtime.state
         image, _, sequence = state.preview()
         get_display = getattr(state, "preview_display", None)
@@ -1217,6 +1291,22 @@ class MainWindow(QMainWindow):
             max_width=max_width or None,
             scene=scene,
         )
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        if not self._closing and self.pages.currentWidget() is self.home_page:
+            self._refresh_preview()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and not self._closing
+            and self.isVisible()
+            and not self.isMinimized()
+            and self.pages.currentWidget() is self.home_page
+        ):
+            self._refresh_preview()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True

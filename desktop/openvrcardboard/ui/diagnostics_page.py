@@ -53,11 +53,17 @@ class TelemetryRow(QFrame):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         layout.addWidget(self.value_label, 1)
+        self._value_cache: Optional[tuple[str, str]] = None
         self.set_value("—", "muted")
 
     def set_value(self, text: str, tone: str = "muted") -> None:
-        self.value_label.setText(text)
         color = theme.color(tone)
+        key = (text, color)
+        if key == self._value_cache:
+            return
+        self._value_cache = key
+        if self.value_label.text() != text:
+            self.value_label.setText(text)
         self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
 
 

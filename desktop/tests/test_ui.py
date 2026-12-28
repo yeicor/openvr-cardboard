@@ -775,6 +775,170 @@ def test_main_window_shell_navigation_and_menus(app, make_window):
     assert window.home_page.recenter_button.isEnabled()
 
 
+def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
+    runtime, window = make_window()
+    try:
+        assert window.page_shortcut_actions["preview"].shortcut().toString() == "Ctrl+1"
+        assert window.page_shortcut_actions["phone"].shortcut().toString() == "Ctrl+2"
+        assert window.page_shortcut_actions["diagnostics"].shortcut().toString() == "Ctrl+3"
+        assert window.tracking_shortcut_action.shortcut().toString() == "Ctrl+T"
+        assert window.settings_shortcut_action.shortcut().toString() == "Ctrl+,"
+        assert window.about_action.shortcut().toString() == "F1"
+
+        assert window.nav_buttons["preview"].toolTip() == "Show the preview page (Ctrl+1)"
+        assert window.nav_buttons["phone"].accessibleName() == "Phone page"
+        assert window.nav_buttons["diagnostics"].accessibleName() == "Diagnostics page"
+        assert window.tracking_button.accessibleName() == "Toggle camera tracking"
+        assert window.settings_button.accessibleName() == "Open settings"
+        assert "(Ctrl+T)" in window.tracking_button.toolTip()
+        assert "(Ctrl+,)" in window.settings_button.toolTip()
+
+        for key in ("phone", "diagnostics", "preview"):
+            window.page_shortcut_actions[key].trigger()
+            app.processEvents()
+            assert window.current_page == key
+            assert window.nav_buttons[key].isChecked()
+
+        window._set_busy(True)
+        assert all(not action.isEnabled() for action in window._shortcut_actions)
+        window._set_busy(False)
+        assert all(action.isEnabled() for action in window._shortcut_actions)
+    finally:
+        window.close()
+
+
+def test_preview_updates_pause_while_window_is_hidden_or_minimized(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        runtime.state.set_preview(image, 1.0)
+        calls: list[int] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append(sequence)
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        calls.clear()
+        window.hide()
+        app.processEvents()
+        assert not window.isVisible()
+        window._refresh_preview()
+        assert calls == []
+        window.show()
+        app.processEvents()
+        assert window.isVisible()
+        assert calls, "showing the window should refresh the latest preview"
+        calls.clear()
+
+        monkeypatch.setattr(window, "isMinimized", lambda: True)
+        window._refresh_preview()
+        assert calls == []
+    finally:
+        window.close()
+
+
+def test_preview_status_skips_unchanged_badge_info_and_placeholder_layouts(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        preview = window.home_page.preview_widget
+        layout_calls: list[bool] = []
+        original_layout = preview._layout_overlays
+
+        def record_layout():
+            layout_calls.append(True)
+            return original_layout()
+
+        monkeypatch.setattr(preview, "_layout_overlays", record_layout)
+        preview.clear_frame()
+        preview.set_placeholder("Tracking paused", "Press Start tracking")
+        preview.set_badge("PAUSED", "muted")
+        preview.set_info("")
+        app.processEvents()
+        layout_calls.clear()
+
+        preview.set_placeholder("Tracking paused", "Press Start tracking")
+        preview.set_badge("PAUSED", "muted")
+        preview.set_info("")
+        preview.clear_frame()
+        app.processEvents()
+        assert layout_calls == []
+
+        preview.set_badge("LIVE", "ok")
+        assert layout_calls == [True]
+        layout_calls.clear()
+        preview.set_info("1920×1080 · 30 fps")
+        assert layout_calls == [True]
+        layout_calls.clear()
+        preview.set_info("1920×1080 · 30 fps")
+        assert layout_calls == []
+    finally:
+        window.close()
+
+
+def test_preview_issue_overlay_reuses_rows_for_unchanged_reports(
+    app, make_window, monkeypatch
+):
+    camera = SetupItem(
+        id="camera",
+        title="Camera",
+        state="bad",
+        summary="No camera detected",
+        guidance="Check the cable or pick another device.",
+        action="settings_camera",
+        action_label="Camera settings…",
+    )
+    integration = SetupItem(
+        id="integration",
+        title="SteamVR integration",
+        state="warn",
+        summary="Driver not installed",
+        guidance="Open the integration manager to install it.",
+        action="open_integration",
+        action_label="Set up integration…",
+    )
+    report = SetupReport(items=(camera, integration), next_item=camera)
+    runtime, window = make_window(setup_report=report)
+    home = window.home_page
+    row = home.issue_rows["camera"]
+    layout_calls: list[bool] = []
+    original_layout = home.preview_widget.layout_overlays
+
+    def record_layout():
+        layout_calls.append(True)
+        return original_layout()
+
+    monkeypatch.setattr(home.preview_widget, "layout_overlays", record_layout)
+    home.set_setup_report(SetupReport(items=(camera, integration), next_item=camera))
+    app.processEvents()
+    assert home.issue_rows["camera"] is row
+    assert home._issue_layout.itemAt(0).widget() is row
+    assert layout_calls == []
+
+    changed_camera = SetupItem(
+        id="camera",
+        title="Camera",
+        state="bad",
+        summary="Camera busy",
+        guidance="Close the other application using it.",
+        action="settings_camera",
+        action_label="Camera settings…",
+    )
+    home.set_setup_report(
+        SetupReport(items=(changed_camera, integration), next_item=changed_camera)
+    )
+    app.processEvents()
+    assert home.issue_rows["camera"] is row
+    assert "Camera busy" in row.summary_label.text()
+    assert home._issue_layout.itemAt(0).widget() is row
+    assert layout_calls == [True]
+
+
 def test_phone_page_forgets_paired_phones(app, make_window, monkeypatch):
     runtime, window = make_window()
     runtime.pairing_store.add_peer("phone-1", "Test Phone", "token-1")

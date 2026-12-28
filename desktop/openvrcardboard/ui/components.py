@@ -64,12 +64,16 @@ class StatusPill(QLabel):
         self.set_status(text, tone)
 
     def set_status(self, text: str, tone: str = "muted") -> None:
-        self.setText(text)
+        if self.text() != text:
+            self.setText(text)
         self.set_tone(tone)
 
     def set_tone(self, tone: str) -> None:
-        self._tone = TONE_ALIASES.get(tone, "muted")
-        self.setProperty("tone", self._tone)
+        normalized = TONE_ALIASES.get(tone, "muted")
+        if normalized == self._tone and self.property("tone") == normalized:
+            return
+        self._tone = normalized
+        self.setProperty("tone", normalized)
         repolish(self)
 
     def tone(self) -> str:
@@ -341,12 +345,19 @@ class StatCard(QFrame):
         self.detail.setMinimumHeight(28)
         layout.addWidget(self.detail)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._value_cache: Optional[tuple[str, str, str]] = None
         self.set_value("—", "", "muted")
 
     def set_value(self, value: str, detail: str = "", tone: str = "muted") -> None:
-        self.value.setText(value)
-        self.detail.setText(detail)
         color = theme.color(tone)
+        key = (value, detail, color)
+        if key == self._value_cache:
+            return
+        self._value_cache = key
+        if self.value.text() != value:
+            self.value.setText(value)
+        if self.detail.text() != detail:
+            self.detail.setText(detail)
         self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
 
 
@@ -439,6 +450,9 @@ class PreviewWidget(QFrame):
         self._source_pixmap: Optional[QPixmap] = None
         self._source_size: tuple[int, int] = (0, 0)
         self._scene: Optional[OverlayScene] = None
+        self._badge_key: Optional[tuple[str, str]] = None
+        self._info_key: Optional[str] = None
+        self._placeholder_key: Optional[tuple[str, str]] = None
         self._custom_overlays: list[tuple[QWidget, Qt.AlignmentFlag, int]] = []
 
     # -- API -----------------------------------------------------------
@@ -468,31 +482,61 @@ class PreviewWidget(QFrame):
             self._source_size = (image.width(), image.height())
         self._placeholder_title.hide()
         self._placeholder_subtitle.hide()
+        self._placeholder_key = None
         self._rescale()
 
     def clear_frame(self) -> None:
+        if (
+            self._source_pixmap is None
+            and self._scene is None
+            and self._source_size == (0, 0)
+        ):
+            return
         self._source_pixmap = None
         self._scene = None
         self._source_size = (0, 0)
+        self._placeholder_key = None
         self._image.clear_surface()
 
     def set_placeholder(self, title: str, subtitle: str = "") -> None:
-        self._placeholder_title.setText(title)
-        self._placeholder_subtitle.setText(subtitle)
+        key = (title, subtitle)
+        changed = key != self._placeholder_key
+        if changed:
+            self._placeholder_key = key
+            if self._placeholder_title.text() != title:
+                self._placeholder_title.setText(title)
+            if self._placeholder_subtitle.text() != subtitle:
+                self._placeholder_subtitle.setText(subtitle)
         if self._source_pixmap is None:
+            was_hidden = (
+                self._placeholder_title.isHidden()
+                or (bool(subtitle) and self._placeholder_subtitle.isHidden())
+            )
             self._placeholder_title.show()
             self._placeholder_subtitle.setVisible(bool(subtitle))
-            self._layout_overlays()
+            if changed or was_hidden:
+                self._layout_overlays()
 
     def set_badge(self, text: str, tone: str = "muted") -> None:
-        self._badge.setText(text)
-        self._badge.setProperty("tone", TONE_ALIASES.get(tone, "muted"))
-        repolish(self._badge)
+        normalized = TONE_ALIASES.get(tone, "muted")
+        key = (text, normalized)
+        if key == self._badge_key:
+            return
+        self._badge_key = key
+        if self._badge.text() != text:
+            self._badge.setText(text)
+        if self._badge.property("tone") != normalized:
+            self._badge.setProperty("tone", normalized)
+            repolish(self._badge)
         self._badge.setVisible(bool(text))
         self._layout_overlays()
 
     def set_info(self, text: str) -> None:
-        self._info.setText(text)
+        if text == self._info_key:
+            return
+        self._info_key = text
+        if self._info.text() != text:
+            self._info.setText(text)
         self._info.setVisible(bool(text))
         self._layout_overlays()
 
@@ -671,6 +715,7 @@ class IssueRow(QFrame):
         super().__init__(parent)
         self.item_id = item_id
         self._action = ""
+        self._content_key: Optional[tuple] = None
         self.setObjectName("issueRow")
         self.setProperty("setup_id", item_id)
         layout = QHBoxLayout(self)
@@ -712,9 +757,14 @@ class IssueRow(QFrame):
         action: str = "",
         action_label: str = "Open",
         tooltip: str = "",
-    ) -> None:
+    ) -> bool:
         tone = TONE_ALIASES.get(tone, "warn")
-        self.dot.setStyleSheet(f"color: {theme.color(tone)}; font-size: 13px;")
+        color = theme.color(tone)
+        key = (color, title, summary, action, action_label, tooltip)
+        if key == self._content_key:
+            return False
+        self._content_key = key
+        self.dot.setStyleSheet(f"color: {color}; font-size: 13px;")
         self.title_label.setText(title)
         self.summary_label.setText(summary)
         self.setToolTip(tooltip or summary)
@@ -722,12 +772,13 @@ class IssueRow(QFrame):
         self.button.setText(action_label)
         self.button.setVisible(bool(action))
         self.button.setEnabled(bool(action))
+        return True
 
-    def update_item(self, item) -> None:
+    def update_item(self, item) -> bool:
         parts = [item.summary]
         if item.guidance:
             parts.append(item.guidance)
-        self.set_content(
+        return self.set_content(
             item.title,
             " — ".join(part for part in parts if part),
             tone=getattr(item, "state", "warn"),

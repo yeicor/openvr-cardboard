@@ -88,6 +88,9 @@ class HomePage(QWidget):
         self._busy = False
         self._issues_minimized = False
         self._issue_counts = {"bad": 0, "warn": 0}
+        self._shown_issue_ids: tuple[str, ...] = ()
+        self._displayed_issue_tone: Optional[str] = None
+        self._displayed_issue_counts = {"bad": 0, "warn": 0}
         self.issue_rows: dict[str, IssueRow] = {}
         self._build_ui()
 
@@ -207,21 +210,22 @@ class HomePage(QWidget):
 
     def show_setup_error(self, exc: Exception) -> None:
         row = self._ensure_issue_row("setup_check")
-        row.set_content(
+        changed = row.set_content(
             "Setup check failed",
             f"{type(exc).__name__}: {exc}",
             tone="bad",
         )
         row.set_enabled(False)
         self._issue_counts = {"bad": 1, "warn": 0}
-        self._show_issue_rows([row], tone="bad")
+        self._show_issue_rows([row], tone="bad", content_changed=changed)
 
     def _show_issues(self, issues) -> None:
         rows: list[IssueRow] = []
         counts = {"bad": 0, "warn": 0}
+        content_changed = False
         for item in issues:
             row = self._ensure_issue_row(item.id)
-            row.update_item(item)
+            content_changed = row.update_item(item) or content_changed
             row.set_enabled(not self._busy)
             rows.append(row)
             state = getattr(item, "state", SETUP_STATE_WARN)
@@ -229,6 +233,10 @@ class HomePage(QWidget):
         tone = "bad" if counts["bad"] else "warn"
         if not issues:
             self.issue_overlay.hide()
+            self._shown_issue_ids = ()
+            self._displayed_issue_tone = None
+            self._displayed_issue_counts = {"bad": 0, "warn": 0}
+            self._issue_counts = {"bad": 0, "warn": 0}
             self._set_minimized(False)
             for row in self.issue_rows.values():
                 self._issue_layout.removeWidget(row)
@@ -238,34 +246,69 @@ class HomePage(QWidget):
             self.preview_widget.layout_overlays()
             return
         self._issue_counts = counts
-        self._show_issue_rows(rows, tone=tone)
+        self._show_issue_rows(rows, tone=tone, content_changed=content_changed)
 
-    def _show_issue_rows(self, rows: list[IssueRow], *, tone: str) -> None:
-        active_ids = {row.item_id for row in rows}
-        for item_id, row in list(self.issue_rows.items()):
-            if item_id in active_ids:
-                continue
-            self._issue_layout.removeWidget(row)
-            row.setParent(None)
-            row.deleteLater()
-            del self.issue_rows[item_id]
-        while self._issue_layout.count():
-            item = self._issue_layout.takeAt(0)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                widget.setParent(None)
-        for row in rows:
-            self._issue_layout.addWidget(row)
-            row.show()
+    def _show_issue_rows(
+        self,
+        rows: list[IssueRow],
+        *,
+        tone: str,
+        content_changed: bool = False,
+    ) -> None:
+        desired_ids = tuple(row.item_id for row in rows)
+        layout_matches = (
+            desired_ids == self._shown_issue_ids
+            and self._issue_layout.count() == len(rows)
+            and all(
+                (item := self._issue_layout.itemAt(index)) is not None
+                and item.widget() is row
+                for index, row in enumerate(rows)
+            )
+        )
+        counts_changed = dict(self._issue_counts) != self._displayed_issue_counts
+        tone_changed = (
+            tone != self._displayed_issue_tone
+            or self.issue_overlay.property("tone") != tone
+        )
+        if layout_matches and not counts_changed and not tone_changed:
+            # Periodic setup refreshes usually return the same report.  Keep
+            # the existing rows and widgets in place instead of re-polishing
+            # styles and rebuilding the layout every two seconds, which also
+            # avoids dropping hover/focus on an issue's action button.
+            if content_changed:
+                self.preview_widget.layout_overlays()
+            self.issue_overlay.show()
+            return
+        if not layout_matches:
+            active_ids = set(desired_ids)
+            for item_id, row in list(self.issue_rows.items()):
+                if item_id in active_ids:
+                    continue
+                self._issue_layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+                del self.issue_rows[item_id]
+            while self._issue_layout.count():
+                item = self._issue_layout.takeAt(0)
+                widget = item.widget() if item is not None else None
+                if widget is not None:
+                    widget.setParent(None)
+            for row in rows:
+                self._issue_layout.addWidget(row)
+                row.show()
         self._update_issue_summary(tone)
-        self.issue_overlay.setProperty("tone", tone)
-        style = self.issue_overlay.style()
-        if style is not None:
-            style.unpolish(self.issue_overlay)
-            style.polish(self.issue_overlay)
-        self.issue_overlay.update()
+        if tone_changed:
+            self.issue_overlay.setProperty("tone", tone)
+            style = self.issue_overlay.style()
+            if style is not None:
+                style.unpolish(self.issue_overlay)
+                style.polish(self.issue_overlay)
+            self.issue_overlay.update()
         self.issue_overlay.show()
         self.preview_widget.layout_overlays()
+        self._shown_issue_ids = desired_ids
+        self._displayed_issue_tone = tone
+        self._displayed_issue_counts = dict(self._issue_counts)
 
     def _update_issue_summary(self, tone: Optional[str] = None) -> None:
         bad = int(self._issue_counts.get("bad", 0))
