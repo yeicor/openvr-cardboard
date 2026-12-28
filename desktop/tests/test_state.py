@@ -67,6 +67,19 @@ def test_hand_inputs_can_be_disabled_and_threshold_respected():
     assert snapshot.hand_inputs == {}
 
 
+def test_hand_input_options_use_default_threshold_for_malformed_values():
+    state = SharedState()
+    state.set_hands({"left": hand("left", pinch=0.45, grip=0.7)})
+    state.set_hand_input_options(True, 0.5)
+    assert state.snapshot().hand_inputs[int(DeviceId.LEFT)].trigger == 0.0
+
+    for bad in ("bad", None, float("nan"), float("inf"), 10**400):
+        state.set_hand_input_options(True, bad)
+        left = state.snapshot().hand_inputs[int(DeviceId.LEFT)]
+        assert left.trigger == pytest.approx(0.45)
+        assert int(left.buttons) & int(Buttons.TRIGGER_CLICK)
+
+
 def test_snapshot_converts_body_joints():
     state = SharedState()
     state.set_body(
@@ -247,13 +260,13 @@ def test_producer_and_snapshot_timestamps_reject_invalid_clocks(monkeypatch):
         joints={"hips": np.array([0.0, 1.0, 0.0])},
         rotations={"hips": IDENTITY.copy()},
     )
-    for bad in (float("nan"), float("inf"), -5.0):
+    for bad in (float("nan"), float("inf"), -5.0, 10**400):
         state.set_markers({1: detection()}, timestamp=bad)
         state.set_hands({"left": hand("left")}, timestamp=bad)
         state.set_body(body, timestamp=bad)
         state.set_preview(np.zeros((4, 4, 3), dtype=np.uint8), timestamp=bad)
         frame = ComposedFrame()
-        state.set_driver_frame(frame, timestamp=bad, prediction_ms="bad")
+        state.set_driver_frame(frame, timestamp=bad, prediction_ms=10**400)
         snapshot = state.snapshot(now=bad)
         assert snapshot.markers[1].timestamp == pytest.approx(100.0)
         assert snapshot.hands[int(DeviceId.LEFT)].timestamp == pytest.approx(100.0)
@@ -300,4 +313,6 @@ def test_tracking_timing_is_published_clamped_and_in_status():
     state.set_tracking_timing(5000.0, -12.0)
     assert state.tracking_timing() == (1000.0, 0.0)
     state.set_tracking_timing(float("nan"), float("inf"))
+    assert state.tracking_timing() == (0.0, 0.0)
+    state.set_tracking_timing(10**400, 10**400)
     assert state.tracking_timing() == (0.0, 0.0)

@@ -9,7 +9,12 @@ from openvrcardboard.calibration import CameraModel, camera_pose
 from openvrcardboard.config import CameraConfig
 from openvrcardboard.filters import LandmarkSmoother
 from openvrcardboard.mathutil import rotate
-from openvrcardboard.pose_geometry import _yaw_from_direction, normalize_vector
+from openvrcardboard.pose_geometry import (
+    _yaw_from_direction,
+    normalize_vector,
+    sanitize_body_scale,
+    sanitize_position_offset,
+)
 from openvrcardboard.pose_tracking import (
     HAND_CONNECTIONS,
     BodyTracker,
@@ -186,6 +191,7 @@ def test_body_pose_sanitizes_invalid_scale_and_offset(camera):
     for scale, offset in (
         (float("nan"), (float("nan"), 0.0, 0.0)),
         (float("inf"), (1.0, 2.0)),
+        (10**400, (10**400, 0.0, 0.0)),
         ("bad", ("bad", 0.0, 0.0)),
         (None, None),
     ):
@@ -215,6 +221,31 @@ def test_body_tracker_sanitizes_invalid_scale_and_offset(camera):
     )
     assert tracker.body_scale == 1.0
     assert tracker.position_offset == (0.0, 0.0, 0.0)
+
+    huge = BodyTracker(
+        model,
+        position,
+        rotation,
+        body_scale=10**400,
+        position_offset=(10**400, 1.0, 2.0),
+    )
+    assert huge.body_scale == 1.0
+    assert huge.position_offset == (0.0, 0.0, 0.0)
+
+
+def test_pose_geometry_rejects_overflowing_numeric_inputs(camera):
+    model, position, rotation = camera
+    assert sanitize_body_scale(10**400) == 1.0
+    assert np.allclose(sanitize_position_offset((10**400, 0.0, 0.0)), 0.0)
+    assert hand_inputs_from_landmarks(
+        np.full((21, 2), 10**400, dtype=object)
+    ) == (0.0, 0.0)
+    landmarks = make_hand().astype(object)
+    landmarks[0, 0] = 10**400
+    assert hand_pose_from_landmarks(landmarks, model, position, rotation) is None
+    body = make_body().astype(object)
+    body[0, 0] = 10**400
+    assert body_pose_from_landmarks(body, model, position, rotation) is None
 
 
 def test_body_yaw_follows_shoulder_line(camera):

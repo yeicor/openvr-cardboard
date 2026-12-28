@@ -276,7 +276,7 @@ def hand_inputs_from_landmarks(pixels: np.ndarray) -> tuple[float, float]:
     """
     try:
         pixels = np.asarray(pixels, dtype=np.float64)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0, 0.0
     if pixels.ndim != 2 or pixels.shape[0] < 21 or pixels.shape[1] < 2:
         return 0.0, 0.0
@@ -332,7 +332,7 @@ def hand_pose_from_landmarks(
     height, width = model.height, model.width
     try:
         pixels = _pixels(np.asarray(landmarks, dtype=np.float64), width, height)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if pixels.shape[0] < 21:
         return None
@@ -402,7 +402,7 @@ def _visibility_ok(visibility, indices, minimum: float) -> bool:
         return True
     try:
         values = [float(visibility[index]) for index in indices]
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return True
     return all(math.isfinite(value) and value >= minimum for value in values)
 
@@ -413,7 +413,7 @@ def _visibility_score(visibility, index: int) -> float:
         return 1.0
     try:
         value = float(visibility[index])
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return 1.0
     return value if math.isfinite(value) else 0.0
 
@@ -514,7 +514,7 @@ def sanitize_body_scale(value) -> float:
     """Return a finite body scale, using the neutral value for bad input."""
     try:
         scale = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1.0
     if not math.isfinite(scale):
         return 1.0
@@ -525,7 +525,7 @@ def sanitize_position_offset(value) -> np.ndarray:
     """Return a finite three-component play-space offset."""
     try:
         offset = np.asarray(value, dtype=np.float64)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return np.zeros(3, dtype=np.float64)
     if offset.shape != (3,) or not np.all(np.isfinite(offset)):
         return np.zeros(3, dtype=np.float64)
@@ -556,7 +556,7 @@ def body_pose_from_landmarks(
         pixels = _pixels(
             np.asarray(landmarks, dtype=np.float64), model.width, model.height
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if pixels.shape[0] < 33:
         return None
@@ -583,7 +583,7 @@ def body_pose_from_landmarks(
         depth = estimated_depth
     try:
         depth = float(depth)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(depth) or depth <= 0.0:
         return None

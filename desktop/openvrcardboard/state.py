@@ -27,15 +27,21 @@ if TYPE_CHECKING:
 GRIP_CLICK_THRESHOLD = 0.6
 
 
+def _finite_float(value, default: float) -> float:
+    """Return *value* as a finite float, or *default* when malformed."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def _timestamp(value: Optional[float]) -> float:
     """Return a non-negative finite timestamp, falling back to monotonic time."""
     if value is None:
         return time.monotonic()
-    try:
-        stamp = float(value)
-    except (TypeError, ValueError):
-        return time.monotonic()
-    if not math.isfinite(stamp) or stamp < 0.0:
+    stamp = _finite_float(value, -1.0)
+    if stamp < 0.0:
         return time.monotonic()
     return stamp
 
@@ -162,9 +168,10 @@ class SharedState:
             self._status.hands_visible = False
 
     def set_hand_input_options(self, enabled: bool, trigger_pinch: float) -> None:
+        threshold = _finite_float(trigger_pinch, 0.35)
         with self._lock:
             self._hand_inputs_enabled = bool(enabled)
-            self._hand_trigger_pinch = clamp(float(trigger_pinch), 0.05, 0.95)
+            self._hand_trigger_pinch = clamp(threshold, 0.05, 0.95)
 
     def set_body(
         self, observation: Optional[BodyObservation], timestamp: Optional[float] = None
@@ -252,12 +259,7 @@ class SharedState:
         source selection and prediction horizon the driver receives.
         """
         stamp = _timestamp(timestamp)
-        try:
-            horizon = float(prediction_ms)
-        except (TypeError, ValueError):
-            horizon = 0.0
-        if not np.isfinite(horizon):
-            horizon = 0.0
+        horizon = _finite_float(prediction_ms, 0.0)
         horizon = min(1000.0, max(0.0, horizon))
         with self._lock:
             self._driver_frame = frame
@@ -294,18 +296,9 @@ class SharedState:
         self, capture_age_ms: float, processed_fps: float
     ) -> None:
         """Publish the measured latency/rate inputs for adaptive prediction."""
-        try:
-            age = float(capture_age_ms)
-        except (TypeError, ValueError):
-            age = 0.0
-        if not math.isfinite(age):
-            age = 0.0
-        age = min(1000.0, max(0.0, age))
-        try:
-            fps = float(processed_fps)
-        except (TypeError, ValueError):
-            fps = 0.0
-        if not math.isfinite(fps) or fps < 0.0:
+        age = min(1000.0, max(0.0, _finite_float(capture_age_ms, 0.0)))
+        fps = _finite_float(processed_fps, 0.0)
+        if fps < 0.0:
             fps = 0.0
         with self._lock:
             self._capture_age_ms = age

@@ -118,8 +118,10 @@ def test_game_sanitizes_nonfinite_inputs():
         {"steer_x": float("nan")},
         {"steer_y": float("inf")},
         {"steer_x": float("-inf"), "steer_y": float("nan")},
+        {"steer_x": 10**400, "orientation": [10**400, 0, 0, 0]},
         {"trigger": float("nan")},
         {"trigger": float("inf")},
+        {"trigger": 10**400},
     ):
         source = StereoGameSource(
             "mono",

@@ -369,6 +369,37 @@ def test_diagnostics_samples_each_component_once(monkeypatch):
         runtime.stop()
 
 
+def test_diagnostics_sanitizes_non_finite_values(monkeypatch):
+    import json
+
+    runtime = Runtime(make_config())
+    try:
+        runtime.state.set_status(
+            camera_fps=float("nan"),
+            prediction_ms=float("inf"),
+            marker_count=3,
+        )
+        graph = runtime.openxr.stats()
+        graph["latency_ms"] = float("-inf")
+        graph["nested"] = {"rate": float("nan"), "finite": 1.5}
+        monkeypatch.setattr(runtime.openxr, "stats", lambda: graph)
+
+        payload = runtime.diagnostics()
+        serialized = json.dumps(payload, allow_nan=False)
+        assert "NaN" not in serialized
+        assert "Infinity" not in serialized
+        assert payload["status"]["camera_fps"] is None
+        assert payload["status"]["prediction_ms"] is None
+        assert payload["status"]["marker_count"] == 3
+        assert payload["openxr"]["latency_ms"] is None
+        assert payload["tracking"]["openxr"]["nested"] == {
+            "rate": None,
+            "finite": 1.5,
+        }
+    finally:
+        runtime.stop()
+
+
 def test_runtime_uses_local_camera_when_phone_camera_is_disabled():
     runtime = Runtime(make_config())
     try:

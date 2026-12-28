@@ -119,6 +119,14 @@ def test_phone_connection_rejects_non_finite_timestamps():
         _status(phone_address="192.168.1.9:5555", phone_last_seen=99.0),
         now=float("inf"),
     )
+    assert not phone_is_connected(
+        _status(phone_address="192.168.1.9:5555", phone_last_seen=10**400),
+        now=100.0,
+    )
+    assert not phone_is_connected(
+        _status(phone_address="192.168.1.9:5555", phone_last_seen=99.0),
+        now=10**400,
+    )
 
 
 def test_summaries_ignore_non_finite_numeric_status_values():

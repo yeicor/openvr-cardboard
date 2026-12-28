@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
+import numbers
 import os
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from . import integration
 from .adb_bridge import AdbBridge
@@ -49,6 +51,24 @@ from .video import VideoError
 from .video_server import VideoStreamServer
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _json_safe(value: Any) -> Any:
+    """Recursively replace non-finite numbers so the result is strict JSON."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _json_safe(dataclasses.asdict(value))
+    return value
 
 
 class Runtime:
@@ -1012,20 +1032,23 @@ class Runtime:
             log_path=log_path,
             detach=detach,
         )
-        self._xr_processes = [
-            item for item in self._xr_processes if item.poll() is None
-        ]
-        self._xr_processes.append(process)
+        with self._lock:
+            self._xr_processes = [
+                item for item in self._xr_processes if item.poll() is None
+            ]
+            self._xr_processes.append(process)
         return process
 
     def xr_process_status(self) -> list[dict]:
         """Snapshot of OpenXR applications launched by this runtime."""
-        self._xr_processes = [
-            item for item in self._xr_processes if item.poll() is None
-        ]
+        with self._lock:
+            self._xr_processes = [
+                item for item in self._xr_processes if item.poll() is None
+            ]
+            processes = list(self._xr_processes)
         return [
             {"pid": int(item.pid), "running": item.poll() is None}
-            for item in self._xr_processes
+            for item in processes
         ]
 
     def diagnostics(self) -> dict:
@@ -1077,22 +1100,24 @@ class Runtime:
             integration_payload = self.integration_state().to_dict()
         except Exception as exc:  # pragma: no cover - defensive
             integration_payload = {"error": str(exc)}
-        return {
-            "time": time.time(),
-            "monotonic": now,
-            "status": dataclasses.asdict(status),
-            "tracking": tracking,
-            "openxr": status.openxr,
-            "capture_events": capture_events[-40:],
-            "markers": markers,
-            "marker_details": self.state.marker_details(),
-            "body": body,
-            "gamepad_inputs": inputs,
-            "composed": composed,
-            "integration": integration_payload,
-            "xr_applications": self.xr_process_status(),
-            "setup": self.setup_report(status=status, tracking=tracking).to_dict(),
-        }
+        return _json_safe(
+            {
+                "time": time.time(),
+                "monotonic": now,
+                "status": dataclasses.asdict(status),
+                "tracking": tracking,
+                "openxr": status.openxr,
+                "capture_events": capture_events[-40:],
+                "markers": markers,
+                "marker_details": self.state.marker_details(),
+                "body": body,
+                "gamepad_inputs": inputs,
+                "composed": composed,
+                "integration": integration_payload,
+                "xr_applications": self.xr_process_status(),
+                "setup": self.setup_report(status=status, tracking=tracking).to_dict(),
+            }
+        )
 
     # ------------------------------------------------------------------
     # Callbacks

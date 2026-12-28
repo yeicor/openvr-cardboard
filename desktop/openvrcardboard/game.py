@@ -41,7 +41,7 @@ def _clamped(value: float, low: float, high: float) -> float:
     """Clamp an axis value to *low..high*; non-finite samples yield neutral."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if not math.isfinite(number):
         return 0.0
@@ -54,7 +54,7 @@ def _finite_quaternion(value) -> Optional[np.ndarray]:
         return None
     try:
         raw = np.asarray(value, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if raw.size != 4 or not bool(np.all(np.isfinite(raw))):
         return None

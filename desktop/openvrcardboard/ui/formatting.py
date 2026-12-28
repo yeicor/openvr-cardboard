@@ -11,7 +11,7 @@ from typing import Optional
 def _finite_float(value, default: float = 0.0) -> float:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
 
@@ -29,13 +29,12 @@ class Summary:
 
 def phone_is_connected(status, now: Optional[float] = None) -> bool:
     address = str(getattr(status, "phone_address", "") or "")
-    last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
-    current = time.monotonic() if now is None else float(now)
+    last_seen = _finite_float(getattr(status, "phone_last_seen", 0.0))
+    current = time.monotonic() if now is None else _finite_float(now)
     return (
         bool(address)
-        and math.isfinite(last_seen)
         and last_seen > 0.0
-        and math.isfinite(current)
+        and current > 0.0
         and (current - last_seen) <= 3.0
     )
 

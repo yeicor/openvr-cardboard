@@ -49,9 +49,11 @@ def test_tuning_clamps_invalid_values_and_accepts_custom_params():
     assert clamp_prediction_strength(250) == 100
     assert clamp_prediction_strength(float("nan")) == 100
     assert clamp_prediction_strength("not-a-number") == 100
+    assert clamp_prediction_strength(10**400) == 100
     assert clamp_smoothness(-1) == 0
     assert clamp_smoothness(101) == 100
     assert clamp_smoothness(float("inf")) == 50
+    assert clamp_smoothness(10**400) == 50
 
     # Manually edited board fields still map to a sensible slider position.
     assert smoothness_from_params(0.05, 0.05, 0.0) == 100
