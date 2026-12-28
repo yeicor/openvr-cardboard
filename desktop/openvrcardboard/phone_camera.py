@@ -215,6 +215,8 @@ def parse_camera_frame(data: bytes) -> tuple[int, float, int, int, bytes, bool]:
         raise ValueError(f"unexpected camera packet type {kind}")
     if not 16 <= width <= 7680 or not 16 <= height <= 4320:
         raise ValueError(f"implausible camera dimensions {width}x{height}")
+    if not math.isfinite(timestamp):
+        raise ValueError("non-finite camera frame timestamp")
     return (
         int(sequence),
         float(timestamp),

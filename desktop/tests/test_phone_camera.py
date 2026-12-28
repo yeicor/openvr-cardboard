@@ -1,6 +1,7 @@
 """Phone-as-webcam protocol, receiver and camera routing tests."""
 
 import json
+import struct
 import threading
 import time
 
@@ -181,6 +182,14 @@ def test_camera_frame_rejects_malformed_packets(mutate, message):
     packet = pack_camera_frame(1, 0.0, 1280, 720, b"data")
     with pytest.raises(ValueError, match=message):
         parse_camera_frame(mutate(packet))
+
+
+@pytest.mark.parametrize("bad_timestamp", [float("nan"), float("inf"), -float("inf")])
+def test_camera_frame_rejects_non_finite_timestamp(bad_timestamp):
+    packet = bytearray(pack_camera_frame(1, 12.5, 1280, 720, b"data"))
+    struct.pack_into("<d", packet, 12, bad_timestamp)
+    with pytest.raises(ValueError, match="timestamp"):
+        parse_camera_frame(bytes(packet))
 
 
 def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):

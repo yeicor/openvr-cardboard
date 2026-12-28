@@ -267,6 +267,8 @@ def unpack_state(data: bytes) -> StatePacket:
         values = DEVICE_POSE.unpack_from(data, offset)
         offset += DEVICE_POSE.size
         (device_id, flags, _reserved, *floats) = values
+        if not all(math.isfinite(value) for value in floats):
+            raise ProtocolError("non-finite device pose")
         try:
             devices.append(
                 DevicePose(
@@ -293,6 +295,11 @@ def unpack_state(data: bytes) -> StatePacket:
         values = CONTROLLER_INPUT.unpack_from(data, offset)
         offset += CONTROLLER_INPUT.size
         device_id, buttons, trigger, grip, joy_x, joy_y, pad_x, pad_y, _reserved = values
+        if not all(
+            math.isfinite(value)
+            for value in (trigger, grip, joy_x, joy_y, pad_x, pad_y)
+        ):
+            raise ProtocolError("non-finite controller input")
         try:
             inputs.append(
                 ControllerInput(
@@ -310,6 +317,8 @@ def unpack_state(data: bytes) -> StatePacket:
             raise ProtocolError(
                 f"invalid controller input (device id {device_id}): {exc}"
             ) from exc
+    if len(data) != offset:
+        raise ProtocolError("trailing bytes in STATE packet")
     return StatePacket(
         sequence=sequence,
         timestamp=timestamp,
@@ -328,6 +337,8 @@ def pack_haptic(sequence: int, device_id: int, amplitude: float, frequency: floa
 def unpack_haptic(data: bytes) -> HapticEvent:
     if len(data) < HEADER.size + HAPTIC.size:
         raise ProtocolError("truncated HAPTIC packet")
+    if len(data) != HEADER.size + HAPTIC.size:
+        raise ProtocolError("invalid HAPTIC packet size")
     magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION or packet_type != PacketType.HAPTIC:
         raise ProtocolError("not a HAPTIC packet")
@@ -354,6 +365,8 @@ def pack_status(
 def unpack_status(data: bytes) -> DriverStatus:
     if len(data) < HEADER.size + STATUS.size:
         raise ProtocolError("truncated STATUS packet")
+    if len(data) != HEADER.size + STATUS.size:
+        raise ProtocolError("invalid STATUS packet size")
     magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION or packet_type != PacketType.STATUS:
         raise ProtocolError("not a STATUS packet")
@@ -396,14 +409,24 @@ def pack_imu(
 
 
 def unpack_imu(data: bytes) -> PhoneImuPacket:
-    if len(data) < HEADER.size + IMU.size:
+    plain_size = HEADER.size + IMU.size
+    if len(data) < plain_size:
         raise ProtocolError("truncated IMU packet")
+    if len(data) not in (plain_size, plain_size + AUTH_SIZE):
+        raise ProtocolError("invalid IMU packet size")
     magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION or packet_type != PacketType.IMU:
         raise ProtocolError("not an IMU packet")
     values = IMU.unpack_from(data, HEADER.size)
     (timestamp, qx, qy, qz, qw, gx, gy, gz, ax, ay, az, tail) = values
-    auth_offset = HEADER.size + IMU.size
+    if not math.isfinite(timestamp):
+        raise ProtocolError("non-finite IMU timestamp")
+    if not all(
+        math.isfinite(value)
+        for value in (qx, qy, qz, qw, gx, gy, gz, ax, ay, az)
+    ):
+        raise ProtocolError("non-finite IMU vector")
+    auth_offset = plain_size
     return PhoneImuPacket(
         sequence=sequence,
         timestamp=timestamp,
@@ -425,8 +448,11 @@ def pack_time_ping(sequence: int, client_time: float, token: str = "") -> bytes:
 
 
 def unpack_time_ping(data: bytes) -> TimePing:
-    if len(data) < HEADER.size + TIME_PING.size:
+    plain_size = HEADER.size + TIME_PING.size
+    if len(data) < plain_size:
         raise ProtocolError("truncated TIME_PING packet")
+    if len(data) not in (plain_size, plain_size + AUTH_SIZE):
+        raise ProtocolError("invalid TIME_PING packet size")
     magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION or packet_type != PacketType.TIME_PING:
         raise ProtocolError("not a TIME_PING packet")
@@ -448,6 +474,8 @@ def pack_time_pong(sequence: int, client_time: float, server_time: float) -> byt
 def unpack_time_pong(data: bytes) -> TimePong:
     if len(data) < HEADER.size + TIME_PONG.size:
         raise ProtocolError("truncated TIME_PONG packet")
+    if len(data) != HEADER.size + TIME_PONG.size:
+        raise ProtocolError("invalid TIME_PONG packet size")
     magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION or packet_type != PacketType.TIME_PONG:
         raise ProtocolError("not a TIME_PONG packet")
@@ -551,6 +579,16 @@ def unpack_video_frame_details(
     )
     if kind != 0x01:
         raise ProtocolError(f"unknown video frame kind {kind}")
+    if layout not in (
+        int(VideoLayout.MONO),
+        int(VideoLayout.SBS),
+        int(VideoLayout.TOP_BOTTOM),
+    ):
+        raise ProtocolError(f"unknown video layout {layout}")
+    if width == 0 or height == 0:
+        raise ProtocolError("invalid video dimensions")
+    if not math.isfinite(timestamp):
+        raise ProtocolError("non-finite video frame timestamp")
     return (
         layout,
         width,

@@ -69,9 +69,12 @@ Packet types:
 | `0x21` | `TIME_PING` | phone → desktop |
 | `0x22` | `TIME_PONG` | desktop → phone |
 
-Datagrams with a wrong magic, an unknown version or a truncated payload are
-dropped without a reply. Drivers must ignore packets from non-loopback
-addresses; the desktop app must ignore phone packets whose size does not match.
+Datagrams with a wrong magic, an unknown version, a truncated payload or
+trailing bytes are dropped without a reply. The fixed-size formats are exact:
+STATE is sized by its counts, HAPTIC is 28 bytes, STATUS is 32 bytes, IMU is
+64 or 80 bytes, TIME_PING is 20 or 36 bytes and TIME_PONG is 28 bytes. Drivers
+must ignore packets from non-loopback addresses; the desktop app must ignore
+phone packets whose size does not match.
 
 ## 3. STATE (`0x01`)
 
@@ -95,8 +98,9 @@ input_count × ControllerInput  36 each
 It changes per frame: the desktop derives it from the measured
 capture-to-tracking age plus one processed-frame interval, scaled by
 `tracking.pose_prediction_strength` (0–100%; 0 sends exactly 0 ms), and clamps
-it to 0…1000 ms. Receivers reject a non-finite timestamp and clamp a
-non-finite or out-of-range `prediction_ms` to 0…1000 ms. The driver maps it to
+it to 0…1000 ms. Receivers reject a non-finite timestamp or non-finite pose
+or controller field and clamp a non-finite or out-of-range `prediction_ms` to
+0…1000 ms. The driver maps it to
 `poseTimeOffset` and never predicts a second time. State packets are also
 sequence-numbered: a driver
 must reject duplicate or older sequences from the same sender, using signed
@@ -224,7 +228,8 @@ uint8  tail                   1   accuracy (bits 0–1) | screen rotation (bits 
 uint8  reserved[3]            3
 ```
 
-Total: 64 bytes, or 80 bytes with a pairing token.
+Total: 64 bytes, or 80 bytes with a pairing token. The desktop drops IMU
+packets with any other length or with a non-finite timestamp or vector.
 
 When the phone has a paired bearer token it appends a 16-byte authenticator
 after the reserved bytes: the first 16 bytes of `SHA-256(token UTF-8)`. The
@@ -289,7 +294,8 @@ double server_time   8    desktop monotonic seconds at reception
 
 The phone computes `offset = server_time - (client_time + rtt / 2)` from a
 number of samples and can use the median offset to stamp IMU packets in
-desktop time. Ping and pong packets with non-finite timestamps are ignored. The desktop does not depend on that: `PhoneImuReceiver` estimates
+desktop time. Ping and pong packets with non-finite timestamps or unexpected
+lengths are ignored. The desktop does not depend on that: `PhoneImuReceiver` estimates
 its own robust phone-to-desktop offset from the minimum observed one-way delay
 and the `TIME_PING` candidates, converts every sensor timestamp to desktop
 monotonic time, and buffers one sample for up to 20 ms to undo network
@@ -332,7 +338,8 @@ offset 20  payload
 ```
 
 Total header: 20 bytes. `width` and `height` always describe the complete
-encoded frame. A mono layout means the phone duplicates the image to both eyes.
+encoded frame. Frames with an unknown layout, zero dimensions or a non-finite
+timestamp are rejected. A mono layout means the phone duplicates the image to both eyes.
 Side-by-side and top-bottom mean the full frame is already a stereo pair and
 the phone displays it across the full panel (one eye per half). The desktop
 configuration stores per-eye dimensions for stereo layouts and multiplies them
@@ -463,8 +470,10 @@ offset 28  bytes   Annex-B H.264 access unit
 
 Total header: 28 bytes. The payload is one encoded access unit starting with
 `00 00 00 01` (or `00 00 01`) start codes. Keyframes include SPS/PPS. The
-desktop drops malformed headers, rejects implausible dimensions and rebuilds
-the decoder when the resolution changes. It requests a keyframe after a decode
+desktop drops malformed headers (including non-finite timestamps), rejects
+implausible dimensions and rebuilds the decoder when the resolution changes.
+A zero capture time is accepted as an untimed sentinel, and unusable capture
+times fall back to the frame arrival time. It requests a keyframe after a decode
 error, so a lost reference frame does not permanently corrupt the picture.
 
 ### 9.2 Tracking integration

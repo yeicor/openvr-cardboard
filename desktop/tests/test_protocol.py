@@ -6,19 +6,26 @@ import struct
 import pytest
 
 from openvrcardboard.protocol import (
+    ControllerInput,
     DeviceId,
+    DevicePose,
     ProtocolError,
+    VideoLayout,
     pack_haptic,
     pack_imu,
     pack_state,
+    pack_status,
     pack_time_ping,
     pack_time_pong,
+    pack_video_frame,
     parse_packet,
     unpack_haptic,
     unpack_imu,
     unpack_state,
+    unpack_status,
     unpack_time_ping,
     unpack_time_pong,
+    unpack_video_frame_details,
 )
 
 
@@ -109,3 +116,164 @@ def test_unpack_time_pong_rejects_non_finite_timestamps(offset, bad_value):
         unpack_time_pong(packet)
     with pytest.raises(ProtocolError, match="non-finite TIME_PONG timestamp"):
         parse_packet(packet)
+
+
+@pytest.mark.parametrize("bad_timestamp", [math.nan, math.inf, -math.inf])
+def test_unpack_imu_rejects_non_finite_timestamp(bad_timestamp):
+    packet = _mutate(
+        pack_imu(1, 2.0, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 3),
+        12,
+        "<d",
+        bad_timestamp,
+    )
+    with pytest.raises(ProtocolError, match="non-finite IMU timestamp"):
+        unpack_imu(packet)
+    with pytest.raises(ProtocolError, match="non-finite IMU timestamp"):
+        parse_packet(packet)
+
+
+@pytest.mark.parametrize(
+    "offset", [20, 24, 28, 32, 36, 40, 44, 48, 52, 56]
+)
+@pytest.mark.parametrize("bad_value", [math.nan, math.inf, -math.inf])
+def test_unpack_imu_rejects_non_finite_vectors(offset, bad_value):
+    packet = _mutate(
+        pack_imu(1, 2.0, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 3),
+        offset,
+        "<f",
+        bad_value,
+    )
+    with pytest.raises(ProtocolError, match="non-finite IMU vector"):
+        unpack_imu(packet)
+    with pytest.raises(ProtocolError, match="non-finite IMU vector"):
+        parse_packet(packet)
+
+
+def test_unpack_imu_requires_exact_plain_or_authenticated_size():
+    plain = pack_imu(
+        1, 2.0, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 3
+    )
+    assert unpack_imu(plain).auth == b""
+    with pytest.raises(ProtocolError, match="invalid IMU packet size"):
+        unpack_imu(plain + b"\x00")
+    with pytest.raises(ProtocolError, match="invalid IMU packet size"):
+        parse_packet(plain + b"\x00")
+    authenticated = pack_imu(
+        1,
+        2.0,
+        (0.0, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        3,
+        token="secret",
+    )
+    assert len(authenticated) == len(plain) + 16
+    assert unpack_imu(authenticated).auth == authenticated[-16:]
+    with pytest.raises(ProtocolError, match="invalid IMU packet size"):
+        unpack_imu(authenticated + b"\x00")
+
+
+def test_unpack_time_ping_requires_exact_plain_or_authenticated_size():
+    plain = pack_time_ping(1, 2.0)
+    with pytest.raises(ProtocolError, match="invalid TIME_PING packet size"):
+        unpack_time_ping(plain + b"\x00")
+    authenticated = pack_time_ping(1, 2.0, token="secret")
+    assert len(authenticated) == len(plain) + 16
+    with pytest.raises(ProtocolError, match="invalid TIME_PING packet size"):
+        unpack_time_ping(authenticated + b"\x00")
+
+
+@pytest.mark.parametrize(
+    ("packet", "unpack", "message"),
+    [
+        (
+            pack_haptic(1, DeviceId.LEFT, 0.5, 120.0, 0.05),
+            unpack_haptic,
+            "invalid HAPTIC packet size",
+        ),
+        (
+            pack_status(1, 1, 10, 2, 0),
+            unpack_status,
+            "invalid STATUS packet size",
+        ),
+        (
+            pack_time_pong(1, 2.0, 3.0),
+            unpack_time_pong,
+            "invalid TIME_PONG packet size",
+        ),
+        (
+            pack_state(
+                1,
+                1.0,
+                [],
+                [ControllerInput(device_id=DeviceId.LEFT)],
+            ),
+            unpack_state,
+            "trailing bytes in STATE packet",
+        ),
+    ],
+)
+def test_fixed_size_packets_reject_trailing_bytes(packet, unpack, message):
+    with pytest.raises(ProtocolError, match=message):
+        unpack(packet + b"\x00")
+    with pytest.raises(ProtocolError, match=message):
+        parse_packet(packet + b"\x00")
+
+
+@pytest.mark.parametrize("offset", [32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80])
+@pytest.mark.parametrize("bad_value", [math.nan, math.inf, -math.inf])
+def test_unpack_state_rejects_non_finite_device_fields(offset, bad_value):
+    packet = _mutate(
+        pack_state(1, 1.0, [DevicePose(device_id=DeviceId.HMD)]),
+        offset,
+        "<f",
+        bad_value,
+    )
+    with pytest.raises(ProtocolError, match="non-finite device pose"):
+        unpack_state(packet)
+    with pytest.raises(ProtocolError, match="non-finite device pose"):
+        parse_packet(packet)
+
+
+@pytest.mark.parametrize("offset", [40, 44, 48, 52, 56, 60])
+@pytest.mark.parametrize("bad_value", [math.nan, math.inf, -math.inf])
+def test_unpack_state_rejects_non_finite_controller_fields(offset, bad_value):
+    packet = _mutate(
+        pack_state(
+            1,
+            1.0,
+            [],
+            [ControllerInput(device_id=DeviceId.LEFT)],
+        ),
+        offset,
+        "<f",
+        bad_value,
+    )
+    with pytest.raises(ProtocolError, match="non-finite controller input"):
+        unpack_state(packet)
+    with pytest.raises(ProtocolError, match="non-finite controller input"):
+        parse_packet(packet)
+
+
+@pytest.mark.parametrize("bad_timestamp", [math.nan, math.inf, -math.inf])
+def test_unpack_video_frame_rejects_non_finite_timestamp(bad_timestamp):
+    packet = _mutate(
+        pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 90, b"jpeg"),
+        12,
+        "<d",
+        bad_timestamp,
+    )
+    with pytest.raises(ProtocolError, match="non-finite video frame timestamp"):
+        unpack_video_frame_details(packet)
+
+
+def test_unpack_video_frame_rejects_invalid_layout_and_dimensions():
+    packet = pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 90, b"jpeg")
+    malformed = bytearray(packet)
+    malformed[1] = 9
+    with pytest.raises(ProtocolError, match="unknown video layout"):
+        unpack_video_frame_details(bytes(malformed))
+    with pytest.raises(ProtocolError, match="invalid video dimensions"):
+        unpack_video_frame_details(_mutate(packet, 2, "<H", 0))
+    with pytest.raises(ProtocolError, match="invalid video dimensions"):
+        unpack_video_frame_details(_mutate(packet, 4, "<H", 0))
