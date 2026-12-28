@@ -208,6 +208,21 @@ def test_impossible_board_geometry_falls_back_to_defaults():
     assert any("geometry is impossible" in warning for warning in warnings)
 
 
+def test_board_geometry_rejects_horizontally_overlapping_peripherals():
+    config = AppConfig()
+    board = config.tracking.boards.hmd
+    board.height_m = 0.2
+    board.central_marker_m = 0.04
+    board.peripheral_marker_m = 0.04
+    board.peripheral_x_m = 0.015
+    board.peripheral_y_m = 0.06
+    warnings = validate_config(config)
+    defaults = AppConfig().tracking.boards.hmd
+    assert board.peripheral_x_m == pytest.approx(defaults.peripheral_x_m)
+    assert board.peripheral_y_m == pytest.approx(defaults.peripheral_y_m)
+    assert any("geometry is impossible" in warning for warning in warnings)
+
+
 def test_board_mounting_rotation_is_normalised():
     config = AppConfig()
     config.tracking.boards.hmd.object_rotation = [2.0, 0.0, 0.0, 0.0]

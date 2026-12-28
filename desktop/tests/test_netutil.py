@@ -1,5 +1,7 @@
 """Unit coverage for the shared UDP packet rate limiter."""
 
+import threading
+
 from openvrcardboard.netutil import PacketRateLimiter
 
 
@@ -41,3 +43,30 @@ def test_quiet_sources_are_forgotten():
     assert limiter.allow("old", now=0.0)
     assert limiter.allow("new", now=10.0)
     assert "old" not in limiter._buckets
+
+
+def test_concurrent_use_preserves_bucket_accounting():
+    limiter = PacketRateLimiter(rate_hz=10.0, burst=5.0, max_sources=8)
+    sources = [f"source-{index}" for index in range(8)]
+    barrier = threading.Barrier(len(sources) + 1)
+    results = {source: [] for source in sources}
+
+    def worker(source: str) -> None:
+        barrier.wait(timeout=5.0)
+        results[source] = [
+            limiter.allow(source, now=10.0) for _ in range(100)
+        ]
+
+    threads = [
+        threading.Thread(target=worker, args=(source,)) for source in sources
+    ]
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=5.0)
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    for source in sources:
+        assert results[source] == [True] * 5 + [False] * 95
+    assert limiter.dropped == len(sources) * 95
+    assert set(limiter._buckets) == set(sources)

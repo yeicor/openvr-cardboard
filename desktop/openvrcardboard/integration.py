@@ -111,11 +111,25 @@ def _backup_file(path: Path, backup_root: Path, label: str) -> str:
 
 
 def _write_replacing(path: Path, text: str) -> None:
-    """Write *text* to *path*, replacing symlinks instead of following them."""
+    """Atomically write *text* to *path*, replacing symlinks without following."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        path.unlink()
-    path.write_text(text, encoding="utf-8")
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    )
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        if path.is_file() and not path.is_symlink():
+            try:
+                shutil.copymode(path, temporary)
+            except OSError:
+                pass
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _unlink_path(path: Path) -> None:
@@ -803,7 +817,9 @@ def _install_openxr(
     active = config_home / "openxr" / "1" / "active_runtime.json"
     active.parent.mkdir(parents=True, exist_ok=True)
     active_backup = state.openxr_active_backup
-    if _path_present(active) and not _same_file_content(active, manifest_text):
+    if _path_present(active) and (
+        active.is_symlink() or not _same_file_content(active, manifest_text)
+    ):
         if not active_backup:
             active_backup = _backup_file(
                 active, backup_root, "openxr-active-runtime"
@@ -828,7 +844,9 @@ def _install_openxr(
         remote_port=remote_port,
         existing_text=existing_text,
     )
-    if _path_present(monado) and not _same_file_content(monado, monado_text):
+    if _path_present(monado) and (
+        monado.is_symlink() or not _same_file_content(monado, monado_text)
+    ):
         if not monado_backup:
             monado_backup = _backup_file(monado, backup_root, "monado-config")
     state.monado_config = str(monado)

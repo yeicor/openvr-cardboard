@@ -322,6 +322,25 @@ def test_driver_link_does_not_overlap_a_lingering_worker_thread():
         link.stop()
 
 
+def test_driver_link_stop_retains_a_non_current_lingering_worker_thread():
+    link = DriverLink(port=9)
+    lingering = type(
+        "LingeringThread",
+        (),
+        {"is_alive": lambda self: True, "join": lambda self, timeout=None: None},
+    )()
+    link._threads = [lingering]
+    try:
+        link.stop()
+        assert link._threads == [lingering]
+        link.start()
+        assert not link.running
+        assert link._threads == [lingering]
+    finally:
+        link._threads = []
+        link.stop()
+
+
 def test_driver_link_cleans_up_when_a_worker_thread_fails_to_start(monkeypatch):
     import openvrcardboard.driver_link as driver_link_module
 

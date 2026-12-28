@@ -232,6 +232,38 @@ def _tail(path: Path, lines: int = 30) -> str:
     return "\n".join(content[-lines:])
 
 
+def _stop_child(process: Optional[subprocess.Popen]) -> None:
+    """Best-effort terminate/kill of a child without leaking cleanup."""
+    if process is None:
+        return
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+    try:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=5.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 @dataclass(slots=True)
 class OpenXRStackStats:
     running: bool = False
@@ -496,35 +528,18 @@ class OpenXRStack:
     def stop(self) -> None:
         example = self._example
         self._example = None
-        if example is not None:
-            if example.poll() is None:
-                example.terminate()
-                try:
-                    example.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    example.kill()
-                    example.wait(timeout=5.0)
-
         service = self._service
         self._service = None
-        if service is not None:
-            if service.stdin is not None:
-                try:
-                    service.stdin.close()
-                except OSError:
-                    pass
-            if service.poll() is None:
-                service.terminate()
-                try:
-                    service.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    service.kill()
-                    service.wait(timeout=5.0)
-
         temporary = self._temporary_runtime_dir
         self._temporary_runtime_dir = None
-        if temporary is not None:
-            shutil.rmtree(temporary, ignore_errors=True)
+        try:
+            _stop_child(example)
+        finally:
+            try:
+                _stop_child(service)
+            finally:
+                if temporary is not None:
+                    shutil.rmtree(temporary, ignore_errors=True)
 
     def __enter__(self) -> "OpenXRStack":
         self.start()

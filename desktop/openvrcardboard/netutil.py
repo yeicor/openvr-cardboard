@@ -8,6 +8,7 @@ applies a per-source token bucket before doing any work.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Hashable, Optional
 
@@ -33,29 +34,35 @@ class PacketRateLimiter:
         self.dropped = 0
         self._buckets: dict[Hashable, tuple[float, float]] = {}
         self._last_prune = 0.0
+        # Receivers with both UDP and TCP transports call ``allow`` from
+        # several threads. Keep the bucket table and counters consistent.
+        self._lock = threading.Lock()
 
     def allow(self, source: Hashable, now: Optional[float] = None) -> bool:
         """Return True when a datagram from ``source`` may be processed."""
         stamp = time.monotonic() if now is None else float(now)
-        if stamp - self._last_prune > 5.0:
-            self._prune(stamp)
-            self._last_prune = stamp
-        bucket = self._buckets.get(source)
-        if bucket is None:
-            if len(self._buckets) >= self.max_sources:
+        with self._lock:
+            if stamp - self._last_prune > 5.0:
                 self._prune(stamp)
+                self._last_prune = stamp
+            bucket = self._buckets.get(source)
+            if bucket is None:
                 if len(self._buckets) >= self.max_sources:
-                    self._buckets.pop(next(iter(self._buckets)))
-            tokens = self.burst
-        else:
-            tokens, last = bucket
-            tokens = min(self.burst, tokens + max(0.0, stamp - last) * self.rate_hz)
-        if tokens < 1.0:
-            self._buckets[source] = (tokens, stamp)
-            self.dropped += 1
-            return False
-        self._buckets[source] = (tokens - 1.0, stamp)
-        return True
+                    self._prune(stamp)
+                    if len(self._buckets) >= self.max_sources:
+                        self._buckets.pop(next(iter(self._buckets)))
+                tokens = self.burst
+            else:
+                tokens, last = bucket
+                tokens = min(
+                    self.burst, tokens + max(0.0, stamp - last) * self.rate_hz
+                )
+            if tokens < 1.0:
+                self._buckets[source] = (tokens, stamp)
+                self.dropped += 1
+                return False
+            self._buckets[source] = (tokens - 1.0, stamp)
+            return True
 
     def _prune(self, now: float) -> None:
         stale = [

@@ -56,6 +56,49 @@ def test_receiver_closes_socket_if_udp_bind_fails():
     assert failing.closed
 
 
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_receiver_start_failure_cleans_up_threads(monkeypatch, fail_at):
+    import openvrcardboard.phone_link as phone_link_module
+
+    real_thread = threading.Thread
+    created = []
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            self._thread = real_thread(*args, **kwargs)
+            self._started = False
+            self._number = len(created) + 1
+            created.append(self)
+
+        def start(self):
+            if self._number == fail_at:
+                raise RuntimeError("cannot start worker")
+            self._thread.start()
+            self._started = True
+
+        def is_alive(self):
+            return self._started and self._thread.is_alive()
+
+        def join(self, timeout=None):
+            if self._started:
+                self._thread.join(timeout)
+
+    monkeypatch.setattr(phone_link_module.threading, "Thread", FailingThread)
+    receiver = PhoneImuReceiver(port=0, tcp=True)
+    try:
+        with pytest.raises(RuntimeError, match="cannot start worker"):
+            receiver.start()
+        assert not receiver.running
+        assert receiver._thread is None
+        assert receiver._tcp_thread is None
+        assert receiver._flush_thread is None
+        assert created and all(not thread.is_alive() for thread in created)
+        receiver.stop()
+        assert receiver.local_port == 0
+    finally:
+        receiver.stop()
+
+
 def test_receiver_accepts_samples_and_rejects_out_of_order():
     events = []
     receiver = PhoneImuReceiver(port=0, on_sample=events.append)

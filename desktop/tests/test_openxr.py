@@ -724,6 +724,56 @@ def test_monado_service_cleans_temporary_runtime_when_service_exits(
     assert not service.running
 
 
+def test_monado_service_cleans_temporary_runtime_when_terminate_fails(tmp_path):
+    from openvrcardboard.openxr import MonadoService
+
+    class FakeStdin:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = FakeStdin()
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            raise ProcessLookupError("already gone")
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            raise AssertionError("kill should not be needed")
+
+    service = MonadoService(
+        service=tmp_path / "monado-service",
+        remote_port=_free_port(),
+        log_path=tmp_path / "service.log",
+    )
+    process = FakeProcess()
+    temporary = tmp_path / "temporary-runtime"
+    temporary.mkdir()
+    service._process = process
+    service._temporary_runtime_dir = temporary
+    service._runtime_dir_used = temporary
+
+    service.stop()
+
+    assert process.stdin.closed
+    assert process.returncode == 0
+    assert not temporary.exists()
+    assert service._process is None
+    assert service._temporary_runtime_dir is None
+    assert service._runtime_dir_used is None
+
+
 def test_remote_link_does_not_publish_socket_after_stop(monkeypatch):
     from openvrcardboard import openxr as openxr_module
     from openvrcardboard.openxr import MonadoRemoteLink

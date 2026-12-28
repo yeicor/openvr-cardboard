@@ -256,7 +256,10 @@ def test_install_persists_progress_when_openxr_write_fails_and_uninstall_recover
     original_write_text = Path.write_text
 
     def failing_write_text(self, data, *args, **kwargs):
-        if self == active:
+        if self == active or (
+            self.parent == active.parent
+            and self.name.startswith(f".{active.name}.")
+        ):
             raise OSError("disk full")
         return original_write_text(self, data, *args, **kwargs)
 
@@ -546,6 +549,67 @@ def test_openxr_symlink_registration_is_backed_up_and_restored(tmp_path):
     assert os.path.samefile(active, target)
     assert target.read_text(encoding="utf-8") == '{"runtime": {"name": "SteamVR"}}'
     assert not backup.exists()
+
+
+def test_openxr_symlink_with_matching_content_is_still_backed_up(
+    tmp_path, monkeypatch
+):
+    import openvrcardboard.integration as integration_module
+
+    manifest_text = '{"runtime": {"name": "OpenVR Cardboard Monado"}}\n'
+    monkeypatch.setattr(
+        integration_module, "_runtime_manifest", lambda prefix: manifest_text
+    )
+    config_home = tmp_path / "config"
+    active = config_home / "openxr" / "1" / "active_runtime.json"
+    active.parent.mkdir(parents=True)
+    target = tmp_path / "steamvr_runtime.json"
+    target.write_text(manifest_text, encoding="utf-8")
+    active.symlink_to(target)
+    state_path = tmp_path / "state" / "integration.json"
+
+    install(
+        driver_source=None,
+        openxr_prefix=_make_openxr(tmp_path),
+        install_driver=False,
+        register_openxr=True,
+        state_path=state_path,
+        config_home=config_home,
+    )
+    assert active.is_file() and not active.is_symlink()
+    state = status(state_path, config_home=config_home)
+    backup = Path(state.openxr_active_backup)
+    assert backup.is_symlink()
+    assert os.path.samefile(backup, target)
+
+    uninstall(state_path=state_path, config_home=config_home)
+    assert active.is_symlink()
+    assert os.path.samefile(active, target)
+    assert not backup.exists()
+
+
+def test_write_replacing_is_atomic_and_keeps_symlinks_on_failure(
+    tmp_path, monkeypatch
+):
+    import openvrcardboard.integration as integration_module
+
+    target = tmp_path / "target.json"
+    target.write_text("original", encoding="utf-8")
+    link = tmp_path / "active.json"
+    link.symlink_to(target)
+
+    def fail_replace(source, destination):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(integration_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        integration_module._write_replacing(link, "new")
+    assert link.is_symlink()
+    assert target.read_text(encoding="utf-8") == "original"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "active.json",
+        "target.json",
+    ]
 
 
 def test_reinstall_after_lost_record_keeps_original_backup(tmp_path):

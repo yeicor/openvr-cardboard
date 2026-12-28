@@ -212,27 +212,42 @@ class PhoneImuReceiver:
                 self._tcp_socket = self._open_tcp_socket()
         self._running = True
         self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._receive_loop, name="openvrcardboard-phone-imu", daemon=True
-        )
+        started: list[threading.Thread] = []
         try:
-            self._thread.start()
+            receive_thread = threading.Thread(
+                target=self._receive_loop,
+                name="openvrcardboard-phone-imu",
+                daemon=True,
+            )
+            self._thread = receive_thread
+            receive_thread.start()
+            started.append(receive_thread)
             if self._tcp_enabled and self._tcp_socket is not None:
-                self._tcp_thread = threading.Thread(
+                tcp_thread = threading.Thread(
                     target=self._tcp_accept_loop,
                     name="openvrcardboard-phone-imu-tcp",
                     daemon=True,
                 )
-                self._tcp_thread.start()
-                self._flush_thread = threading.Thread(
+                self._tcp_thread = tcp_thread
+                tcp_thread.start()
+                started.append(tcp_thread)
+                flush_thread = threading.Thread(
                     target=self._flush_loop,
                     name="openvrcardboard-phone-imu-flush",
                     daemon=True,
                 )
-                self._flush_thread.start()
+                self._flush_thread = flush_thread
+                flush_thread.start()
+                started.append(flush_thread)
         except BaseException:
             self._running = False
             self._stop.set()
+            for thread in started:
+                if thread is not threading.current_thread() and thread.is_alive():
+                    thread.join(timeout=1.0)
+            self._thread = None
+            self._tcp_thread = None
+            self._flush_thread = None
             raise
         LOGGER.info("phone IMU listening on %s:%d", self.host, self.local_port)
 

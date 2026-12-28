@@ -665,8 +665,9 @@ def _board_geometry_valid(board: BoardConfig) -> bool:
     # Central versus peripheral: rectangles are separate when either axis is.
     if px < central + peripheral and py < central + peripheral:
         return False
-    # The two peripherals on the same side must not touch.
-    if py * 2.0 < peripheral * 2.0:
+    # Adjacent peripherals on the same side must not overlap horizontally or
+    # vertically.
+    if px < peripheral or py < peripheral:
         return False
     return True
 

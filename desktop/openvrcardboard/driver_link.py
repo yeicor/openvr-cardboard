@@ -192,9 +192,7 @@ class DriverLink:
             for thread in threads:
                 thread.join(timeout=1.0)
             self._threads = [
-                thread
-                for thread in self._threads
-                if thread.is_alive() and thread is current
+                thread for thread in self._threads if thread.is_alive()
             ]
             try:
                 self._socket.close()

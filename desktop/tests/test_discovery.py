@@ -267,6 +267,87 @@ def test_tcp_discover_and_auth_pairing_flow(tmp_path):
         server.stop()
 
 
+def test_pairing_refreshes_token_registry_from_store(tmp_path):
+    store = PairingStore(tmp_path / "peers.json")
+    store.add_peer("phone-old", "Old Phone", "old-token")
+    registry = TokenRegistry(["stale-token"])
+    server = PhoneDiscoveryServer(
+        _config(),
+        store,
+        token_registry=registry,
+        on_pair_request=lambda request: True,
+    )
+    server.start()
+    try:
+        for index, phone_id in enumerate(("phone-new", "phone-replaced")):
+            nonce = f"{80 + index:02d}" * 16
+            code = "123456"
+            with _connect(server.control_port) as connection:
+                _send_json(
+                    connection,
+                    {
+                        "type": "pair_request",
+                        "protocol": 2,
+                        "phone_id": phone_id,
+                        "phone_name": "Phone",
+                        "desktop_id": store.desktop_id,
+                        "nonce": nonce,
+                        "code": code,
+                    },
+                )
+                response = _read_json(connection)
+                assert response["type"] == "pair_response"
+                nonce2 = response["nonce"]
+                confirm = confirm_proof(
+                    pairing_key(code, nonce),
+                    phone_id,
+                    store.desktop_id,
+                    nonce,
+                    nonce2,
+                )
+                _send_json(
+                    connection,
+                    {"type": "pair_confirm", "proof": confirm},
+                )
+                assert _read_json(connection)["type"] == "pair_ok"
+            assert set(registry.tokens()) == set(store.all_tokens())
+            assert not registry.verify_token("stale-token")
+        old_token = store.peer("phone-new")["token"]
+        # Re-pairing an existing phone replaces its token in the store, so
+        # the previous token must stop being accepted by the live registry.
+        nonce = "90" * 16
+        with _connect(server.control_port) as connection:
+            _send_json(
+                connection,
+                {
+                    "type": "pair_request",
+                    "protocol": 2,
+                    "phone_id": "phone-new",
+                    "phone_name": "Phone",
+                    "desktop_id": store.desktop_id,
+                    "nonce": nonce,
+                    "code": "123456",
+                },
+            )
+            response = _read_json(connection)
+            confirm = confirm_proof(
+                pairing_key("123456", nonce),
+                "phone-new",
+                store.desktop_id,
+                nonce,
+                response["nonce"],
+            )
+            _send_json(connection, {"type": "pair_confirm", "proof": confirm})
+            assert _read_json(connection)["type"] == "pair_ok"
+        new_token = store.peer("phone-new")["token"]
+        assert new_token != old_token
+        assert set(registry.tokens()) == set(store.all_tokens())
+        assert registry.verify_token(new_token)
+        assert not registry.verify_token(old_token)
+    finally:
+        server.stop()
+
+
 def test_pairing_request_can_be_denied_or_invalid(tmp_path):
     store = PairingStore(tmp_path / "peers.json")
     seen = []

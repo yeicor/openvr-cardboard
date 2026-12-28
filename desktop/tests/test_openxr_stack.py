@@ -125,6 +125,56 @@ def test_stack_start_timeout_stops_service_and_records_error(tmp_path, monkeypat
     assert "did not become ready" in stats.error
 
 
+def test_stack_stop_completes_cleanup_when_terminate_fails(tmp_path):
+    class FakeStdin:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self, name):
+            self.name = name
+            self.stdin = FakeStdin()
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            raise ProcessLookupError("already gone")
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            raise AssertionError("kill should not be needed")
+
+    stack = OpenXRStack(
+        prefix=_make_prefix(tmp_path, READY_SERVICE),
+        work_dir=tmp_path / "work",
+    )
+    example = FakeProcess("example")
+    service = FakeProcess("service")
+    temporary = tmp_path / "temporary-runtime"
+    temporary.mkdir()
+    stack._example = example
+    stack._service = service
+    stack._temporary_runtime_dir = temporary
+
+    stack.stop()
+
+    assert example.stdin.closed
+    assert service.stdin.closed
+    assert example.returncode == service.returncode == 0
+    assert not temporary.exists()
+    assert stack._example is None
+    assert stack._service is None
+    assert stack._temporary_runtime_dir is None
+
+
 def test_find_openxr_prefix_prefers_the_installed_stable_runtime(
     tmp_path, monkeypatch
 ):

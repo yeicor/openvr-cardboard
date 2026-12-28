@@ -606,8 +606,9 @@ class PhoneDiscoveryServer:
                 except Exception:
                     LOGGER.exception("could not refresh phone tokens")
             if self.token_registry is not None:
-                tokens = [*self.token_registry.tokens(), token]
-                self.token_registry.update(tokens)
+                # The store is authoritative: a concurrent clear or re-pair
+                # must not leave removed tokens accepted through a stale list.
+                self.token_registry.update(self.store.all_tokens())
             _send_json(
                 connection,
                 {

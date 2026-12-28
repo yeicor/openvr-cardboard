@@ -520,20 +520,36 @@ class MonadoService:
         process = self._process
         self._process = None
         self._external = False
-        if process is not None:
-            if process.stdin is not None:
+        try:
+            if process is not None:
+                if process.stdin is not None:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
                 try:
-                    process.stdin.close()
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            process.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                process.kill()
+                            except OSError:
+                                pass
+                            try:
+                                process.wait(timeout=5.0)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
+                        except OSError:
+                            pass
                 except OSError:
                     pass
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5.0)
-        self._cleanup_temporary_runtime()
+        finally:
+            self._cleanup_temporary_runtime()
 
     def stop(self) -> None:
         with self._lifecycle_lock:
