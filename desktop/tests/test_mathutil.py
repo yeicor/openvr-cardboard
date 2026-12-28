@@ -122,3 +122,8 @@ def test_from_two_vectors_and_deadzone():
     assert apply_deadzone(0.05, 0.1) == 0.0
     assert apply_deadzone(-1.0, 0.1) == -1.0
     assert apply_deadzone(0.55, 0.1) == pytest.approx(0.5)
+
+
+def test_deadzone_handles_overflowing_values():
+    assert apply_deadzone(10**400, 0.1) == 0.0
+    assert apply_deadzone(0.5, 10**400) == 0.0

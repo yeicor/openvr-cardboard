@@ -63,7 +63,7 @@ def _finite_timestamp(value: Any) -> float:
     """Return a valid non-negative timestamp, falling back to monotonic time."""
     try:
         stamp = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return time.monotonic()
     if not math.isfinite(stamp) or stamp < 0.0:
         return time.monotonic()
@@ -871,7 +871,7 @@ class TrackingWorker:
                         return model
             try:
                 fov = float(self.phone_camera.horizontal_fov())
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 fov = 0.0
             if not 10.0 <= fov <= 150.0:
                 try:
@@ -883,7 +883,7 @@ class TrackingWorker:
                         )
                         or 65.0
                     )
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     fov = 0.0
                 if not 10.0 <= fov <= 150.0:
                     fov = 65.0
@@ -1435,7 +1435,7 @@ class FusionWorker:
         if sample is not None:
             try:
                 received_at = float(sample.received_at)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 received_at = 0.0
             if not math.isfinite(received_at) or received_at < 0.0:
                 received_at = 0.0
@@ -1449,7 +1449,7 @@ class FusionWorker:
                 # filter step.
                 try:
                     sample_time = float(sample.timestamp)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     sample_time = 0.0
                 update_time = (
                     sample_time

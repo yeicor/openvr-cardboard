@@ -197,8 +197,10 @@ class ObjectMeasurement:
                 raw_rotation = rotation_input
         if raw_rotation is None:
             try:
-                raw_rotation = np.asarray(rotation_input, dtype=np.float64).reshape(4)
-            except (TypeError, ValueError):
+                raw_rotation = np.asarray(
+                    rotation_input, dtype=np.float64
+                ).reshape(4)
+            except (TypeError, ValueError, OverflowError):
                 raw_rotation = None
         if raw_rotation is not None:
             rx = float(raw_rotation[0])
@@ -260,7 +262,7 @@ class ObjectMeasurement:
             valid = False
         try:
             confidence_value = float(self.confidence)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             confidence_value = 0.0
             valid = False
         # NaN compares false against both clamp bounds, so an unguarded
@@ -271,7 +273,7 @@ class ObjectMeasurement:
         self.confidence = max(0.01, min(1.0, confidence_value))
         try:
             reprojection = float(self.reprojection_error)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             reprojection = math.inf
             valid = False
         if not math.isfinite(reprojection):
@@ -1285,7 +1287,7 @@ class TrackedObject:
         try:
             process = float(process_noise)
             angular = float(angular_process_noise)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         if not (math.isfinite(process) and math.isfinite(angular)):
             return
@@ -1585,7 +1587,7 @@ class TrackedObject:
         self.last_marker_count = int(measurement.marker_count)
         try:
             distance = float(measurement.distance)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             distance = 0.0
         self.last_distance = distance if math.isfinite(distance) else 0.0
 

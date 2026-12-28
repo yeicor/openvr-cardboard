@@ -106,7 +106,7 @@ class SetupReport:
 def _finite_float(value: Any, default: float = 0.0) -> float:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
 
@@ -148,13 +148,13 @@ def _call_optional(obj, name: str, default=None):
 def _phone_camera_fov(receiver, config: AppConfig) -> float:
     try:
         fov = float(_call_optional(receiver, "horizontal_fov", 0.0) or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fov = 0.0
     if 10.0 <= fov <= 150.0:
         return fov
     try:
         configured = float(getattr(config.camera, "horizontal_fov_deg", 65.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         configured = 65.0
     return configured if 10.0 <= configured <= 150.0 else 65.0
 
@@ -384,7 +384,7 @@ def evaluate_setup(
             )
     else:
         calibration_path = resolve_relative(cfg.camera.calibration_file, base)
-        fov = float(cfg.camera.horizontal_fov_deg)
+        fov = _finite_float(cfg.camera.horizontal_fov_deg, 65.0)
         if _camera_calibration_warning(runtime_warnings):
             calibration_item = SetupItem(
                 id="calibration",

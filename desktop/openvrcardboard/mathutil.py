@@ -397,7 +397,7 @@ def apply_deadzone(value: float, deadzone: float) -> float:
     try:
         value = float(value)
         deadzone = float(deadzone)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if not math.isfinite(value):
         return 0.0

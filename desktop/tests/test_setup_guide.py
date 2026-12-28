@@ -805,3 +805,12 @@ def test_evaluate_setup_marker_controller_guidance_is_generic(tmp_path):
     assert "Marker boards" in gamepads.guidance
     assert "Xbox-style pad per hand" in gamepads.guidance
     assert "6DoF" in gamepads.guidance
+
+
+def test_phone_camera_fov_rejects_overflowing_values():
+    from openvrcardboard.setup_guide import _phone_camera_fov
+
+    config = _quiet_config()
+    config.camera.horizontal_fov_deg = 10**400
+    receiver = types.SimpleNamespace(horizontal_fov=lambda: 10**400)
+    assert _phone_camera_fov(receiver, config) == pytest.approx(65.0)

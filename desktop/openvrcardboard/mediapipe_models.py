@@ -253,7 +253,7 @@ def _declared_size(response, default: int) -> int:
         return default
     try:
         total = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return total if total > 0 else default
 

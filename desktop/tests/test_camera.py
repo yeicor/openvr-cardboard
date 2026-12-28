@@ -554,3 +554,9 @@ def test_camera_router_waits_for_stopping_local_camera():
     finally:
         router.stop()
     assert not base.running
+
+
+def test_frame_rate_meter_ignores_overflowing_timestamp():
+    meter = FrameRateMeter(window_s=0.5)
+    assert meter.update(0.0) == pytest.approx(0.0)
+    assert meter.update(10**400) == pytest.approx(0.0)

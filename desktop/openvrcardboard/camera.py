@@ -54,7 +54,7 @@ class FrameRateMeter:
     def update(self, now: float) -> float:
         try:
             stamp = float(now)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return self._rate
         if not math.isfinite(stamp):
             return self._rate

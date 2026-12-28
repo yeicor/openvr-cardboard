@@ -1182,3 +1182,18 @@ def test_filters_ignore_malformed_and_overflowing_inputs():
         assert angle_between(quaternion.filter(bad, 1.0), result) < 1e-9
     held = quaternion.filter(from_euler_zyx_deg(170.0, 0.0, 0.0), "bad")
     assert angle_between(held, result) < 1e-9
+
+
+def test_fusion_helpers_reject_overflowing_numeric_inputs():
+    import openvrcardboard.fusion as fusion
+
+    assert math.isfinite(fusion._clock(10**400))
+    assert fusion._finite_quaternion([10**400, 0.0, 0.0, 1.0]) is None
+    smoother = PoseSmoother()
+    smoother.update(make_pose(position=(0.0, 0.0, 0.0), timestamp=0.0), 0.0)
+    result = smoother.update(
+        make_pose(position=(1.0, 0.0, 0.0), timestamp=0.0), 10**400
+    )
+    assert result is not None
+    assert math.isfinite(result.timestamp) and result.timestamp > 0.0
+    assert math.isfinite(fusion.prediction_horizon_ms(10**400, 50.0))

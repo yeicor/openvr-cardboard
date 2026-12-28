@@ -255,17 +255,25 @@ class CameraModel:
     _has_distortion: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.width = int(self.width)
-        self.height = int(self.height)
+        try:
+            self.width = int(self.width)
+            self.height = int(self.height)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("calibration dimensions must be integers") from exc
         if self.width <= 0 or self.height <= 0:
             raise ValueError(
                 f"invalid calibration dimensions {self.width}x{self.height}"
             )
-        self.fx = float(self.fx)
-        self.fy = float(self.fy)
-        self.cx = float(self.cx)
-        self.cy = float(self.cy)
-        self.distortion = np.asarray(self.distortion, dtype=np.float64).reshape(-1)
+        try:
+            self.fx = float(self.fx)
+            self.fy = float(self.fy)
+            self.cx = float(self.cx)
+            self.cy = float(self.cy)
+            self.distortion = np.asarray(
+                self.distortion, dtype=np.float64
+            ).reshape(-1)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("calibration intrinsics must be numeric") from exc
         if self.distortion.size < 5:
             padded = np.zeros(5, dtype=np.float64)
             padded[: self.distortion.size] = self.distortion
@@ -375,7 +383,7 @@ class CameraModel:
         try:
             width = int(raw_width)
             height = int(raw_height)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 "calibration dimensions must be integers"
             ) from exc
@@ -385,7 +393,10 @@ class CameraModel:
             )
         matrix = values.get("camera_matrix")
         if matrix is not None:
-            matrix = np.asarray(matrix, dtype=np.float64)
+            try:
+                matrix = np.asarray(matrix, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("camera_matrix must be numeric") from exc
             if matrix.shape != (3, 3):
                 raise ValueError("camera_matrix must be 3x3")
             if not np.all(np.isfinite(matrix)):
@@ -406,12 +417,21 @@ class CameraModel:
             fx, fy = float(matrix[0, 0]), float(matrix[1, 1])
             cx, cy = float(matrix[0, 2]), float(matrix[1, 2])
         else:
-            fx = float(values["fx"])
-            fy = float(values.get("fy", fx))
-            cx = float(values["cx"])
-            cy = float(values["cy"])
+            try:
+                fx = float(values["fx"])
+                fy = float(values.get("fy", fx))
+                cx = float(values["cx"])
+                cy = float(values["cy"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("calibration intrinsics must be numeric") from exc
         distortion = values.get("distortion_coefficients", values.get("distortion", []))
-        return cls(width, height, fx, fy, cx, cy, np.asarray(distortion, dtype=np.float64))
+        try:
+            distortion_array = np.asarray(distortion, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "distortion coefficients must be numeric"
+            ) from exc
+        return cls(width, height, fx, fy, cx, cy, distortion_array)
 
     def save(self, path: str | Path) -> Path:
         target = Path(path).expanduser()
@@ -480,7 +500,7 @@ class CameraCalibrationStore:
             if model is None:
                 try:
                     model = CameraModel.from_dict(entry)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     LOGGER.warning(
                         "ignoring invalid calibration for %s in %s: %s",
                         camera_key,
@@ -626,7 +646,7 @@ class CameraCalibrationStore:
             return
         try:
             version = int(values.get("version", CALIBRATION_STORE_VERSION))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             version = 0
         if version != CALIBRATION_STORE_VERSION:
             self._record_corrupt_locked(
@@ -643,7 +663,7 @@ class CameraCalibrationStore:
                     continue
                 try:
                     model = CameraModel.from_dict(entry)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     LOGGER.warning(
                         "ignoring invalid calibration for %s in %s: %s",
                         key,

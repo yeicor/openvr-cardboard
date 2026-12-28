@@ -70,7 +70,7 @@ def _clock(value) -> float:
         return time.monotonic()
     try:
         stamp = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return time.monotonic()
     return stamp if math.isfinite(stamp) else time.monotonic()
 
@@ -84,7 +84,7 @@ def _finite_quaternion(value) -> Optional[np.ndarray]:
     """
     try:
         raw = np.asarray(value, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if raw.size < 4:
         return None
@@ -145,7 +145,7 @@ class PoseSmoother:
             return None
         try:
             stamp = float(timestamp)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(stamp):
             return None
@@ -197,7 +197,7 @@ class PoseSmoother:
 
         try:
             position = np.asarray(pose.position, dtype=np.float64).reshape(3)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             position = None
         if position is not None and not np.all(np.isfinite(position)):
             position = None
@@ -289,7 +289,7 @@ def screen_rotation_quaternion(rotation: int) -> np.ndarray:
     """Return the rotation around the screen normal for an Android rotation."""
     try:
         index = int(rotation) & 0x03
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         index = 0
     return from_axis_angle((0.0, 0.0, 1.0), SCREEN_ROTATIONS.get(index, 0.0))
 
@@ -435,7 +435,7 @@ def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
     result = pose.copy()
     try:
         horizon = float(horizon_s)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         horizon = 0.0
     if not math.isfinite(horizon) or horizon <= 0.0 or not pose.valid:
         return result
@@ -484,7 +484,7 @@ def prediction_horizon_ms(
     """
     try:
         strength = float(strength_percent)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         strength = 0.0
     if not math.isfinite(strength) or strength <= 0.0:
         return 0.0
@@ -492,19 +492,19 @@ def prediction_horizon_ms(
 
     try:
         age_ms = float(capture_age_ms)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         age_ms = 0.0
     if not math.isfinite(age_ms) or age_ms < 0.0:
         age_ms = 0.0
 
     try:
         fps = float(processed_fps)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fps = 0.0
     if not math.isfinite(fps) or fps <= 0.0:
         try:
             fps = float(fallback_fps)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             fps = 0.0
     if not math.isfinite(fps) or fps <= 0.0:
         fps = 0.0
@@ -533,7 +533,7 @@ def build_driver_previews(
     """
     try:
         horizon_ms = float(prediction_ms)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         horizon_ms = 0.0
     if not math.isfinite(horizon_ms):
         horizon_ms = 0.0
@@ -541,14 +541,14 @@ def build_driver_previews(
     try:
         published = float(frame_time)
         stamp = float(now)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         published = stamp = 0.0
     age_s = 0.0
     if math.isfinite(published) and published > 0.0 and math.isfinite(stamp):
         age_s = max(0.0, stamp - published)
     try:
         stale_after = max(0.0, float(stale_after_s))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         stale_after = PREVIEW_STALE_AFTER_S
     stale = bool(age_s > stale_after and published > 0.0)
     effective_age = 0.0 if stale else age_s
@@ -1060,7 +1060,7 @@ class PoseComposer:
         def finite(value: float, fallback: float) -> float:
             try:
                 value = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return fallback
             return value if math.isfinite(value) else fallback
 
@@ -1303,7 +1303,7 @@ class PhonePoseEstimator:
 
         try:
             rate_stamp = float(sample.timestamp)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             rate_stamp = float("nan")
         if math.isfinite(rate_stamp) and rate_stamp > 0.0:
             if self._last_sample_time > 0.0:

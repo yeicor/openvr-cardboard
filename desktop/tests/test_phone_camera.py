@@ -254,6 +254,17 @@ def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):
                         "width": 1280,
                         "height": 720,
                         "fps": 120,
+                        "hfov_deg": 10**400,
+                    }
+                )
+            )
+            connection.send(
+                json.dumps(
+                    {
+                        "type": "camera_hello",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 120,
                         "codec": "h264",
                         "hfov_deg": 66.5,
                         "device": "Test Phone",

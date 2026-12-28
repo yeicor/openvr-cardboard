@@ -1663,7 +1663,7 @@ class PhoneCameraReceiver:
             info = dict(payload)
             try:
                 fov = float(payload.get("hfov_deg", 0.0) or 0.0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 fov = 0.0
             if not 10.0 <= fov <= 150.0:
                 fov = 0.0
@@ -1671,7 +1671,7 @@ class PhoneCameraReceiver:
             def as_int(key: str) -> int:
                 try:
                     return int(payload.get(key, 0) or 0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return 0
 
             requested_width = as_int("width")

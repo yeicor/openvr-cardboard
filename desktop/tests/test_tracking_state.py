@@ -725,6 +725,7 @@ def test_set_process_noise_retunes_live_filter_without_resetting_state():
 
     tracked.set_process_noise("bad", 1.0)
     tracked.set_process_noise(float("nan"), 1.0)
+    tracked.set_process_noise(10**400, 1.0)
     assert tracked.filter.linear_acceleration_noise == pytest.approx(2.0)
     assert tracked.filter.angular_acceleration_noise == pytest.approx(4.0)
 

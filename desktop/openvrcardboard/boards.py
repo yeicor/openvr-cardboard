@@ -637,7 +637,7 @@ class BoardPoseEstimator:
             else:
                 try:
                     points = np.asarray(raw, dtype=np.float64).reshape(4, 2)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
             if not np.isfinite(points).all():
                 continue
@@ -927,7 +927,7 @@ class BoardPoseEstimator:
         if usable and previous_time is not None and now is not None:
             try:
                 gap = float(now) - float(previous_time)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 gap = float("nan")
             usable = math.isfinite(gap) and 0.0 <= gap <= 0.25
 

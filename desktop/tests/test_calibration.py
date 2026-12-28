@@ -642,3 +642,51 @@ def test_from_dict_rejects_unsupported_camera_matrix_terms(matrix):
                 "distortion_coefficients": [0.0] * 5,
             }
         )
+
+
+def test_calibration_rejects_overflowing_numeric_values(tmp_path):
+    huge = 10**400
+    with pytest.raises(ValueError, match="intrinsics"):
+        CameraModel(640, 480, huge, 480.0, 320.0, 240.0)
+    with pytest.raises(ValueError, match="camera_matrix"):
+        CameraModel.from_dict(
+            {
+                "width": 640,
+                "height": 480,
+                "camera_matrix": [[huge, 0, 320], [0, 480, 240], [0, 0, 1]],
+                "distortion_coefficients": [0.0] * 5,
+            }
+        )
+    with pytest.raises(ValueError, match="intrinsics"):
+        CameraModel.from_dict(
+            {"width": 640, "height": 480, "fx": huge, "cx": 320, "cy": 240}
+        )
+    with pytest.raises(ValueError, match="distortion"):
+        CameraModel.from_dict(
+            {
+                "width": 640,
+                "height": 480,
+                "camera_matrix": [[480, 0, 320], [0, 480, 240], [0, 0, 1]],
+                "distortion_coefficients": [huge],
+            }
+        )
+    path = tmp_path / "phone_calibrations.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cameras": {
+                    "phone:x:0": {
+                        "width": 640,
+                        "height": 480,
+                        "fx": huge,
+                        "cx": 320,
+                        "cy": 240,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = CameraCalibrationStore(path)
+    assert store.get("phone:x:0", 640, 480) is None

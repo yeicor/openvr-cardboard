@@ -510,3 +510,23 @@ def test_gamepad_manager_does_not_overlap_after_stop_timeout():
     finally:
         manager.stop()
     assert not manager.running
+
+
+def test_overflowing_gamepad_inputs_are_sanitised():
+    assert normalize_trigger(10**400) == 0.0
+    config = GamepadConfig(deadzone=0.1, trigger_threshold=0.5)
+    item = map_gamepad(
+        int(DeviceId.LEFT),
+        config,
+        left_stick=(10**400, -(10**400)),
+        right_stick=(10**400, 10**400),
+        trigger=10**400,
+        grip=-(10**400),
+        pressed=set(),
+    )
+    assert item.joystick_x == 0.0
+    assert item.joystick_y == 0.0
+    assert item.trackpad_x == 0.0
+    assert item.trackpad_y == 0.0
+    assert item.trigger == 0.0
+    assert item.grip == 0.0

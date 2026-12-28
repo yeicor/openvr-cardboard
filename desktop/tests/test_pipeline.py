@@ -1167,3 +1167,45 @@ def test_tracking_preview_draws_driver_pose_without_detections_and_mirrors_it():
         assert 0 <= labels[0].origin[1] < 720
     finally:
         worker.stop()
+
+
+def test_pipeline_timestamp_sanitizer_handles_overflow():
+    from openvrcardboard.pipeline import _finite_timestamp
+
+    for bad in ("bad", None, float("nan"), float("inf"), 10**400):
+        stamp = _finite_timestamp(bad)
+        assert math.isfinite(stamp) and stamp >= 0.0
+
+
+def test_tracking_worker_sanitizes_overflowing_phone_fov_fallback():
+    config = AppConfig()
+    config.camera.horizontal_fov_deg = 10**400
+    frame = CameraFrame(
+        image=np.zeros((480, 640, 3), dtype=np.uint8),
+        timestamp=1.0,
+        sequence=1,
+        width=640,
+        height=480,
+        source="webcam",
+    )
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(640, 480, 65.0),
+        np.zeros(3),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        camera=_SingleFrameCamera(frame),
+    )
+
+    class PhoneCamera:
+        def horizontal_fov(self):
+            return 10**400
+
+    worker.phone_camera = PhoneCamera()
+    phone_frame = type(
+        "Frame", (), {"source": "phone", "width": 640, "height": 480}
+    )()
+    model = worker._camera_model(phone_frame)
+    expected = CameraModel.estimate(640, 480, 65.0)
+    assert model.fx == pytest.approx(expected.fx)
+    assert model.fy == pytest.approx(expected.fy)

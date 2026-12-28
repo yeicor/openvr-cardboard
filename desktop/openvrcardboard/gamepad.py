@@ -200,7 +200,7 @@ def normalize_trigger(value: float) -> float:
     """Map SDL trigger axes (-1..1 rest or 0..1 rest) to 0..1."""
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if not math.isfinite(value):
         return 0.0
@@ -212,7 +212,7 @@ def normalize_trigger(value: float) -> float:
 def _finite(value: float, fallback: float = 0.0) -> float:
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return value if math.isfinite(value) else fallback
 

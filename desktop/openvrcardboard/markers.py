@@ -579,7 +579,7 @@ class BoardTracker:
                 try:
                     parsed_width = int(width)
                     parsed_height = int(height)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     parsed_width = 0
                     parsed_height = 0
                 if parsed_width > 0 and parsed_height > 0:
