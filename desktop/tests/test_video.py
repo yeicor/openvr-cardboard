@@ -445,6 +445,31 @@ def test_screen_source_explicit_kwin_reports_invalid_region():
         source.open()
 
 
+def test_screen_source_explicit_kwin_closes_capture_when_open_fails(monkeypatch):
+    from openvrcardboard import video as video_module
+
+    instances = []
+
+    class FailingKWin:
+        def __init__(self, monitor, region):
+            self.closed = False
+            instances.append(self)
+
+        def open(self):
+            raise VideoSourceError("no kwin")
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(video_module, "_KWinScreenCapture", FailingKWin)
+    source = ScreenSource(monitor=2, region=[0, 0, 10, 10], backend="kwin")
+    with pytest.raises(VideoSourceError, match="no kwin"):
+        source.open()
+    assert len(instances) == 1
+    assert instances[0].closed
+    assert source._kwin is None
+
+
 def test_compose_image_duplicates_eyes():
     source = TestPatternSource(160, 90, "grid").read()
     sbs = compose_image(source, "sbs", 160, 90)

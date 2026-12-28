@@ -11,6 +11,7 @@ The MediaPipe dependency is optional and imported lazily.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Optional
@@ -204,7 +205,7 @@ class HandTracker:
         self._landmarker = None
         self._delegate_used = ""
         self._last_timestamp_ms = 0
-        self._last_time = 0.0
+        self._last_time: Optional[float] = None
         self._last_result: dict[str, HandObservation] = {}
         self._landmark_filters: dict[str, LandmarkSmoother] = {}
         self._last_seen: dict[str, float] = {}
@@ -271,9 +272,14 @@ class HandTracker:
         model: Optional[CameraModel] = None,
     ) -> dict[str, HandObservation]:
         now = time.monotonic() if timestamp is None else float(timestamp)
-        if self.max_fps > 0 and self._last_time > 0.0:
-            if now - self._last_time < 1.0 / self.max_fps:
-                return self._last_result
+        if not math.isfinite(now):
+            now = time.monotonic()
+        if (
+            self.max_fps > 0
+            and self._last_time is not None
+            and now - self._last_time < 1.0 / self.max_fps
+        ):
+            return self._last_result
         self._ensure()
         active_model = self.model if model is None else model
         model_size = (int(active_model.width), int(active_model.height))
@@ -349,7 +355,7 @@ class HandTracker:
             points = _normalised_points(landmarks)
             pixels = _pixels(points, active_model.width, active_model.height)
             smoother = self._landmark_filters.get(label)
-            last_seen = self._last_seen.get(label, 0.0)
+            last_seen = self._last_seen.get(label)
             if smoother is None:
                 smoother = LandmarkSmoother(
                     21,
@@ -358,7 +364,7 @@ class HandTracker:
                     beta=self.landmark_beta,
                 )
                 self._landmark_filters[label] = smoother
-            elif last_seen > 0.0 and now - last_seen > 1.0:
+            elif last_seen is not None and now - last_seen > 1.0:
                 smoother.reset()
             pixels = smoother.filter(pixels, now)
             observation = hand_pose_from_landmarks(
@@ -377,8 +383,12 @@ class HandTracker:
             self._last_seen[label] = now
             seen.add(label)
         for label in list(self._landmark_filters):
-            last_seen = self._last_seen.get(label, 0.0)
-            if label not in seen and last_seen > 0.0 and now - last_seen > 1.0:
+            last_seen = self._last_seen.get(label)
+            if (
+                label not in seen
+                and last_seen is not None
+                and now - last_seen > 1.0
+            ):
                 self._landmark_filters.pop(label, None)
                 self._last_seen.pop(label, None)
         self._last_result = output
@@ -650,6 +660,7 @@ class HandTracker:
     def close(self) -> None:
         self._release_landmarker()
         self._last_timestamp_ms = 0
+        self._last_time = None
         self._last_result = {}
         self._landmark_filters.clear()
         self._last_seen.clear()
@@ -706,8 +717,8 @@ class BodyTracker:
         self._landmarker = None
         self._delegate_used = ""
         self._last_timestamp_ms = 0
-        self._last_time = 0.0
-        self._last_seen = 0.0
+        self._last_time: Optional[float] = None
+        self._last_seen: Optional[float] = None
         self._last_result: Optional[BodyObservation] = None
         self._landmark_filter: Optional[LandmarkSmoother] = None
         self._inference_ms = 0.0
@@ -778,16 +789,21 @@ class BodyTracker:
         model: Optional[CameraModel] = None,
     ) -> Optional[BodyObservation]:
         now = time.monotonic() if timestamp is None else float(timestamp)
-        if self.max_fps > 0 and self._last_time > 0.0:
-            if now - self._last_time < 1.0 / self.max_fps:
-                return self._last_result
+        if not math.isfinite(now):
+            now = time.monotonic()
+        if (
+            self.max_fps > 0
+            and self._last_time is not None
+            and now - self._last_time < 1.0 / self.max_fps
+        ):
+            return self._last_result
         self._ensure()
         active_model = self.model if model is None else model
         model_size = (int(active_model.width), int(active_model.height))
         if model_size != self._model_size:
             self._landmark_filter = None
             self._depth_filter.reset()
-            self._last_seen = 0.0
+            self._last_seen = None
             self._model_size = model_size
         mp, _, _ = _load_mediapipe()
         rgb = _rgb_image(frame_bgr, rgb)
@@ -849,7 +865,7 @@ class BodyTracker:
                 beta=self.landmark_beta,
             )
             self._depth_filter.reset()
-        elif self._last_seen > 0.0 and now - self._last_seen > 1.0:
+        elif self._last_seen is not None and now - self._last_seen > 1.0:
             self._landmark_filter.reset()
             self._depth_filter.reset()
         pixels = self._landmark_filter.filter(
@@ -1019,7 +1035,8 @@ class BodyTracker:
     def close(self) -> None:
         self._release_landmarker()
         self._last_timestamp_ms = 0
+        self._last_time = None
         self._last_result = None
         self._landmark_filter = None
         self._depth_filter.reset()
-        self._last_seen = 0.0
+        self._last_seen = None

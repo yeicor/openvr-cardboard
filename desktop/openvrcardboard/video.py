@@ -725,7 +725,11 @@ class ScreenSource(VideoSource):
             backend = "mss"
         elif backend == "kwin":
             capture = _KWinScreenCapture(self.monitor, self.region)
-            capture.open()
+            try:
+                capture.open()
+            except Exception:
+                capture.close()
+                raise
             self._kwin = capture
             return
         if backend != "mss":

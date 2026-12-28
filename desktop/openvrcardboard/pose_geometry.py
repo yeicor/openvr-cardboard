@@ -161,7 +161,7 @@ class BodyObservation:
 # ---------------------------------------------------------------------------
 def _pixels(landmarks: np.ndarray, width: int, height: int) -> np.ndarray:
     points = np.asarray(landmarks, dtype=np.float64)
-    if points.ndim != 2 or points.shape[0] < 2:
+    if points.ndim != 2 or points.shape[0] < 2 or points.shape[1] < 2:
         raise ValueError("landmarks must be an N x 2 array")
     points = points[:, :2].copy()
     finite = points[np.isfinite(points)]
@@ -274,7 +274,13 @@ def hand_inputs_from_landmarks(pixels: np.ndarray) -> tuple[float, float]:
     the landmark smoother) are skipped instead of propagating NaN inputs to
     the controllers.
     """
-    pixels = np.asarray(pixels, dtype=np.float64)
+    try:
+        pixels = np.asarray(pixels, dtype=np.float64)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    if pixels.ndim != 2 or pixels.shape[0] < 21 or pixels.shape[1] < 2:
+        return 0.0, 0.0
+    pixels = pixels[:21, :2]
     wrist = pixels[HAND_WRIST]
     palm_width = float(np.linalg.norm(pixels[HAND_INDEX_MCP] - pixels[HAND_PINKY_MCP]))
     palm_length = float(np.linalg.norm(pixels[HAND_MIDDLE_MCP] - wrist))
@@ -322,8 +328,12 @@ def hand_pose_from_landmarks(
     min_depth_m: float = 0.12,
 ) -> Optional[HandObservation]:
     """Turn 21 normalised/pixel hand landmarks into a play-space pose."""
+    side = str(side).lower()
     height, width = model.height, model.width
-    pixels = _pixels(np.asarray(landmarks, dtype=np.float64), width, height)
+    try:
+        pixels = _pixels(np.asarray(landmarks, dtype=np.float64), width, height)
+    except (TypeError, ValueError):
+        return None
     if pixels.shape[0] < 21:
         return None
     # The palm frame needs the wrist and all four knuckles.  Fingertips may be

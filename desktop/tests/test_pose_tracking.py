@@ -591,6 +591,42 @@ def test_landmark_smoother_preserves_missing_coordinates_without_resetting_other
     assert resumed[1, 0] == pytest.approx(200.0, abs=1e-6)
 
 
+def test_hand_pose_rejects_malformed_landmark_arrays(camera):
+    model, position, rotation = camera
+    for landmarks in (
+        np.zeros((21, 1)),
+        np.zeros(21),
+        np.zeros((1, 2)),
+        [[1.0, 2.0], [3.0]],
+        [["x", "y"]] * 21,
+    ):
+        assert hand_pose_from_landmarks(
+            landmarks, model, position, rotation
+        ) is None
+
+
+def test_hand_inputs_reject_malformed_landmark_arrays():
+    for pixels in (
+        np.zeros((21, 1)),
+        np.zeros(21),
+        np.zeros((20, 2)),
+        [[1.0, 2.0], [3.0]],
+        [["x", "y"]] * 21,
+    ):
+        assert hand_inputs_from_landmarks(pixels) == (0.0, 0.0)
+
+
+def test_hand_pose_normalises_side_name(camera):
+    model, position, rotation = camera
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="LEFT"
+    )
+    assert observation is not None
+    assert observation.side == "left"
+    right = rotate(observation.rotation, np.array([1.0, 0.0, 0.0]))
+    assert right[0] < -0.9
+
+
 def test_hand_pose_rejects_missing_palm_landmarks(camera):
     model, position, rotation = camera
     pixels = make_hand()
@@ -729,3 +765,163 @@ def test_hand_pose_converts_camera_frame_once(camera, monkeypatch):
     )
     assert observation is not None
     assert len(calls) == 1
+
+
+def _fake_mediapipe(monkeypatch):
+    class FakeImage:
+        def __init__(self, image_format=None, data=None):
+            self.image_format = image_format
+            self.data = data
+
+    fake_mp = types.SimpleNamespace(
+        Image=FakeImage,
+        ImageFormat=types.SimpleNamespace(SRGB="srgb"),
+    )
+    monkeypatch.setattr(
+        pose_tracking, "_load_mediapipe", lambda: (fake_mp, None, None)
+    )
+    return np.zeros((8, 8, 3), dtype=np.uint8)
+
+
+def test_trackers_throttle_from_zero_timestamp(camera, monkeypatch):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    hand_stamps = []
+    empty_hand = types.SimpleNamespace(hand_landmarks=[], handedness=[])
+
+    def detect_hand(image, stamp):
+        hand_stamps.append(stamp)
+        return empty_hand
+
+    hands = HandTracker(model, position, rotation, max_fps=10)
+    hands._landmarker = types.SimpleNamespace(detect_for_video=detect_hand)
+    assert hands.process(None, timestamp=0.0, rgb=rgb) == {}
+    assert hands.process(None, timestamp=0.01, rgb=rgb) == {}
+    assert len(hand_stamps) == 1
+    assert hands.process(None, timestamp=0.2, rgb=rgb) == {}
+    assert len(hand_stamps) == 2
+
+    body_stamps = []
+    empty_body = types.SimpleNamespace(pose_landmarks=[])
+
+    def detect_body(image, stamp):
+        body_stamps.append(stamp)
+        return empty_body
+
+    body = BodyTracker(model, position, rotation, max_fps=10)
+    body._landmarker = types.SimpleNamespace(detect_for_video=detect_body)
+    assert body.process(None, timestamp=0.0, rgb=rgb) is None
+    assert body.process(None, timestamp=0.01, rgb=rgb) is None
+    assert len(body_stamps) == 1
+    assert body.process(None, timestamp=0.2, rgb=rgb) is None
+    assert len(body_stamps) == 2
+
+
+def test_trackers_replace_non_finite_timestamps(camera, monkeypatch):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    clock = iter([100.0, 101.0])
+
+    class FakeTime:
+        @staticmethod
+        def monotonic():
+            return next(clock)
+
+        @staticmethod
+        def perf_counter():
+            return 0.0
+
+    monkeypatch.setattr(pose_tracking, "time", FakeTime)
+    stamps = []
+    empty_hand = types.SimpleNamespace(hand_landmarks=[], handedness=[])
+    empty_body = types.SimpleNamespace(pose_landmarks=[])
+    hands = HandTracker(model, position, rotation)
+    hands._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: (
+            stamps.append(("hand", stamp)),
+            empty_hand,
+        )[1]
+    )
+    body = BodyTracker(model, position, rotation)
+    body._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: (
+            stamps.append(("body", stamp)),
+            empty_body,
+        )[1]
+    )
+    assert hands.process(None, timestamp=float("nan"), rgb=rgb) == {}
+    assert body.process(None, timestamp=float("inf"), rgb=rgb) is None
+    assert stamps == [("hand", 100000), ("body", 101000)]
+
+
+def test_hand_tracker_drops_stale_filter_after_zero_timestamp(camera, monkeypatch):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    pixels = make_hand()
+    normalised = pixels / np.array([model.width, model.height])
+    landmarks = [
+        types.SimpleNamespace(x=float(x), y=float(y)) for x, y in normalised
+    ]
+    hand_result = types.SimpleNamespace(
+        hand_landmarks=[landmarks],
+        handedness=[[types.SimpleNamespace(category_name="Right", score=0.9)]],
+    )
+    empty_result = types.SimpleNamespace(hand_landmarks=[], handedness=[])
+    results = iter([hand_result, empty_result])
+    tracker = HandTracker(model, position, rotation)
+    tracker._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: next(results)
+    )
+    assert "right" in tracker.process(None, timestamp=0.0, rgb=rgb)
+    assert set(tracker._landmark_filters) == {"right"}
+    assert tracker.process(None, timestamp=2.0, rgb=rgb) == {}
+    assert tracker._landmark_filters == {}
+    assert tracker._last_seen == {}
+
+
+def test_trackers_reset_stale_smoother_after_zero_timestamp(camera, monkeypatch):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    reset_calls = []
+    original_reset = LandmarkSmoother.reset
+
+    def counted_reset(smoother):
+        reset_calls.append(smoother.count)
+        original_reset(smoother)
+
+    monkeypatch.setattr(LandmarkSmoother, "reset", counted_reset)
+
+    hand_pixels = make_hand()
+    hand_normalised = hand_pixels / np.array([model.width, model.height])
+    hand_landmarks = [
+        types.SimpleNamespace(x=float(x), y=float(y)) for x, y in hand_normalised
+    ]
+    hand_result = types.SimpleNamespace(
+        hand_landmarks=[hand_landmarks],
+        handedness=[[types.SimpleNamespace(category_name="Right", score=0.9)]],
+    )
+    hands = HandTracker(model, position, rotation)
+    hands._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: hand_result
+    )
+    assert "right" in hands.process(None, timestamp=0.0, rgb=rgb)
+    assert reset_calls == []
+    assert "right" in hands.process(None, timestamp=2.0, rgb=rgb)
+    assert reset_calls == [21]
+
+    reset_calls.clear()
+    body_pixels = make_body()
+    body_normalised = body_pixels / np.array([model.width, model.height])
+    body_landmarks = [
+        types.SimpleNamespace(x=float(x), y=float(y), visibility=1.0)
+        for x, y in body_normalised
+    ]
+    body_result = types.SimpleNamespace(pose_landmarks=[body_landmarks])
+    body = BodyTracker(model, position, rotation)
+    body._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: body_result
+    )
+    assert body.process(None, timestamp=0.0, rgb=rgb) is not None
+    assert reset_calls == []
+    assert body.process(None, timestamp=2.0, rgb=rgb) is not None
+    assert reset_calls == [33]
