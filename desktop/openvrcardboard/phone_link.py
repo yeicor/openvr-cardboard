@@ -17,7 +17,8 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Optional
+from itertools import islice
+from typing import Callable, Iterable, NamedTuple, Optional
 
 import numpy as np
 
@@ -463,9 +464,9 @@ class PhoneImuReceiver:
             # replacing the current phone's state.  A malformed or stale packet
             # from another address must not reset a working stream.
             base_offset = None if source_changed else self._clock_offset
-            new_offset = base_offset
-            new_candidates: Optional[list[float]] = None
+            new_offset: Optional[float] = None
             candidate: Optional[float] = None
+            reset_clock_window = False
             if validated.timestamp > 0.0:
                 raw_candidate = now - validated.timestamp
                 if math.isfinite(raw_candidate):
@@ -475,12 +476,9 @@ class PhoneImuReceiver:
                         # start a fresh window instead of averaging unrelated
                         # clocks.
                         new_offset = candidate
-                        new_candidates = [candidate]
+                        reset_clock_window = True
                     else:
-                        prospective = deque(self._clock_candidates, maxlen=256)
-                        prospective.append(candidate)
-                        new_offset = min(prospective)
-                        new_candidates = list(prospective)
+                        new_offset = self._prospective_clock_offset(candidate)
             if validated.timestamp > 0.0:
                 offset = new_offset if new_offset is not None else 0.0
                 desktop_time = validated.timestamp + offset
@@ -496,6 +494,45 @@ class PhoneImuReceiver:
                 self._dropped_samples += 1
                 return False
 
+            sample = PhoneSample(
+                sequence=validated.sequence,
+                timestamp=float(desktop_time),
+                quaternion=validated.quaternion,
+                gyroscope=validated.gyroscope,
+                acceleration=validated.acceleration,
+                accuracy=validated.accuracy,
+                received_at=now,
+                source_address=source,
+                screen_rotation=validated.screen_rotation,
+            )
+            effective_sequence = None if source_changed else self._last_sequence
+            if effective_sequence is not None:
+                delta = (sample.sequence - effective_sequence) & 0xFFFFFFFF
+                if delta == 0:
+                    self._dropped_samples += 1
+                    return False
+                if delta >= 0x80000000:
+                    # A small backwards step is likely network reordering and
+                    # goes through the reorder buffer; anything older is
+                    # stale.  The timestamp check below makes the final call.
+                    if (0x100000000 - delta) > 8:
+                        self._dropped_samples += 1
+                        return False
+                    next_sequence = effective_sequence
+                else:
+                    next_sequence = sample.sequence
+            else:
+                next_sequence = sample.sequence
+            effective_emitted = (
+                0.0 if source_changed else self._last_emitted_timestamp
+            )
+            if sample.timestamp <= effective_emitted + 1e-9:
+                self._dropped_samples += 1
+                return False
+
+            # Everything validated: commit the source transition, clock
+            # candidate, sequence and telemetry together so a rejected packet
+            # leaves the previous stream untouched.
             if source_changed:
                 # A different phone took over. Do not mix its sequence
                 # numbers, clock offset or rate estimate with the previous
@@ -510,44 +547,19 @@ class PhoneImuReceiver:
                 self._last_emitted_timestamp = 0.0
                 if source:
                     LOGGER.info("phone IMU samples from %s", source)
-            if candidate is not None and new_candidates is not None:
-                self._clock_offset = new_offset
-                self._clock_candidates = deque(new_candidates, maxlen=256)
-
-            sample = PhoneSample(
-                sequence=validated.sequence,
-                timestamp=float(desktop_time),
-                quaternion=validated.quaternion,
-                gyroscope=validated.gyroscope,
-                acceleration=validated.acceleration,
-                accuracy=validated.accuracy,
-                received_at=now,
-                source_address=source,
-                screen_rotation=validated.screen_rotation,
-            )
-            if self._last_sequence is not None:
-                delta = (sample.sequence - self._last_sequence) & 0xFFFFFFFF
-                if delta == 0:
-                    self._dropped_samples += 1
-                    return False
-                if delta >= 0x80000000:
-                    # A small backwards step is likely network reordering and
-                    # goes through the reorder buffer; anything older is
-                    # stale.  The timestamp check below makes the final call.
-                    if (0x100000000 - delta) > 8:
-                        self._dropped_samples += 1
-                        return False
+            if candidate is not None:
+                if reset_clock_window:
+                    self._clock_candidates.clear()
+                    self._clock_candidates.append(candidate)
+                    self._clock_offset = candidate
                 else:
-                    self._last_sequence = sample.sequence
-            else:
-                self._last_sequence = sample.sequence
+                    self._clock_candidates.append(candidate)
+                    self._clock_offset = new_offset
+            self._last_sequence = next_sequence
             self._last_received = sample.received_at
             self._last_accuracy = sample.accuracy
             self._screen_rotation = sample.screen_rotation
 
-            if sample.timestamp <= self._last_emitted_timestamp + 1e-9:
-                self._dropped_samples += 1
-                return False
             self._pending.append(sample)
             self._pending.sort(key=lambda item: item.timestamp)
             while len(self._pending) > self._reorder_samples:
@@ -572,6 +584,22 @@ class PhoneImuReceiver:
     def _authorized(self, payload) -> bool:
         """Return True when no token is required or the auth tag matches."""
         return bool(self._token_registry.verify_auth_tag(getattr(payload, "auth", b"")))
+
+    def _prospective_clock_offset(self, candidate: float) -> float:
+        """Minimum offset after appending ``candidate`` without copying state.
+
+        A bounded deque drops its oldest entry on append.  Mirror that in the
+        scan so the prospective minimum matches the resulting window without
+        allocating a full copy for every IMU sample.
+        """
+        candidates = self._clock_candidates
+        limit = candidates.maxlen
+        existing: Iterable[float]
+        if limit is not None and len(candidates) >= limit and candidates:
+            existing = islice(candidates, 1, None)
+        else:
+            existing = iter(candidates)
+        return min(candidate, min(existing, default=candidate))
 
     def _note_clock_candidate(self, candidate: float) -> None:
         if not math.isfinite(candidate):

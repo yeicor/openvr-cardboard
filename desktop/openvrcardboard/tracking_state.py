@@ -1720,6 +1720,9 @@ class TrackedObject:
     def status(self) -> dict:
         with self._lock:
             pose = self._last_output
+            position_sigma, orientation_sigma = _covariance_sigmas(
+                self.filter.covariance
+            )
             return {
                 "name": self.name,
                 "primary_marker_id": self.primary_marker_id,
@@ -1728,9 +1731,9 @@ class TrackedObject:
                 "reprojection_error": round(float(self.last_reprojection_error), 3),
                 "marker_count": int(self.last_marker_count),
                 "distance": round(float(self.last_distance), 3),
-                "position_sigma": round(float(self.filter.position_sigma), 4),
+                "position_sigma": round(float(position_sigma), 4),
                 "orientation_sigma_deg": round(
-                    math.degrees(self.filter.orientation_sigma), 3
+                    math.degrees(orientation_sigma), 3
                 ),
                 "velocity": [round(float(value), 4) for value in self.filter.velocity],
                 "angular_velocity": [

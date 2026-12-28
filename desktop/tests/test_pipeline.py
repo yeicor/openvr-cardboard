@@ -166,6 +166,70 @@ def test_inference_worker_passes_explicit_model_without_mutating_tracker():
         worker.stop()
 
 
+def test_inference_worker_does_not_republish_identical_cached_results():
+    config = AppConfig()
+    config.tracking.inference_width = 8
+    config.tracking.inference_height = 6
+    state = SharedState()
+    hand_calls = []
+    body_calls = []
+    original_set_hands = state.set_hands
+    original_set_body = state.set_body
+
+    def counted_hands(observations, timestamp=None):
+        hand_calls.append((observations, timestamp))
+        original_set_hands(observations, timestamp)
+
+    def counted_body(observation, timestamp=None):
+        body_calls.append((observation, timestamp))
+        original_set_body(observation, timestamp)
+
+    state.set_hands = counted_hands  # type: ignore[method-assign]
+    state.set_body = counted_body  # type: ignore[method-assign]
+    cached_hands = {}
+    cached_body = None
+
+    class CachedHands:
+        model = None
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            return cached_hands
+
+    class CachedBody:
+        model = None
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            return cached_body
+
+    rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+    worker = _InferenceWorker(state, config, CachedHands(), CachedBody())
+    worker.start()
+    try:
+        def wait_for(timestamp):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                result = worker.latest()
+                if result is not None and result[0] == timestamp:
+                    return
+                time.sleep(0.01)
+            raise AssertionError(f"worker did not finish timestamp {timestamp}")
+
+        worker.submit(None, 1.0, inference_rgb=rgb, frame_size=(16, 12))
+        wait_for(1.0)
+        worker.submit(None, 2.0, inference_rgb=rgb, frame_size=(16, 12))
+        wait_for(2.0)
+        assert len(hand_calls) == 1
+        assert hand_calls[0][0] is cached_hands
+        assert len(body_calls) == 1
+        assert body_calls[0][0] is None
+        worker.submit(None, 3.0, inference_rgb=rgb, frame_size=(16, 12))
+        wait_for(3.0)
+        assert len(hand_calls) == 1
+        assert len(body_calls) == 1
+    finally:
+        worker.stop()
+
+
 def test_inference_worker_survives_invalid_frame_size():
     config = AppConfig()
     config.tracking.inference_width = 8

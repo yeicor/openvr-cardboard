@@ -108,19 +108,45 @@ def _distort_normalized_jacobian(x: float, y: float, coefficients):
 
 
 def _undistort_normalized(xd: float, yd: float, coefficients):
-    """Invert the distortion model with Newton iterations."""
+    """Invert the distortion model with residual-checked Newton iterations.
+
+    Strong lens distortion can create folds near or beyond the image border.
+    Returning the final iterate unconditionally can jump into such a fold even
+    when the residual is huge, so keep the best finite iterate and only accept
+    it when it actually improves on the input.
+    """
     x = float(xd)
     y = float(yd)
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return xd, yd
+    best_x, best_y = x, y
+    best_error = float("inf")
+
+    def residual(px: float, py: float) -> tuple[float, float]:
+        fx, fy = _distort_normalized(px, py, coefficients)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return float("inf"), float("inf")
+        return fx - xd, fy - yd
+
+    error_x, error_y = residual(x, y)
+    if math.isfinite(error_x) and math.isfinite(error_y):
+        best_error = max(abs(error_x), abs(error_y))
+        if best_error <= 1e-12:
+            return best_x, best_y
+
     for _ in range(16):
         fx, fy, j00, j01, j10, j11 = _distort_normalized_jacobian(
             x, y, coefficients
         )
         if not all(math.isfinite(value) for value in (fx, fy, j00, j01, j10, j11)):
-            return xd, yd
+            break
         error_x = fx - xd
         error_y = fy - yd
-        if max(abs(error_x), abs(error_y)) <= 1e-12:
-            return x, y
+        error = max(abs(error_x), abs(error_y))
+        if error < best_error:
+            best_x, best_y, best_error = x, y, error
+        if error <= 1e-12:
+            return best_x, best_y
         determinant = j00 * j11 - j01 * j10
         if not math.isfinite(determinant) or abs(determinant) < 1e-15:
             break
@@ -131,7 +157,13 @@ def _undistort_normalized(xd: float, yd: float, coefficients):
         if not (math.isfinite(next_x) and math.isfinite(next_y)):
             break
         x, y = next_x, next_y
-    return x, y
+
+    error_x, error_y = residual(x, y)
+    if math.isfinite(error_x) and math.isfinite(error_y):
+        error = max(abs(error_x), abs(error_y))
+        if error < best_error:
+            return x, y
+    return best_x, best_y
 
 
 _MAX_FOCAL_ASPECT_RATIO = 2.0
@@ -218,6 +250,8 @@ class CameraModel:
         default_factory=lambda: np.zeros(5, dtype=np.float64)
     )
     _matrix: np.ndarray = field(init=False, repr=False, compare=False)
+    _coefficients: tuple = field(init=False, repr=False, compare=False)
+    _has_distortion: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.width = int(self.width)
@@ -250,6 +284,8 @@ class CameraModel:
             [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
+        self._coefficients = _distortion_coefficients(self.distortion)
+        self._has_distortion = any(self._coefficients[:8])
 
     @classmethod
     def estimate(
@@ -298,9 +334,8 @@ class CameraModel:
             depth = 1e-4
         xd = (float(u) - self.cx) / self.fx
         yd = (float(v) - self.cy) / self.fy
-        coefficients = _distortion_coefficients(self.distortion)
-        if any(coefficients[:8]):
-            x, y = _undistort_normalized(xd, yd, coefficients)
+        if self._has_distortion:
+            x, y = _undistort_normalized(xd, yd, self._coefficients)
         else:
             x, y = xd, yd
         return np.array([x * depth, y * depth, depth], dtype=np.float64)
@@ -314,9 +349,8 @@ class CameraModel:
             return (float("nan"), float("nan"))
         x = float(point[0]) / z
         y = float(point[1]) / z
-        coefficients = _distortion_coefficients(self.distortion)
-        if any(coefficients[:8]):
-            x, y = _distort_normalized(x, y, coefficients)
+        if self._has_distortion:
+            x, y = _distort_normalized(x, y, self._coefficients)
         if not (math.isfinite(x) and math.isfinite(y)):
             return (float("nan"), float("nan"))
         u = self.fx * x + self.cx
@@ -353,6 +387,21 @@ class CameraModel:
             matrix = np.asarray(matrix, dtype=np.float64)
             if matrix.shape != (3, 3):
                 raise ValueError("camera_matrix must be 3x3")
+            if not np.all(np.isfinite(matrix)):
+                raise ValueError("camera_matrix contains non-finite values")
+            # The runtime camera model is a zero-skew pinhole camera. Accepting
+            # unsupported matrix terms would silently load different
+            # intrinsics than the file says.
+            if (
+                abs(matrix[0, 1]) > 1e-6
+                or abs(matrix[1, 0]) > 1e-6
+                or abs(matrix[2, 0]) > 1e-9
+                or abs(matrix[2, 1]) > 1e-9
+                or abs(matrix[2, 2] - 1.0) > 1e-6
+            ):
+                raise ValueError(
+                    "camera_matrix is not a supported zero-skew pinhole model"
+                )
             fx, fy = float(matrix[0, 0]), float(matrix[1, 1])
             cx, cy = float(matrix[0, 2]), float(matrix[1, 2])
         else:
@@ -473,8 +522,16 @@ class CameraCalibrationStore:
             entry["saved_at"] = datetime.now(timezone.utc).isoformat(
                 timespec="seconds"
             )
+            previous = self._entries.get(key)
             self._entries[key] = entry
-            self._write_locked()
+            try:
+                self._write_locked()
+            except Exception:
+                if previous is None:
+                    self._entries.pop(key, None)
+                else:
+                    self._entries[key] = previous
+                raise
             self._parsed_models.clear()
             self._scaled_models.clear()
             self._revision += 1

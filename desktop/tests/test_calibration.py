@@ -8,6 +8,9 @@ import pytest
 from openvrcardboard.calibration import (
     CameraCalibrationStore,
     CameraModel,
+    _distort_normalized,
+    _distortion_coefficients,
+    _undistort_normalized,
     calibrate_camera_views,
     camera_model_for_config,
     camera_pose,
@@ -462,3 +465,74 @@ def test_distortion_projection_matches_opencv():
     projected, _ = cv2.projectPoints(points, rvec, tvec, model.matrix, distortion)
     for point, expected in zip(points, projected.reshape(-1, 2)):
         assert model.project(point) == pytest.approx(expected, abs=1e-8)
+
+
+def test_undistortion_returns_best_iterate_for_extreme_pixels():
+    # Strong barrel distortion folds over outside the image. The inverse must
+    # stay finite and never return an iterate worse than the input guess.
+    coefficients = _distortion_coefficients([-0.45, 0.2, 0.0, 0.0, -0.05])
+    for xd, yd in (
+        (2.0, 0.0),
+        (0.0, 2.0),
+        (3.5, -2.5),
+        (-4.0, 4.0),
+        (10.0, 0.5),
+    ):
+        x, y = _undistort_normalized(xd, yd, coefficients)
+        assert np.isfinite([x, y]).all()
+        fx, fy = _distort_normalized(x, y, coefficients)
+        assert np.isfinite([fx, fy]).all()
+        initial_fx, initial_fy = _distort_normalized(xd, yd, coefficients)
+        best_residual = max(abs(fx - xd), abs(fy - yd))
+        initial_residual = max(abs(initial_fx - xd), abs(initial_fy - yd))
+        assert best_residual <= initial_residual + 1e-9
+
+
+def test_calibration_store_failed_save_keeps_previous_entry_and_cache(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "phone_calibrations.json"
+    store = CameraCalibrationStore(path)
+    first = CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0)
+    store.save("phone:Rollback:0", first)
+    cached = store.get("phone:Rollback:0", 1280, 720)
+    revision = store.revision
+    assert cached is not None
+
+    def fail_write():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_write_locked", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        store.save(
+            "phone:Rollback:0",
+            CameraModel(1280, 720, 1200.0, 1200.0, 640.0, 360.0),
+        )
+    assert store.revision == revision
+    assert store.get("phone:Rollback:0", 1280, 720) is cached
+    reloaded = CameraCalibrationStore(path).get("phone:Rollback:0", 1280, 720)
+    assert reloaded is not None
+    assert reloaded.fx == pytest.approx(900.0)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        [[900.0, 0.5, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]],
+        [[900.0, 0.0, 640.0], [0.25, 900.0, 360.0], [0.0, 0.0, 1.0]],
+        [[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.1, 0.0, 1.0]],
+        [[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 2.0]],
+        [[900.0, 0.0, 640.0], [0.0, float("nan"), 360.0], [0.0, 0.0, 1.0]],
+    ],
+    ids=("skew", "lower-left", "bottom-left", "bottom-scale", "non-finite"),
+)
+def test_from_dict_rejects_unsupported_camera_matrix_terms(matrix):
+    with pytest.raises(ValueError, match="camera_matrix"):
+        CameraModel.from_dict(
+            {
+                "width": 1280,
+                "height": 720,
+                "camera_matrix": matrix,
+                "distortion_coefficients": [0.0] * 5,
+            }
+        )

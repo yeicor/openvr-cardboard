@@ -86,8 +86,8 @@ class OneEuroFilter:
 
         dt = timestamp - self._last_time
         if dt <= 0.0:
-            # Duplicate or out-of-order sample: do not let time run backwards.
-            self._last_raw = value
+            # Duplicate or out-of-order sample: hold without mutating state so
+            # the rejected value cannot contaminate the next derivative.
             return self._last_value
         if dt > 1.0:
             # Reacquisition after a long gap should not drag old state along.
@@ -198,11 +198,11 @@ class AdaptiveQuaternionFilter:
             self._last = q
             self._pending = None
             self._pending_count = 0
-            return q
+            return q.copy()
 
         dt = timestamp - self._last_time
         if dt <= 0.0:
-            return self._last
+            return self._last.copy()
         if dt > 1.0:
             self.reset()
             return self.filter(q, timestamp)
@@ -227,7 +227,7 @@ class AdaptiveQuaternionFilter:
                 self._last = q
                 self._pending = None
                 self._pending_count = 0
-            return self._last
+            return self._last.copy()
 
         self._pending = None
         self._pending_count = 0
@@ -240,11 +240,11 @@ class AdaptiveQuaternionFilter:
 
         self._last = slerp(self._last, q, alpha)
         self._last_time = timestamp
-        return self._last
+        return self._last.copy()
 
     @property
     def value(self) -> np.ndarray:
-        return self._last
+        return self._last.copy()
 
 
 class LandmarkSmoother:

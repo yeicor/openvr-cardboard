@@ -719,3 +719,23 @@ def test_set_process_noise_retunes_live_filter_without_resetting_state():
     tracked.set_process_noise(-5.0, 0.0)
     assert tracked.filter.linear_acceleration_noise == pytest.approx(1e-3)
     assert tracked.filter.angular_acceleration_noise == pytest.approx(1e-3)
+
+
+def test_status_samples_covariance_sigmas_once(monkeypatch):
+    tracked = tracker()
+    feed(tracked, np.arange(0.0, 0.2, 1.0 / 30.0), (0.0, 1.5, 0.0))
+    calls = []
+    original = tracking_state._covariance_sigmas
+
+    def counted(covariance):
+        calls.append(1)
+        return original(covariance)
+
+    monkeypatch.setattr(tracking_state, "_covariance_sigmas", counted)
+    status = tracked.status()
+    assert len(calls) == 1
+    position_sigma, orientation_sigma = original(tracked.filter.covariance)
+    assert status["position_sigma"] == pytest.approx(round(float(position_sigma), 4))
+    assert status["orientation_sigma_deg"] == pytest.approx(
+        round(math.degrees(orientation_sigma), 3)
+    )

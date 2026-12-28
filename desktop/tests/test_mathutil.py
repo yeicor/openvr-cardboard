@@ -33,6 +33,11 @@ def test_quaternion_identity_and_inverse():
     assert np.allclose(multiply(q, conjugate(q)), IDENTITY, atol=1e-9)
 
 
+def test_inverse_accepts_small_quaternions_that_normalize_accepts():
+    q = 1e-7 * normalize([0.1, 0.2, 0.3, 0.9])
+    assert np.allclose(multiply(q, inverse(q)), IDENTITY, atol=1e-9)
+
+
 def test_rotate_matches_matrix():
     q = from_euler_zyx_deg(35.0, -20.0, 12.0)
     vector = np.array([1.0, 2.0, 3.0])

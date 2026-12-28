@@ -25,12 +25,14 @@ from openvrcardboard.fusion import (
 from openvrcardboard.mathutil import (
     IDENTITY,
     angle_between,
+    conjugate,
     from_axis_angle,
     from_euler_zyx_deg,
     from_rotvec,
     multiply,
     normalize,
     to_euler_zyx_deg,
+    to_rotvec,
 )
 from openvrcardboard.protocol import Buttons, ControllerInput, DeviceId
 from openvrcardboard.tracking_state import ObjectPose, TrackingState
@@ -147,6 +149,22 @@ def test_one_euro_filter_tracks_steps_faster_with_high_cutoff():
     assert fast_value > slow_value
 
 
+def test_one_euro_filter_rejected_duplicate_timestamp_does_not_poison_history():
+    baseline = OneEuroFilter(1.0, 5.0)
+    with_duplicate = OneEuroFilter(1.0, 5.0)
+    for index in range(40):
+        stamp = index * 0.01
+        baseline.filter(0.0, stamp)
+        with_duplicate.filter(0.0, stamp)
+    # A same-timestamp outlier must be ignored completely, including its raw
+    # value, so it cannot inflate the next derivative and cutoff.
+    held = with_duplicate.filter(100.0, 39 * 0.01)
+    assert held == pytest.approx(0.0)
+    expected = baseline.filter(1.0, 0.4)
+    actual = with_duplicate.filter(1.0, 0.4)
+    assert actual == pytest.approx(expected)
+
+
 def test_one_euro_vec3_filters_each_axis():
     filter_ = OneEuroVec3(10.0, 0.0)
     for index in range(5):
@@ -175,6 +193,22 @@ def test_one_euro_vec3_holds_nonfinite_axes_without_corrupting_others():
     resumed = filter_.filter((2.0, 5.0, 4.0), 0.03)
     assert 2.0 < resumed[1] < 5.0
     assert resumed[1] > result[1]
+
+
+def test_adaptive_quaternion_filter_held_results_do_not_alias_state():
+    filter_ = AdaptiveQuaternionFilter(5.0, 0.1)
+    target = from_euler_zyx_deg(30.0, 20.0, 10.0)
+    filter_.filter(target, 0.0)
+    held = filter_.filter(target, 0.0)
+    held[:] = 0.0
+    assert angle_between(filter_.value, target) < 1e-6
+    assert angle_between(filter_.filter(target, 0.01), target) < math.radians(0.5)
+
+    flipped = multiply(from_axis_angle((0.0, 1.0, 0.0), math.pi), target)
+    glitch = filter_.filter(flipped, 0.02)
+    glitch[:] = 0.0
+    recovered = filter_.filter(target, 0.03)
+    assert angle_between(recovered, target) < math.radians(0.5)
 
 
 def test_adaptive_quaternion_filter_preserves_orientation():
@@ -262,6 +296,19 @@ def test_pose_smoother_derives_world_angular_velocity():
     assert result.angular_velocity[1] == pytest.approx(math.pi, abs=0.1)
     assert abs(result.angular_velocity[0]) < 0.1
     assert abs(result.angular_velocity[2]) < 0.1
+
+
+def test_pose_smoother_computes_world_angular_velocity_without_frame_error():
+    smoother = PoseSmoother(10.0, 0.0, 0.0, 0.0)
+    previous = from_axis_angle((0.0, 1.0, 0.0), math.pi / 2.0)
+    local_step = from_axis_angle((1.0, 0.0, 0.0), math.radians(30.0))
+    current = multiply(previous, local_step)
+    smoother.update(make_pose(rotation=previous, timestamp=10.0), 10.0)
+    result = smoother.update(
+        make_pose(rotation=current, timestamp=10.01), 10.01
+    )
+    expected = to_rotvec(multiply(current, conjugate(previous))) / 0.01
+    assert result.angular_velocity == pytest.approx(expected, abs=1e-6)
 
 
 def test_pose_smoother_restarts_after_long_gap():
@@ -410,6 +457,23 @@ def test_phone_estimator_marks_stale_pose_invalid():
     assert not pose.valid
 
 
+def test_phone_estimator_stale_pose_does_not_extrapolate_once():
+    estimator = PhonePoseEstimator(
+        recenter_on_start=True, max_prediction_ms=100, timeout_s=1.0
+    )
+    estimator.update(
+        phone_sample(world_yaw_phone_quaternion(0.0), gyroscope=(0.0, 0.0, 2.0)),
+        now=10.0,
+    )
+    first = estimator.pose(now=10.13)
+    second = estimator.pose(now=10.2)
+    assert first is not None and second is not None
+    assert not first.valid
+    assert angle_between(first.rotation, IDENTITY) < 1e-9
+    assert angle_between(second.rotation, first.rotation) < 1e-9
+    assert np.linalg.norm(first.angular_velocity) == pytest.approx(0.0)
+
+
 def test_phone_estimator_align_to_places_current_heading():
     estimator = PhonePoseEstimator(recenter_on_start=True)
     estimator.update(phone_sample(world_yaw_phone_quaternion(10.0)), now=10.0)
@@ -429,6 +493,31 @@ def test_phone_estimator_marker_alignment_blends_yaw_only():
     # The phone's gravity-aligned pitch and roll survive the yaw correction.
     assert pitch == pytest.approx(0.0, abs=0.5)
     assert roll == pytest.approx(0.0, abs=0.5)
+
+
+def test_phone_estimator_marker_alignment_ignores_duplicate_timestamp():
+    estimator = PhonePoseEstimator(
+        recenter_on_start=True, marker_blend_tau_s=0.5
+    )
+    estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.0)
+    first = estimator.align_to_marker_orientation(
+        from_euler_zyx_deg(40.0, 0.0, 0.0), now=10.01
+    )
+    duplicate = estimator.align_to_marker_orientation(
+        from_euler_zyx_deg(80.0, 0.0, 0.0), now=10.01
+    )
+    assert first is not None and duplicate is not None
+    assert to_euler_zyx_deg(duplicate)[0] == pytest.approx(
+        to_euler_zyx_deg(first)[0], abs=0.1
+    )
+    # Backward timestamps must not move the blend clock backwards either.
+    backward = estimator.align_to_marker_orientation(
+        from_euler_zyx_deg(80.0, 0.0, 0.0), now=10.005
+    )
+    assert backward is not None
+    assert to_euler_zyx_deg(backward)[0] == pytest.approx(
+        to_euler_zyx_deg(first)[0], abs=0.1
+    )
 
 
 def test_phone_estimator_marker_alignment_predicts_between_samples():
@@ -637,6 +726,25 @@ def test_composer_uses_board_filter_output_without_extra_smoothing():
     assert frame.sources["hmd"] == "markers"
     assert frame.hmd is not None
     assert frame.hmd.position == pytest.approx([0.1, 1.6, -0.4])
+
+
+def test_composer_phone_hmd_mode_does_not_advance_board_smoothers():
+    config = TrackingConfig(markers_enabled=True, body_enabled=False)
+    config.hmd_source = "phone"
+    config.marker_output_smoothing_hz = 4.0
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.tracked_objects[0] = make_tracked_object((0.1, 1.6, -0.4), 10.0)
+    snapshot.phone_pose = make_pose(
+        position=(0.0, 1.65, 0.0),
+        rotation=from_euler_zyx_deg(25.0, 0.0, 0.0),
+        timestamp=10.0,
+        orientation_only=True,
+        source="phone",
+    )
+    frame = composer.update(snapshot, now=10.01)
+    assert frame.sources["hmd"] == "phone"
+    assert composer._board_smoothers == {}
 
 
 def test_composer_optional_board_output_smoothing_softens_a_step():

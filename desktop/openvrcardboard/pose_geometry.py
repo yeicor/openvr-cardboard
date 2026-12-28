@@ -14,7 +14,7 @@ from typing import Iterable, Optional
 
 import numpy as np
 
-from .calibration import CameraModel, optical_point_to_play, optical_pose_to_play
+from .calibration import CameraModel, camera_optical_to_play, optical_point_to_play
 from .mathutil import (
     clamp,
     from_matrix,
@@ -164,8 +164,14 @@ def _pixels(landmarks: np.ndarray, width: int, height: int) -> np.ndarray:
     if points.ndim != 2 or points.shape[0] < 2:
         raise ValueError("landmarks must be an N x 2 array")
     points = points[:, :2].copy()
-    if points.max(initial=0.0) <= 1.5 and points.min(initial=0.0) >= -0.5:
-        # MediaPipe normalised landmarks.
+    finite = points[np.isfinite(points)]
+    if (
+        finite.size
+        and finite.max() <= 1.5
+        and finite.min() >= -0.5
+    ):
+        # MediaPipe normalised landmarks. Missing (NaN) points must not hide
+        # the normalised range check from the remaining finite coordinates.
         points[:, 0] *= max(1, width)
         points[:, 1] *= max(1, height)
     return points
@@ -196,7 +202,7 @@ def _orthonormal(forward: np.ndarray, across: np.ndarray):
 def normalize_vector(value) -> np.ndarray:
     vector = np.asarray(value, dtype=np.float64).reshape(3)
     length = float(np.linalg.norm(vector))
-    if length < 1e-12:
+    if not math.isfinite(length) or length < 1e-12:
         return np.array([0.0, 0.0, 1.0], dtype=np.float64)
     return vector / length
 
@@ -350,8 +356,6 @@ def hand_pose_from_landmarks(
         [wrist, index_mcp, optical(HAND_MIDDLE_MCP), optical(HAND_RING_MCP), pinky_mcp],
         axis=0,
     )
-    position = optical_point_to_play(camera_position, camera_rotation, centre)
-
     forward_optical, across_optical, _ = _orthonormal(
         index_mcp - wrist, index_mcp - pinky_mcp
     )
@@ -365,7 +369,7 @@ def hand_pose_from_landmarks(
     x_axis = normalize_vector(np.cross(y_axis, z_axis))
     optical_rotation = _basis_rotation(x_axis, y_axis, z_axis)
 
-    _, rotation = optical_pose_to_play(
+    position, rotation = camera_optical_to_play(
         camera_position, camera_rotation, centre, optical_rotation
     )
     if not np.all(np.isfinite(position)) or not np.all(np.isfinite(rotation)):
@@ -558,8 +562,16 @@ def body_pose_from_landmarks(
             float(pixels[index, 0]), float(pixels[index, 1]), depth
         )
 
+    play_cache: dict[int, np.ndarray] = {}
+
     def play(index: int) -> np.ndarray:
-        return optical_point_to_play(camera_position, camera_rotation, optical(index))
+        cached = play_cache.get(index)
+        if cached is None:
+            cached = optical_point_to_play(
+                camera_position, camera_rotation, optical(index)
+            )
+            play_cache[index] = cached
+        return cached
 
     def visible(*indices: int) -> bool:
         if not _visibility_ok(visibility, indices, min_visibility):
@@ -600,24 +612,28 @@ def body_pose_from_landmarks(
     def scaled(point: np.ndarray) -> np.ndarray:
         return anchor + (point - anchor) * scale + offset
 
-    candidates = {
-        "hips": (hips_mid, (POSE_LEFT_HIP, POSE_RIGHT_HIP)),
-        "chest": (shoulder_mid, (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)),
-        "left_foot": (play(POSE_LEFT_ANKLE), (POSE_LEFT_ANKLE,)),
-        "right_foot": (play(POSE_RIGHT_ANKLE), (POSE_RIGHT_ANKLE,)),
-        "left_shoulder": (play(POSE_LEFT_SHOULDER), (POSE_LEFT_SHOULDER,)),
-        "right_shoulder": (play(POSE_RIGHT_SHOULDER), (POSE_RIGHT_SHOULDER,)),
-        "left_hand": (play(POSE_LEFT_WRIST), (POSE_LEFT_WRIST,)),
-        "right_hand": (play(POSE_RIGHT_WRIST), (POSE_RIGHT_WRIST,)),
-        "left_knee": (play(POSE_LEFT_KNEE), (POSE_LEFT_KNEE,)),
-        "right_knee": (play(POSE_RIGHT_KNEE), (POSE_RIGHT_KNEE,)),
-        "head": (play(0), (0,)),
-    }
+    candidate_specs = (
+        ("hips", None, (POSE_LEFT_HIP, POSE_RIGHT_HIP)),
+        ("chest", None, (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)),
+        ("left_foot", POSE_LEFT_ANKLE, (POSE_LEFT_ANKLE,)),
+        ("right_foot", POSE_RIGHT_ANKLE, (POSE_RIGHT_ANKLE,)),
+        ("left_shoulder", POSE_LEFT_SHOULDER, (POSE_LEFT_SHOULDER,)),
+        ("right_shoulder", POSE_RIGHT_SHOULDER, (POSE_RIGHT_SHOULDER,)),
+        ("left_hand", POSE_LEFT_WRIST, (POSE_LEFT_WRIST,)),
+        ("right_hand", POSE_RIGHT_WRIST, (POSE_RIGHT_WRIST,)),
+        ("left_knee", POSE_LEFT_KNEE, (POSE_LEFT_KNEE,)),
+        ("right_knee", POSE_RIGHT_KNEE, (POSE_RIGHT_KNEE,)),
+        ("head", 0, (0,)),
+    )
     accepted = body_joint_names(roles)
     joints: dict[str, np.ndarray] = {}
-    for role, (point, required) in candidates.items():
+    for role, index, required in candidate_specs:
         if accepted is not None and role not in accepted:
             continue
+        if index is None:
+            point = hips_mid if role == "hips" else shoulder_mid
+        else:
+            point = play(index)
         if point is None or not finite_point(point):
             continue
         if not visible(*required):

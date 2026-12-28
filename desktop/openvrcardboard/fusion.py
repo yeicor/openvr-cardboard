@@ -249,9 +249,14 @@ class PoseSmoother:
         filtered_rotation = self.rotation_filter.filter(rotation, stamp)
 
         velocity = (filtered_position - self._last_position) / dt
-        local_angular = to_rotvec(multiply(conjugate(self._last_rotation), filtered_rotation)) / dt
         # The wire format carries angular velocity in the tracking frame.
-        angular_velocity = rotate(filtered_rotation, local_angular)
+        # Compute the world-frame increment directly from the old and new
+        # orientations; rotating a body-frame increment by the new orientation
+        # introduces error on large per-step corrections.
+        angular_velocity = (
+            to_rotvec(multiply(filtered_rotation, conjugate(self._last_rotation)))
+            / dt
+        )
 
         result = pose.copy()
         result.position = filtered_position
@@ -796,14 +801,20 @@ class PoseComposer:
 
         marker = None
         marker_filtered = False
-        if self.tracking.markers_enabled:
+        if self.tracking.markers_enabled and mode in ("auto", "markers"):
             marker, marker_filtered = self._marker_pose(
                 snapshot, self.tracking.hmd_marker_id, now
             )
         body = None
         if self.tracking.body_enabled and mode in ("auto", "body"):
             body = self._fresh_body(snapshot, ("head", "hmd", "neck", "nose"), now)
-        phone = snapshot.phone_pose if pose_is_fresh(snapshot.phone_pose, now, self.max_age) else None
+        phone = None
+        if mode in ("auto", "phone"):
+            phone = (
+                snapshot.phone_pose
+                if pose_is_fresh(snapshot.phone_pose, now, self.max_age)
+                else None
+            )
 
         pose: Optional[Pose] = None
         source = ""
@@ -1104,6 +1115,7 @@ class PhonePoseEstimator:
         self._reference_base: Optional[np.ndarray] = None
         self._marker_correction = IDENTITY.copy()
         self._marker_update_time = 0.0
+        self._marker_initialized = False
         self._recenter_pending = self.recenter_on_start
         self._last_sample: Optional[PhoneSample] = None
         self._last_q_screen: Optional[np.ndarray] = None
@@ -1133,6 +1145,7 @@ class PhonePoseEstimator:
         self._reference_base = self._reference.copy()
         self._marker_correction = IDENTITY.copy()
         self._marker_update_time = 0.0
+        self._marker_initialized = False
         self._recenter_pending = False
         stamp = time.monotonic() if now is None else float(now)
         if not math.isfinite(stamp):
@@ -1158,6 +1171,7 @@ class PhonePoseEstimator:
         self._reference_base = self._reference.copy()
         self._marker_correction = IDENTITY.copy()
         self._marker_update_time = 0.0
+        self._marker_initialized = False
         self._recenter_pending = False
         stamp = time.monotonic() if now is None else float(now)
         if not math.isfinite(stamp):
@@ -1199,16 +1213,26 @@ class PhonePoseEstimator:
 
         if self.marker_blend_tau_s <= 1e-6:
             self._marker_correction = target
+            self._marker_initialized = True
+            self._marker_update_time = stamp
         else:
             dt = stamp - self._marker_update_time
-            if self._marker_update_time <= 0.0 or dt <= 0.0 or dt > 1.0:
+            if not self._marker_initialized:
+                alpha = 1.0
+            elif dt <= 0.0:
+                # Duplicate or backward timestamp: keep the existing correction
+                # instead of snapping the whole marker residual at once.
+                alpha = 0.0
+            elif dt > 1.0:
                 alpha = 1.0
             else:
                 alpha = 1.0 - math.exp(-dt / self.marker_blend_tau_s)
             self._marker_correction = yaw_only(
                 slerp(self._marker_correction, target, max(0.0, min(1.0, alpha)))
             )
-        self._marker_update_time = stamp
+            if not self._marker_initialized or dt > 0.0:
+                self._marker_update_time = stamp
+            self._marker_initialized = True
         self._reference = normalize(
             multiply(base, conjugate(self._marker_correction))
         )
@@ -1255,6 +1279,7 @@ class PhonePoseEstimator:
             self._reference_base = self._reference.copy()
             self._marker_correction = IDENTITY.copy()
             self._marker_update_time = 0.0
+            self._marker_initialized = False
             self._recenter_pending = False
 
         q_relative = (
@@ -1317,13 +1342,18 @@ class PhonePoseEstimator:
         if not math.isfinite(now):
             now = time.monotonic()
         age = max(0.0, now - self._base_timestamp)
-        horizon = min(age, self.max_prediction_s)
-        rotation = self._predict(self._base_rotation, self._body_angular_velocity, horizon)
         stale = age > self.valid_age_s
         if stale:
+            # Do not extrapolate stale gyro data even on the first stale call.
             # A frozen orientation with a live gyro vector makes the driver
             # keep rotating a pose that no longer receives samples.
+            rotation = self._base_rotation.copy()
             self._body_angular_velocity = np.zeros(3, dtype=np.float64)
+        else:
+            horizon = min(age, self.max_prediction_s)
+            rotation = self._predict(
+                self._base_rotation, self._body_angular_velocity, horizon
+            )
         valid = age <= self.timeout_s and not stale
         pose = self._build_pose(rotation, now, valid=valid)
         if stale:

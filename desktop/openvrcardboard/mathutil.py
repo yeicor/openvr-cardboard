@@ -54,7 +54,7 @@ def inverse(q) -> np.ndarray:
     z = float(raw[2])
     w = float(raw[3])
     length_sq = x * x + y * y + z * z + w * w
-    if not math.isfinite(length_sq) or length_sq < _EPS:
+    if not math.isfinite(length_sq) or length_sq < _EPS * _EPS:
         return IDENTITY.copy()
     inv = 1.0 / length_sq
     return np.array([-x * inv, -y * inv, -z * inv, w * inv], dtype=np.float64)

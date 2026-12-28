@@ -56,6 +56,7 @@ _BACKPRESSURE_PREVIEW_INTERVAL_S = 0.1
 # Smooth capture-to-tracking latency so one delayed frame cannot swing the
 # driver prediction horizon; the first sample is used directly.
 _CAPTURE_AGE_EMA_ALPHA = 0.2
+_UNSET = object()
 
 
 def _downscale_preview(cv2, image, target_width: int, target_height: int):
@@ -211,6 +212,8 @@ class _InferenceWorker:
         self._results: Optional[
             tuple[float, dict, Optional[BodyObservation], Optional[CameraModel]]
         ] = None
+        self._published_hands: Any = _UNSET
+        self._published_body: Any = _UNSET
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._lifecycle_lock = threading.RLock()
@@ -226,6 +229,8 @@ class _InferenceWorker:
                 self._job = None
                 self._results = None
                 self.inference_ms = 0.0
+            self._published_hands = _UNSET
+            self._published_body = _UNSET
             thread = threading.Thread(
                 target=self._loop, name="openvrcardboard-mediapipe", daemon=True
             )
@@ -368,14 +373,23 @@ class _InferenceWorker:
                         rgb=inference_rgb,
                         model=model,
                     )
-                    # A throttled MediaPipe result still describes the frame
-                    # it was inferred from.  Publishing it with the camera
-                    # timestamp would make a stale pose look fresh.
-                    hand_time = max(
-                        (observation.timestamp for observation in hands.values()),
-                        default=timestamp,
-                    )
-                    self.state.set_hands(hands, hand_time)
+                    # A throttled MediaPipe result is the exact same cached
+                    # mapping every frame until the next inference runs.  It
+                    # has already been published with its own timestamp, so
+                    # republishing it would only copy the state and relock it.
+                    if hands is not self._published_hands:
+                        # A throttled MediaPipe result still describes the
+                        # frame it was inferred from.  Publishing it with the
+                        # camera timestamp would make a stale pose look fresh.
+                        hand_time = max(
+                            (
+                                observation.timestamp
+                                for observation in hands.values()
+                            ),
+                            default=timestamp,
+                        )
+                        self.state.set_hands(hands, hand_time)
+                        self._published_hands = hands
                 except Exception as exc:
                     LOGGER.debug("hand tracking failed: %s", exc)
             if self.body is not None:
@@ -387,12 +401,14 @@ class _InferenceWorker:
                         rgb=inference_rgb,
                         model=model,
                     )
-                    body_time = (
-                        body.timestamp
-                        if body is not None and body.timestamp > 0.0
-                        else timestamp
-                    )
-                    self.state.set_body(body, body_time)
+                    if body is not self._published_body:
+                        body_time = (
+                            body.timestamp
+                            if body is not None and body.timestamp > 0.0
+                            else timestamp
+                        )
+                        self.state.set_body(body, body_time)
+                        self._published_body = body
                 except Exception as exc:
                     LOGGER.debug("body tracking failed: %s", exc)
             elapsed_ms = (time.perf_counter() - started) * 1000.0

@@ -9,6 +9,7 @@ from openvrcardboard.calibration import CameraModel, camera_pose
 from openvrcardboard.config import CameraConfig
 from openvrcardboard.filters import LandmarkSmoother
 from openvrcardboard.mathutil import rotate
+from openvrcardboard.pose_geometry import normalize_vector
 from openvrcardboard.pose_tracking import (
     HAND_CONNECTIONS,
     BodyTracker,
@@ -649,3 +650,74 @@ def test_pose_overlays_skip_missing_landmarks(camera, monkeypatch):
     for line in drawing.lines:
         for point in line[:2]:
             assert all(abs(value) < 100000 for value in point)
+
+
+def test_normalised_landmarks_with_missing_fingertip_still_scale(camera):
+    model, position, rotation = camera
+    pixels = make_hand()
+    pixels[8] = np.nan
+    pixel_observation = hand_pose_from_landmarks(
+        pixels, model, position, rotation, side="right"
+    )
+    normalised = pixels / np.array([model.width, model.height], dtype=np.float64)
+    normalised_observation = hand_pose_from_landmarks(
+        normalised, model, position, rotation, side="right"
+    )
+    assert pixel_observation is not None and normalised_observation is not None
+    assert normalised_observation.position == pytest.approx(
+        pixel_observation.position, abs=1e-9
+    )
+    assert normalised_observation.rotation == pytest.approx(
+        pixel_observation.rotation, abs=1e-9
+    )
+    assert np.isnan(normalised_observation.landmarks[8]).all()
+    assert normalised_observation.landmarks[0] == pytest.approx(
+        pixel_observation.landmarks[0], abs=1e-9
+    )
+
+
+def test_normalize_vector_rejects_non_finite_vectors():
+    for value in (
+        (float("nan"), 0.0, 1.0),
+        (float("inf"), 0.0, 1.0),
+        (float("-inf"), float("nan"), 0.0),
+    ):
+        vector = normalize_vector(value)
+        assert np.isfinite(vector).all()
+        assert np.linalg.norm(vector) == pytest.approx(1.0)
+
+
+def test_body_pose_unprojects_each_needed_landmark_once(camera, monkeypatch):
+    model, position, rotation = camera
+    original = CameraModel.unproject
+    calls = []
+
+    def counted(self, u, v, depth):
+        calls.append((u, v, depth))
+        return original(self, u, v, depth)
+
+    monkeypatch.setattr(CameraModel, "unproject", counted)
+    observation = body_pose_from_landmarks(make_body(), model, position, rotation)
+    assert observation is not None
+    assert len(calls) == 15
+
+
+def test_hand_pose_converts_camera_frame_once(camera, monkeypatch):
+    import openvrcardboard.calibration as calibration
+    import openvrcardboard.pose_geometry as pose_geometry
+
+    model, position, rotation = camera
+    calls = []
+    original = calibration.camera_optical_to_play
+
+    def counted(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(pose_geometry, "camera_optical_to_play", counted)
+    monkeypatch.setattr(calibration, "camera_optical_to_play", counted)
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, side="right"
+    )
+    assert observation is not None
+    assert len(calls) == 1

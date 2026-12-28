@@ -474,3 +474,44 @@ def test_receiver_bounds_tcp_clients_and_accepts_after_disconnect():
         if second is not None:
             second.close()
         receiver.stop()
+
+
+def test_rejected_duplicate_packet_does_not_mutate_clock_window_or_state():
+    receiver = PhoneImuReceiver(port=0)
+    address = ("10.0.0.2", 1000)
+    try:
+        assert feed(receiver, 5, 2.0, phone_time=10.0, address=address)
+        before = receiver.stats(now=2.05)
+        # Same sequence with a wildly different timestamp would reset the
+        # clock window if it were applied before sequence validation.
+        assert not receiver.handle_datagram(
+            valid_imu(5, timestamp=50.0), address, now=2.05
+        )
+        after = receiver.stats(now=2.05)
+        assert after.clock_offset_ms == pytest.approx(before.clock_offset_ms)
+        assert after.last_sequence == before.last_sequence == 5
+        assert after.last_seen == pytest.approx(before.last_seen)
+        assert feed(receiver, 6, 2.1, phone_time=10.1, address=address)
+        sample = receiver.latest()
+        assert sample.sequence == 6
+        assert sample.timestamp == pytest.approx(2.1)
+    finally:
+        receiver.stop()
+
+
+def test_prospective_clock_offset_matches_bounded_deque_without_copy():
+    receiver = PhoneImuReceiver(port=0)
+    try:
+        candidates = receiver._clock_candidates
+        assert candidates.maxlen == 256
+        for index in range(256):
+            candidates.append(float(index))
+        # Appending 255 to a full window drops the oldest entry (0), so the
+        # prospective minimum is 1 rather than the stale minimum 0.
+        assert receiver._prospective_clock_offset(255.0) == pytest.approx(1.0)
+        assert len(candidates) == 256
+        assert candidates[0] == pytest.approx(0.0)
+        candidates.pop()
+        assert receiver._prospective_clock_offset(0.5) == pytest.approx(0.0)
+    finally:
+        receiver.stop()
