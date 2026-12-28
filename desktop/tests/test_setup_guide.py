@@ -652,6 +652,60 @@ def test_runtime_setup_report_is_cached_and_invalidated(tmp_path, monkeypatch):
         runtime.stop()
 
 
+def test_evaluate_setup_ignores_non_finite_status_values(tmp_path):
+    config = _quiet_config()
+    config.phone.video_enabled = True
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=True,
+        video=types.SimpleNamespace(running=True),
+        pairing_store=None,
+        discovery=types.SimpleNamespace(running=True),
+        phone_camera=None,
+        phone_calibrations=None,
+        gamepads=None,
+    )
+    status = _Status(
+        phone_address="192.168.1.20",
+        phone_last_seen=float("inf"),
+        phone_rate_hz=float("nan"),
+        video_clients=1,
+        video_fps=float("nan"),
+    )
+    tracking = {
+        "running": True,
+        "camera": {
+            "opened": True,
+            "source": "webcam",
+            "width": 1280,
+            "height": 720,
+            "fps": float("nan"),
+        },
+    }
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        base_dir=tmp_path,
+        status=status,
+        tracking=tracking,
+        check_integration=False,
+        validation_warnings=[],
+    )
+    camera = report.item("camera")
+    assert camera is not None and camera.state == SETUP_STATE_OK
+    assert "nan" not in camera.summary.lower()
+    assert "NaN" not in camera.summary
+    phone = report.item("phone")
+    assert phone is not None
+    assert "not connected" in phone.summary.lower() or "no phone" in phone.summary.lower()
+    assert "inf" not in phone.summary.lower()
+    video = report.item("phone_video")
+    assert video is not None
+    assert "0.0 fps" in video.summary
+    assert "nan" not in video.summary.lower()
+
+
 def test_evaluate_setup_treats_calibration_directory_as_missing(tmp_path):
     config = _quiet_config()
     config.camera.source = "webcam"

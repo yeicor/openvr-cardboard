@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import math
 import sys
 import time
 from dataclasses import dataclass, field
@@ -100,6 +101,14 @@ class SetupReport:
             "warnings": list(self.warnings),
             "items": [item.to_dict() for item in self.items],
         }
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def _safe_status(runtime, status, tracking):
@@ -277,7 +286,7 @@ def evaluate_setup(
             detail = f"{source}"
             if resolution:
                 detail += f" · {resolution}"
-            fps = float(camera_info.get("fps") or 0.0)
+            fps = _finite_float(camera_info.get("fps"))
             if fps:
                 detail += f" · {fps:.1f} fps"
             camera_item = SetupItem(
@@ -560,8 +569,8 @@ def evaluate_setup(
             except Exception:
                 paired_count = 0
     phone_address = str(getattr(status, "phone_address", "") or "")
-    phone_last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
-    phone_rate = float(getattr(status, "phone_rate_hz", 0.0) or 0.0)
+    phone_last_seen = _finite_float(getattr(status, "phone_last_seen", 0.0))
+    phone_rate = _finite_float(getattr(status, "phone_rate_hz", 0.0))
     phone_connected = bool(phone_address) and (
         phone_last_seen > 0.0 and (time.monotonic() - phone_last_seen) <= 3.0
     )
@@ -634,7 +643,7 @@ def evaluate_setup(
         video = getattr(runtime, "video", None)
         video_running = bool(video is not None and getattr(video, "running", False))
         video_error = str(getattr(status, "video_last_error", "") or "")
-        video_clients = int(getattr(status, "video_clients", 0) or 0)
+        video_clients = int(_finite_float(getattr(status, "video_clients", 0)))
         if video_error:
             video_item = SetupItem(
                 id="phone_video",
@@ -652,7 +661,7 @@ def evaluate_setup(
                 title="Phone stereo video",
                 state=SETUP_STATE_OK,
                 summary=f"Streaming to {video_clients} phone(s) · "
-                f"{float(getattr(status, 'video_fps', 0.0) or 0.0):.1f} fps",
+                f"{_finite_float(getattr(status, 'video_fps', 0.0)):.1f} fps",
                 action="toggle_video",
                 action_label="Stop phone video",
             )

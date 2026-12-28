@@ -121,6 +121,38 @@ def test_phone_connection_rejects_non_finite_timestamps():
     )
 
 
+def test_summaries_ignore_non_finite_numeric_status_values():
+    now = time.monotonic()
+    camera = camera_summary(
+        {
+            "running": True,
+            "camera": {
+                "opened": True,
+                "source": "webcam",
+                "width": float("inf"),
+                "height": "bad",
+                "fps": float("nan"),
+                "dropped_frames": float("nan"),
+            },
+        }
+    )
+    assert camera.value == "0 fps"
+    assert "nan" not in camera.detail.lower()
+    assert "inf" not in camera.detail.lower()
+
+    phone = phone_summary(
+        _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=float("inf"),
+            phone_accurate=True,
+        )
+    )
+    assert phone.value == "0 Hz"
+    assert "inf" not in phone.value.lower()
+    assert phone.tone == "warn"
+
+
 def test_phone_summary_marks_low_rate_or_accuracy_as_warning():
     now = time.monotonic()
     accurate = phone_summary(
