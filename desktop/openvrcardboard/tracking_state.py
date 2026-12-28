@@ -51,6 +51,27 @@ LOGGER = logging.getLogger(__name__)
 # four strided slice updates while matching the dense reference to round-off.
 _PROPAGATION_EYE = np.eye(12, dtype=np.float64)
 
+# The user-facing smoothness presets are relative controls whose Balanced
+# anchor (1.0 / 2.0) was tuned around a slow moving filter.  Moving board
+# measurements need higher acceleration process noise to follow real motion
+# without lagging behind the raw solve; applying a calibration gain keeps the
+# persisted configuration and preset round-tripping unchanged.
+_TRACKED_NOISE_GAIN = 10.0
+
+# Motion detection for the adaptive noise schedule uses a smoothed derivative
+# of accepted measurement positions instead of the filter's instantaneous
+# velocity.  A high-noise moving filter has a noisy velocity estimate, which
+# would otherwise keep even a stationary target on the high-noise branch and
+# defeat the static jitter floor.  Position smoothing separates real board
+# motion from millimetre measurement jitter.
+_MOTION_POSITION_TAU_S = 0.20
+_MOTION_SPEED_TAU_S = 0.08
+_MOTION_STATIONARY_SPEED_M_S = 0.03
+_MOTION_MOVING_SPEED_M_S = 0.12
+_MOTION_ANGULAR_TAU_S = 0.08
+_MOTION_STATIONARY_ANGULAR_RAD_S = 0.15
+_MOTION_MOVING_ANGULAR_RAD_S = 1.0
+
 
 class TrackingState(str, Enum):
     """Per-board tracking states exposed to the UI and diagnostics."""
@@ -153,11 +174,14 @@ class ObjectMeasurement:
 
     def __post_init__(self) -> None:
         valid = True
+        position_input = self.position
+        raw_position_input = self.raw_position
         self.position = np.asarray(self.position, dtype=np.float64).reshape(3)
         if not np.all(np.isfinite(self.position)):
             valid = False
+        rotation_input = self.rotation
         try:
-            raw_rotation = np.asarray(self.rotation, dtype=np.float64).reshape(4)
+            raw_rotation = np.asarray(rotation_input, dtype=np.float64).reshape(4)
         except (TypeError, ValueError):
             raw_rotation = None
         if (
@@ -203,9 +227,21 @@ class ObjectMeasurement:
         self.primary_marker_side_px = max(0.0, float(self.primary_marker_side_px))
         self.primary_marker_fraction = max(0.0, float(self.primary_marker_fraction))
         if self.raw_position is not None:
-            self.raw_position = np.asarray(self.raw_position, dtype=np.float64).reshape(3)
+            if raw_position_input is position_input:
+                self.raw_position = self.position
+            else:
+                self.raw_position = np.asarray(
+                    self.raw_position, dtype=np.float64
+                ).reshape(3)
         if self.raw_rotation is not None:
-            self.raw_rotation = normalize(self.raw_rotation)
+            if self.raw_rotation is rotation_input:
+                # Callers that pass the same already-validated array for both
+                # fields (the hot tracking path does) must not normalise twice.
+                self.raw_rotation = (
+                    self.rotation if valid else normalize(self.raw_rotation)
+                )
+            else:
+                self.raw_rotation = normalize(self.raw_rotation)
         self.valid = valid
 
     @property
@@ -285,9 +321,11 @@ class _ErrorStateEkf:
         max_prediction_s: float = 1.0,
         adaptive_noise: bool = True,
         static_noise_scale: float = 0.2,
+        noise_gain: float = 1.0,
     ):
         self.linear_acceleration_noise = max(1e-3, float(linear_acceleration_noise))
         self.angular_acceleration_noise = max(1e-3, float(angular_acceleration_noise))
+        self.noise_gain = max(1e-3, float(noise_gain))
         self.acceleration_tau_s = max(0.01, float(acceleration_tau_s))
         self.acceleration_clamp = max(0.1, float(acceleration_clamp))
         self.angular_acceleration_clamp = max(0.1, float(angular_acceleration_clamp))
@@ -378,6 +416,14 @@ class _ErrorStateEkf:
     # ------------------------------------------------------------------
     # Prediction
     # ------------------------------------------------------------------
+    def _motion_amount(self, speed_m_s: float) -> float:
+        """Smoothstep ramp from stationary (0) to moving (1) speed."""
+        span = max(1e-6, self.moving_speed_m_s - self.stationary_speed_m_s)
+        amount = clamp(
+            (float(speed_m_s) - self.stationary_speed_m_s) / span, 0.0, 1.0
+        )
+        return amount * amount * (3.0 - 2.0 * amount)
+
     def _linear_noise_scale(self, speed_m_s: float) -> float:
         """Process-noise scale for the current linear speed.
 
@@ -388,12 +434,36 @@ class _ErrorStateEkf:
         """
         if not self.adaptive_noise or self.static_noise_scale >= 1.0:
             return 1.0
-        span = max(1e-6, self.moving_speed_m_s - self.stationary_speed_m_s)
-        amount = clamp(
-            (float(speed_m_s) - self.stationary_speed_m_s) / span, 0.0, 1.0
-        )
-        amount = amount * amount * (3.0 - 2.0 * amount)
+        amount = self._motion_amount(speed_m_s)
         return self.static_noise_scale + (1.0 - self.static_noise_scale) * amount
+
+    def _propagation_noise_scales(self, speed_m_s: float) -> tuple[float, float]:
+        """Effective translation/rotation process-noise multipliers.
+
+        The calibrated gain only expands the moving-noise ceiling; the
+        configured static-noise floor stays unchanged so stationary poses keep
+        their low jitter.  Rotation noise follows the same motion ramp instead
+        of staying constant at rest, which removes orientation lag while
+        moving without amplifying static rotation jitter.
+        """
+        gain = self.noise_gain
+        if not self.adaptive_noise or self.static_noise_scale >= 1.0:
+            return gain, gain
+        amount = self._motion_amount(speed_m_s)
+        step = (gain - self.static_noise_scale) * amount
+        return self.static_noise_scale + step, self.static_noise_scale + step
+
+    def _native_noise_config(self) -> tuple[float, float, bool, float]:
+        """Return native propagation noise arguments equivalent to the Python path."""
+        gain = self.noise_gain
+        linear = self.linear_acceleration_noise * gain
+        angular = self.angular_acceleration_noise * gain
+        if self.adaptive_noise and self.static_noise_scale < 1.0:
+            # The native engine ramps from static_scale to 1, so dividing the
+            # floor by the gain preserves the configured static floor while
+            # the already-multiplied base noise supplies the moving ceiling.
+            return linear, angular, True, self.static_noise_scale / gain
+        return linear, angular, False, 1.0
 
     def _native_filter_engine(self):
         """Return a configured native engine bound to this filter, if any."""
@@ -449,6 +519,7 @@ class _ErrorStateEkf:
             self.angular_acceleration_noise,
             self.adaptive_noise,
             self.static_noise_scale,
+            self.noise_gain,
             self.stationary_speed_m_s,
             self.moving_speed_m_s,
             self.acceleration_tau_s,
@@ -456,8 +527,19 @@ class _ErrorStateEkf:
             self.angular_acceleration_clamp,
         )
         if config != self._native_config:
+            linear, angular, adaptive, static_scale = self._native_noise_config()
             try:
-                result = engine.configure(*config)
+                result = engine.configure(
+                    linear,
+                    angular,
+                    adaptive,
+                    static_scale,
+                    self.stationary_speed_m_s,
+                    self.moving_speed_m_s,
+                    self.acceleration_tau_s,
+                    self.acceleration_clamp,
+                    self.angular_acceleration_clamp,
+                )
             except Exception:
                 return None
             if result is not True:
@@ -482,6 +564,9 @@ class _ErrorStateEkf:
                 out_vel = np.empty(3, dtype=np.float64)
                 out_rot = np.empty(4, dtype=np.float64)
                 out_cov = np.empty((12, 12), dtype=np.float64)
+                linear_noise, angular_noise, adaptive, static_scale = (
+                    self._native_noise_config()
+                )
                 result = _native.ekf_propagate(
                     state["position"],
                     state["velocity"],
@@ -491,10 +576,10 @@ class _ErrorStateEkf:
                     state["covariance"],
                     float(dt),
                     float(acceleration_gain),
-                    self.linear_acceleration_noise,
-                    self.angular_acceleration_noise,
-                    self.adaptive_noise,
-                    self.static_noise_scale,
+                    linear_noise,
+                    angular_noise,
+                    adaptive,
+                    static_scale,
                     self.stationary_speed_m_s,
                     self.moving_speed_m_s,
                     bool(stabilize),
@@ -567,8 +652,9 @@ class _ErrorStateEkf:
             + float(velocity[1]) ** 2
             + float(velocity[2]) ** 2
         )
-        sa = self.linear_acceleration_noise * self._linear_noise_scale(speed)
-        sal = self.angular_acceleration_noise
+        linear_scale, angular_scale = self._propagation_noise_scales(speed)
+        sa = self.linear_acceleration_noise * linear_scale
+        sal = self.angular_acceleration_noise * angular_scale
         q_pos = (sa * dt * dt * 0.5) ** 2
         q_vel = (sa * dt) ** 2
         q_rot = (sal * dt * dt * 0.5) ** 2
@@ -807,6 +893,9 @@ class _ErrorStateEkf:
                 native_result = None
             if native_result is None or native_result is NotImplemented:
                 try:
+                    linear_noise, angular_noise, adaptive, static_scale = (
+                        self._native_noise_config()
+                    )
                     native_result = _native.ekf_update(
                         self.position,
                         self.velocity,
@@ -817,10 +906,10 @@ class _ErrorStateEkf:
                         self.covariance,
                         dt,
                         self._acceleration_gain(dt),
-                        self.linear_acceleration_noise,
-                        self.angular_acceleration_noise,
-                        self.adaptive_noise,
-                        self.static_noise_scale,
+                        linear_noise,
+                        angular_noise,
+                        adaptive,
+                        static_scale,
                         self.stationary_speed_m_s,
                         self.moving_speed_m_s,
                         self.acceleration_tau_s,
@@ -1108,6 +1197,7 @@ class TrackedObject:
             max_prediction_s=max_prediction_s,
             adaptive_noise=adaptive_noise,
             static_noise_scale=static_noise_scale,
+            noise_gain=_TRACKED_NOISE_GAIN,
         )
         self.state = TrackingState.LOST
         self.last_detection_time = 0.0
@@ -1122,6 +1212,11 @@ class TrackedObject:
         self._accepted_count = 0
         self._blend: Optional[_Blend] = None
         self._last_output: Optional[ObjectPose] = None
+        self._motion_position: Optional[np.ndarray] = None
+        self._motion_rotation: Optional[np.ndarray] = None
+        self._motion_time = 0.0
+        self._motion_speed = 0.0
+        self._motion_angular_speed = 0.0
         self._lock = threading.RLock()
 
     @property
@@ -1144,6 +1239,87 @@ class TrackedObject:
         with self._lock:
             self.filter.linear_acceleration_noise = max(1e-3, process)
             self.filter.angular_acceleration_noise = max(1e-3, angular)
+
+    def _reset_motion_estimate(
+        self, measurement: ObjectMeasurement, capture: float
+    ) -> None:
+        self._motion_position = measurement.position.copy()
+        self._motion_rotation = measurement.rotation.copy()
+        self._motion_time = capture
+        self._motion_speed = 0.0
+        self._motion_angular_speed = 0.0
+        self.filter.noise_gain = 1.0
+
+    def _note_accepted_motion(
+        self, measurement: ObjectMeasurement, capture: float
+    ) -> None:
+        previous = self._motion_position
+        previous_time = self._motion_time
+        if previous is None or capture <= previous_time:
+            self._motion_position = measurement.position.copy()
+            self._motion_rotation = measurement.rotation.copy()
+            self._motion_time = capture
+            return
+        dt = capture - previous_time
+        if dt <= 1e-6:
+            return
+        max_dt = min(dt, 0.5)
+        alpha = 1.0 - math.exp(-max_dt / _MOTION_POSITION_TAU_S)
+        delta = measurement.position - previous
+        self._motion_position = previous + alpha * delta
+        self._motion_time = capture
+        dx = float(delta[0])
+        dy = float(delta[1])
+        dz = float(delta[2])
+        instantaneous = (
+            math.sqrt(dx * dx + dy * dy + dz * dz) / _MOTION_POSITION_TAU_S
+        )
+        speed_alpha = 1.0 - math.exp(-max_dt / _MOTION_SPEED_TAU_S)
+        self._motion_speed += speed_alpha * (instantaneous - self._motion_speed)
+
+        previous_rotation = self._motion_rotation
+        rotation = measurement.rotation
+        if previous_rotation is not None:
+            dot = abs(
+                float(rotation[0]) * float(previous_rotation[0])
+                + float(rotation[1]) * float(previous_rotation[1])
+                + float(rotation[2]) * float(previous_rotation[2])
+                + float(rotation[3]) * float(previous_rotation[3])
+            )
+            angular_instant = 2.0 * math.acos(min(1.0, dot)) / max(dt, 1e-6)
+        else:
+            angular_instant = 0.0
+        self._motion_rotation = rotation.copy()
+        angular_alpha = 1.0 - math.exp(-max_dt / _MOTION_ANGULAR_TAU_S)
+        self._motion_angular_speed += angular_alpha * (
+            angular_instant - self._motion_angular_speed
+        )
+
+        span = max(
+            1e-6, _MOTION_MOVING_SPEED_M_S - _MOTION_STATIONARY_SPEED_M_S
+        )
+        linear_amount = clamp(
+            (self._motion_speed - _MOTION_STATIONARY_SPEED_M_S) / span, 0.0, 1.0
+        )
+        linear_amount = linear_amount * linear_amount * (3.0 - 2.0 * linear_amount)
+        angular_span = max(
+            1e-6,
+            _MOTION_MOVING_ANGULAR_RAD_S - _MOTION_STATIONARY_ANGULAR_RAD_S,
+        )
+        angular_amount = clamp(
+            (self._motion_angular_speed - _MOTION_STATIONARY_ANGULAR_RAD_S)
+            / angular_span,
+            0.0,
+            1.0,
+        )
+        angular_amount = (
+            angular_amount * angular_amount * (3.0 - 2.0 * angular_amount)
+        )
+        amount = max(linear_amount, angular_amount)
+        gain = 1.0 + (_TRACKED_NOISE_GAIN - 1.0) * amount
+        # Quantise the gain so the native engine configuration rarely changes
+        # during slowly varying motion.
+        self.filter.noise_gain = round(gain * 4.0) / 4.0
 
     def _mark_accepted(self, capture: float, stamp: float) -> None:
         self._accepted_count += 1
@@ -1172,14 +1348,11 @@ class TrackedObject:
             if (
                 not measurement.valid
                 or not math.isfinite(measurement.confidence)
-                or not np.all(np.isfinite(measurement.position))
-                or not np.all(np.isfinite(measurement.rotation))
-                or not np.all(np.isfinite(measurement.position_covariance))
-                or not np.all(np.isfinite(measurement.orientation_covariance))
                 or not math.isfinite(measurement.reprojection_error)
             ):
-                # Malformed detections are dropped before they can seed or
-                # poison an otherwise healthy filter/state machine.
+                # ObjectMeasurement.__post_init__ validates all array fields
+                # and sets ``valid``; avoid re-running the same finite scans
+                # on every accepted frame.
                 return self.state
             had_state = self.filter.initialized
             if had_state and (
@@ -1245,6 +1418,7 @@ class TrackedObject:
                 )
                 self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
+                self._reset_motion_estimate(measurement, capture)
                 self._remember_output()
                 return self.state
 
@@ -1287,6 +1461,7 @@ class TrackedObject:
                     )
                 self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
+                self._reset_motion_estimate(measurement, capture)
                 self._remember_output()
                 return self.state
 
@@ -1324,6 +1499,7 @@ class TrackedObject:
             self.rejected_streak = 0
             self._mark_accepted(capture, stamp)
             self._accept_metadata(measurement)
+            self._note_accepted_motion(measurement, capture)
 
             if previous_state in (
                 TrackingState.PREDICTING,

@@ -397,6 +397,60 @@ def test_settings_sections_navigation_reset_and_footer(app):
         accepted.close()
 
 
+def test_settings_unsaved_changes_guard_escape_and_cancel(app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+
+    answers = [
+        QMessageBox.StandardButton.Cancel,
+        QMessageBox.StandardButton.Discard,
+    ]
+    prompts: list[tuple[str, str]] = []
+
+    def question(parent, title, text, buttons, default):
+        prompts.append((title, text))
+        return answers.pop(0)
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    clean = _dialog(app)
+    dialog = _dialog(app)
+    try:
+        clean.cancel_button.click()
+        app.processEvents()
+        assert clean.result() == QDialog.DialogCode.Rejected
+        assert prompts == []
+
+        dialog.field("camera.fps").setValue(90)
+        assert dialog._has_unsaved_changes()
+        escape = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_Escape,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        dialog.keyPressEvent(escape)
+        assert len(prompts) == 1
+        assert dialog.isVisible()
+        dialog.cancel_button.click()
+        app.processEvents()
+        assert len(prompts) == 2
+        assert dialog.result() == QDialog.DialogCode.Rejected
+        assert not dialog.isVisible()
+
+    finally:
+        clean.close()
+        dialog.close()
+
+    # Programmatic close() discards without a blocking prompt.
+    closed = _dialog(app)
+    try:
+        closed.field("camera.fps").setValue(90)
+        closed.close()
+        app.processEvents()
+        assert len(prompts) == 2
+    finally:
+        closed.close()
+
+
 def test_settings_apply_validates_before_closing(app, monkeypatch):
     warnings: list[tuple] = []
     monkeypatch.setattr(

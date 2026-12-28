@@ -193,6 +193,7 @@ class SettingsDialog(QDialog):
         self._bindings: dict[str, _Binding] = {}
         self._advanced_sections: list[QWidget] = []
         self._loading = True
+        self._initial_config = copy.deepcopy(config)
         self._updating_camera_mode = False
         self._updating_smoothing = False
         self._updating_board = False
@@ -237,6 +238,10 @@ class SettingsDialog(QDialog):
         self._loading = False
         self._refresh_camera_modes()
         self._apply_advanced_visibility(self.show_advanced.isChecked())
+        try:
+            self._initial_config = self.result_config()
+        except ValueError:
+            self._initial_config = copy.deepcopy(config)
 
         if self.initial_section is None or not self.select_section(self.initial_section):
             self.nav_list.setCurrentRow(0)
@@ -283,7 +288,7 @@ class SettingsDialog(QDialog):
         footer.addWidget(self.reset_button)
         footer.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.clicked.connect(self.reject)
+        self.cancel_button.clicked.connect(self._cancel_clicked)
         self.apply_button = QPushButton("Apply settings")
         self.apply_button.setProperty("variant", "primary")
         self.apply_button.clicked.connect(self.accept)
@@ -368,6 +373,8 @@ class SettingsDialog(QDialog):
 
     def _navigate(self, target: str) -> None:
         """Close Settings and open the canonical page or dialog *target*."""
+        if not self._confirm_discard_changes():
+            return
         self.navigation_target = target
         self.navigation_requested.emit(target)
         self.reject()
@@ -589,6 +596,51 @@ class SettingsDialog(QDialog):
         config = copy.deepcopy(self._base_config)
         self._collect_into(config)
         return config
+
+    def _has_unsaved_changes(self) -> bool:
+        """Return True when a widget differs from the loaded configuration."""
+        try:
+            return self.result_config() != self._initial_config
+        except ValueError:
+            # An incomplete vector/text field is a pending edit, not a reason
+            # to silently throw the user's changes away.
+            return True
+
+    def _confirm_discard_changes(self) -> bool:
+        if not self._has_unsaved_changes():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            "Your settings changes have not been applied. "
+            "Discard them and close?",
+            QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Discard
+
+    def _cancel_clicked(self) -> None:
+        if self._confirm_discard_changes():
+            self.reject()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if event.key() == Qt.Key.Key_Escape:
+            if self._confirm_discard_changes():
+                self.reject()
+            else:
+                event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        # Programmatic close() calls (tests, window teardown, page changes)
+        # should not block on a modal prompt.  A user-initiated window close
+        # arrives as a spontaneous event and gets the unsaved-changes guard.
+        if event.spontaneous() and not self._confirm_discard_changes():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def accept(self) -> None:  # noqa: D401 - Qt override
         """Validate before closing so bad input keeps the editor open."""

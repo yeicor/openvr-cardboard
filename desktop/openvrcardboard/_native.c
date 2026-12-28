@@ -503,7 +503,7 @@ ekf_propagate_core(
         scale = static_scale + (1.0 - static_scale) * amount;
     }
     sa = lin_noise * scale;
-    sal = ang_noise;
+    sal = ang_noise * scale;
     q_pos = (sa * dt * dt * 0.5) * (sa * dt * dt * 0.5);
     q_vel = (sa * dt) * (sa * dt);
     q_rot = (sal * dt * dt * 0.5) * (sal * dt * dt * 0.5);

@@ -379,6 +379,67 @@ def test_adaptive_noise_drops_at_rest_and_recovers_with_motion():
     assert fixed._linear_noise_scale(0.0) == pytest.approx(1.0)
 
 
+def test_adaptive_noise_gain_expands_only_the_moving_ceiling():
+    adaptive = _ErrorStateEkf(
+        linear_acceleration_noise=2.0,
+        angular_acceleration_noise=4.0,
+        adaptive_noise=True,
+        static_noise_scale=0.2,
+        noise_gain=5.0,
+    )
+    assert adaptive._propagation_noise_scales(0.0) == pytest.approx((0.2, 0.2))
+    assert adaptive._propagation_noise_scales(0.02) == pytest.approx((0.2, 0.2))
+    assert adaptive._propagation_noise_scales(0.10) == pytest.approx((5.0, 5.0))
+    linear, angular, is_adaptive, static_scale = adaptive._native_noise_config()
+    assert is_adaptive is True
+    assert linear == pytest.approx(10.0)
+    assert angular == pytest.approx(20.0)
+    assert static_scale == pytest.approx(0.04)
+
+    fixed = _ErrorStateEkf(
+        linear_acceleration_noise=2.0,
+        angular_acceleration_noise=4.0,
+        adaptive_noise=False,
+        noise_gain=5.0,
+    )
+    assert fixed._propagation_noise_scales(0.0) == pytest.approx((5.0, 5.0))
+    linear, angular, is_adaptive, static_scale = fixed._native_noise_config()
+    assert is_adaptive is False
+    assert linear == pytest.approx(10.0)
+    assert angular == pytest.approx(20.0)
+    assert static_scale == pytest.approx(1.0)
+
+
+def test_tracked_motion_estimate_boosts_gain_and_resets_after_gap():
+    tracked = tracker()
+    for index in range(24):
+        tracked.observe(measurement(index / 30.0, (0.0, 1.5, 0.0)))
+    assert tracked.filter.noise_gain == 1.0
+
+    # 20 mm per 33 ms frame is 0.6 m/s: comfortably above the moving band.
+    for index in range(24, 48):
+        tracked.observe(
+            measurement(index / 30.0, (0.02 * (index - 24), 1.5, 0.0))
+        )
+    assert tracked.filter.noise_gain > 5.0
+
+    # A long interruption re-anchors the filter and clears stale motion.
+    tracked.observe(measurement(48 / 30.0 + 1.0, (0.48, 1.5, 0.0)))
+    assert tracked.filter.noise_gain == 1.0
+    assert tracked.state == TrackingState.REACQUIRING
+
+
+def test_tracked_angular_motion_alone_raises_noise_gain():
+    tracked = tracker()
+    for index in range(24):
+        rotation = from_axis_angle((0.0, 1.0, 0.0), 0.06 * index)
+        tracked.observe(
+            measurement(index / 30.0, (0.0, 1.5, 0.0), rotation)
+        )
+    # 0.06 rad per 33 ms frame is 1.8 rad/s.
+    assert tracked.filter.noise_gain > 5.0
+
+
 def test_propagate_matches_dense_transition_and_process_noise():
     rng = np.random.default_rng(11)
     ekf = _ErrorStateEkf(

@@ -31,11 +31,11 @@ def native():
     return module
 
 
-def _ekf_sequence(module) -> tuple[list[tuple], list[tuple]]:
+def _ekf_sequence(module, *, noise_gain: float = 1.0) -> tuple[list[tuple], list[tuple]]:
     saved = tracking_state._native
     tracking_state._native = module
     try:
-        ekf = _ErrorStateEkf()
+        ekf = _ErrorStateEkf(noise_gain=noise_gain)
         ekf.reset(np.array([0.1, 0.2, 0.3]), np.array([0.0, 0.0, 0.0, 1.0]), 10.0)
         ekf.velocity = np.array([0.05, -0.02, 0.01])
         ekf.angular_velocity = np.array([0.02, 0.01, -0.03])
@@ -207,6 +207,34 @@ def test_native_ekf_update_and_prediction_match_reference(native, monkeypatch):
         assert left_horizon == pytest.approx(right_horizon, rel=0.0, abs=1e-12)
         for key in ("position", "velocity", "rotation", "covariance"):
             _compare_array(left_state[key], right_state[key], f"prediction {key}")
+
+
+def test_native_adaptive_noise_gain_matches_python(native):
+    native_records, native_predictions = _ekf_sequence(native, noise_gain=5.0)
+    saved = tracking_state._native
+    tracking_state._native = None
+    try:
+        python_records, python_predictions = _ekf_sequence(None, noise_gain=5.0)
+    finally:
+        tracking_state._native = saved
+    assert native_records[-1][8:11] == python_records[-1][8:11]
+    for left, right in zip(native_records, python_records):
+        if left[0] is None or right[0] is None:
+            assert left[0] is None and right[0] is None
+        else:
+            assert left[0]["nis"] == pytest.approx(right[0]["nis"], rel=1e-9, abs=1e-9)
+        for offset, label in enumerate(
+            ("position", "rotation", "velocity", "angular_velocity",
+             "linear_acceleration", "angular_acceleration", "covariance"),
+            start=1,
+        ):
+            _compare_array(left[offset], right[offset], label)
+    for (left_state, left_horizon), (right_state, right_horizon) in zip(
+        native_predictions, python_predictions
+    ):
+        assert left_horizon == pytest.approx(right_horizon, rel=0.0, abs=1e-12)
+        for key in ("position", "velocity", "rotation", "covariance"):
+            _compare_array(left_state[key], right_state[key], key)
 
 
 def test_native_covariance_stabilization_matches_reference(native):
