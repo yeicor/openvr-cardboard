@@ -137,6 +137,36 @@ def test_branch_refinement_uses_every_inlier_marker(monkeypatch):
     assert estimate.marker_count == 5
 
 
+def test_board_pnp_skips_malformed_corners_and_clock_values():
+    scene, boards = make_scene()
+    board = boards["hmd"]
+    position, rotation = scene.object_poses(0.0)["hmd"]
+    corners = exact_corners(scene, board, position, rotation)
+    malformed = dict(corners)
+    malformed[3] = np.zeros((4, 3), dtype=np.float64)
+    malformed[4] = [[0.0, 0.0]]
+    estimator = BoardPoseEstimator(max_reprojection_error=2.0)
+    estimate = estimator.estimate(
+        board,
+        malformed,
+        scene.model,
+        previous_rotation=np.array([0.0, 0.0, 0.0, 1.0]),
+        previous_time="bad",  # type: ignore[arg-type]
+        now="bad",  # type: ignore[arg-type]
+    )
+    assert estimate is not None
+    assert estimate.marker_count == 3
+    solved_position, _ = board_object_pose(
+        board,
+        estimate.tvec,
+        estimate.rotation,
+        scene.camera_position,
+        scene.camera_rotation,
+        OPTICAL_TO_VIEW,
+    )
+    assert np.linalg.norm(solved_position - position) < 0.02
+
+
 def test_board_pnp_solves_from_the_central_marker_alone():
     scene, boards = make_scene()
     board = boards["left"]

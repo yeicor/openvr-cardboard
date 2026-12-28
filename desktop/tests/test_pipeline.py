@@ -29,7 +29,7 @@ from openvrcardboard.pipeline import (
 from openvrcardboard.pose_tracking import body_joint_names
 from openvrcardboard.state import SharedState
 from openvrcardboard.synthetic import SyntheticScene
-from openvrcardboard.types import Pose
+from openvrcardboard.types import PhoneSample, Pose
 
 
 def test_inference_downscale_preserves_aspect():
@@ -226,6 +226,44 @@ def test_inference_worker_does_not_republish_identical_cached_results():
         wait_for(3.0)
         assert len(hand_calls) == 1
         assert len(body_calls) == 1
+    finally:
+        worker.stop()
+
+
+def test_inference_worker_sanitizes_invalid_timestamp():
+    config = AppConfig()
+    config.tracking.inference_width = 8
+    config.tracking.inference_height = 6
+    state = SharedState()
+    calls = []
+
+    class FakeHands:
+        model = None
+
+        def process(self, image, timestamp, rgb=None, model=None):
+            calls.append(timestamp)
+            return {}
+
+    rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+    worker = _InferenceWorker(state, config, FakeHands(), None)
+    worker.start()
+    try:
+        worker.submit(
+            None,
+            "bad",  # type: ignore[arg-type]
+            inference_rgb=rgb,
+            frame_size=(16, 12),
+        )
+        deadline = time.monotonic() + 2.0
+        result = None
+        while time.monotonic() < deadline:
+            result = worker.latest()
+            if result is not None:
+                break
+            time.sleep(0.01)
+        assert result is not None
+        assert calls and math.isfinite(calls[0]) and calls[0] >= 0.0
+        assert result[0] == pytest.approx(calls[0])
     finally:
         worker.stop()
 
@@ -851,6 +889,78 @@ def test_tracking_preview_passes_inference_model_to_hand_and_body_overlays():
     ]
     assert worker.hands.model.width == 640
     assert worker.body.model.width == 640
+
+
+def test_tracking_worker_sanitizes_invalid_phone_fov_fallback():
+    config = AppConfig()
+    config.camera.horizontal_fov_deg = float("nan")
+    frame = CameraFrame(
+        image=np.zeros((480, 640, 3), dtype=np.uint8),
+        timestamp=1.0,
+        sequence=1,
+        width=640,
+        height=480,
+        source="webcam",
+    )
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(640, 480, 65.0),
+        np.zeros(3),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        camera=_SingleFrameCamera(frame),
+    )
+
+    class PhoneCamera:
+        def horizontal_fov(self):
+            return 0.0
+
+    worker.phone_camera = PhoneCamera()
+    phone_frame = type(
+        "Frame", (), {"source": "phone", "width": 640, "height": 480}
+    )()
+    model = worker._camera_model(phone_frame)
+    expected = CameraModel.estimate(640, 480, 65.0)
+    assert model.fx == pytest.approx(expected.fx)
+    assert model.fy == pytest.approx(expected.fy)
+
+
+def test_fusion_worker_sanitizes_invalid_clock_and_phone_timestamps():
+    config = AppConfig()
+    state = SharedState()
+    driver = _StubDriver(prediction_ms=0.0)
+    composer = PoseComposer(config.tracking)
+    estimator = PhonePoseEstimator(neutral_position=config.tracking.manual_hmd_position)
+    worker = FusionWorker(state, config, composer, estimator, driver, rate_hz=250)
+    try:
+        worker.step(now="bad")  # type: ignore[arg-type]
+        published = state.driver_frame()
+        assert published is not None
+        assert math.isfinite(published[1]) and published[1] >= 0.0
+
+        sample = PhoneSample(
+            sequence=1,
+            timestamp=float("nan"),
+            quaternion=np.array([0.0, 0.0, 0.0, 1.0]),
+            gyroscope=np.zeros(3, dtype=np.float64),
+            acceleration=np.zeros(3, dtype=np.float64),
+            accuracy=3,
+            received_at=float("nan"),
+        )
+        state.set_phone(sample)
+        worker.step(now=10.0)
+        pose = state.snapshot(now=10.0).phone_pose
+        assert pose is not None and pose.valid
+
+        corrupt = sample.copy()
+        corrupt.sequence = 2
+        corrupt.quaternion = np.zeros(3, dtype=np.float64)
+        state.set_phone(corrupt)
+        worker.step(now=10.004)
+        pose = state.snapshot(now=10.004).phone_pose
+        assert pose is not None and pose.valid
+    finally:
+        worker.stop()
 
 
 class _StubDriver:

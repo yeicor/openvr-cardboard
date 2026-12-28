@@ -570,6 +570,43 @@ def test_phone_estimator_rejects_corrupt_marker_and_nonfinite_clock():
     assert math.isfinite(estimator.pose().timestamp)
 
 
+def test_phone_estimator_rejects_malformed_samples_and_clock_values():
+    estimator = PhonePoseEstimator(recenter_on_start=True)
+    initial = estimator.update(phone_sample(world_yaw_phone_quaternion(20.0)), now=10.0)
+    assert initial is not None
+    for bad_quaternion in (
+        np.array([0.0, 0.0, 1.0]),
+        "not-a-quaternion",
+        np.full(4, np.nan),
+    ):
+        corrupt = phone_sample()
+        corrupt.quaternion = bad_quaternion  # type: ignore[assignment]
+        assert estimator.update(corrupt, now=10.01) is initial
+
+    sample = phone_sample(world_yaw_phone_quaternion(20.0))
+    sample.screen_rotation = "bad"  # type: ignore[assignment]
+    sample.timestamp = "bad"  # type: ignore[assignment]
+    updated = estimator.update(sample, now="bad")  # type: ignore[arg-type]
+    assert updated is not None
+    assert math.isfinite(updated.timestamp)
+    assert angle_between(updated.rotation, initial.rotation) < 1e-6
+    pose = estimator.pose(now="bad")  # type: ignore[arg-type]
+    assert pose is not None and math.isfinite(pose.timestamp)
+    estimator.recenter(now="bad")  # type: ignore[arg-type]
+    estimator.align_to(IDENTITY, now="bad")  # type: ignore[arg-type]
+    assert estimator.align_to_marker_orientation(
+        IDENTITY, now="bad"  # type: ignore[arg-type]
+    ) is not None
+    assert math.isfinite(estimator.pose(now=10.02).timestamp)
+
+
+def test_composer_sanitizes_invalid_clock_value():
+    composer = PoseComposer(TrackingConfig(hmd_source="manual"))
+    frame = composer.update(TrackingSnapshot(), now="bad")  # type: ignore[arg-type]
+    assert frame.hmd is not None
+    assert math.isfinite(frame.hmd.timestamp)
+
+
 def test_phone_estimator_marker_alignment_stays_locked_across_ticks():
     estimator = PhonePoseEstimator(recenter_on_start=True, marker_blend_tau_s=0.0)
     estimator.update(phone_sample(world_yaw_phone_quaternion(0.0)), now=10.0)

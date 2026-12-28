@@ -59,6 +59,17 @@ _CAPTURE_AGE_EMA_ALPHA = 0.2
 _UNSET = object()
 
 
+def _finite_timestamp(value: Any) -> float:
+    """Return a valid non-negative timestamp, falling back to monotonic time."""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return time.monotonic()
+    if not math.isfinite(stamp) or stamp < 0.0:
+        return time.monotonic()
+    return stamp
+
+
 def _downscale_preview(cv2, image, target_width: int, target_height: int):
     """Return a smooth, inexpensive preview-sized copy of ``image``.
 
@@ -278,7 +289,7 @@ class _InferenceWorker:
         with self._lock:
             self._job = (
                 image,
-                float(timestamp),
+                _finite_timestamp(timestamp),
                 model,
                 inference_rgb,
                 frame_size,
@@ -863,14 +874,19 @@ class TrackingWorker:
             except (AttributeError, TypeError, ValueError):
                 fov = 0.0
             if not 10.0 <= fov <= 150.0:
-                fov = float(
-                    getattr(
-                        getattr(self.config, "camera", None),
-                        "horizontal_fov_deg",
-                        65.0,
+                try:
+                    fov = float(
+                        getattr(
+                            getattr(self.config, "camera", None),
+                            "horizontal_fov_deg",
+                            65.0,
+                        )
+                        or 65.0
                     )
-                    or 65.0
-                )
+                except (TypeError, ValueError):
+                    fov = 0.0
+                if not 10.0 <= fov <= 150.0:
+                    fov = 65.0
             phone_fov_cache_key = (
                 "phone",
                 int(frame.width),
@@ -1117,6 +1133,7 @@ class TrackingWorker:
             last_sequence = frame.sequence
 
             model = self._camera_model(frame)
+            timestamp = _finite_timestamp(frame.timestamp)
             prepared = None
             error: Optional[BaseException] = None
             markers = self.markers
@@ -1126,7 +1143,7 @@ class TrackingWorker:
                     detection_gray = getattr(frame, "detection_gray", None)
                     prepared = markers._prepare_detection(
                         frame.image,
-                        frame.timestamp,
+                        timestamp,
                         model=model,
                         gray=gray,
                         detection_gray=detection_gray,
@@ -1140,7 +1157,7 @@ class TrackingWorker:
                     error = exc
             item = _PreparedFrame(
                 image=frame.image,
-                timestamp=frame.timestamp,
+                timestamp=timestamp,
                 model=model,
                 prepared=prepared,
                 error=error,
@@ -1409,24 +1426,38 @@ class FusionWorker:
 
     def step(self, now: Optional[float] = None) -> ComposedFrame:
         """Compose and publish one frame (also used by headless/tests)."""
-        stamp = time.monotonic() if now is None else float(now)
+        stamp = _finite_timestamp(now)
         if self.state.take_recenter():
             self.estimator.recenter(stamp)
             LOGGER.info("phone HMD recentered")
 
         sample = self.state.phone()
         if sample is not None:
+            try:
+                received_at = float(sample.received_at)
+            except (TypeError, ValueError):
+                received_at = 0.0
+            if not math.isfinite(received_at) or received_at < 0.0:
+                received_at = 0.0
             if (
-                sample.received_at != self._last_phone_time
+                received_at != self._last_phone_time
                 or sample.sequence != self._last_phone_sequence
             ):
                 # Phone timestamps were converted to desktop monotonic time by
                 # the receiver's clock-offset estimate.  Feeding the fusion
                 # tick instead would add socket and scheduler jitter to every
                 # filter step.
-                update_time = sample.timestamp if sample.timestamp > 0.0 else stamp
+                try:
+                    sample_time = float(sample.timestamp)
+                except (TypeError, ValueError):
+                    sample_time = 0.0
+                update_time = (
+                    sample_time
+                    if math.isfinite(sample_time) and sample_time > 0.0
+                    else stamp
+                )
                 self.estimator.update(sample, update_time)
-                self._last_phone_time = sample.received_at
+                self._last_phone_time = received_at
                 self._last_phone_sequence = sample.sequence
             self.state.set_phone_pose(self.estimator.pose(stamp))
         else:

@@ -64,6 +64,17 @@ SCREEN_ROTATIONS = {
 }
 
 
+def _clock(value) -> float:
+    """Return a finite clock value, replacing invalid input with monotonic time."""
+    if value is None:
+        return time.monotonic()
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return time.monotonic()
+    return stamp if math.isfinite(stamp) else time.monotonic()
+
+
 def _finite_quaternion(value) -> Optional[np.ndarray]:
     """Return a normalized finite quaternion, or ``None`` for corrupt input.
 
@@ -132,7 +143,10 @@ class PoseSmoother:
         """
         if not self._initialized:
             return None
-        stamp = float(timestamp)
+        try:
+            stamp = float(timestamp)
+        except (TypeError, ValueError):
+            return None
         if not math.isfinite(stamp):
             return None
         horizon = stamp - self._last_time
@@ -179,9 +193,7 @@ class PoseSmoother:
         if not pose.valid:
             return pose.copy()
 
-        stamp = float(timestamp if timestamp is not None else pose.timestamp)
-        if not math.isfinite(stamp):
-            stamp = time.monotonic()
+        stamp = _clock(timestamp if timestamp is not None else pose.timestamp)
 
         try:
             position = np.asarray(pose.position, dtype=np.float64).reshape(3)
@@ -275,7 +287,11 @@ class PoseSmoother:
 
 def screen_rotation_quaternion(rotation: int) -> np.ndarray:
     """Return the rotation around the screen normal for an Android rotation."""
-    return from_axis_angle((0.0, 0.0, 1.0), SCREEN_ROTATIONS.get(int(rotation) & 0x03, 0.0))
+    try:
+        index = int(rotation) & 0x03
+    except (TypeError, ValueError):
+        index = 0
+    return from_axis_angle((0.0, 0.0, 1.0), SCREEN_ROTATIONS.get(index, 0.0))
 
 
 def android_quaternion_to_play(quaternion) -> np.ndarray:
@@ -611,11 +627,7 @@ class PoseComposer:
         self._last_controller = {"left": None, "right": None}
 
     def update(self, snapshot: TrackingSnapshot, now: Optional[float] = None) -> ComposedFrame:
-        if now is None:
-            now = time.monotonic()
-        now = float(now)
-        if not math.isfinite(now):
-            now = time.monotonic()
+        now = _clock(now)
         frame = ComposedFrame()
         frame.hmd = self._compose_hmd(snapshot, now, frame)
         frame.left_controller = self._compose_controller("left", snapshot, now, frame)
@@ -1147,9 +1159,7 @@ class PhonePoseEstimator:
         self._marker_update_time = 0.0
         self._marker_initialized = False
         self._recenter_pending = False
-        stamp = time.monotonic() if now is None else float(now)
-        if not math.isfinite(stamp):
-            stamp = time.monotonic()
+        stamp = _clock(now)
         self._body_angular_velocity = np.zeros(3, dtype=np.float64)
         self._base_rotation = IDENTITY.copy()
         self._base_timestamp = stamp
@@ -1173,9 +1183,7 @@ class PhonePoseEstimator:
         self._marker_update_time = 0.0
         self._marker_initialized = False
         self._recenter_pending = False
-        stamp = time.monotonic() if now is None else float(now)
-        if not math.isfinite(stamp):
-            stamp = time.monotonic()
+        stamp = _clock(now)
         self._body_angular_velocity = np.zeros(3, dtype=np.float64)
         self._base_rotation = target
         self._base_timestamp = stamp
@@ -1198,9 +1206,7 @@ class PhonePoseEstimator:
         marker = _finite_quaternion(marker_rotation)
         if marker is None:
             return None
-        stamp = time.monotonic() if now is None else float(now)
-        if not math.isfinite(stamp):
-            stamp = time.monotonic()
+        stamp = _clock(now)
 
         # Phone orientation before the marker correction.  Measuring the
         # residual against the raw orientation keeps the low-pass from
@@ -1249,16 +1255,11 @@ class PhonePoseEstimator:
 
     def update(self, sample: PhoneSample, now: Optional[float] = None) -> Optional[Pose]:
         """Process a new IMU sample and return the current predicted pose."""
-        if now is None:
-            now = time.monotonic()
-        now = float(now)
-        if not math.isfinite(now):
-            now = time.monotonic()
+        now = _clock(now)
 
-        quaternion = np.asarray(sample.quaternion, dtype=np.float64).reshape(4)
-        if not np.all(np.isfinite(quaternion)) or float(np.linalg.norm(quaternion)) < 1e-8:
+        quaternion = _finite_quaternion(sample.quaternion)
+        if quaternion is None:
             return self._last_pose
-        quaternion = normalize(quaternion)
 
         q_play = android_quaternion_to_play(quaternion)
         screen_rotation = screen_rotation_quaternion(sample.screen_rotation)
@@ -1300,7 +1301,10 @@ class PhonePoseEstimator:
                     multiply(conjugate(self._base_rotation), q_relative)
                 ) / dt
 
-        rate_stamp = float(sample.timestamp)
+        try:
+            rate_stamp = float(sample.timestamp)
+        except (TypeError, ValueError):
+            rate_stamp = float("nan")
         if math.isfinite(rate_stamp) and rate_stamp > 0.0:
             if self._last_sample_time > 0.0:
                 delta = rate_stamp - self._last_sample_time
@@ -1336,11 +1340,7 @@ class PhonePoseEstimator:
         """Return the latest pose, extrapolated to ``now``."""
         if self._last_pose is None or self._base_rotation is None:
             return None
-        if now is None:
-            now = time.monotonic()
-        now = float(now)
-        if not math.isfinite(now):
-            now = time.monotonic()
+        now = _clock(now)
         age = max(0.0, now - self._base_timestamp)
         stale = age > self.valid_age_s
         if stale:

@@ -635,7 +635,10 @@ class BoardPoseEstimator:
             ):
                 points = raw
             else:
-                points = np.asarray(raw, dtype=np.float64).reshape(4, 2)
+                try:
+                    points = np.asarray(raw, dtype=np.float64).reshape(4, 2)
+                except (TypeError, ValueError):
+                    continue
             if not np.isfinite(points).all():
                 continue
             known[int(marker_id)] = points
@@ -922,8 +925,11 @@ class BoardPoseEstimator:
 
         usable = previous_rotation is not None
         if usable and previous_time is not None and now is not None:
-            gap = float(now) - float(previous_time)
-            usable = 0.0 <= gap <= 0.25
+            try:
+                gap = float(now) - float(previous_time)
+            except (TypeError, ValueError):
+                gap = float("nan")
+            usable = math.isfinite(gap) and 0.0 <= gap <= 0.25
 
         # First score every candidate with a single projection.  Only the
         # winning candidates are refined: running Levenberg-Marquardt on all
