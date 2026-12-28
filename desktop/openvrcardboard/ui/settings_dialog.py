@@ -1106,12 +1106,11 @@ class SettingsDialog(QDialog):
             "Write the HMD and controller boards (PDF, HTML and marker PNGs) "
             "to a folder.",
         )
-        for name, label, base in (
-            ("hmd", "HMD", 0),
-            ("left", "Left controller", 5),
-            ("right", "Right controller", 10),
+        for name, label in (
+            ("hmd", "HMD"),
+            ("left", "Left controller"),
+            ("right", "Right controller"),
         ):
-            del base
             card = section(
                 f"{label} board",
                 "Width and marker geometry. The validator falls back to a safe "

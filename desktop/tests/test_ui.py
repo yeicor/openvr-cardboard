@@ -1145,6 +1145,17 @@ def test_phone_page_forgets_paired_phones(app, make_window, monkeypatch):
     assert "Forgot 1 paired phone(s)" in window.statusBar().currentMessage()
 
 
+def test_phone_page_refreshes_empty_paired_state(app, make_window):
+    _runtime, window = make_window()
+    phone = window.phone_page
+    phone.set_busy(True)
+    assert not phone.forget_button.isEnabled()
+    window._refresh()
+    assert "No phones are paired yet." in phone.paired_detail.text()
+    assert phone.forget_button.text() == "Forget paired phones"
+    assert not phone.forget_button.isEnabled()
+
+
 def test_home_page_preview_downscales_to_configured_width(app):
     image = np.zeros((120, 160, 3), dtype=np.uint8)
     scaled = _numpy_to_qimage(image, max_width=80)
@@ -3551,6 +3562,39 @@ def test_calibration_dialog_board_size_change_clears_views_and_fixes_bgr(
         qimage = calibration_dialog_module._qimage(image)
         pixel = qimage.pixelColor(0, 0)
         assert (pixel.red(), pixel.green(), pixel.blue()) == (0, 0, 255)
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_board_change_discards_pending_detection(
+    app, tmp_path
+):
+    from concurrent.futures import Future
+
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    try:
+        future: Future = Future()
+        assert future.set_running_or_notify_cancel()
+        dialog._detect_future = future
+        dialog.board_cols.setValue(dialog.board_cols.value() + 1)
+        assert dialog._detect_future is None
+
+        # A result from the old board dimensions must not be consumed.
+        future.set_result((_corners(), np.zeros((2, 2, 3), dtype=np.uint8)))
+        dialog._consume_detection(future)
+        dialog._on_detection_finished(
+            (
+                dialog._generation,
+                future,
+                (_corners(), np.zeros((2, 2, 3), dtype=np.uint8)),
+            )
+        )
+        assert dialog._last_corners is None
+        assert dialog.views == []
+        assert dialog.views_label.text() == "0"
     finally:
         dialog.close()
 

@@ -44,7 +44,7 @@ class PhonePage(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._busy = False
-        self._paired = 0
+        self._paired = -1
         self._build_ui()
 
     def _build_ui(self) -> None:

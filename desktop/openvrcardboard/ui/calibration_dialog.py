@@ -677,8 +677,9 @@ class CalibrationDialog(QDialog):
     def _board_dimensions_changed(self, *_args) -> None:
         if self._shutdown_done or self._busy_solving:
             return
-        if not self.views and self._last_corners is None:
+        if not self.views and self._last_corners is None and self._detect_future is None:
             return
+        self._discard_detection()
         self.views.clear()
         self._last_corners = None
         self._stable_frames = 0
