@@ -36,7 +36,6 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.nio.ByteBuffer
-import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -148,13 +147,11 @@ class CameraStreamer(
 
     private val encoding = AtomicBoolean(false)
     private val queueLock = Object()
-    private val sendQueue = ArrayDeque<EncodedFrame>()
-    private var droppingUntilKeyframe = false
+    private val sendQueue = CameraSendQueue<EncodedFrame>(MAX_QUEUE)
 
     private var sequence = 0
     private val encodedFrames = AtomicLong(0)
     private val sentFrames = AtomicLong(0)
-    private val droppedFrames = AtomicLong(0)
     private var encoderCandidates: List<EncoderCandidate>? = null
     private var selectedWidth = 0
     private var selectedHeight = 0
@@ -1194,35 +1191,28 @@ class CameraStreamer(
         ptsUs: Long,
         generation: Long,
     ) {
-        var needsKeyframe = false
-        var accepted = false
-        synchronized(queueLock) {
+        val result = synchronized(queueLock) {
             if (!pipelineCurrent(generation) || !encoding.get()) return
-            if (droppingUntilKeyframe && !keyframe) {
-                droppedFrames.incrementAndGet()
-                return
-            }
-            if (keyframe) droppingUntilKeyframe = false
-            if (sendQueue.size >= MAX_QUEUE) {
-                sendQueue.clear()
-                droppingUntilKeyframe = true
-                droppedFrames.incrementAndGet()
-                needsKeyframe = true
-            } else {
-                sendQueue.addLast(EncodedFrame(payload, keyframe, ptsUs))
+            val offered = sendQueue.offer(
+                EncodedFrame(payload, keyframe, ptsUs),
+                keyframe,
+            )
+            if (offered == CameraSendQueue.Result.ACCEPTED) {
                 queueLock.notifyAll()
-                accepted = true
             }
+            offered
         }
-        if (needsKeyframe) requestKeyframe()
-        if (accepted) encodedFrames.incrementAndGet()
+        if (result == CameraSendQueue.Result.OVERFLOW) requestKeyframe()
+        if (result == CameraSendQueue.Result.ACCEPTED) {
+            encodedFrames.incrementAndGet()
+        }
     }
 
     private fun startSenderThread(generation: Long) {
         val thread = Thread({
             while (pipelineCurrent(generation) && encoding.get()) {
                 val frame = synchronized(queueLock) {
-                    while (sendQueue.isEmpty() &&
+                    while (sendQueue.isEmpty &&
                         pipelineCurrent(generation) &&
                         encoding.get()
                     ) {
@@ -1233,7 +1223,7 @@ class CameraStreamer(
                             return@synchronized null
                         }
                     }
-                    if (!pipelineCurrent(generation)) null else sendQueue.pollFirst()
+                    if (!pipelineCurrent(generation)) null else sendQueue.poll()
                 } ?: continue
                 if (!pipelineCurrent(generation)) break
                 val socket = webSocket ?: continue
@@ -1247,11 +1237,9 @@ class CameraStreamer(
                     // that queue backs up, discard to the next keyframe rather
                     // than accumulate latency outside our own send queue.
                     synchronized(queueLock) {
-                        sendQueue.clear()
-                        droppingUntilKeyframe = true
+                        sendQueue.dropAfterBackpressure()
                         queueLock.notifyAll()
                     }
-                    droppedFrames.incrementAndGet()
                     requestKeyframe()
                     continue
                 }
@@ -1303,7 +1291,7 @@ class CameraStreamer(
         val framesInWindow = statsFrames.getAndSet(0)
         val fps = framesInWindow * 1000.0 / elapsed
         val sent = sentFrames.get()
-        val dropped = droppedFrames.get()
+        val dropped = synchronized(queueLock) { sendQueue.dropped }
         listener.onCameraStatus(
             "Camera %dx%d @ %d fps · rot %d° · sent %.0f fps · %d frames · %d dropped"
                 .format(
@@ -1343,8 +1331,7 @@ class CameraStreamer(
         pipelineStarted.set(false)
         encoding.set(false)
         synchronized(queueLock) {
-            sendQueue.clear()
-            droppingUntilKeyframe = false
+            sendQueue.reset()
             queueLock.notifyAll()
         }
     }
