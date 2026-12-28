@@ -1317,8 +1317,22 @@ class BoardPoseEstimator:
         normal = rotate(rotation, np.array([0.0, 0.0, 1.0]))
         line_of_sight = np.asarray(tvec, dtype=np.float64).reshape(3) / max(distance, 1e-6)
         incidence = math.acos(max(-1.0, min(1.0, abs(float(np.dot(normal, line_of_sight))))))
-        span_px = self._span_px(all_points)
-        area_fraction = self._area_fraction(all_points, model)
+        summary = None
+        if _native is not None and all_points.size:
+            try:
+                summary_out = np.empty(2, dtype=np.float64)
+                if _native.points_summary(all_points, summary_out) is True:
+                    summary = float(summary_out[0]), float(summary_out[1])
+            except Exception:
+                summary = None
+        if summary is None:
+            span_px = self._span_px(all_points)
+            area_fraction = self._area_fraction(all_points, model)
+        else:
+            span_px = summary[0]
+            area_fraction = summary[1] / max(
+                1.0, float(model.width * model.height)
+            )
         image_sigma = max(0.1, float(error))
         return BoardPoseEstimate(
             board=board.name,
@@ -1379,6 +1393,19 @@ def board_optical_rotation(
 
     if q_camera is None:
         q_camera = normalize(multiply(camera_rotation, optical_to_view))
+    if _native is not None:
+        try:
+            output = np.empty(4, dtype=np.float64)
+            result = _native.board_optical_rotation(
+                board.object_quaternion,
+                object_rotation,
+                q_camera,
+                output,
+            )
+            if result is True:
+                return output
+        except Exception:
+            pass
     q_view_board = normalize(
         multiply(object_rotation, board.object_quaternion)
     )
@@ -1404,6 +1431,25 @@ def board_object_pose(
 
     if q_camera is None:
         q_camera = normalize(multiply(camera_rotation, optical_to_view))
+    if _native is not None:
+        try:
+            output_position = np.empty(3, dtype=np.float64)
+            output_rotation = np.empty(4, dtype=np.float64)
+            result = _native.board_pose_transform(
+                board.object_quaternion,
+                board.object_rotation_inverse,
+                board.object_offset,
+                optical_position,
+                optical_rotation,
+                camera_position,
+                q_camera,
+                output_position,
+                output_rotation,
+            )
+            if result is True:
+                return output_position, output_rotation
+        except Exception:
+            pass
     q_view_board = normalize(multiply(q_camera, optical_rotation))
     p_view_board = np.asarray(camera_position, dtype=np.float64).reshape(3) + rotate(
         q_camera, np.asarray(optical_position, dtype=np.float64).reshape(3)
@@ -1434,6 +1480,32 @@ def board_measurement_covariance(
     """
     from .mathutil import multiply, to_matrix
 
+    if camera_rotation_matrix is None:
+        rotation = to_matrix(multiply(camera_rotation, optical_to_view))
+    else:
+        rotation = camera_rotation_matrix
+    if _native is not None:
+        try:
+            position_covariance = np.empty((3, 3), dtype=np.float64)
+            orientation_covariance = np.empty((3, 3), dtype=np.float64)
+            result = _native.measurement_covariance(
+                float(estimate.distance),
+                float(estimate.image_sigma_px),
+                int(estimate.marker_count),
+                float(estimate.incidence_rad),
+                float(model.fx),
+                float(model.fy),
+                float(board.width_m),
+                rotation,
+                float(base_sigma_px),
+                position_covariance,
+                orientation_covariance,
+            )
+            if result is True:
+                return position_covariance, orientation_covariance
+        except Exception:
+            pass
+
     z = max(0.05, float(estimate.distance))
     f = max(1.0, 0.5 * (float(model.fx) + float(model.fy)))
     sigma_px = max(float(base_sigma_px), float(estimate.image_sigma_px))
@@ -1459,11 +1531,6 @@ def board_measurement_covariance(
         lateral *= 1.5
         depth *= 2.0
     covariance_optical = np.diag([lateral * lateral, lateral * lateral, depth * depth])
-
-    if camera_rotation_matrix is None:
-        rotation = to_matrix(multiply(camera_rotation, optical_to_view))
-    else:
-        rotation = camera_rotation_matrix
     position_covariance = rotation @ covariance_optical @ rotation.T
 
     angular = sigma_px / (f * math.sqrt(corner_count)) / incidence

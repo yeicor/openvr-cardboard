@@ -12,6 +12,7 @@
 #include <Python.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -145,6 +146,26 @@ quat_multiply(const double *a, const double *b, double *out)
     out[1] = aw * by - ax * bz + ay * bw + az * bx;
     out[2] = aw * bz + ax * by - ay * bx + az * bw;
     out[3] = aw * bw - ax * bx - ay * by - az * bz;
+}
+
+/* Rotate v by quaternion q, normalizing q first like mathutil.rotate. */
+static void
+quat_rotate(const double *q_in, const double *v, double *out)
+{
+    double q[4];
+    double qx, qy, qz, qw, vx = v[0], vy = v[1], vz = v[2];
+    double tx, ty, tz;
+    normalize_quat_inplace(q_in, q);
+    qx = q[0];
+    qy = q[1];
+    qz = q[2];
+    qw = q[3];
+    tx = 2.0 * (qy * vz - qz * vy);
+    ty = 2.0 * (qz * vx - qx * vz);
+    tz = 2.0 * (qx * vy - qy * vx);
+    out[0] = vx + qw * tx + (qy * tz - qz * ty);
+    out[1] = vy + qw * ty + (qz * tx - qx * tz);
+    out[2] = vz + qw * tz + (qx * ty - qy * tx);
 }
 
 static void
@@ -1835,6 +1856,349 @@ py_evaluate_candidates(PyObject *self, PyObject *const *args,
     return result;
 }
 
+static PyObject *
+py_board_pose_transform(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    Buf bufs[MAX_BUFS];
+    int nb = 0;
+    double *board_quat, *object_inverse, *object_offset;
+    double *optical_pos, *optical_rot, *camera_pos, *q_camera;
+    double *out_pos, *out_rot;
+    double q_view_board[4], q_view_object[4], quat_tmp[4];
+    double rotated[3], view_pos[3];
+    (void)self;
+
+    if (nargs != 9) {
+        PyErr_SetString(PyExc_TypeError,
+                        "board_pose_transform expects 9 arguments");
+        return NULL;
+    }
+    board_quat = take_buf(bufs, &nb, args[0], 4, 0);
+    object_inverse = take_buf(bufs, &nb, args[1], 4, 0);
+    object_offset = take_buf(bufs, &nb, args[2], 3, 0);
+    optical_pos = take_buf(bufs, &nb, args[3], 3, 0);
+    optical_rot = take_buf(bufs, &nb, args[4], 4, 0);
+    camera_pos = take_buf(bufs, &nb, args[5], 3, 0);
+    q_camera = take_buf(bufs, &nb, args[6], 4, 0);
+    if (!board_quat || !object_inverse || !object_offset ||
+        !optical_pos || !optical_rot || !camera_pos || !q_camera) {
+        return unsupported(bufs, nb);
+    }
+    out_pos = take_buf(bufs, &nb, args[7], 3, 1);
+    out_rot = take_buf(bufs, &nb, args[8], 4, 1);
+    if (!out_pos || !out_rot) {
+        return unsupported(bufs, nb);
+    }
+
+    quat_multiply(q_camera, optical_rot, quat_tmp);
+    normalize_quat_inplace(quat_tmp, q_view_board);
+    quat_rotate(q_camera, optical_pos, rotated);
+    view_pos[0] = camera_pos[0] + rotated[0];
+    view_pos[1] = camera_pos[1] + rotated[1];
+    view_pos[2] = camera_pos[2] + rotated[2];
+
+    quat_multiply(q_view_board, object_inverse, quat_tmp);
+    normalize_quat_inplace(quat_tmp, q_view_object);
+    quat_rotate(q_view_object, object_offset, rotated);
+    out_pos[0] = view_pos[0] - rotated[0];
+    out_pos[1] = view_pos[1] - rotated[1];
+    out_pos[2] = view_pos[2] - rotated[2];
+    memcpy(out_rot, q_view_object, 4 * sizeof(double));
+    release_all(bufs, nb);
+    Py_RETURN_TRUE;
+}
+
+static PyObject *
+py_board_optical_rotation(PyObject *self, PyObject *const *args,
+                          Py_ssize_t nargs)
+{
+    Buf bufs[MAX_BUFS];
+    int nb = 0;
+    double *board_quat, *object_rot, *q_camera, *out_rot;
+    double q_view_board[4], quat_tmp[4], conjugate_q[4];
+    (void)self;
+
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError,
+                        "board_optical_rotation expects 4 arguments");
+        return NULL;
+    }
+    board_quat = take_buf(bufs, &nb, args[0], 4, 0);
+    object_rot = take_buf(bufs, &nb, args[1], 4, 0);
+    q_camera = take_buf(bufs, &nb, args[2], 4, 0);
+    if (!board_quat || !object_rot || !q_camera) {
+        return unsupported(bufs, nb);
+    }
+    out_rot = take_buf(bufs, &nb, args[3], 4, 1);
+    if (!out_rot) {
+        return unsupported(bufs, nb);
+    }
+    quat_multiply(object_rot, board_quat, quat_tmp);
+    normalize_quat_inplace(quat_tmp, q_view_board);
+    conjugate_q[0] = -q_camera[0];
+    conjugate_q[1] = -q_camera[1];
+    conjugate_q[2] = -q_camera[2];
+    conjugate_q[3] = q_camera[3];
+    quat_multiply(conjugate_q, q_view_board, quat_tmp);
+    normalize_quat_inplace(quat_tmp, out_rot);
+    release_all(bufs, nb);
+    Py_RETURN_TRUE;
+}
+
+static PyObject *
+py_measurement_covariance(PyObject *self, PyObject *const *args,
+                          Py_ssize_t nargs)
+{
+    Buf bufs[MAX_BUFS];
+    int nb = 0;
+    double distance, image_sigma, incidence, fx, fy, width_m, base_sigma;
+    double *rotation, *out_pos, *out_ori;
+    long marker_count;
+    double z, f, sigma_px, count, corner_count, incidence_cos;
+    double lateral, depth, angular, lateral_sq, depth_sq, angular_sq;
+    int i, j;
+    (void)self;
+
+    if (nargs != 11) {
+        PyErr_SetString(PyExc_TypeError,
+                        "measurement_covariance expects 11 arguments");
+        return NULL;
+    }
+    distance = PyFloat_AsDouble(args[0]);
+    image_sigma = PyFloat_AsDouble(args[1]);
+    marker_count = PyLong_AsLong(args[2]);
+    incidence = PyFloat_AsDouble(args[3]);
+    fx = PyFloat_AsDouble(args[4]);
+    fy = PyFloat_AsDouble(args[5]);
+    width_m = PyFloat_AsDouble(args[6]);
+    base_sigma = PyFloat_AsDouble(args[8]);
+    if (PyErr_Occurred() || !isfinite(distance) || !isfinite(image_sigma) ||
+        !isfinite(incidence) || !isfinite(fx) || !isfinite(fy) ||
+        !isfinite(width_m) || !isfinite(base_sigma)) {
+        PyErr_Clear();
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    rotation = take_buf(bufs, &nb, args[7], 9, 0);
+    out_pos = take_buf(bufs, &nb, args[9], 9, 1);
+    out_ori = take_buf(bufs, &nb, args[10], 9, 1);
+    if (!rotation || !out_pos || !out_ori) {
+        return unsupported(bufs, nb);
+    }
+
+    z = distance > 0.05 ? distance : 0.05;
+    f = 0.5 * (fx + fy);
+    if (f < 1.0) {
+        f = 1.0;
+    }
+    sigma_px = image_sigma > base_sigma ? image_sigma : base_sigma;
+    if (marker_count < 1) {
+        marker_count = 1;
+    }
+    count = (double)marker_count;
+    corner_count = 4.0 * count;
+    if (corner_count < 4.0) {
+        corner_count = 4.0;
+    }
+    if (incidence > 1.35) {
+        incidence = 1.35;
+    }
+    incidence_cos = cos(incidence);
+    if (incidence_cos < 0.25) {
+        incidence_cos = 0.25;
+    }
+    lateral = z * sigma_px /
+              (f * sqrt(corner_count)) / incidence_cos;
+    depth = z * z * sigma_px /
+            (f * (width_m > 0.05 ? width_m : 0.05) * sqrt(count)) /
+            incidence_cos;
+    if (lateral < 0.003) {
+        lateral = 0.003;
+    }
+    if (depth < 0.008) {
+        depth = 0.008;
+    }
+    angular = sigma_px / (f * sqrt(corner_count)) / incidence_cos;
+    if (angular < 0.029670597283903602) { /* radians(1.7) */
+        angular = 0.029670597283903602;
+    }
+    if (marker_count == 1) {
+        lateral *= 1.5;
+        depth *= 2.0;
+        angular *= 2.0;
+    }
+    lateral_sq = lateral * lateral;
+    depth_sq = depth * depth;
+    for (i = 0; i < 3; i++) {
+        for (j = i; j < 3; j++) {
+            double value =
+                rotation[i * 3 + 0] * lateral_sq * rotation[j * 3 + 0] +
+                rotation[i * 3 + 1] * lateral_sq * rotation[j * 3 + 1] +
+                rotation[i * 3 + 2] * depth_sq * rotation[j * 3 + 2];
+            out_pos[i * 3 + j] = value;
+            out_pos[j * 3 + i] = value;
+        }
+    }
+    angular_sq = angular * angular;
+    for (i = 0; i < 9; i++) {
+        out_ori[i] = 0.0;
+    }
+    out_ori[0] = angular_sq;
+    out_ori[4] = angular_sq;
+    out_ori[8] = angular_sq;
+    release_all(bufs, nb);
+    Py_RETURN_TRUE;
+}
+
+typedef struct {
+    double x;
+    double y;
+} HullPoint;
+
+static int
+hull_point_cmp(const void *left, const void *right)
+{
+    const HullPoint *a = (const HullPoint *)left;
+    const HullPoint *b = (const HullPoint *)right;
+    if (a->x < b->x) {
+        return -1;
+    }
+    if (a->x > b->x) {
+        return 1;
+    }
+    if (a->y < b->y) {
+        return -1;
+    }
+    if (a->y > b->y) {
+        return 1;
+    }
+    return 0;
+}
+
+static double
+hull_cross(const HullPoint *o, const HullPoint *a, const HullPoint *b)
+{
+    return (a->x - o->x) * (b->y - o->y) -
+           (a->y - o->y) * (b->x - o->x);
+}
+
+static PyObject *
+py_points_summary(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    Buf bufs[MAX_BUFS];
+    int nb = 0;
+    double *points, *out;
+    Py_ssize_t npoints, i, k, hull_count;
+    double min_x, max_x, min_y, max_y, span, area = 0.0;
+    HullPoint *sorted = NULL;
+    HullPoint *hull = NULL;
+    (void)self;
+
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError,
+                        "points_summary expects 2 arguments");
+        return NULL;
+    }
+    if (!PyObject_CheckBuffer(args[0])) {
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    {
+        Buf probe;
+        if (!buf_get(&probe, args[0], 0)) {
+            Py_RETURN_NOTIMPLEMENTED;
+        }
+        if (probe.view.ndim != 2 || probe.view.shape == NULL ||
+            probe.view.shape[1] != 2 ||
+            probe.view.len % (2 * (Py_ssize_t)sizeof(double)) != 0) {
+            PyBuffer_Release(&probe.view);
+            Py_RETURN_NOTIMPLEMENTED;
+        }
+        npoints = probe.view.len / (2 * (Py_ssize_t)sizeof(double));
+        PyBuffer_Release(&probe.view);
+    }
+    points = take_buf(bufs, &nb, args[0], (size_t)npoints * 2, 0);
+    out = take_buf(bufs, &nb, args[1], 2, 1);
+    if (!points || !out) {
+        return unsupported(bufs, nb);
+    }
+    if (npoints == 0) {
+        out[0] = 0.0;
+        out[1] = 0.0;
+        release_all(bufs, nb);
+        Py_RETURN_TRUE;
+    }
+    min_x = max_x = points[0];
+    min_y = max_y = points[1];
+    for (i = 1; i < npoints; i++) {
+        double x = points[i * 2];
+        double y = points[i * 2 + 1];
+        if (!isfinite(x) || !isfinite(y)) {
+            release_all(bufs, nb);
+            Py_RETURN_NOTIMPLEMENTED;
+        }
+        if (x < min_x) min_x = x;
+        if (x > max_x) max_x = x;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+    }
+    span = hypot(max_x - min_x, max_y - min_y);
+    if (npoints >= 3) {
+        /* Match the previous OpenCV path: the hull operated on float32
+         * projected points, then contourArea measured the resulting polygon. */
+        sorted = (HullPoint *)malloc((size_t)npoints * sizeof(HullPoint));
+        hull = (HullPoint *)malloc((size_t)(2 * npoints) * sizeof(HullPoint));
+        if (!sorted || !hull) {
+            free(sorted);
+            free(hull);
+            release_all(bufs, nb);
+            return PyErr_NoMemory();
+        }
+        for (i = 0; i < npoints; i++) {
+            sorted[i].x = (double)(float)points[i * 2];
+            sorted[i].y = (double)(float)points[i * 2 + 1];
+        }
+        qsort(sorted, (size_t)npoints, sizeof(HullPoint), hull_point_cmp);
+        /* Andrew monotone chain; remove collinear points like convexHull. */
+        hull_count = 0;
+        for (i = 0; i < npoints; i++) {
+            while (hull_count >= 2 &&
+                   hull_cross(&hull[hull_count - 2], &hull[hull_count - 1],
+                              &sorted[i]) <= 0.0) {
+                hull_count--;
+            }
+            hull[hull_count++] = sorted[i];
+        }
+        {
+            Py_ssize_t lower_count = hull_count + 1;
+            for (i = npoints - 2; i >= 0; i--) {
+                while (hull_count >= lower_count &&
+                       hull_cross(&hull[hull_count - 2], &hull[hull_count - 1],
+                                  &sorted[i]) <= 0.0) {
+                    hull_count--;
+                }
+                hull[hull_count++] = sorted[i];
+            }
+            if (hull_count > 1) {
+                hull_count--;
+            }
+        }
+        if (hull_count >= 3) {
+            double twice_area = 0.0;
+            for (k = 0; k < hull_count; k++) {
+                const HullPoint *a = &hull[k];
+                const HullPoint *b = &hull[(k + 1) % hull_count];
+                twice_area += a->x * b->y - b->x * a->y;
+            }
+            area = fabs(twice_area) * 0.5;
+        }
+        free(sorted);
+        free(hull);
+    }
+    out[0] = span;
+    out[1] = area;
+    release_all(bufs, nb);
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef native_methods[] = {
     {"ekf_propagate", FASTCALL_METHOD(py_ekf_propagate), METH_FASTCALL,
      "Propagate one EKF state into fresh output arrays."},
@@ -1854,6 +2218,18 @@ static PyMethodDef native_methods[] = {
     {"evaluate_candidates", FASTCALL_METHOD(py_evaluate_candidates),
      METH_FASTCALL,
      "Project and score initial PnP candidates in one call."},
+    {"board_pose_transform", FASTCALL_METHOD(py_board_pose_transform),
+     METH_FASTCALL,
+     "Convert an optical board pose into the object/view frame."},
+    {"board_optical_rotation", FASTCALL_METHOD(py_board_optical_rotation),
+     METH_FASTCALL,
+     "Convert an object rotation into the optical board frame."},
+    {"measurement_covariance", FASTCALL_METHOD(py_measurement_covariance),
+     METH_FASTCALL,
+     "Build position and orientation covariance matrices for a board."},
+    {"points_summary", FASTCALL_METHOD(py_points_summary),
+     METH_FASTCALL,
+     "Return (diagonal span, convex hull area) for 2-D points."},
     {NULL, NULL, 0, NULL},
 };
 

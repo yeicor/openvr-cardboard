@@ -176,34 +176,87 @@ class ObjectMeasurement:
         valid = True
         position_input = self.position
         raw_position_input = self.raw_position
-        self.position = np.asarray(self.position, dtype=np.float64).reshape(3)
-        if not np.all(np.isfinite(self.position)):
+        position = position_input
+        if not (
+            isinstance(position, np.ndarray)
+            and position.dtype == np.float64
+            and position.shape == (3,)
+        ):
+            position = np.asarray(position, dtype=np.float64).reshape(3)
+        self.position = position
+        if not (
+            math.isfinite(float(position[0]))
+            and math.isfinite(float(position[1]))
+            and math.isfinite(float(position[2]))
+        ):
             valid = False
         rotation_input = self.rotation
-        try:
-            raw_rotation = np.asarray(rotation_input, dtype=np.float64).reshape(4)
-        except (TypeError, ValueError):
-            raw_rotation = None
-        if (
-            raw_rotation is not None
-            and np.all(np.isfinite(raw_rotation))
-            and float(np.linalg.norm(raw_rotation)) >= 1e-12
-        ):
-            self.rotation = normalize(raw_rotation)
+        raw_rotation = None
+        if isinstance(rotation_input, np.ndarray) and rotation_input.dtype == np.float64:
+            if rotation_input.shape == (4,):
+                raw_rotation = rotation_input
+        if raw_rotation is None:
+            try:
+                raw_rotation = np.asarray(rotation_input, dtype=np.float64).reshape(4)
+            except (TypeError, ValueError):
+                raw_rotation = None
+        if raw_rotation is not None:
+            rx = float(raw_rotation[0])
+            ry = float(raw_rotation[1])
+            rz = float(raw_rotation[2])
+            rw = float(raw_rotation[3])
+            if (
+                math.isfinite(rx)
+                and math.isfinite(ry)
+                and math.isfinite(rz)
+                and math.isfinite(rw)
+            ):
+                length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+                if length >= 1e-12:
+                    if math.isfinite(length):
+                        inv = 1.0 / length
+                        self.rotation = np.array(
+                            [rx * inv, ry * inv, rz * inv, rw * inv],
+                            dtype=np.float64,
+                        )
+                    else:
+                        self.rotation = np.array(
+                            [0.0, 0.0, 0.0, 1.0], dtype=np.float64
+                        )
+                else:
+                    self.rotation = np.full(4, np.nan, dtype=np.float64)
+                    valid = False
+            else:
+                self.rotation = np.full(4, np.nan, dtype=np.float64)
+                valid = False
         else:
             # Keep corrupt orientations invalid instead of silently replacing
             # them with identity, which looks like a 180-degree tracking snap.
             self.rotation = np.full(4, np.nan, dtype=np.float64)
             valid = False
-        self.position_covariance = np.asarray(
-            self.position_covariance, dtype=np.float64
-        ).reshape(3, 3)
-        self.orientation_covariance = np.asarray(
-            self.orientation_covariance, dtype=np.float64
-        ).reshape(3, 3)
-        if not np.all(np.isfinite(self.position_covariance)):
+        position_covariance = self.position_covariance
+        if not (
+            isinstance(position_covariance, np.ndarray)
+            and position_covariance.dtype == np.float64
+            and position_covariance.shape == (3, 3)
+        ):
+            position_covariance = np.asarray(
+                position_covariance, dtype=np.float64
+            ).reshape(3, 3)
+        self.position_covariance = position_covariance
+        orientation_covariance = self.orientation_covariance
+        if not (
+            isinstance(orientation_covariance, np.ndarray)
+            and orientation_covariance.dtype == np.float64
+            and orientation_covariance.shape == (3, 3)
+        ):
+            orientation_covariance = np.asarray(
+                orientation_covariance, dtype=np.float64
+            ).reshape(3, 3)
+        self.orientation_covariance = orientation_covariance
+        if not np.isfinite(position_covariance).all():
             valid = False
-        if not np.all(np.isfinite(self.orientation_covariance)):
+        if not np.isfinite(orientation_covariance).all():
             valid = False
         try:
             confidence_value = float(self.confidence)

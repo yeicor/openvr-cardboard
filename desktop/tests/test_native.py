@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,9 +14,18 @@ from openvrcardboard.boards import (
     BoardPoseEstimator,
     _corner_rms,
     _projected_points,
+    board_measurement_covariance,
+    board_object_pose,
+    board_optical_rotation,
     default_boards,
 )
-from openvrcardboard.mathutil import from_rotvec
+from openvrcardboard.mathutil import (
+    OPTICAL_TO_VIEW,
+    from_rotvec,
+    multiply,
+    normalize,
+    to_matrix,
+)
 from openvrcardboard.tracking_state import (
     _covariance_sigmas,
     _ErrorStateEkf,
@@ -421,3 +431,228 @@ def test_native_candidate_scoring_matches_reference(native, monkeypatch, with_pr
     assert len(native_sink) == len(python_sink)
     if native_sink:
         assert native_sink[0][1] == pytest.approx(python_sink[0][1], rel=1e-9, abs=1e-9)
+
+def test_native_board_transforms_match_python(native, monkeypatch):
+    rng = np.random.default_rng(31)
+    board = default_boards()["hmd"]
+    optical_position = rng.uniform(-0.2, 0.2, 3)
+    optical_rotation = normalize(rng.normal(size=4))
+    camera_position = rng.uniform(-0.1, 0.1, 3)
+    camera_rotation = normalize(rng.normal(size=4))
+    q_camera = normalize(multiply(camera_rotation, OPTICAL_TO_VIEW))
+
+    native_pose = board_object_pose(
+        board,
+        optical_position,
+        optical_rotation,
+        camera_position,
+        camera_rotation,
+        OPTICAL_TO_VIEW,
+        q_camera=q_camera,
+    )
+    native_optical = board_optical_rotation(
+        board,
+        native_pose[1],
+        camera_rotation,
+        OPTICAL_TO_VIEW,
+        q_camera=q_camera,
+    )
+    saved = boards._native
+    boards._native = None
+    try:
+        python_pose = board_object_pose(
+            board,
+            optical_position,
+            optical_rotation,
+            camera_position,
+            camera_rotation,
+            OPTICAL_TO_VIEW,
+            q_camera=q_camera,
+        )
+        python_optical = board_optical_rotation(
+            board,
+            python_pose[1],
+            camera_rotation,
+            OPTICAL_TO_VIEW,
+            q_camera=q_camera,
+        )
+    finally:
+        boards._native = saved
+    _compare_array(native_pose[0], python_pose[0])
+    _compare_array(native_pose[1], python_pose[1])
+    _compare_array(native_optical, python_optical)
+
+
+@pytest.mark.parametrize("marker_count", [1, 2, 5])
+def test_native_measurement_covariance_matches_python(native, monkeypatch, marker_count):
+    rng = np.random.default_rng(32)
+    board = default_boards()["hmd"]
+    model = SimpleNamespace(fx=920.0, fy=918.0, width=1280, height=720)
+    estimate = SimpleNamespace(
+        distance=float(rng.uniform(0.4, 2.5)),
+        image_sigma_px=float(rng.uniform(0.2, 1.4)),
+        marker_count=marker_count,
+        incidence_rad=float(rng.uniform(0.0, 1.1)),
+    )
+    rotation = to_matrix(normalize(rng.normal(size=4)))
+    native_result = board_measurement_covariance(
+        estimate,
+        model,
+        board,
+        np.zeros(4),
+        OPTICAL_TO_VIEW,
+        camera_rotation_matrix=rotation,
+    )
+    saved = boards._native
+    boards._native = None
+    try:
+        python_result = board_measurement_covariance(
+            estimate,
+            model,
+            board,
+            np.zeros(4),
+            OPTICAL_TO_VIEW,
+            camera_rotation_matrix=rotation,
+        )
+    finally:
+        boards._native = saved
+    for actual, expected in zip(native_result, python_result):
+        _compare_array(actual, expected)
+
+
+def test_native_points_summary_matches_opencv(native):
+    pytest.importorskip("cv2")
+    rng = np.random.default_rng(33)
+    model = SimpleNamespace(width=1920, height=1080)
+    for count in (0, 4, 20, 40):
+        points = (
+            np.empty((0, 2), dtype=np.float64)
+            if count == 0
+            else rng.normal(0.0, 180.0, (count, 2)) + np.array([960.0, 540.0])
+        )
+        summary = np.empty(2, dtype=np.float64)
+        assert native.points_summary(points, summary) is True
+        assert summary[0] == pytest.approx(
+            BoardPoseEstimator._span_px(points), rel=1e-12, abs=1e-12
+        )
+        expected_area = (
+            BoardPoseEstimator._area_fraction(points, model) * model.width * model.height
+        )
+        assert summary[1] == pytest.approx(expected_area, rel=1e-12, abs=1e-9)
+    # Collinear points have zero hull area but still report a positive span.
+    points = np.array([[0.0, 0.0], [3.0, 4.0], [6.0, 8.0]], dtype=np.float64)
+    summary = np.empty(2, dtype=np.float64)
+    assert native.points_summary(points, summary) is True
+    assert summary[0] == pytest.approx(10.0)
+    assert summary[1] == 0.0
+    assert (
+        native.points_summary(points.astype(np.float32), summary)
+        is NotImplemented
+    )
+
+
+def test_native_board_helpers_reject_unsupported_inputs(native):
+    board = default_boards()["hmd"]
+    output4 = np.empty(4, dtype=np.float64)
+    output3 = np.empty(3, dtype=np.float64)
+    rotation = normalize(np.array([0.1, 0.2, 0.3, 0.9]))
+    q_camera = normalize(np.array([-0.05, 0.08, -0.04, 0.99]))
+    assert (
+        native.board_optical_rotation(
+            board.object_quaternion.astype(np.float32),
+            rotation,
+            q_camera,
+            output4,
+        )
+        is NotImplemented
+    )
+    assert (
+        native.board_pose_transform(
+            board.object_quaternion,
+            board.object_rotation_inverse,
+            board.object_offset,
+            np.zeros(3, dtype=np.float32),
+            rotation,
+            np.zeros(3),
+            q_camera,
+            output3,
+            output4,
+        )
+        is NotImplemented
+    )
+    assert (
+        native.board_pose_transform(
+            board.object_quaternion,
+            board.object_rotation_inverse,
+            board.object_offset,
+            np.zeros(3),
+            rotation,
+            np.zeros(3),
+            q_camera,
+            np.empty(2),
+            output4,
+        )
+        is NotImplemented
+    )
+
+    covariance = np.eye(3)
+    position_out = np.empty((3, 3), dtype=np.float64)
+    orientation_out = np.empty((3, 3), dtype=np.float64)
+    assert (
+        native.measurement_covariance(
+            1.0,
+            float("nan"),
+            2,
+            0.2,
+            900.0,
+            900.0,
+            0.1,
+            covariance,
+            0.5,
+            position_out,
+            orientation_out,
+        )
+        is NotImplemented
+    )
+    assert (
+        native.measurement_covariance(
+            1.0,
+            0.5,
+            2,
+            0.2,
+            900.0,
+            900.0,
+            0.1,
+            covariance.T[::-1],
+            0.5,
+            position_out,
+            orientation_out,
+        )
+        is NotImplemented
+    )
+
+
+def test_native_points_summary_rejects_unsupported_inputs(native):
+    summary = np.empty(2, dtype=np.float64)
+    assert (
+        native.points_summary(np.zeros((3, 3), dtype=np.float64), summary)
+        is NotImplemented
+    )
+    assert (
+        native.points_summary(np.zeros((4, 3), dtype=np.float64), summary)
+        is NotImplemented
+    )
+    assert (
+        native.points_summary(np.zeros((2, 2, 2), dtype=np.float64), summary)
+        is NotImplemented
+    )
+    assert (
+        native.points_summary(
+            np.array([[0.0, 0.0], [float("nan"), 1.0], [2.0, 2.0]]), summary
+        )
+        is NotImplemented
+    )
+    assert (
+        native.points_summary(np.zeros((4, 2), dtype=np.float64), np.empty(1))
+        is NotImplemented
+    )
