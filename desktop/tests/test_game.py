@@ -6,6 +6,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from openvrcardboard.config import PhoneConfig
 from openvrcardboard.game import GameInput, StereoGameSource
@@ -55,6 +56,42 @@ def test_game_tracks_relative_phone_orientation():
     for _ in range(40):
         source.read()
     assert abs(source._yaw) > math.radians(5.0)
+    source.close()
+
+
+def test_game_steering_integrates_frame_time(monkeypatch):
+    clock = {"now": 100.0}
+    monkeypatch.setattr("openvrcardboard.game.time.monotonic", lambda: clock["now"])
+    orientation = np.array([0.0, 0.0, 0.0, 1.0])
+    source = StereoGameSource(
+        "mono",
+        160,
+        180,
+        view_provider=lambda: GameInput(
+            orientation=orientation, steer_x=1.0, steer_y=1.0
+        ),
+    )
+    source.open()
+    for _ in range(120):
+        clock["now"] += 1.0 / 120.0
+        source.read()
+    # One second of steering at 120 FPS matches one second at 60 FPS.
+    yaw_120 = source._yaw
+    pitch_120 = source._pitch
+
+    clock["now"] = 200.0
+    source.open()
+    for _ in range(60):
+        clock["now"] += 1.0 / 60.0
+        source.read()
+    assert yaw_120 == pytest.approx(source._yaw, abs=1e-6)
+    assert pitch_120 == pytest.approx(source._pitch, abs=1e-6)
+    assert source._yaw == pytest.approx(
+        0.55 / StereoGameSource.ORIENTATION_BLEND_RATE, abs=1e-4
+    )
+    assert source._pitch == pytest.approx(
+        0.35 / StereoGameSource.ORIENTATION_BLEND_RATE, abs=1e-4
+    )
     source.close()
 
 

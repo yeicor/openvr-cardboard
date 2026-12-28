@@ -7,6 +7,7 @@ from openvrcardboard.mathutil import IDENTITY
 from openvrcardboard.pose_tracking import BodyObservation, HandObservation
 from openvrcardboard.protocol import Buttons, ControllerInput, DeviceId
 from openvrcardboard.state import SharedState
+from openvrcardboard.tracking_state import ObjectPose, TrackingState
 from openvrcardboard.types import Pose
 
 
@@ -157,6 +158,49 @@ def test_preview_listeners_are_notified_outside_the_lock_and_isolated():
     assert events == ["failing"]
     # Removing an absent listener is harmless.
     state.remove_preview_listener(healthy)
+
+
+def test_snapshot_uses_live_tracker_poses_instead_of_raw_detections():
+    tracked_pose = ObjectPose(
+        position=np.array([0.25, 1.0, -0.5]),
+        rotation=IDENTITY.copy(),
+        velocity=np.zeros(3),
+        angular_velocity=np.zeros(3),
+        linear_acceleration=np.zeros(3),
+        angular_acceleration=np.zeros(3),
+        position_sigma=0.003,
+        orientation_sigma=0.01,
+        confidence=0.9,
+        state=TrackingState.TRACKING,
+        timestamp=6.0,
+        capture_time=6.0,
+        last_detection_time=6.0,
+        valid=True,
+    )
+
+    class TrackerObject:
+        def pose_at(self, now):
+            return tracked_pose
+
+    class Tracker:
+        def object_states(self):
+            return {1: TrackerObject()}
+
+    state = SharedState()
+    state.set_markers(
+        {
+            1: detection(1, position=(9.0, 9.0, 9.0)),
+            2: detection(2, position=(8.0, 8.0, 8.0)),
+        },
+        timestamp=5.0,
+    )
+    state.set_marker_tracker(Tracker())
+    snapshot = state.snapshot(now=6.0)
+    assert set(snapshot.markers) == {1}
+    assert set(snapshot.tracked_objects) == {1}
+    assert snapshot.markers[1].position == pytest.approx([0.25, 1.0, -0.5])
+    assert snapshot.markers[1].source == "markers"
+    assert snapshot.tracked_objects[1] is tracked_pose
 
 
 def test_invalid_markers_are_not_snapshotted():

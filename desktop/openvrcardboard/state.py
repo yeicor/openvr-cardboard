@@ -412,23 +412,14 @@ class SharedState:
             gamepads = dict(self._gamepads)
             gamepad_names = dict(self._gamepad_names)
 
-        markers: dict[int, Pose] = {
-            marker_id: _pose(
-                detection.position,
-                detection.rotation,
-                marker_time,
-                "markers",
-            )
-            for marker_id, detection in detections.items()
-            if detection.valid
-        }
+        markers: dict[int, Pose] = {}
         tracked_objects: dict[int, ObjectPose] = {}
         if board_tracker is not None:
             # Predict outside the shared-state lock: the tracking thread takes
             # the tracker lock before publishing detections, so holding both in
-            # the opposite order would deadlock.
-            tracked_objects = {}
-            markers = {}
+            # the opposite order would deadlock. When the live board tracker is
+            # attached its predicted objects supersede the raw detections, so
+            # skip converting those detections entirely on this 250 Hz path.
             for marker_id, tracker_object in board_tracker.object_states().items():
                 pose = tracker_object.pose_at(stamp)
                 if pose is None:
@@ -445,6 +436,17 @@ class SharedState:
                     valid=True,
                     source="markers",
                 )
+        else:
+            markers = {
+                marker_id: _pose(
+                    detection.position,
+                    detection.rotation,
+                    marker_time,
+                    "markers",
+                )
+                for marker_id, detection in detections.items()
+                if detection.valid
+            }
 
         hands: dict[int, Pose] = {}
         hand_inputs: dict[int, ControllerInput] = {}

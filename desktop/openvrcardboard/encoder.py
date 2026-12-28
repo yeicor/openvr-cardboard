@@ -95,30 +95,39 @@ class TsDemuxer:
         if data:
             self._buffer.extend(data)
         units: list[tuple[bytes, bool]] = []
-        while len(self._buffer) >= self.PACKET:
-            if not self._synced or self._buffer[0] != 0x47:
-                # Resynchronise after lost bytes rather than reordering the
-                # remainder of the stream.
-                if not self._resync():
-                    break
-            packet = bytes(self._buffer[: self.PACKET])
-            del self._buffer[: self.PACKET]
-            unit = self._packet(packet)
-            if unit is not None:
-                units.append(unit)
+        buffer = self._buffer
+        start = 0
+        view = memoryview(buffer)
+        try:
+            while len(buffer) - start >= self.PACKET:
+                if not self._synced or buffer[start] != 0x47:
+                    # Resynchronise after lost bytes rather than reordering
+                    # the remainder of the stream.
+                    start, self._synced = self._locate_sync(buffer, start)
+                    if not self._synced:
+                        break
+                unit = self._packet(view[start : start + self.PACKET])
+                start += self.PACKET
+                if unit is not None:
+                    units.append(unit)
+        finally:
+            view.release()
+        if start:
+            # Drop consumed packets in one move instead of shifting the tail
+            # of the buffer for every 188-byte packet.
+            del buffer[:start]
         return units
 
-    def _resync(self) -> bool:
-        """Align the buffer on a TS packet boundary.
+    def _locate_sync(self, buffer: bytearray, start: int) -> tuple[int, bool]:
+        """Find the next TS packet boundary at or after ``start``.
 
-        Returns ``True`` when a complete packet is ready at the start of the
-        buffer. If only a partial packet candidate is available, the prefix is
-        trimmed and ``False`` is returned until more data arrives.
+        Returns ``(index, True)`` when a complete packet is ready at ``index``.
+        Otherwise returns ``(index, False)`` with ``index`` pointing at the
+        earliest possible partial packet (or the buffer end when none exists).
         """
-        buffer = self._buffer
         length = len(buffer)
         limit = length - self.PACKET
-        for index in range(limit + 1):
+        for index in range(start, limit + 1):
             if buffer[index] != 0x47:
                 continue
             next_index = index + self.PACKET
@@ -127,18 +136,13 @@ class TsDemuxer:
                 and buffer[next_index] != 0x47
             ):
                 continue
-            del buffer[:index]
-            self._synced = True
-            return True
+            return index, True
         # No full packet is verifiable yet; keep the earliest possible partial
         # packet at the tail so the next feed can complete it.
-        self._synced = False
         for index in range(limit + 1, length):
             if buffer[index] == 0x47:
-                del buffer[:index]
-                return False
-        buffer.clear()
-        return False
+                return index, False
+        return length, False
 
     def flush(self) -> list[tuple[bytes, bool]]:
         units = self.feed(b"")
@@ -148,7 +152,7 @@ class TsDemuxer:
         self._unit_started = False
         return units
 
-    def _packet(self, packet: bytes) -> Optional[tuple[bytes, bool]]:
+    def _packet(self, packet: bytes | memoryview) -> Optional[tuple[bytes, bool]]:
         pid = ((packet[1] & 0x1F) << 8) | packet[2]
         pusi = bool(packet[1] & 0x40)
         offset = 4
@@ -175,7 +179,7 @@ class TsDemuxer:
             return None
         return self._video_payload(payload, pusi, random_access)
 
-    def _section(self, payload: bytes, pusi: bool) -> Optional[bytes]:
+    def _section(self, payload: bytes | memoryview, pusi: bool) -> Optional[bytes | memoryview]:
         if pusi:
             if not payload:
                 return None
@@ -193,7 +197,7 @@ class TsDemuxer:
             return None
         return section[:end]
 
-    def _parse_pat(self, payload: bytes, pusi: bool) -> None:
+    def _parse_pat(self, payload: bytes | memoryview, pusi: bool) -> None:
         section = self._section(payload, pusi)
         if section is None or len(section) < 12:
             return
@@ -206,7 +210,7 @@ class TsDemuxer:
                 self._pmt_pid = pid
                 return
 
-    def _parse_pmt(self, payload: bytes, pusi: bool) -> None:
+    def _parse_pmt(self, payload: bytes | memoryview, pusi: bool) -> None:
         section = self._section(payload, pusi)
         if section is None or len(section) < 16:
             return
@@ -224,7 +228,7 @@ class TsDemuxer:
             index += 5 + info_length
 
     def _video_payload(
-        self, payload: bytes, pusi: bool, random_access: bool = False
+        self, payload: bytes | memoryview, pusi: bool, random_access: bool = False
     ) -> Optional[tuple[bytes, bool]]:
         if pusi:
             finished = None

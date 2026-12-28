@@ -96,6 +96,9 @@ class StereoGameSource(VideoSource):
 
     STAR_COUNT = 70
     RING_COUNT = 9
+    # Per-frame orientation blend at 60 FPS, converted to a frame-rate
+    # independent rate below.
+    ORIENTATION_BLEND_RATE = 0.18 * 60.0
 
     def __init__(
         self,
@@ -191,7 +194,15 @@ class StereoGameSource(VideoSource):
     def read(self) -> Image.Image:
         now = time.monotonic()
         elapsed = max(0.0, now - self._started)
-        self._update_view(elapsed)
+        # Advance steering and orientation smoothing from the actual frame
+        # interval so the response does not depend on the render frame rate.
+        # The clamp absorbs startup spikes and keeps rapid back-to-back reads
+        # moving at a bounded minimum cadence.
+        delta = now - self._last_read
+        if not math.isfinite(delta):
+            delta = 0.0
+        delta = min(0.1, max(1.0 / 240.0, delta))
+        self._update_view(elapsed, delta)
         self._frames += 1
 
         if self.layout == "sbs":
@@ -210,7 +221,7 @@ class StereoGameSource(VideoSource):
     # ------------------------------------------------------------------
     # Input and rendering
     # ------------------------------------------------------------------
-    def _update_view(self, elapsed: float) -> None:
+    def _update_view(self, elapsed: float, delta: float = 1.0 / 60.0) -> None:
         if self.view_provider is not None:
             try:
                 game_input = self.view_provider()
@@ -229,15 +240,16 @@ class StereoGameSource(VideoSource):
                     yaw, pitch, _roll = to_euler_zyx_deg(relative)
                     target_yaw = math.radians(max(-55.0, min(55.0, yaw)))
                     target_pitch = math.radians(max(-40.0, min(40.0, pitch)))
-                    self._yaw += (target_yaw - self._yaw) * 0.18
-                    self._pitch += (target_pitch - self._pitch) * 0.18
+                    blend = min(1.0, self.ORIENTATION_BLEND_RATE * delta)
+                    self._yaw += (target_yaw - self._yaw) * blend
+                    self._pitch += (target_pitch - self._pitch) * blend
 
         if self._reference is None:
             self._yaw = 0.22 * math.sin(elapsed * 0.33) + self._steer[0] * 0.6
             self._pitch = 0.09 * math.sin(elapsed * 0.21) + self._steer[1] * 0.4
         else:
-            self._yaw += self._steer[0] * 0.55 * (1.0 / 60.0)
-            self._pitch += self._steer[1] * 0.35 * (1.0 / 60.0)
+            self._yaw += self._steer[0] * 0.55 * delta
+            self._pitch += self._steer[1] * 0.35 * delta
 
     def _render_eye(self, eye_sign: float, elapsed: float) -> Image.Image:
         width, height = self.width, self.height

@@ -709,6 +709,8 @@ def validate_config(config: AppConfig) -> list[str]:
     cfg = config
 
     cfg.driver.udp_port = int(_clamp(cfg.driver.udp_port, 1, 65535, int))
+    cfg.openxr.remote_port = int(_clamp(cfg.openxr.remote_port, 1, 65535, int))
+    cfg.openxr.capture_port = int(_clamp(cfg.openxr.capture_port, 1, 65535, int))
     cfg.driver.state_rate_hz = int(_clamp(cfg.driver.state_rate_hz, 30, 500, int))
     cfg.driver.pose_timeout_ms = int(_clamp(cfg.driver.pose_timeout_ms, 100, 10000, int))
     if cfg.driver.controller_profile not in ("vive_controller", "knuckles", "oculus_touch"):
@@ -965,6 +967,24 @@ def validate_config(config: AppConfig) -> list[str]:
         cfg.phone.camera_bitrate_mbps, 1.0, 200.0, float
     )
     cfg.phone.camera_timeout_s = _clamp(cfg.phone.camera_timeout_s, 0.1, 10.0, float)
+    if cfg.driver.udp_port == cfg.phone.imu_port:
+        used_ports = {
+            cfg.driver.udp_port,
+            cfg.phone.video_port,
+            cfg.phone.camera_port,
+            cfg.phone.discovery_port,
+            cfg.openxr.remote_port,
+            cfg.openxr.capture_port,
+        }
+        old_imu_port = cfg.phone.imu_port
+        replacement = 39101
+        while replacement in used_ports:
+            replacement += 1
+        cfg.phone.imu_port = replacement
+        warnings.append(
+            f"driver.udp_port and phone.imu_port are both {old_imu_port}; "
+            f"using phone.imu_port={replacement}"
+        )
     if cfg.phone.camera_enabled and cfg.phone.camera_port in (
         cfg.phone.imu_port,
         cfg.phone.video_port,
@@ -982,6 +1002,12 @@ def validate_config(config: AppConfig) -> list[str]:
         warnings.append(
             "phone.discovery_port must differ from phone.imu_port, "
             "phone.video_port and phone.camera_port; discovery disabled"
+        )
+        cfg.phone.discovery_enabled = False
+    if cfg.phone.discovery_enabled and cfg.phone.discovery_port == cfg.driver.udp_port:
+        warnings.append(
+            "phone.discovery_port must differ from driver.udp_port; "
+            "discovery disabled"
         )
         cfg.phone.discovery_enabled = False
     if cfg.phone.layout not in ("mono", "sbs", "top_bottom"):
@@ -1054,8 +1080,6 @@ def validate_config(config: AppConfig) -> list[str]:
         warnings.append("left and right gamepads use the same index")
     cfg.openxr.enabled = bool(cfg.openxr.enabled)
     cfg.openxr.manage_service = bool(cfg.openxr.manage_service)
-    cfg.openxr.remote_port = int(_clamp(cfg.openxr.remote_port, 1, 65535, int))
-    cfg.openxr.capture_port = int(_clamp(cfg.openxr.capture_port, 1, 65535, int))
     cfg.openxr.send_rate_hz = int(_clamp(cfg.openxr.send_rate_hz, 20, 250, int))
     cfg.openxr.view_width = int(_clamp(cfg.openxr.view_width, 320, 7680, int))
     cfg.openxr.view_height = int(_clamp(cfg.openxr.view_height, 240, 4320, int))
@@ -1066,16 +1090,37 @@ def validate_config(config: AppConfig) -> list[str]:
         warnings.append("OpenXR capture and remote ports are the same; using 39102/4242")
         cfg.openxr.capture_port = 39102
         cfg.openxr.remote_port = 4242
+    openxr_ports = (cfg.openxr.capture_port, cfg.openxr.remote_port)
     if (
         cfg.phone.discovery_enabled
         and cfg.openxr.enabled
-        and cfg.phone.discovery_port == cfg.openxr.capture_port
+        and cfg.phone.discovery_port in openxr_ports
     ):
         warnings.append(
-            "phone.discovery_port must differ from openxr.capture_port; "
-            "discovery disabled"
+            "phone.discovery_port must differ from openxr.capture_port and "
+            "openxr.remote_port; discovery disabled"
         )
         cfg.phone.discovery_enabled = False
+    if (
+        cfg.phone.camera_enabled
+        and cfg.openxr.enabled
+        and cfg.phone.camera_port in openxr_ports
+    ):
+        warnings.append(
+            "phone.camera_port must differ from openxr.capture_port and "
+            "openxr.remote_port; phone camera disabled"
+        )
+        cfg.phone.camera_enabled = False
+    if (
+        cfg.phone.video_enabled
+        and cfg.openxr.enabled
+        and cfg.phone.video_port in openxr_ports
+    ):
+        warnings.append(
+            "phone.video_port must differ from openxr.capture_port and "
+            "openxr.remote_port; phone video disabled"
+        )
+        cfg.phone.video_enabled = False
 
     cfg.ui.preview_width = int(_clamp(cfg.ui.preview_width, 240, 1920, int))
     cfg.ui.preview_fps = int(_clamp(cfg.ui.preview_fps, 1, 60, int))

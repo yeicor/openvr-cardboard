@@ -310,6 +310,73 @@ def test_malformed_config_values_are_ignored_without_crashing(tmp_path):
     save_config(config, tmp_path / "clean.json")
 
 
+def test_driver_and_imu_udp_port_collision_repairs_imu_port():
+    config = AppConfig()
+    config.phone.imu_port = config.driver.udp_port
+    warnings = validate_config(config)
+    assert config.driver.udp_port == 39100
+    assert config.phone.imu_port != config.driver.udp_port
+    assert config.phone.imu_port not in {
+        config.phone.video_port,
+        config.phone.camera_port,
+        config.phone.discovery_port,
+        config.openxr.remote_port,
+        config.openxr.capture_port,
+    }
+    assert any(
+        "driver.udp_port and phone.imu_port are both 39100" in warning
+        and "using phone.imu_port=" in warning
+        for warning in warnings
+    )
+    assert validate_config(config) == []
+
+
+def test_driver_udp_port_collision_disables_phone_discovery():
+    config = AppConfig()
+    config.phone.discovery_port = config.driver.udp_port
+    warnings = validate_config(config)
+    assert config.phone.discovery_enabled is False
+    assert any(
+        "phone.discovery_port must differ from driver.udp_port" in warning
+        for warning in warnings
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "openxr_field", "enabled_field", "service"),
+    (
+        ("camera_port", "remote_port", "camera_enabled", "phone.camera_port"),
+        ("video_port", "capture_port", "video_enabled", "phone.video_port"),
+        ("discovery_port", "remote_port", "discovery_enabled", "phone.discovery_port"),
+    ),
+)
+def test_phone_tcp_service_collisions_with_openxr_are_disabled(
+    field, openxr_field, enabled_field, service
+):
+    config = AppConfig()
+    config.openxr.enabled = True
+    setattr(config.phone, field, getattr(config.openxr, openxr_field))
+    warnings = validate_config(config)
+    assert getattr(config.phone, enabled_field) is False
+    assert any(
+        f"{service} must differ from openxr.capture_port and openxr.remote_port"
+        in warning
+        for warning in warnings
+    )
+
+
+def test_openxr_ports_do_not_disable_phone_services_when_openxr_is_off():
+    config = AppConfig()
+    config.openxr.enabled = False
+    config.phone.camera_port = config.openxr.remote_port
+    config.phone.video_port = config.openxr.capture_port
+    warnings = validate_config(config)
+    assert config.phone.camera_enabled is True
+    assert config.phone.video_enabled is True
+    assert config.phone.discovery_enabled is True
+    assert warnings == []
+
+
 def test_phone_discovery_defaults_avoid_other_service_ports():
     config = AppConfig()
     assert config.phone.discovery_enabled is True
