@@ -804,6 +804,7 @@ class CameraSource(VideoSource):
         self._capture: Any = None
 
     def open(self) -> None:
+        self.close()
         try:
             import cv2
         except ImportError as exc:  # pragma: no cover - optional dependency

@@ -857,6 +857,7 @@ def create_stream_encoder(config: PhoneConfig, width: int, height: int):
     if selection.codec == "jpeg":
         LOGGER.info("phone video using JPEG: %s", selection.reason)
         return None
+    encoder = None
     try:
         encoder = FfmpegVideoEncoder(
             selection.codec,
@@ -870,6 +871,8 @@ def create_stream_encoder(config: PhoneConfig, width: int, height: int):
         )
         encoder.wait_ready()
     except EncoderError as exc:
+        if encoder is not None:
+            encoder.close()
         LOGGER.warning("video encoder unavailable, falling back to JPEG: %s", exc)
         return None
     LOGGER.info(

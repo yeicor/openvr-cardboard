@@ -17,6 +17,7 @@ from openvrcardboard.protocol import (
     unpack_video_frame_details,
 )
 from openvrcardboard.video import (
+    CameraSource,
     EncodedFrame,
     OpenXRCaptureSource,
     ScreenSource,
@@ -468,6 +469,47 @@ def test_screen_source_explicit_kwin_closes_capture_when_open_fails(monkeypatch)
     assert len(instances) == 1
     assert instances[0].closed
     assert source._kwin is None
+
+
+def test_camera_source_reopen_releases_previous_capture(monkeypatch):
+    import sys
+
+    captures = []
+
+    class FakeCapture:
+        def __init__(self, index):
+            self.index = index
+            self.released = False
+            captures.append(self)
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            pass
+
+        def release(self):
+            self.released = True
+
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            VideoCapture=FakeCapture,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+        ),
+    )
+    source = CameraSource(index=1, width=160, height=120, fps=30)
+    source.open()
+    first = source._capture
+    source.open()
+    assert first is captures[0]
+    assert first.released
+    assert source._capture is captures[1]
+    source.close()
+    assert captures[1].released
 
 
 def test_compose_image_duplicates_eyes():

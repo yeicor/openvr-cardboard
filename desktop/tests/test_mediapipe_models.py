@@ -283,6 +283,20 @@ def test_resolve_model_deletes_a_corrupt_cache_entry(tmp_path):
     assert not corrupt.exists()
 
 
+def test_resolve_model_ignores_but_keeps_corrupt_bundled_model(
+    monkeypatch, tmp_path
+):
+    spec = _spec(b"correct")
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    corrupt = bundled / spec.filename
+    corrupt.write_bytes(b"wrong")
+    monkeypatch.setattr(models, "bundled_model_dirs", lambda: [bundled])
+    with pytest.raises(models.ModelUnavailable):
+        models.resolve_model(spec, tmp_path / "cache", allow_download=False)
+    assert corrupt.read_bytes() == b"wrong"
+
+
 def test_download_all_returns_every_requested_path(monkeypatch, tmp_path):
     requested = []
 

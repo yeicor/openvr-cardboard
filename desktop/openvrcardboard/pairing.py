@@ -184,6 +184,7 @@ class TokenRegistry:
     def __init__(self, tokens: Optional[Iterable[str]] = None):
         self._lock = threading.RLock()
         self._tokens: tuple[str, ...] = ()
+        self._encoded_tokens: tuple[bytes, ...] = ()
         self._tags: tuple[bytes, ...] = ()
         if tokens:
             self.update(tokens)
@@ -198,6 +199,7 @@ class TokenRegistry:
         )
         with self._lock:
             self._tokens = tuple(cleaned)
+            self._encoded_tokens = tuple(token.encode("utf-8") for token in cleaned)
             self._tags = tuple(auth_tag(token) for token in cleaned)
 
     @property
@@ -220,14 +222,11 @@ class TokenRegistry:
 
     def verify_token(self, supplied: str) -> bool:
         with self._lock:
-            tokens = self._tokens
+            tokens = self._encoded_tokens
         if not tokens:
             return True
         candidate = str(supplied or "").encode("utf-8")
-        return any(
-            hmac.compare_digest(candidate, token.encode("utf-8"))
-            for token in tokens
-        )
+        return any(hmac.compare_digest(candidate, token) for token in tokens)
 
 
 class PairingStore:

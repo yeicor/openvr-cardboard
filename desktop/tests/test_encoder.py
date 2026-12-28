@@ -1,4 +1,5 @@
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -6,11 +7,13 @@ import pytest
 from openvrcardboard import gpu
 from openvrcardboard.config import PhoneConfig
 from openvrcardboard.encoder import (
+    EncoderError,
     FfmpegVideoEncoder,
     IvfDemuxer,
     TsDemuxer,
     _is_keyframe,
     choose_stream_codec,
+    create_stream_encoder,
     parameter_sets,
     select_stream_encoder,
 )
@@ -294,6 +297,32 @@ def test_x264_selection_is_explicit_and_h264_only(monkeypatch):
     selection = select_stream_encoder(PhoneConfig(codec="h264", encoder="x264"))
     assert selection.codec == "jpeg"
     assert "libx264" in selection.reason
+
+
+def test_create_stream_encoder_closes_encoder_when_startup_fails(monkeypatch):
+    caps = GpuCapabilities(
+        available=True,
+        ffmpeg="/usr/bin/ffmpeg",
+        encoders={"hevc_nvenc"},
+    )
+    closed = []
+
+    class FailingEncoder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wait_ready(self):
+            raise EncoderError("startup failed")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("openvrcardboard.encoder.detect_gpu", lambda: caps)
+    monkeypatch.setattr(
+        "openvrcardboard.encoder.FfmpegVideoEncoder", FailingEncoder
+    )
+    assert create_stream_encoder(PhoneConfig(codec="hevc"), 640, 360) is None
+    assert closed == [True]
 
 
 def test_cpu_encoder_command_uses_libx264_realtime_options():
@@ -677,6 +706,39 @@ def test_gpu_detection_uses_nvenc_capabilities(monkeypatch):
         assert caps.supports("hevc")
         assert caps.best_codec() == "hevc"
         assert "NVENC" in caps.summary()
+    finally:
+        gpu.reset_cache()
+
+
+def test_gpu_detection_cache_tracks_cuda_disable_environment(monkeypatch):
+    monkeypatch.delenv("OPENVRCARDBOARD_DISABLE_GPU", raising=False)
+    monkeypatch.delenv("OPENVRCARDBOARD_DISABLE_CUDA", raising=False)
+    monkeypatch.setattr(gpu, "find_ffmpeg", lambda configured="": "/fake/ffmpeg")
+    monkeypatch.setattr(
+        gpu, "_query_nvidia", lambda: ("RTX Test", "999.1", 16384, "")
+    )
+    monkeypatch.setattr(
+        gpu,
+        "_query_encoders",
+        lambda path: ({"hevc_nvenc"}, ""),
+    )
+    monkeypatch.setattr(
+        gpu,
+        "cuda_extension_status",
+        lambda: (
+            (False, "disabled")
+            if os.environ.get("OPENVRCARDBOARD_DISABLE_CUDA") == "1"
+            else (True, "")
+        ),
+    )
+    gpu.reset_cache()
+    try:
+        assert gpu.detect_gpu().cuda
+        monkeypatch.setenv("OPENVRCARDBOARD_DISABLE_CUDA", "1")
+        caps = gpu.detect_gpu()
+        assert not caps.cuda
+        assert not caps.cuda_decoder
+        assert "disabled" in caps.cuda_reason
     finally:
         gpu.reset_cache()
 

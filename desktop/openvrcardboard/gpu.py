@@ -24,7 +24,7 @@ from typing import Optional
 
 LOGGER = logging.getLogger(__name__)
 
-_CACHE: dict[tuple[str, str], "GpuCapabilities"] = {}
+_CACHE: dict[tuple[str, str, str], "GpuCapabilities"] = {}
 _LOCK = threading.Lock()
 
 
@@ -229,7 +229,11 @@ def detect_gpu(ffmpeg: str = "", refresh: bool = False) -> GpuCapabilities:
             cuda_decoder=False,
             cuda_reason="GPU acceleration disabled by OPENVRCARDBOARD_DISABLE_GPU",
         )
-    key = (executable, os.environ.get("OPENVRCARDBOARD_GPU", ""))
+    key = (
+        executable,
+        os.environ.get("OPENVRCARDBOARD_GPU", ""),
+        os.environ.get("OPENVRCARDBOARD_DISABLE_CUDA", "").strip().lower(),
+    )
     if not refresh:
         with _LOCK:
             cached = _CACHE.get(key)

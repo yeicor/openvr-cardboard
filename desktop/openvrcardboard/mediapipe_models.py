@@ -354,6 +354,7 @@ def resolve_model(
     """
     spec = model_spec(name)
     candidates = search_dirs(cache_dir)
+    bundled_dirs = {path.expanduser().resolve() for path in bundled_model_dirs()}
     for directory in candidates:
         candidate = directory / spec.filename
         if not candidate.is_file():
@@ -361,7 +362,10 @@ def resolve_model(
         if verify_model(candidate, spec):
             return candidate
         LOGGER.warning("ignoring corrupt MediaPipe model %s", candidate)
-        if _is_writable_cache(directory):
+        if (
+            directory.expanduser().resolve() not in bundled_dirs
+            and _is_writable_cache(directory)
+        ):
             try:
                 candidate.unlink()
             except OSError:
