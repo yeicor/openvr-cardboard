@@ -195,3 +195,13 @@ def test_phone_summary_marks_low_rate_or_accuracy_as_warning():
     )
     assert "low accuracy" in inaccurate.detail
     assert inaccurate.tone == "warn"
+
+
+def test_finite_number_helpers_reject_malformed_values():
+    from openvrcardboard.ui.formatting import finite_float, finite_int
+
+    for bad in ("bad", None, float("nan"), float("inf"), 10**400):
+        assert finite_float(bad, 1.5) == 1.5
+        assert finite_int(bad, 7) == 7
+    assert finite_float("2.5") == 2.5
+    assert finite_int("3") == 3

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 
-def _finite_float(value, default: float = 0.0) -> float:
+def finite_float(value, default: float = 0.0) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -16,8 +16,8 @@ def _finite_float(value, default: float = 0.0) -> float:
     return number if math.isfinite(number) else default
 
 
-def _finite_int(value, default: int = 0) -> int:
-    return int(_finite_float(value, default))
+def finite_int(value, default: int = 0) -> int:
+    return int(finite_float(value, default))
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,8 +29,8 @@ class Summary:
 
 def phone_is_connected(status, now: Optional[float] = None) -> bool:
     address = str(getattr(status, "phone_address", "") or "")
-    last_seen = _finite_float(getattr(status, "phone_last_seen", 0.0))
-    current = time.monotonic() if now is None else _finite_float(now)
+    last_seen = finite_float(getattr(status, "phone_last_seen", 0.0))
+    current = time.monotonic() if now is None else finite_float(now)
     return (
         bool(address)
         and last_seen > 0.0
@@ -47,16 +47,16 @@ def camera_summary(tracking: dict) -> Summary:
     if camera.get("opened"):
         source = str(camera.get("source") or "webcam")
         fourcc = str(camera.get("fourcc") or "")
-        width = _finite_int(camera.get("width"))
-        height = _finite_int(camera.get("height"))
-        fps = _finite_float(camera.get("fps"))
+        width = finite_int(camera.get("width"))
+        height = finite_int(camera.get("height"))
+        fps = finite_float(camera.get("fps"))
         detail_parts = []
         if width and height:
             detail_parts.append(f"{width}×{height}")
         detail_parts.append(source)
         if fourcc:
             detail_parts.append(fourcc)
-        dropped = _finite_int(camera.get("dropped_frames"))
+        dropped = finite_int(camera.get("dropped_frames"))
         if dropped:
             detail_parts.append(f"{dropped} dropped")
         mode_ok = bool(camera.get("mode_ok", True))
@@ -90,7 +90,7 @@ def tracker_summary(status, tracking: dict) -> Summary:
     if not tracking.get("running"):
         return Summary("Paused", "Tracking is stopped", "muted")
 
-    marker_count = _finite_int(getattr(status, "marker_count", 0))
+    marker_count = finite_int(getattr(status, "marker_count", 0))
     boards = list(marker_info.get("boards") or [])
     if marker_count <= 0:
         detail = " · ".join(extras) if extras else "Show a marker board to the camera"
@@ -121,7 +121,7 @@ def phone_summary(
 ) -> Summary:
     if phone_is_connected(status, now=now):
         address = str(status.phone_address)
-        rate = _finite_float(status.phone_rate_hz)
+        rate = finite_float(status.phone_rate_hz)
         accurate = bool(getattr(status, "phone_accurate", True))
         accuracy = "accurate" if accurate else "low accuracy"
         tone = "ok" if rate > 5.0 and accurate else "warn"
@@ -166,6 +166,8 @@ __all__ = [
     "Summary",
     "board_state_text",
     "camera_summary",
+    "finite_float",
+    "finite_int",
     "link_summary",
     "phone_is_connected",
     "phone_summary",

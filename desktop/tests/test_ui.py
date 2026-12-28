@@ -4454,3 +4454,79 @@ def test_integration_dialog_lists_and_launches_generic_xr_apps(
         assert "Could not scan XR applications" in dialog.xr_app_status.text()
     finally:
         dialog.close()
+
+
+def test_status_pages_sanitize_malformed_live_values(app, make_window):
+    runtime, window = make_window()
+    bad = "bad"
+    huge = 10**400
+    now = time.monotonic()
+    status = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=now,
+        phone_rate_hz=bad,
+        phone_accurate=True,
+        marker_count=bad,
+        video_clients=1,
+        video_fps=bad,
+        video_frames=huge,
+        hands_visible=True,
+        body_visible=True,
+        openxr={
+            "enabled": True,
+            "service": {"running": True, "managed": True, "pid": bad},
+            "remote": {"connected": True, "packets": bad},
+            "capture": {"connected": True, "frames": huge},
+        },
+    )
+    tracking = {
+        "running": True,
+        "markers": True,
+        "hands": True,
+        "body": True,
+        "camera": {
+            "opened": True,
+            "source": "webcam",
+            "width": bad,
+            "height": huge,
+            "fps": bad,
+            "frame_ms": bad,
+            "dropped_frames": bad,
+            "inference_ms": bad,
+            "processed_fps": bad,
+            "capture_age_ms": bad,
+            "auto_control": True,
+            "exposure": bad,
+            "gain": bad,
+            "detected_markers": bad,
+            "visible_markers": bad,
+            "brightness": bad,
+            "mode_ok": True,
+        },
+        "marker_status": {
+            "boards": [{"name": "hmd", "state": "TRACKING"}],
+            "detection_ms": bad,
+            "dictionary": "ArUco",
+        },
+        "hand_status": {"inference_ms": bad},
+        "body_status": {"inference_ms": bad},
+        "phone_camera": {
+            "enabled": True,
+            "running": True,
+            "connected": True,
+            "camera_name": "Cam",
+            "width": bad,
+            "height": huge,
+            "fps": bad,
+            "frames": bad,
+        },
+        "driver": {"prediction_ms": bad, "prediction_strength": bad},
+    }
+    window.home_page.update_status(status, tracking, runtime)
+    window.phone_page.update_status(status, tracking, runtime)
+    window.diagnostics_page.update_status(status, tracking, runtime)
+    assert window.home_page.preview_widget._info.text() == "0 fps"
+    for key, row in window.diagnostics_page.rows.items():
+        text = row.value_label.text().lower()
+        assert "nan" not in text, key
+        assert "inf" not in text, key

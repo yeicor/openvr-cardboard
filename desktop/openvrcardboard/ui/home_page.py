@@ -22,6 +22,7 @@ from ..tuning import (
     SMOOTHNESS_DEFAULT,
     smoothness_label,
 )
+from . import formatting
 from .components import IssueRow, PreviewWidget, SliderField
 
 
@@ -417,7 +418,10 @@ class HomePage(QWidget):
             (self.prediction_slider, prediction_strength),
             (self.smoothness_slider, smoothness),
         ):
-            target = max(slider.minimum(), min(slider.maximum(), int(value)))
+            target = max(
+                slider.minimum(),
+                min(slider.maximum(), formatting.finite_int(value)),
+            )
             if slider.value() == target:
                 continue
             previous = slider.blockSignals(True)
@@ -454,9 +458,9 @@ class HomePage(QWidget):
             self.preview_widget.set_badge("STARTING", "warn")
             self.preview_widget.set_info("")
         else:
-            width = int(info.get("width") or 0)
-            height = int(info.get("height") or 0)
-            fps = float(info.get("fps") or 0.0)
+            width = formatting.finite_int(info.get("width"))
+            height = formatting.finite_int(info.get("height"))
+            fps = formatting.finite_float(info.get("fps"))
             self.preview_widget.set_badge("LIVE", "ok")
             self.preview_widget.set_info(
                 f"{width}×{height} · {fps:.0f} fps" if width and height else f"{fps:.0f} fps"

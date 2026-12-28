@@ -157,7 +157,7 @@ class PhonePage(QWidget):
         # -- Phone link ------------------------------------------------------
         if formatting.phone_is_connected(status):
             address = str(status.phone_address)
-            rate = float(status.phone_rate_hz or 0.0)
+            rate = formatting.finite_float(status.phone_rate_hz)
             accurate = bool(getattr(status, "phone_accurate", True))
             accuracy = "accurate" if accurate else "low accuracy"
             self.link_pill.set_status(
@@ -172,8 +172,8 @@ class PhonePage(QWidget):
         video = getattr(runtime, "video", None)
         video_running = bool(video is not None and getattr(video, "running", False))
         video_error = str(getattr(status, "video_last_error", "") or "")
-        clients = int(getattr(status, "video_clients", 0) or 0)
-        fps = float(getattr(status, "video_fps", 0.0) or 0.0)
+        clients = formatting.finite_int(getattr(status, "video_clients", 0))
+        fps = formatting.finite_float(getattr(status, "video_fps", 0.0))
         if video_error:
             _set_text(self.video_status_label, video_error)
         elif video_running and clients:
@@ -224,9 +224,9 @@ class PhonePage(QWidget):
             )
         elif receiver_info.get("connected", False):
             name = str(receiver_info.get("camera_name") or "Phone camera")
-            width = int(receiver_info.get("width") or 0)
-            height = int(receiver_info.get("height") or 0)
-            cam_fps = float(receiver_info.get("fps") or 0.0)
+            width = formatting.finite_int(receiver_info.get("width"))
+            height = formatting.finite_int(receiver_info.get("height"))
+            cam_fps = formatting.finite_float(receiver_info.get("fps"))
             camera_key = str(receiver_info.get("camera_key") or "").strip()
             calibrated = False
             if camera_key:

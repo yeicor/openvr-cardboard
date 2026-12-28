@@ -35,7 +35,7 @@ from ..config import validate_config
 from ..discovery import PairRequest
 from ..runtime import Runtime
 from ..setup_guide import SetupReport
-from . import theme
+from . import formatting, theme
 from .components import BrandMark, StatusPill
 from .diagnostics_page import DiagnosticsPage
 from .home_page import HomePage
@@ -1246,7 +1246,7 @@ class MainWindow(QMainWindow):
             if camera.get("error"):
                 self.tracking_pill.set_status("Camera error", "bad")
             elif camera.get("opened"):
-                fps = float(camera.get("fps") or 0.0)
+                fps = formatting.finite_float(camera.get("fps"))
                 self.tracking_pill.set_status(f"Tracking · {fps:.0f} fps", "ok")
             else:
                 self.tracking_pill.set_status("Starting camera", "warn")
@@ -1271,7 +1271,7 @@ class MainWindow(QMainWindow):
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
             fps = int(getattr(ui_config, "preview_fps", 30) or 30)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             fps = 30
         fps = max(1, min(60, fps))
         self._preview_timer.setInterval(max(16, int(round(1000.0 / fps))))
@@ -1336,7 +1336,7 @@ class MainWindow(QMainWindow):
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
             max_width = int(getattr(ui_config, "preview_width", 560) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             max_width = 0
         self.home_page.update_preview(
             display_image,

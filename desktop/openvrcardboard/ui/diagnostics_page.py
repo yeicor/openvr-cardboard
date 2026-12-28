@@ -231,14 +231,15 @@ class DiagnosticsPage(QWidget):
         elif camera.get("opened"):
             source = camera.get("source") or "webcam"
             detail = (
-                f"{source} · {float(camera.get('fps') or 0.0):.1f} fps · "
-                f"{int(camera.get('width') or 0)}×{int(camera.get('height') or 0)}"
-                f" · {float(camera.get('frame_ms') or 0.0):.1f} ms"
+                f"{source} · {formatting.finite_float(camera.get('fps')):.1f} fps · "
+                f"{formatting.finite_int(camera.get('width'))}×"
+                f"{formatting.finite_int(camera.get('height'))}"
+                f" · {formatting.finite_float(camera.get('frame_ms')):.1f} ms"
             )
             fourcc = camera.get("fourcc") or ""
             if fourcc:
                 detail += f" · {fourcc}"
-            dropped = int(camera.get("dropped_frames") or 0)
+            dropped = formatting.finite_int(camera.get("dropped_frames"))
             if dropped:
                 detail += f" · dropped {dropped}"
             if not camera.get("mode_ok", True):
@@ -248,24 +249,24 @@ class DiagnosticsPage(QWidget):
                     f"{camera.get('requested_fps', '?')}"
                 )
                 detail += f" (requested {requested}; camera chose a lower mode)"
-            inference = float(camera.get("inference_ms") or 0.0)
+            inference = formatting.finite_float(camera.get("inference_ms"))
             if inference:
                 detail += f" · inference {inference:.1f} ms"
-            processed = float(camera.get("processed_fps") or 0.0)
+            processed = formatting.finite_float(camera.get("processed_fps"))
             if processed:
                 detail += f" · processed {processed:.1f} fps"
-            capture_age = float(camera.get("capture_age_ms") or 0.0)
+            capture_age = formatting.finite_float(camera.get("capture_age_ms"))
             if capture_age:
                 detail += f" · capture age {capture_age:.1f} ms"
             if camera.get("auto_control"):
-                exposure = float(camera.get("exposure", -1.0))
-                gain = float(camera.get("gain", -1.0))
-                detected = int(camera.get("detected_markers") or 0)
-                visible = int(camera.get("visible_markers") or 0)
+                exposure = formatting.finite_float(camera.get("exposure"), -1.0)
+                gain = formatting.finite_float(camera.get("gain"), -1.0)
+                detected = formatting.finite_int(camera.get("detected_markers"))
+                visible = formatting.finite_int(camera.get("visible_markers"))
                 detail += (
                     f" · auto exp {exposure:.1f} gain {gain:.1f}"
                     f" · markers {detected}/{max(visible, detected)}"
-                    f" · brightness {float(camera.get('brightness') or 0.0) * 100:.0f}%"
+                    f" · brightness {formatting.finite_float(camera.get('brightness')) * 100:.0f}%"
                 )
             self._set_status(
                 "camera",
@@ -277,7 +278,7 @@ class DiagnosticsPage(QWidget):
         else:
             self._set_status("camera", "tracking stopped", "muted")
 
-        marker_count = int(getattr(status, "marker_count", 0) or 0)
+        marker_count = formatting.finite_int(getattr(status, "marker_count", 0))
         marker_info = tracking.get("marker_status") or {}
         backend = _text(marker_info.get("backend"), "")
         hardware = ""
@@ -292,7 +293,9 @@ class DiagnosticsPage(QWidget):
             total_boards = len(boards) if boards else 3
             detail = f"{marker_count}/{total_boards} boards visible{hardware}"
             if marker_info.get("detection_ms"):
-                detail += f" · {float(marker_info['detection_ms']):.1f} ms"
+                detail += (
+                    f" · {formatting.finite_float(marker_info['detection_ms']):.1f} ms"
+                )
             states = [
                 f"{board.get('name', '?')}:{board.get('state', '?')}"
                 for board in boards
@@ -322,7 +325,9 @@ class DiagnosticsPage(QWidget):
             if hand_delegate:
                 detail += f" · {hand_delegate.upper()}"
             if hands_info.get("inference_ms"):
-                detail += f" · {float(hands_info['inference_ms']):.1f} ms"
+                detail += (
+                    f" · {formatting.finite_float(hands_info['inference_ms']):.1f} ms"
+                )
             self._set_status("hands", detail, "ok")
         elif not tracking.get("hands"):
             self._set_status("hands", "disabled", "muted")
@@ -343,7 +348,9 @@ class DiagnosticsPage(QWidget):
             if body_delegate:
                 detail += f" · {body_delegate.upper()}"
             if body_info.get("inference_ms"):
-                detail += f" · {float(body_info['inference_ms']):.1f} ms"
+                detail += (
+                    f" · {formatting.finite_float(body_info['inference_ms']):.1f} ms"
+                )
             self._set_status("body", detail, "ok")
         elif not tracking.get("body"):
             self._set_status("body", "disabled", "muted")
@@ -360,14 +367,16 @@ class DiagnosticsPage(QWidget):
         if formatting.phone_is_connected(status, now=now):
             accurate = bool(getattr(status, "phone_accurate", True))
             accuracy = "accurate" if accurate else "low accuracy"
-            rate = float(status.phone_rate_hz or 0.0)
+            rate = formatting.finite_float(status.phone_rate_hz)
             self._set_status(
                 "phone",
                 f"{status.phone_address} · {rate:.1f} Hz · {accuracy}",
                 "ok" if rate > 5 and accurate else "warn",
             )
         elif status.phone_address:
-            last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
+            last_seen = formatting.finite_float(
+                getattr(status, "phone_last_seen", 0.0)
+            )
             age = (
                 f" · last seen {max(0.0, now - last_seen):.0f}s ago"
                 if last_seen > 0.0
@@ -403,9 +412,9 @@ class DiagnosticsPage(QWidget):
         elif status.video_clients:
             self._set_status(
                 "video",
-                f"{status.video_clients} client(s) · "
-                f"{float(status.video_fps or 0.0):.1f} fps · "
-                f"{int(status.video_frames or 0)} frames",
+                f"{formatting.finite_int(status.video_clients)} client(s) · "
+                f"{formatting.finite_float(status.video_fps):.1f} fps · "
+                f"{formatting.finite_int(status.video_frames)} frames",
                 "ok",
             )
         elif video_running:
@@ -418,10 +427,12 @@ class DiagnosticsPage(QWidget):
         prediction_detail = ""
         prediction_ms = driver_info.get("prediction_ms")
         if prediction_ms is not None:
-            prediction_detail = f" · prediction {float(prediction_ms):.1f} ms"
+            prediction_detail = (
+                f" · prediction {formatting.finite_float(prediction_ms):.1f} ms"
+            )
             strength = driver_info.get("prediction_strength")
             if strength is not None:
-                prediction_detail += f" ({int(strength)}%)"
+                prediction_detail += f" ({formatting.finite_int(strength)}%)"
         if status.driver_connected and link_status:
             self._set_status(
                 "driver",
@@ -477,7 +488,7 @@ class DiagnosticsPage(QWidget):
             mode = "managed" if service.get("managed") else (
                 "external" if service.get("external") else "running"
             )
-            pid = int(service.get("pid") or 0)
+            pid = formatting.finite_int(service.get("pid"))
             detail = f"service {mode}" + (f" · pid {pid}" if pid else "")
             self.openxr_stat.set_value(
                 "Running",
@@ -494,17 +505,21 @@ class DiagnosticsPage(QWidget):
             mode = "managed" if service.get("managed") else (
                 "external" if service.get("external") else "running"
             )
-            pid = int(service.get("pid") or 0)
+            pid = formatting.finite_int(service.get("pid"))
             parts.append(f"service {mode}" + (f" pid {pid}" if pid else ""))
         else:
             parts.append("service stopped")
         if remote_connected:
-            parts.append(f"remote connected · {int(remote.get('packets') or 0)} packets")
+            parts.append(
+                f"remote connected · "
+                f"{formatting.finite_int(remote.get('packets'))} packets"
+            )
         elif remote.get("running"):
             parts.append("remote waiting for Monado")
         if capture_connected:
             parts.append(
-                f"capture connected · {int(capture.get('frames') or 0)} frames"
+                f"capture connected · "
+                f"{formatting.finite_int(capture.get('frames'))} frames"
             )
         elif capture.get("running"):
             parts.append("capture waiting for app")
@@ -536,9 +551,9 @@ class DiagnosticsPage(QWidget):
             return
         if info.get("connected", False):
             name = _text(info.get("camera_name"), "Phone camera")
-            width = int(info.get("width") or 0)
-            height = int(info.get("height") or 0)
-            fps = float(info.get("fps") or 0.0)
+            width = formatting.finite_int(info.get("width"))
+            height = formatting.finite_int(info.get("height"))
+            fps = formatting.finite_float(info.get("fps"))
             bits = [name]
             if info.get("address"):
                 bits.append(str(info["address"]))
@@ -546,7 +561,7 @@ class DiagnosticsPage(QWidget):
                 bits.append(f"{width}×{height}")
             if fps:
                 bits.append(f"{fps:.1f} fps")
-            bits.append(f"{int(info.get('frames') or 0)} frames")
+            bits.append(f"{formatting.finite_int(info.get('frames'))} frames")
             decoder = str(info.get("decoder") or "")
             if decoder:
                 bits.append("CUDA" if info.get("cuda") else decoder)
