@@ -1964,6 +1964,7 @@ class BoardTracker:
                         )
                     )
         prediction_ms = 0.0
+        legend: Optional[_LegendLayout] = None
         if previews:
             for preview in previews.values():
                 prediction_ms = preview.prediction_ms
@@ -1981,7 +1982,7 @@ class BoardTracker:
                         legend.top + legend.height + 1,
                     )
             except Exception:
-                pass
+                legend = None
         for _priority, _sort_key, key, anchor, lines in sorted(
             label_blocks, key=lambda item: (item[0], item[1])
         ):
@@ -2000,7 +2001,13 @@ class BoardTracker:
                     style=style,
                 )
         if previews:
-            self._draw_legend(cv2, frame_bgr, prediction_ms, style=style)
+            self._draw_legend(
+                cv2,
+                frame_bgr,
+                prediction_ms,
+                style=style,
+                legend=legend,
+            )
         return frame_bgr
 
     def _draw_pose_axes(
@@ -2113,11 +2120,13 @@ class BoardTracker:
         frame,
         prediction_ms: float,
         style: Optional[OverlayStyle] = None,
+        legend: Optional[_LegendLayout] = None,
     ) -> None:
         try:
             if style is None:
                 style = OverlayStyle.for_frame(frame)
-            legend = self._legend_layout(cv2, style, prediction_ms)
+            if legend is None:
+                legend = self._legend_layout(cv2, style, prediction_ms)
             font_scale = legend.font_scale
             thickness = legend.thickness
             padding = legend.padding

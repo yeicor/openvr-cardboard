@@ -65,6 +65,40 @@ def test_board_generators_reject_marker_ids_outside_the_dictionary(tmp_path: Pat
         )
 
 
+def test_generate_boards_pdf_rotates_nonstandard_boards_onto_portrait_pages(
+    tmp_path: Path,
+):
+    from openvrcardboard.boards import boards_from_config
+
+    config = AppConfig()
+    boards = boards_from_config(config.tracking)
+    hmd = boards["hmd"]
+    boards["hmd"] = replace(hmd, width_m=0.25, height_m=0.12)
+    pdf = generate_boards_pdf(
+        tmp_path / "boards.pdf", boards, config.camera.dictionary
+    )
+    data = pdf.read_bytes()
+    assert data.startswith(b"%PDF-")
+    assert b"/Count 3" in data
+    assert b"0 1 -1 0 " in data
+
+
+def test_generate_boards_pdf_reports_oversized_nonstandard_boards(tmp_path: Path):
+    from openvrcardboard.boards import boards_from_config
+
+    config = AppConfig()
+    boards = boards_from_config(config.tracking)
+    hmd = boards["hmd"]
+    boards["hmd"] = replace(hmd, width_m=0.30, height_m=0.30)
+    with pytest.raises(
+        PrintableError,
+        match="does not fit an A4 portrait page at actual size",
+    ):
+        generate_boards_pdf(
+            tmp_path / "boards.pdf", boards, config.camera.dictionary
+        )
+
+
 def test_generate_calibration_board_uses_configured_geometry(tmp_path: Path):
     sheet = generate_calibration_board(tmp_path / "calibration")
     page = sheet.read_text(encoding="utf-8")

@@ -35,7 +35,7 @@ def _pdf_text(text: str) -> str:
 
 
 class _PdfPage:
-    """Minimal vector content stream builder for one A4 landscape page."""
+    """Minimal vector content stream builder for one A4 portrait page."""
 
     def __init__(self) -> None:
         self.ops: list[str] = []
@@ -541,14 +541,9 @@ def _fallback_pdf_pages(
         if chosen is None:
             raise PrintableError(
                 f"board {board.name!r} ({width:.0f} x {height:.0f} mm) "
-                "does not fit an A4 landscape page at actual size"
+                "does not fit an A4 portrait page at actual size"
             )
-        _, angle, footprint_w, footprint_h = chosen
-        if angle == 90.0 and footprint_w > footprint_h:
-            chosen = next(
-                (item for item in candidates[1:] if item[0]), chosen
-            )
-        _, angle, footprint_w, footprint_h = chosen
+        _, angle, _, _ = chosen
         page = _PdfPage()
         page.rect(0, 0, _PDF_PAGE_W_MM, _PDF_PAGE_H_MM, fill="1")
         _draw_pdf_board(

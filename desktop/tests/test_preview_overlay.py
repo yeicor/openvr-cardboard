@@ -451,6 +451,32 @@ def test_draw_empty_preview_map_does_not_draw_legend():
     assert recorder.calls == []
 
 
+def test_draw_reuses_the_reserved_legend_layout(monkeypatch):
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    previews = {
+        marker_devices[marker_id]: _preview(
+            detections[marker_id].raw_position,
+            detections[marker_id].raw_rotation,
+            device_id=device_id,
+        )
+        for marker_id, device_id in marker_devices.items()
+    }
+    original = tracker._legend_layout
+    calls = 0
+
+    def count_layout(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tracker, "_legend_layout", count_layout)
+    recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
+    assert calls == 1
+    assert "RAW current detection" in _texts(recorder)
+
+
 class _TextMetrics:
     FONT_HERSHEY_SIMPLEX = 0
     __version__ = ""
