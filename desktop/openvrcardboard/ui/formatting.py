@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,10 +14,11 @@ class Summary:
     tone: str = "muted"
 
 
-def phone_is_connected(status) -> bool:
+def phone_is_connected(status, now: Optional[float] = None) -> bool:
     address = str(getattr(status, "phone_address", "") or "")
     last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
-    return bool(address) and last_seen > 0.0 and (time.monotonic() - last_seen) <= 3.0
+    current = time.monotonic() if now is None else float(now)
+    return bool(address) and last_seen > 0.0 and (current - last_seen) <= 3.0
 
 
 def camera_summary(tracking: dict) -> Summary:
@@ -96,8 +98,10 @@ def tracker_summary(status, tracking: dict) -> Summary:
     )
 
 
-def phone_summary(status, runtime=None) -> Summary:
-    if phone_is_connected(status):
+def phone_summary(
+    status, runtime=None, *, now: Optional[float] = None
+) -> Summary:
+    if phone_is_connected(status, now=now):
         address = str(status.phone_address)
         rate = float(status.phone_rate_hz or 0.0)
         accurate = bool(getattr(status, "phone_accurate", True))

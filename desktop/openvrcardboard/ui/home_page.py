@@ -186,6 +186,7 @@ class HomePage(QWidget):
         self.minimize_button.setFixedSize(22, 22)
         self.minimize_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.minimize_button.setToolTip("Minimize warnings")
+        self.minimize_button.setAccessibleName("Minimize warnings")
         self.minimize_button.clicked.connect(self.toggle_minimized)
         summary_layout.addWidget(self.minimize_button)
         self._issue_outer.addWidget(self.issue_summary_bar)
@@ -355,6 +356,8 @@ class HomePage(QWidget):
         )
         if self.minimize_button.toolTip() != minimize_tip:
             self.minimize_button.setToolTip(minimize_tip)
+        if self.minimize_button.accessibleName() != minimize_tip:
+            self.minimize_button.setAccessibleName(minimize_tip)
         if self._issues_minimized:
             self.issue_summary_bar.adjustSize()
             compact_width = max(

@@ -53,6 +53,7 @@ from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupItem, SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
 from openvrcardboard.ui import calibration_dialog as calibration_dialog_module  # noqa: E402
+from openvrcardboard.ui import diagnostics_page as diagnostics_page_module  # noqa: E402
 from openvrcardboard.ui import main_window as main_window_module  # noqa: E402
 from openvrcardboard.ui import settings_dialog as settings_dialog_module  # noqa: E402
 from openvrcardboard.ui import theme  # noqa: E402
@@ -261,6 +262,39 @@ def test_theme_tokens_and_stylesheets(app):
         assert theme.is_dark()
     finally:
         theme.apply_theme(app, True)
+
+
+def test_theme_palette_meets_text_contrast_on_surfaces():
+    def luminance(value: str) -> float:
+        raw = value.lstrip("#")
+        channels = [int(raw[index : index + 2], 16) / 255.0 for index in (0, 2, 4)]
+        linear = [
+            item / 12.92 if item <= 0.04045 else ((item + 0.055) / 1.055) ** 2.4
+            for item in channels
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def contrast(first: str, second: str) -> float:
+        high, low = sorted((luminance(first), luminance(second)), reverse=True)
+        return (high + 0.05) / (low + 0.05)
+
+    for palette in (theme.DARK, theme.LIGHT):
+        for surface in ("bg", "surface", "surface_alt"):
+            for token in (
+                "text",
+                "text_muted",
+                "text_subtle",
+                "accent",
+                "success",
+                "warning",
+                "danger",
+                "info",
+            ):
+                ratio = contrast(palette[token], palette[surface])
+                assert ratio >= 4.5, (
+                    f"{token} on {surface} in "
+                    f"{'dark' if palette['dark'] else 'light'} theme: {ratio:.2f}"
+                )
 
 
 def test_main_window_syncs_theme_with_config(app, make_window):
@@ -658,6 +692,10 @@ def test_settings_camera_mode_probe_and_custom(app, monkeypatch):
         assert calls[-1]["index"] == 3
         dialog.field("camera.source").setCurrentText("synthetic")
         assert calls[-1]["source"] == "synthetic"
+        probe_count = len(calls)
+        dialog._refresh_camera_modes()
+        dialog.field("camera.fourcc").editingFinished.emit()
+        assert len(calls) == probe_count
     finally:
         dialog.close()
 
@@ -889,6 +927,10 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.nav_buttons["diagnostics"].accessibleName() == "Diagnostics page"
         assert window.tracking_button.accessibleName() == "Toggle camera tracking"
         assert window.settings_button.accessibleName() == "Open settings"
+        assert (
+            window.home_page.minimize_button.accessibleName()
+            == "Minimize warnings"
+        )
         assert "(Ctrl+T)" in window.tracking_button.toolTip()
         assert "(Ctrl+,)" in window.settings_button.toolTip()
 
@@ -1619,6 +1661,54 @@ def test_diagnostics_phone_telemetry_marks_low_accuracy_as_warning(app, make_win
     assert "low accuracy" in row.value_label.text()
     assert theme.color("warn") in row.dot.styleSheet()
 
+    # The phone page uses the same rate-aware warning tone as diagnostics.
+    low_rate = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=time.monotonic(),
+        phone_rate_hz=2.0,
+        phone_accurate=True,
+    )
+    window.phone_page.update_status(
+        low_rate, {"running": False, "camera": {}, "phone_camera": {}}, runtime
+    )
+    assert window.phone_page.link_pill.text() == "Connected"
+    assert window.phone_page.link_pill.tone() == "warn"
+
+
+def test_diagnostics_prefers_marker_error_and_samples_phone_once(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        page = window.diagnostics_page
+        now = 100.0
+        calls: list[float] = []
+        monkeypatch.setattr(
+            diagnostics_page_module.time,
+            "monotonic",
+            lambda: (calls.append(now), now)[1],
+        )
+        status = _status(
+            marker_count=2,
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+        )
+        tracking = {
+            "running": True,
+            "camera": {},
+            "phone_camera": {"enabled": True},
+            "markers": True,
+            "marker_status": {"error": "marker tracker crashed"},
+        }
+        page.update_status(status, tracking, runtime)
+        assert page.rows["markers"].value_label.text() == "marker tracker crashed"
+        assert theme.color("bad") in page.rows["markers"].dot.styleSheet()
+        assert len(calls) == 1
+    finally:
+        window.close()
+
 
 def test_stat_cards_and_telemetry_rows_skip_unchanged_tone_styles(
     app, make_window, monkeypatch
@@ -1803,6 +1893,7 @@ def test_alert_banner_and_slider_skip_unchanged_updates(app, monkeypatch):
     from openvrcardboard.ui.components import AlertBanner, SliderField
 
     banner = AlertBanner()
+    assert banner.close_button.accessibleName() == "Dismiss notification"
     banner.show()
     try:
         polish_calls: list[object] = []
@@ -2346,6 +2437,8 @@ def test_main_window_generates_printable_boards_and_calibration_board(
     assert "Marker boards written" in window.statusBar().currentMessage()
 
     window._generate_calibration_board()
+    assert window._busy
+    assert _pump_until(app, lambda: not window._busy)
     assert (board_dir / "calibration-board.html").is_file()
     validate_config(runtime.config)
     html = (board_dir / "calibration-board.html").read_text(encoding="utf-8")
@@ -2372,6 +2465,7 @@ def test_main_window_generates_printable_boards_and_calibration_board(
     )
     choices.append(str(board_dir))
     window._generate_calibration_board()
+    assert _pump_until(app, lambda: not window._busy)
     assert errors and errors[-1][1] == "Calibration board"
     assert "disk full" in errors[-1][2]
 
@@ -2476,10 +2570,19 @@ def test_integration_dialog_installs_and_uninstalls(
         connected_status = _status(
             driver_connected=True, driver_status={"device_count": 2}
         )
-        dialog.attach_runtime(SimpleNamespace(status=lambda: connected_status))
+        live_status = {"value": connected_status}
+        dialog.attach_runtime(
+            SimpleNamespace(status=lambda: live_status["value"])
+        )
         assert "SteamVR driver connected" in dialog.connectivity_status.text()
         assert "2 tracked device(s)" in dialog.connectivity_status.text()
         assert "OpenXR is disabled" not in dialog.connectivity_status.text()
+        live_status["value"] = _status(driver_connected=False)
+        dialog.refresh_button.click()
+        assert dialog.connectivity_status.text() == "Not connected"
+        live_status["value"] = connected_status
+        dialog.refresh_button.click()
+        assert "SteamVR driver connected" in dialog.connectivity_status.text()
 
         warning_calls: list[tuple] = []
         monkeypatch.setattr(
@@ -3145,6 +3248,32 @@ def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
         dialog.close()
 
 
+def test_calibration_dialog_board_size_change_clears_views_and_fixes_bgr(
+    app, tmp_path
+):
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    try:
+        corners = _corners()
+        dialog._add_view(corners)
+        dialog._last_corners = corners
+        dialog.board_cols.setValue(dialog.board_cols.value() + 1)
+        assert dialog.views == []
+        assert dialog._last_corners is None
+        assert dialog.views_label.text() == "0"
+        assert not dialog.finish_button.isEnabled()
+
+        image = np.zeros((2, 2, 3), dtype=np.uint8)
+        image[:, :, 0] = 255  # OpenCV BGR blue
+        qimage = calibration_dialog_module._qimage(image)
+        pixel = qimage.pixelColor(0, 0)
+        assert (pixel.red(), pixel.green(), pixel.blue()) == (0, 0, 255)
+    finally:
+        dialog.close()
+
+
 def test_calibration_dialog_tick_preview_error_and_board_detection(
     app, tmp_path, monkeypatch
 ):
@@ -3195,6 +3324,14 @@ def test_calibration_dialog_tick_preview_error_and_board_detection(
         _wait_for_ui(app, lambda: dialog._detect_future is None)
         assert dialog.status_pill.text() == "Searching"
         assert dialog.status_pill.tone() == "warn"
+        # Losing the board clears manual capture corners so an old pose is
+        # never added to the collection.
+        assert dialog._last_corners is None
+        dialog.auto_capture.setChecked(False)
+        views_before = len(dialog.views)
+        dialog.capture_button.click()
+        assert len(dialog.views) == views_before
+        assert "No chessboard detected" in dialog.status.text()
     finally:
         dialog.close()
 
@@ -4101,7 +4238,9 @@ def test_main_window_preview_sliders_apply_live_and_persist(
         window.close()
 
 
-def test_main_window_setup_timer_ticks_faster_than_report_cache(app, make_window):
+def test_main_window_setup_timer_ticks_faster_than_report_cache(
+    app, make_window, monkeypatch
+):
     runtime, window = make_window()
     try:
         assert window._setup_timer.isActive()
@@ -4112,6 +4251,31 @@ def test_main_window_setup_timer_ticks_faster_than_report_cache(app, make_window
         # discovery on every wake-up.
         assert 0 < interval < 2000
         assert main_window_module.STATUS_REFRESH_MS == 250
+
+        seen: list[dict] = []
+
+        def fake_setup_report(**kwargs):
+            seen.append(kwargs)
+            return SetupReport(items=(), next_item=None)
+
+        monkeypatch.setattr(runtime, "setup_report", fake_setup_report)
+        status = _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=time.monotonic(),
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+        )
+        tracking = {
+            "running": False,
+            "camera": {},
+            "phone_camera": {"enabled": True},
+        }
+        monkeypatch.setattr(runtime, "status", lambda: status)
+        monkeypatch.setattr(runtime, "tracking_status", lambda: tracking)
+        window._refresh()
+        window._refresh_setup()
+        assert seen and seen[-1]["status"] is status
+        assert seen[-1]["tracking"] is tracking
     finally:
         window.close()
 

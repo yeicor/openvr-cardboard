@@ -703,6 +703,7 @@ class AlertBanner(QFrame):
         self.close_button.setProperty("compact", "true")
         self.close_button.setFixedSize(24, 24)
         self.close_button.setToolTip("Dismiss")
+        self.close_button.setAccessibleName("Dismiss notification")
         self.close_button.clicked.connect(self.hide)
         layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
         self._hide_timer = QTimer(self)

@@ -198,6 +198,8 @@ class MainWindow(QMainWindow):
         ] = None
         self._pairing_holder: Optional[dict[str, Any]] = None
         self._setup_report: Optional[SetupReport] = None
+        self._last_status_snapshot: Any = None
+        self._last_tracking_snapshot: Optional[dict] = None
         self._last_preview_sequence = -1
         self._theme_applied = False
         self._preview_notify_lock = threading.Lock()
@@ -489,7 +491,10 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         try:
-            report = self.runtime.setup_report()
+            report = self.runtime.setup_report(
+                status=self._last_status_snapshot,
+                tracking=self._last_tracking_snapshot,
+            )
         except Exception as exc:
             self._show_setup_error(exc)
             return
@@ -934,24 +939,41 @@ class MainWindow(QMainWindow):
         if not directory:
             return
         camera = self.runtime.config.camera
-        try:
-            sheet = generate_calibration_board(
-                Path(directory),
-                camera.calibration_board_cols,
-                camera.calibration_board_rows,
-                camera.calibration_square_mm,
+        cols = camera.calibration_board_cols
+        rows = camera.calibration_board_rows
+        square_mm = camera.calibration_square_mm
+        result = {"sheet": ""}
+
+        def action():
+            try:
+                result["sheet"] = str(
+                    generate_calibration_board(
+                        Path(directory), cols, rows, square_mm
+                    )
+                )
+            except (PrintableError, OSError) as exc:
+                return [str(exc)], ""
+            return [], f"Calibration board written to {directory}"
+
+        def finished(problems, _message):
+            if problems:
+                QMessageBox.critical(self, "Calibration board", problems[0])
+                return
+            QMessageBox.information(
+                self,
+                "Calibration board",
+                f"Wrote {result['sheet']}\n\nPrint at 100% / actual size on "
+                "A4/Letter landscape and measure one square before calibrating.",
             )
-        except (PrintableError, OSError) as exc:
-            QMessageBox.critical(self, "Calibration board", str(exc))
-            return
-        QMessageBox.information(
-            self,
-            "Calibration board",
-            f"Wrote {sheet}\n\nPrint at 100% / actual size on A4/Letter "
-            "landscape and measure one square before calibrating.",
-        )
-        self.statusBar().showMessage(
-            f"Calibration board written to {directory}", 5000
+            self.statusBar().showMessage(
+                f"Calibration board written to {directory}", 5000
+            )
+
+        self._run_async(
+            action,
+            f"Calibration board written to {directory}",
+            "Generating calibration board…",
+            on_finished=finished,
         )
 
     def _start_video(self) -> None:
@@ -1212,6 +1234,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.statusBar().showMessage(f"Status error: {exc}", 5000)
             return
+        self._last_status_snapshot = status
+        self._last_tracking_snapshot = tracking
 
         if status.driver_connected:
             self.driver_pill.set_status("SteamVR connected", "ok")

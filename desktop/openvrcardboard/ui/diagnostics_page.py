@@ -205,9 +205,10 @@ class DiagnosticsPage(QWidget):
             row.set_value(text, tone)
 
     def update_status(self, status, tracking: dict, runtime=None) -> None:
+        now = time.monotonic()
         camera_summary = formatting.camera_summary(tracking)
         link_summary = formatting.link_summary(status)
-        phone_summary = formatting.phone_summary(status, runtime)
+        phone_summary = formatting.phone_summary(status, runtime, now=now)
         self.camera_stat.set_value(
             camera_summary.value, camera_summary.detail, camera_summary.tone
         )
@@ -279,7 +280,9 @@ class DiagnosticsPage(QWidget):
             hardware = " · OpenCV CPU"
         elif backend:
             hardware = f" · {backend}"
-        if marker_count:
+        if marker_info.get("error"):
+            self._set_status("markers", str(marker_info["error"]), "bad")
+        elif marker_count:
             boards = list(marker_info.get("boards") or [])
             total_boards = len(boards) if boards else 3
             detail = f"{marker_count}/{total_boards} boards visible{hardware}"
@@ -297,8 +300,6 @@ class DiagnosticsPage(QWidget):
             self._set_status("markers", detail, "warn" if degraded else "ok")
         elif not tracking.get("markers"):
             self._set_status("markers", "disabled", "muted")
-        elif marker_info.get("error"):
-            self._set_status("markers", str(marker_info["error"]), "bad")
         elif not tracking.get("running"):
             self._set_status("markers", "tracking stopped", "muted")
         else:
@@ -351,7 +352,7 @@ class DiagnosticsPage(QWidget):
                 detail += f" · {body_delegate.upper()}"
             self._set_status("body", detail, "muted")
 
-        if formatting.phone_is_connected(status):
+        if formatting.phone_is_connected(status, now=now):
             accurate = bool(getattr(status, "phone_accurate", True))
             accuracy = "accurate" if accurate else "low accuracy"
             rate = float(status.phone_rate_hz or 0.0)
@@ -363,7 +364,7 @@ class DiagnosticsPage(QWidget):
         elif status.phone_address:
             last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
             age = (
-                f" · last seen {max(0.0, time.monotonic() - last_seen):.0f}s ago"
+                f" · last seen {max(0.0, now - last_seen):.0f}s ago"
                 if last_seen > 0.0
                 else ""
             )

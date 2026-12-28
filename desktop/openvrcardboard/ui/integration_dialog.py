@@ -219,6 +219,7 @@ class IntegrationDialog(QDialog):
             )
         )
         self.force_checkbox = ToggleSwitch()
+        self.force_checkbox.setAccessibleName("Replace conflicting files")
         self.force_checkbox.setToolTip(
             "Normally files not created by this app are left untouched. Enable "
             "only after checking what is there: installing backs up and "
@@ -523,6 +524,8 @@ class IntegrationDialog(QDialog):
             openxr_text = "OpenXR registration is intended for the Linux package"
         self.bundled_status.setText(f"{driver_text}; {openxr_text}")
         self._update_action_buttons()
+        if self._runtime is not None:
+            self._refresh_connectivity(self._runtime)
 
     @staticmethod
     def _missing_openxr_message() -> str:

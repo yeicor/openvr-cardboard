@@ -84,8 +84,20 @@ def _qimage(image: np.ndarray):
 
     array = np.asarray(image)
     if array.ndim == 3:
+        height, width = array.shape[:2]
+        contiguous = (
+            array if array.flags.c_contiguous else np.ascontiguousarray(array)
+        )
+        bgr_format = getattr(QImage.Format, "Format_BGR888", None)
+        if bgr_format is not None:
+            return QImage(
+                contiguous.data,
+                width,
+                height,
+                contiguous.strides[0],
+                bgr_format,
+            ).copy()
         rgb = np.ascontiguousarray(array[:, :, ::-1])
-        height, width = rgb.shape[:2]
         return QImage(
             rgb.data,
             width,
@@ -250,6 +262,7 @@ class CalibrationDialog(QDialog):
         auto_label = QLabel("Capture automatically")
         auto_label.setObjectName("settingTitle")
         self.auto_capture = ToggleSwitch()
+        self.auto_capture.setAccessibleName("Capture automatically")
         self.auto_capture.setChecked(True)
         self.auto_capture.setToolTip(
             "Add a view automatically when the board is still and has moved "
@@ -324,6 +337,8 @@ class CalibrationDialog(QDialog):
         self.board_rows.setValue(int(self.config.calibration_board_rows))
         self.board_rows.setSuffix(" rows")
         self.board_rows.setToolTip("Inner corners, not squares.")
+        self.board_cols.valueChanged.connect(self._board_dimensions_changed)
+        self.board_rows.valueChanged.connect(self._board_dimensions_changed)
         self.square_mm = QDoubleSpinBox()
         self.square_mm.setRange(5.0, 200.0)
         self.square_mm.setDecimals(1)
@@ -551,6 +566,7 @@ class CalibrationDialog(QDialog):
             self.status_pill.set_status("Board detected", "ok")
             self.preview.set_info(f"{len(self.views)} view(s)")
         else:
+            self._last_corners = None
             self._stable_frames = 0
             self.preview.set_badge("SEARCHING", "warn")
             self.status_pill.set_status("Searching", "warn")
@@ -653,6 +669,17 @@ class CalibrationDialog(QDialog):
             self.status.setText("No chessboard detected in the current frame.")
             return
         self._add_view(self._last_corners)
+
+    def _board_dimensions_changed(self, *_args) -> None:
+        if self._shutdown_done or self._busy_solving:
+            return
+        if not self.views and self._last_corners is None:
+            return
+        self.views.clear()
+        self._last_corners = None
+        self._stable_frames = 0
+        self._last_capture_time = 0.0
+        self._update_progress()
 
     def _reset_clicked(self) -> None:
         self.views.clear()

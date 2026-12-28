@@ -158,8 +158,11 @@ class PhonePage(QWidget):
         if formatting.phone_is_connected(status):
             address = str(status.phone_address)
             rate = float(status.phone_rate_hz or 0.0)
-            accuracy = "accurate" if status.phone_accurate else "low accuracy"
-            self.link_pill.set_status("Connected", "ok" if status.phone_accurate else "warn")
+            accurate = bool(getattr(status, "phone_accurate", True))
+            accuracy = "accurate" if accurate else "low accuracy"
+            self.link_pill.set_status(
+                "Connected", "ok" if rate > 5.0 and accurate else "warn"
+            )
             _set_text(self.link_detail, f"{address} · {rate:.0f} Hz · {accuracy}")
         else:
             self.link_pill.set_status("Not connected", "muted")

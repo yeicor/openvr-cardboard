@@ -169,6 +169,10 @@ class _Section:
             column.addWidget(hint)
         layout.addLayout(column, 1)
         layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        if label and not widget.accessibleName():
+            widget.setAccessibleName(label)
+        if description and not widget.accessibleDescription():
+            widget.setAccessibleDescription(description)
         self.card.body.addWidget(frame)
         if advanced:
             self.dialog._register_advanced(frame)
@@ -200,6 +204,8 @@ class SettingsDialog(QDialog):
         self._loading = True
         self._initial_config = copy.deepcopy(config)
         self._updating_camera_mode = False
+        self._camera_probe_identity: Optional[tuple[str, int, str, str]] = None
+        self._camera_probe_modes: list[Any] = []
         self._updating_smoothing = False
         self._updating_board = False
         self._updating_motion_smoothing = False
@@ -274,6 +280,7 @@ class SettingsDialog(QDialog):
         advanced_label = QLabel("Advanced tuning")
         advanced_label.setObjectName("settingTitle")
         self.show_advanced = ToggleSwitch()
+        self.show_advanced.setAccessibleName("Advanced tuning")
         self.show_advanced.setToolTip(
             "Reveal low-level timing, filtering, encoder and transport options."
         )
@@ -988,17 +995,27 @@ class SettingsDialog(QDialog):
             self.camera_height.value(),
             self.camera_fps.value(),
         )
-        try:
-            modes = list(
-                probe_camera_modes(
-                    source=self.field("camera.source").currentText(),
-                    index=self.field("camera.index").value(),
-                    backend=self.field("camera.backend").currentText(),
-                    fourcc=self.field("camera.fourcc").text().strip(),
+        source = self.field("camera.source").currentText()
+        index = int(self.field("camera.index").value())
+        backend = self.field("camera.backend").currentText()
+        fourcc = self.field("camera.fourcc").text().strip()
+        identity = (source, index, backend, fourcc)
+        if identity == self._camera_probe_identity:
+            modes = list(self._camera_probe_modes)
+        else:
+            try:
+                modes = list(
+                    probe_camera_modes(
+                        source=source,
+                        index=index,
+                        backend=backend,
+                        fourcc=fourcc,
+                    )
                 )
-            )
-        except Exception:
-            modes = []
+            except Exception:
+                modes = []
+            self._camera_probe_identity = identity
+            self._camera_probe_modes = list(modes)
         self._updating_camera_mode = True
         try:
             self.camera_mode.blockSignals(True)
