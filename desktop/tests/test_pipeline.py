@@ -562,8 +562,9 @@ def test_tracking_worker_publishes_smoothed_capture_age_and_timing():
             time.sleep(0.005)
         assert worker.frames_processed >= 1
         # The first capture age is used directly; it includes elapsed
-        # processing time since the exact frame timestamp.
-        assert 50.0 <= worker.capture_age_ms < 500.0
+        # processing time since the frame timestamp. Allow for the coarse
+        # monotonic-clock resolution some platforms round the 50 ms offset to.
+        assert 30.0 <= worker.capture_age_ms < 500.0
         age_ms, processed_fps = state.tracking_timing()
         assert age_ms == pytest.approx(worker.capture_age_ms)
         assert processed_fps == pytest.approx(worker.processed_fps)
