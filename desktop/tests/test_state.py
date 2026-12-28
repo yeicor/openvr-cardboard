@@ -240,6 +240,53 @@ def test_driver_frame_is_published_by_reference_and_can_be_cleared():
     assert state.driver_frame() is None
 
 
+def test_producer_and_snapshot_timestamps_reject_invalid_clocks(monkeypatch):
+    monkeypatch.setattr("openvrcardboard.state.time.monotonic", lambda: 100.0)
+    state = SharedState()
+    body = BodyObservation(
+        joints={"hips": np.array([0.0, 1.0, 0.0])},
+        rotations={"hips": IDENTITY.copy()},
+    )
+    for bad in (float("nan"), float("inf"), -5.0):
+        state.set_markers({1: detection()}, timestamp=bad)
+        state.set_hands({"left": hand("left")}, timestamp=bad)
+        state.set_body(body, timestamp=bad)
+        state.set_preview(np.zeros((4, 4, 3), dtype=np.uint8), timestamp=bad)
+        frame = ComposedFrame()
+        state.set_driver_frame(frame, timestamp=bad, prediction_ms="bad")
+        snapshot = state.snapshot(now=bad)
+        assert snapshot.markers[1].timestamp == pytest.approx(100.0)
+        assert snapshot.hands[int(DeviceId.LEFT)].timestamp == pytest.approx(100.0)
+        assert snapshot.body["hips"].timestamp == pytest.approx(100.0)
+        assert state.preview()[1] == pytest.approx(100.0)
+        assert state.driver_frame()[1] == pytest.approx(100.0)
+        assert state.driver_frame()[2] == pytest.approx(0.0)
+
+    # Timestamp zero remains a valid un-timed sentinel when explicitly supplied.
+    state.set_markers({1: detection()}, timestamp=0.0)
+    assert state.snapshot(now=0.1).markers[1].timestamp == pytest.approx(0.0)
+
+
+def test_snapshot_sanitizes_live_tracker_query_time():
+    seen = []
+
+    class TrackerObject:
+        def pose_at(self, now):
+            seen.append(now)
+            return None
+
+    class Tracker:
+        def object_states(self):
+            return {1: TrackerObject()}
+
+    state = SharedState()
+    state.set_marker_tracker(Tracker())
+    for bad in (float("nan"), float("inf"), -1.0):
+        state.snapshot(now=bad)
+    assert len(seen) == 3
+    assert all(np.isfinite(value) and value >= 0.0 for value in seen)
+
+
 def test_tracking_timing_is_published_clamped_and_in_status():
     state = SharedState()
     assert state.tracking_timing() == (0.0, 0.0)

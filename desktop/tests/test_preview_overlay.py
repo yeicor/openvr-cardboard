@@ -209,6 +209,30 @@ def test_draw_shows_raw_detections_and_driver_pose_in_distinct_colors():
     )
 
 
+def test_detection_timestamps_reject_nonfinite_and_negative_values():
+    scene, tracker, _boards, _config, _marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    assert set(tracker.detect(frame, timestamp=0.0)) == {0, 5, 10}
+    for bad in (float("nan"), float("inf"), -5.0):
+        detections = tracker.detect(frame, timestamp=bad)
+        assert set(detections) == {0, 5, 10}
+        assert all(
+            math.isfinite(detection.capture_time)
+            and detection.capture_time >= 0.0
+            for detection in detections.values()
+        )
+    prepared = tracker._prepare_detection(frame, timestamp=0.0)
+    assert prepared is not None
+    prepared.capture_time = float("nan")
+    detections = tracker._finish_detection(prepared)
+    assert set(detections) == {0, 5, 10}
+    assert all(
+        math.isfinite(detection.capture_time)
+        and detection.capture_time >= 0.0
+        for detection in detections.values()
+    )
+
+
 def test_draw_uses_detection_corners_not_a_newer_last_estimate():
     scene, tracker, _boards, _config, marker_devices = _setup()
     frame = scene.render(0.0).copy()

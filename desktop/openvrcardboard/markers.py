@@ -547,6 +547,8 @@ class BoardTracker:
         started = time.monotonic()
         total_started = time.perf_counter()
         capture_time = started if timestamp is None else float(timestamp)
+        if not math.isfinite(capture_time) or capture_time < 0.0:
+            capture_time = started
         has_gpu_markers = (
             marker_ids is not None
             and marker_corners is not None
@@ -681,7 +683,9 @@ class BoardTracker:
 
         with self._lock:
             self._empty_frames = 0
-        capture_time = prepared.capture_time
+        capture_time = float(prepared.capture_time)
+        if not math.isfinite(capture_time) or capture_time < 0.0:
+            capture_time = time.monotonic()
         detection_end = prepared.detection_end
         model = prepared.model
         # Store (corners, mean side length) together: the side gate and the

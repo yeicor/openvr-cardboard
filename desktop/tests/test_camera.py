@@ -107,6 +107,20 @@ def test_frame_rate_meter_ignores_stalled_intervals():
     assert meter.rate <= 10.0
 
 
+def test_frame_rate_meter_ignores_invalid_and_backward_samples():
+    meter = FrameRateMeter(window_s=0.5)
+    assert meter.update(float("nan")) == pytest.approx(0.0)
+    assert meter.update(float("inf")) == pytest.approx(0.0)
+    assert meter.update(0.0) == pytest.approx(0.0)
+    assert meter.update(0.25) == pytest.approx(0.0)
+    assert meter.update(0.5) == pytest.approx(4.0)
+
+    rate = meter.rate
+    assert meter.update(0.25) == pytest.approx(rate)
+    assert meter.update(float("nan")) == pytest.approx(rate)
+    assert meter.update(0.75) == pytest.approx(4.0)
+
+
 def test_camera_sets_fourcc_before_frame_geometry():
     cv2 = FakeCv2([(1920, 1080, 60.0, "MJPG")])
     config = CameraConfig(index=2, width=1920, height=1080, fps=60, fourcc="MJPG")

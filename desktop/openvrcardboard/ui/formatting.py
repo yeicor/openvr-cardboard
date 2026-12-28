@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -18,7 +19,13 @@ def phone_is_connected(status, now: Optional[float] = None) -> bool:
     address = str(getattr(status, "phone_address", "") or "")
     last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
     current = time.monotonic() if now is None else float(now)
-    return bool(address) and last_seen > 0.0 and (current - last_seen) <= 3.0
+    return (
+        bool(address)
+        and math.isfinite(last_seen)
+        and last_seen > 0.0
+        and math.isfinite(current)
+        and (current - last_seen) <= 3.0
+    )
 
 
 def camera_summary(tracking: dict) -> Summary:

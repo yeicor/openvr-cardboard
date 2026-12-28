@@ -52,7 +52,16 @@ class FrameRateMeter:
         return float(self._rate)
 
     def update(self, now: float) -> float:
-        stamp = float(now)
+        try:
+            stamp = float(now)
+        except (TypeError, ValueError):
+            return self._rate
+        if not math.isfinite(stamp):
+            return self._rate
+        if self._times and stamp < self._times[-1]:
+            # Wall-clock samples must be monotonic; a backward jump would
+            # corrupt the ordered window and freeze the estimate.
+            return self._rate
         if self._started is None:
             self._started = stamp
         times = self._times

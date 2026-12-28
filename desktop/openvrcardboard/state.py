@@ -27,6 +27,19 @@ if TYPE_CHECKING:
 GRIP_CLICK_THRESHOLD = 0.6
 
 
+def _timestamp(value: Optional[float]) -> float:
+    """Return a non-negative finite timestamp, falling back to monotonic time."""
+    if value is None:
+        return time.monotonic()
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return time.monotonic()
+    if not math.isfinite(stamp) or stamp < 0.0:
+        return time.monotonic()
+    return stamp
+
+
 def _pose(
     position, rotation, timestamp: float, source: str, orientation_only: bool = False
 ) -> Pose:
@@ -84,7 +97,7 @@ class SharedState:
     def set_markers(
         self, detections: dict[int, MarkerDetection], timestamp: Optional[float] = None
     ) -> None:
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        stamp = _timestamp(timestamp)
         with self._lock:
             self._markers = {int(key): value for key, value in detections.items()}
             self._marker_time = stamp
@@ -136,7 +149,7 @@ class SharedState:
     def set_hands(
         self, observations: dict[str, HandObservation], timestamp: Optional[float] = None
     ) -> None:
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        stamp = _timestamp(timestamp)
         with self._lock:
             self._hands = dict(observations)
             self._hand_time = stamp
@@ -156,7 +169,7 @@ class SharedState:
     def set_body(
         self, observation: Optional[BodyObservation], timestamp: Optional[float] = None
     ) -> None:
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        stamp = _timestamp(timestamp)
         with self._lock:
             self._body = observation
             self._body_time = stamp
@@ -176,7 +189,7 @@ class SharedState:
         names: Optional[dict[int, str]] = None,
         timestamp: Optional[float] = None,
     ) -> None:
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        stamp = _timestamp(timestamp)
         with self._lock:
             self._gamepads = {int(key): value for key, value in inputs.items()}
             if names is not None:
@@ -197,7 +210,7 @@ class SharedState:
         scene=None,
         display_image: Optional[np.ndarray] = None,
     ) -> None:
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
+        stamp = _timestamp(timestamp)
         with self._lock:
             self._preview = image
             self._preview_display = display_image if image is not None else None
@@ -238,8 +251,11 @@ class SharedState:
         nothing at 250 Hz while giving the preview the exact poses, offsets,
         source selection and prediction horizon the driver receives.
         """
-        stamp = time.monotonic() if timestamp is None else float(timestamp)
-        horizon = float(prediction_ms)
+        stamp = _timestamp(timestamp)
+        try:
+            horizon = float(prediction_ms)
+        except (TypeError, ValueError):
+            horizon = 0.0
         if not np.isfinite(horizon):
             horizon = 0.0
         horizon = min(1000.0, max(0.0, horizon))
@@ -394,7 +410,7 @@ class SharedState:
             )
 
     def snapshot(self, now: Optional[float] = None) -> TrackingSnapshot:
-        stamp = time.monotonic() if now is None else float(now)
+        stamp = _timestamp(now)
         with self._lock:
             detections = dict(self._markers)
             marker_time = self._marker_time
