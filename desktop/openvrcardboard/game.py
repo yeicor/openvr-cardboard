@@ -61,19 +61,19 @@ def _project(
     x: float,
     y: float,
     z: float,
-    yaw: float,
-    pitch: float,
+    cy: float,
+    sy: float,
+    cp: float,
+    sp: float,
     eye_offset: float,
     width: int,
     height: int,
 ) -> Optional[tuple[float, float, float]]:
-    """Rotate a world point into head space and project it."""
+    """Rotate a world point into head space with precomputed trig and project it."""
     if z <= 0.25:
         return None
-    cy, sy = math.cos(yaw), math.sin(yaw)
     x1 = x * cy - z * sy
     z1 = x * sy + z * cy
-    cp, sp = math.cos(pitch), math.sin(pitch)
     y1 = y * cp - z1 * sp
     z2 = y * sp + z1 * cp
     if z2 <= 0.25:
@@ -256,6 +256,8 @@ class StereoGameSource(VideoSource):
         image = self._background.copy()
         draw = ImageDraw.Draw(image)
         yaw, pitch = self._yaw, self._pitch
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
         eye_offset = eye_sign * 0.032
         speed = 5.0 + self._trigger * 7.0
 
@@ -263,7 +265,9 @@ class StereoGameSource(VideoSource):
         for x, y, z0, weight in self._stars:
             z = (z0 - elapsed * speed) % 46.0
             z = max(1.2, z)
-            point = _project(x, y, z, yaw, pitch, eye_offset, width, height)
+            point = _project(
+                x, y, z, cy, sy, cp, sp, eye_offset, width, height
+            )
             if point is None:
                 continue
             px, py, depth = point
@@ -282,7 +286,9 @@ class StereoGameSource(VideoSource):
             z = ring_total - ((elapsed * speed + z0) % ring_total)
             if z < 1.0:
                 continue
-            point = _project(x, y, z, yaw, pitch, eye_offset, width, height)
+            point = _project(
+                x, y, z, cy, sy, cp, sp, eye_offset, width, height
+            )
             if point is None:
                 continue
             px, py, depth = point

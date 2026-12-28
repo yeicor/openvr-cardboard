@@ -136,7 +136,7 @@ def configure_logging(level: str) -> None:
     )
 
 
-def apply_overrides(config: AppConfig, args: argparse.Namespace) -> None:
+def apply_overrides(config: AppConfig, args: argparse.Namespace) -> list[str]:
     if args.video:
         config.phone.video_enabled = True
     if args.no_video:
@@ -146,7 +146,7 @@ def apply_overrides(config: AppConfig, args: argparse.Namespace) -> None:
         config.phone.stream_on_launch = True
     if args.no_start:
         config.ui.start_tracking_on_launch = False
-    validate_config(config)
+    return validate_config(config)
 
 
 def run_self_test() -> int:
@@ -561,13 +561,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     config_path = Path(args.config).expanduser() if args.config else None
     config, warnings = load_config(config_path)
-    apply_overrides(config, args)
+    warnings.extend(apply_overrides(config, args))
+    for warning in warnings:
+        LOGGER.warning("%s", warning)
 
     if args.launch_xr is not None:
         return run_xr_launch(args.launch_xr, config, config_path)
-
-    for warning in warnings:
-        LOGGER.warning("%s", warning)
 
     if args.print_config or args.save_config:
         if args.save_config:

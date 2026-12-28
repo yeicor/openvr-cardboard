@@ -1332,3 +1332,63 @@ def test_cli_print_openxr_vulkan_icd_and_disabled_launch(
         == 2
     )
     assert "OpenXR is disabled" in capsys.readouterr().err
+
+
+def test_cli_override_warnings_are_reported_before_launch_xr(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from openvrcardboard import app as app_module
+    from openvrcardboard.config import CONFIG_VERSION
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "phone": {
+                    "imu_port": 39101,
+                    "video_port": 39101,
+                    "video_enabled": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parser = app_module.build_parser()
+    args = parser.parse_args(["--video"])
+    config = make_config()
+    config.phone.imu_port = 39101
+    config.phone.video_port = 39101
+    warnings = app_module.apply_overrides(config, args)
+    assert config.phone.video_enabled is False
+    assert any("phone.video_port must differ" in item for item in warnings)
+
+    logged = []
+    launched = []
+    monkeypatch.setattr(
+        app_module.LOGGER,
+        "warning",
+        lambda message, *values: logged.append(message % values),
+    )
+    monkeypatch.setattr(
+        app_module,
+        "run_xr_launch",
+        lambda tokens, config, config_path: launched.append(tokens) or 0,
+    )
+    assert (
+        app_module.main(
+            [
+                "--config",
+                str(config_path),
+                "--video",
+                "--launch-xr",
+                "/bin/true",
+            ]
+        )
+        == 0
+    )
+    assert launched == [["/bin/true"]]
+    assert any("phone.video_port must differ" in item for item in logged)

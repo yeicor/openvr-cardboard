@@ -126,3 +126,28 @@ def test_create_source_selects_the_game():
         assert source.read().size == (320, 120)
     finally:
         source.close()
+
+
+def test_project_uses_exact_rotation_math():
+    from openvrcardboard.game import _project
+
+    yaw = math.radians(17.5)
+    pitch = math.radians(-9.25)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    x, y, z = 1.3, -2.1, 14.5
+    eye_offset = 0.032
+    width, height = 320, 180
+
+    x1 = x * cy - z * sy
+    z1 = x * sy + z * cy
+    y1 = y * cp - z1 * sp
+    z2 = y * sp + z1 * cp
+    x1 -= eye_offset
+    focal = width * 0.95
+    expected = (
+        width * 0.5 + x1 * focal / z2,
+        height * 0.5 - y1 * focal / z2,
+        z2,
+    )
+    assert _project(x, y, z, cy, sy, cp, sp, eye_offset, width, height) == expected
