@@ -105,6 +105,37 @@ def test_download_model_uses_a_progress_callback_and_publishes_atomically(
     assert not (tmp_path / (spec.filename + ".part")).exists()
 
 
+@pytest.mark.parametrize("header", ["", "not-a-number", "-5", "0"])
+def test_download_model_ignores_invalid_content_length_header(
+    monkeypatch, tmp_path, header
+):
+    payload = b"x" * 32
+    spec = _spec(payload)
+
+    def fake_urlopen(request, timeout):
+        response = FakeResponse(payload)
+        response.headers["Content-Length"] = header
+        return response
+
+    monkeypatch.setattr(models.urllib.request, "urlopen", fake_urlopen)
+    seen = []
+    target = models.download_model(
+        spec, tmp_path, progress=lambda r, t: seen.append((r, t))
+    )
+
+    assert target == tmp_path / spec.filename
+    assert target.read_bytes() == payload
+    assert seen[-1] == (len(payload), spec.size)
+
+
+def test_is_writable_cache_avoids_a_shared_probe_file(tmp_path):
+    sentinel = tmp_path / ".write-test"
+    sentinel.write_bytes(b"keep")
+    assert models._is_writable_cache(tmp_path)
+    assert sentinel.read_bytes() == b"keep"
+    assert list(tmp_path.iterdir()) == [sentinel]
+
+
 def test_download_model_cleans_up_unique_staging_files(monkeypatch, tmp_path):
     payload = b"staged"
     spec = _spec(payload)

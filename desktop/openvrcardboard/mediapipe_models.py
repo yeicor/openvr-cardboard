@@ -247,6 +247,17 @@ def _open_url(request: urllib.request.Request, timeout: float):
         return urllib.request.urlopen(request, timeout=timeout)
 
 
+def _declared_size(response, default: int) -> int:
+    raw = response.headers.get("Content-Length")
+    if raw is None:
+        return default
+    try:
+        total = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return total if total > 0 else default
+
+
 def download_model(
     name: str | ModelSpec,
     target_dir: str | Path | None = None,
@@ -280,7 +291,7 @@ def download_model(
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 with _open_url(request, timeout) as response:
-                    total = int(response.headers.get("Content-Length") or spec.size)
+                    total = _declared_size(response, spec.size)
                     received = 0
                     while True:
                         chunk = response.read(1 << 20)
@@ -374,10 +385,8 @@ def resolve_model(
 def _is_writable_cache(directory: Path) -> bool:
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        probe = directory / ".write-test"
-        probe.write_bytes(b"")
-        probe.unlink()
-        return True
+        with tempfile.TemporaryFile(dir=directory):
+            return True
     except OSError:
         return False
 
