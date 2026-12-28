@@ -308,6 +308,67 @@ def test_status_snapshot_samples_each_component_once(monkeypatch):
         runtime.stop()
 
 
+def test_diagnostics_samples_each_component_once(monkeypatch):
+    runtime = Runtime(make_config())
+    counts = {
+        name: 0
+        for name in (
+            "state",
+            "camera",
+            "phone",
+            "driver",
+            "video",
+            "gamepads",
+            "openxr",
+        )
+    }
+
+    def counted(name, original):
+        def wrapper(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    try:
+        monkeypatch.setattr(
+            runtime.state, "status", counted("state", runtime.state.status)
+        )
+        monkeypatch.setattr(
+            runtime.tracking.camera,
+            "stats",
+            counted("camera", runtime.tracking.camera.stats),
+        )
+        monkeypatch.setattr(runtime.phone, "stats", counted("phone", runtime.phone.stats))
+        monkeypatch.setattr(
+            runtime.driver, "stats", counted("driver", runtime.driver.stats)
+        )
+        monkeypatch.setattr(
+            runtime, "video_stats", counted("video", runtime.video_stats)
+        )
+        monkeypatch.setattr(
+            runtime.gamepads, "status", counted("gamepads", runtime.gamepads.status)
+        )
+        monkeypatch.setattr(
+            runtime.openxr, "stats", counted("openxr", runtime.openxr.stats)
+        )
+        payload = runtime.diagnostics()
+        assert counts == {
+            "state": 1,
+            "camera": 1,
+            "phone": 1,
+            "driver": 1,
+            "video": 1,
+            "gamepads": 1,
+            "openxr": 1,
+        }
+        assert payload["openxr"] == payload["status"]["openxr"]
+        assert payload["tracking"]["phone"]["address"] == payload["status"]["phone_address"]
+        assert payload["setup"]["items"]
+    finally:
+        runtime.stop()
+
+
 def test_runtime_uses_local_camera_when_phone_camera_is_disabled():
     runtime = Runtime(make_config())
     try:

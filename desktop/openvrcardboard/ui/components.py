@@ -524,13 +524,15 @@ class PreviewWidget(QFrame):
             if self._placeholder_subtitle.text() != subtitle:
                 self._placeholder_subtitle.setText(subtitle)
         if self._source_pixmap is None:
-            was_hidden = (
-                self._placeholder_title.isHidden()
-                or (bool(subtitle) and self._placeholder_subtitle.isHidden())
-            )
-            self._placeholder_title.show()
-            self._placeholder_subtitle.setVisible(bool(subtitle))
-            if changed or was_hidden:
+            title_hidden = self._placeholder_title.isHidden()
+            subtitle_hidden = self._placeholder_subtitle.isHidden()
+            subtitle_visible = bool(subtitle)
+            subtitle_changed = subtitle_hidden == subtitle_visible
+            if title_hidden:
+                self._placeholder_title.show()
+            if subtitle_changed:
+                self._placeholder_subtitle.setVisible(subtitle_visible)
+            if changed or title_hidden or subtitle_changed:
                 self._layout_overlays()
 
     def set_badge(self, text: str, tone: str = "muted") -> None:

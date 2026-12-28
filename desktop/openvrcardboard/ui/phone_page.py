@@ -231,7 +231,9 @@ class PhonePage(QWidget):
                 getter = getattr(store, "get", None)
                 if callable(getter):
                     try:
-                        calibrated = getter(camera_key, 1, 1) is not None
+                        calibrated = (
+                            getter(camera_key, width or 1, height or 1) is not None
+                        )
                     except Exception:
                         calibrated = False
             detail_bits = []

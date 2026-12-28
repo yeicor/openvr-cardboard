@@ -824,6 +824,74 @@ def test_tracking_worker_prefers_stored_phone_calibration(tmp_path):
         worker.stop()
 
 
+def test_tracking_worker_caches_phone_calibration_lookups(tmp_path, monkeypatch):
+    from openvrcardboard.calibration import (
+        CameraCalibrationStore,
+        CameraModel,
+    )
+
+    local = make_frame(10, "webcam")
+    phone_frame = CameraFrame(
+        image=np.zeros((720, 1280, 3), dtype=np.uint8),
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=1280,
+        height=720,
+        source="phone",
+    )
+    store = CameraCalibrationStore(tmp_path / "phone_calibrations.json")
+    store.save(
+        "phone:Cache:0",
+        CameraModel(1280, 720, 1010.0, 1020.0, 650.0, 370.0),
+    )
+    lookups: list[tuple] = []
+    original_get = store.get
+
+    def counted_get(camera_key, width, height):
+        lookups.append((camera_key, width, height))
+        return original_get(camera_key, width, height)
+
+    monkeypatch.setattr(store, "get", counted_get)
+    phone_camera = FakePhoneCamera(
+        make_frame(200, "phone"),
+        fov=70.0,
+        camera_key="phone:Cache:0",
+    )
+    worker = TrackingWorker(
+        SharedState(),
+        AppConfig(),
+        CameraModel.estimate(1920, 1080, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=FakeBaseCamera(local),
+        phone_camera=phone_camera,
+        phone_calibrations=store,
+    )
+    try:
+        first = worker._camera_model(phone_frame)
+        assert worker._camera_model(phone_frame) is first
+        assert lookups == [("phone:Cache:0", 1280, 720)]
+
+        store.save(
+            "phone:Cache:0",
+            CameraModel(1280, 720, 1110.0, 1120.0, 650.0, 370.0),
+        )
+        updated = worker._camera_model(phone_frame)
+        assert updated is not first
+        assert updated.fx == pytest.approx(1110.0)
+        assert len(lookups) == 2
+
+        phone_camera.camera_key_value = "phone:Missing:0"
+        missing_first = worker._camera_model(phone_frame)
+        assert worker._camera_model(phone_frame) is missing_first
+        assert len(lookups) == 3
+        assert missing_first.fx == pytest.approx(
+            (1280 * 0.5) / np.tan(np.radians(70.0) * 0.5)
+        )
+    finally:
+        worker.stop()
+
+
 def test_h264_decoder_decodes_an_annex_b_stream():
     import subprocess
 

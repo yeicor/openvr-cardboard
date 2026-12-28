@@ -397,7 +397,9 @@ class CameraCalibrationStore:
         self.path = Path(path).expanduser()
         self._lock = threading.RLock()
         self._entries: dict[str, dict] = {}
-        self._mtime_ns: Optional[int] = None
+        self._parsed_models: dict[str, CameraModel] = {}
+        self._scaled_models: dict[tuple[str, int, int], CameraModel] = {}
+        self._signature: Optional[tuple[int, int, int, int]] = None
         self._loaded = False
         self._revision = 0
         self._parse_error = ""
@@ -412,25 +414,38 @@ class CameraCalibrationStore:
     def get(
         self, camera_key: str, width: int, height: int
     ) -> Optional[CameraModel]:
-        """Return the calibration for ``camera_key`` scaled to the frame."""
+        """Return the calibration for ``camera_key`` scaled to the frame.
+
+        Parsed and scaled models are cached until the store changes, so the
+        live UI and tracking loop do not rebuild intrinsics on every sample.
+        """
         if not camera_key:
             return None
+        key = str(camera_key)
         with self._lock:
             self._refresh_locked()
-            entry = self._entries.get(str(camera_key))
+            entry = self._entries.get(key)
             if entry is None:
                 return None
-            try:
-                model = CameraModel.from_dict(entry)
-            except (KeyError, TypeError, ValueError) as exc:
-                LOGGER.warning(
-                    "ignoring invalid calibration for %s in %s: %s",
-                    camera_key,
-                    self.path,
-                    exc,
-                )
-                return None
-            return model.scaled(width, height)
+            model = self._parsed_models.get(key)
+            if model is None:
+                try:
+                    model = CameraModel.from_dict(entry)
+                except (KeyError, TypeError, ValueError) as exc:
+                    LOGGER.warning(
+                        "ignoring invalid calibration for %s in %s: %s",
+                        camera_key,
+                        self.path,
+                        exc,
+                    )
+                    return None
+                self._parsed_models[key] = model
+            cache_key = (key, int(width), int(height))
+            scaled = self._scaled_models.get(cache_key)
+            if scaled is None:
+                scaled = model.scaled(width, height)
+                self._scaled_models[cache_key] = scaled
+            return scaled
 
     def count(self) -> int:
         """Number of stored phone-camera calibrations."""
@@ -460,39 +475,58 @@ class CameraCalibrationStore:
             )
             self._entries[key] = entry
             self._write_locked()
+            self._parsed_models.clear()
+            self._scaled_models.clear()
             self._revision += 1
             return self.path
 
-    def _refresh_locked(self) -> None:
+    def _stat_signature(self) -> Optional[tuple[int, int, int, int]]:
         try:
-            mtime_ns = self.path.stat().st_mtime_ns
+            info = self.path.stat()
         except OSError:
-            if self._loaded and self._mtime_ns is not None:
+            return None
+        return (
+            int(info.st_mtime_ns),
+            int(info.st_ctime_ns),
+            int(info.st_size),
+            int(info.st_ino),
+        )
+
+    def _refresh_locked(self) -> None:
+        signature = self._stat_signature()
+        if signature is None:
+            if self._loaded and self._signature is not None:
                 self._entries = {}
-                self._mtime_ns = None
+                self._parsed_models.clear()
+                self._scaled_models.clear()
+                self._signature = None
                 self._revision += 1
             self._loaded = True
             return
-        if self._loaded and mtime_ns == self._mtime_ns:
+        if self._loaded and signature == self._signature:
             return
-        self._load_locked(mtime_ns)
+        self._load_locked(signature)
 
-    def _load_locked(self, mtime_ns: int) -> None:
+    def _load_locked(self, signature: tuple[int, int, int, int]) -> None:
+        self._parsed_models.clear()
+        self._scaled_models.clear()
         try:
             values = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             self._parse_error = f"could not read {self.path}: {exc}"
             LOGGER.warning("%s", self._parse_error)
             self._entries = {}
-            self._mtime_ns = mtime_ns
+            self._signature = signature
             self._loaded = True
+            self._revision += 1
             return
         if not isinstance(values, dict):
             self._parse_error = f"calibration store root is not an object: {self.path}"
             LOGGER.warning("%s", self._parse_error)
             self._entries = {}
-            self._mtime_ns = mtime_ns
+            self._signature = signature
             self._loaded = True
+            self._revision += 1
             return
         try:
             version = int(values.get("version", CALIBRATION_STORE_VERSION))
@@ -504,17 +538,19 @@ class CameraCalibrationStore:
             )
             LOGGER.warning("%s", self._parse_error)
             self._entries = {}
-            self._mtime_ns = mtime_ns
+            self._signature = signature
             self._loaded = True
+            self._revision += 1
             return
         cameras = values.get("cameras", {})
         entries: dict[str, dict] = {}
+        parsed: dict[str, CameraModel] = {}
         if isinstance(cameras, dict):
             for key, entry in cameras.items():
                 if not isinstance(entry, dict):
                     continue
                 try:
-                    CameraModel.from_dict(entry)
+                    model = CameraModel.from_dict(entry)
                 except (KeyError, TypeError, ValueError) as exc:
                     LOGGER.warning(
                         "ignoring invalid calibration for %s in %s: %s",
@@ -524,9 +560,11 @@ class CameraCalibrationStore:
                     )
                     continue
                 entries[str(key)] = dict(entry)
+                parsed[str(key)] = model
         self._entries = entries
+        self._parsed_models = parsed
         self._parse_error = ""
-        self._mtime_ns = mtime_ns
+        self._signature = signature
         self._loaded = True
         self._revision += 1
 
@@ -545,8 +583,10 @@ class CameraCalibrationStore:
                 exc,
             )
         self._entries = {}
+        self._parsed_models.clear()
+        self._scaled_models.clear()
         self._parse_error = ""
-        self._mtime_ns = None
+        self._signature = None
 
     def _write_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -560,10 +600,7 @@ class CameraCalibrationStore:
             encoding="utf-8",
         )
         os.replace(temporary, self.path)
-        try:
-            self._mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            self._mtime_ns = None
+        self._signature = self._stat_signature()
         self._loaded = True
         self._parse_error = ""
 

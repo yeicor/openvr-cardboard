@@ -585,13 +585,17 @@ class Runtime:
         *,
         max_age_s: float = 2.5,
         check_integration: bool = True,
+        status: Optional[RuntimeStatus] = None,
+        tracking: Optional[dict] = None,
     ) -> SetupReport:
         """Return the ordered setup/health checklist for the UI.
 
         Live camera/phone state is cheap, while discovering SteamVR and reading
         the integration record touches the filesystem. The full report is
         therefore cached for a couple of seconds so the main window can refresh
-        often without doing I/O on every timer tick.
+        often without doing I/O on every timer tick. Callers that already
+        sampled a live snapshot can pass it so the report does not sample the
+        components again.
         """
         now = time.monotonic()
         with self._setup_lock:
@@ -611,6 +615,8 @@ class Runtime:
             runtime=self,
             base_dir=self.base_dir,
             check_integration=check_integration,
+            status=status,
+            tracking=tracking,
         )
         with self._setup_lock:
             self._setup_cache = report
@@ -1025,7 +1031,7 @@ class Runtime:
     def diagnostics(self) -> dict:
         """JSON-safe snapshot used by ``--status-json`` and the E2E harness."""
         now = time.monotonic()
-        status = self.status()
+        status, tracking = self.status_snapshot()
         snapshot = self.state.snapshot(now)
         frame = self.fusion.last_frame
 
@@ -1075,8 +1081,8 @@ class Runtime:
             "time": time.time(),
             "monotonic": now,
             "status": dataclasses.asdict(status),
-            "tracking": self.tracking_status(),
-            "openxr": self.openxr.stats(),
+            "tracking": tracking,
+            "openxr": status.openxr,
             "capture_events": capture_events[-40:],
             "markers": markers,
             "marker_details": self.state.marker_details(),
@@ -1085,7 +1091,7 @@ class Runtime:
             "composed": composed,
             "integration": integration_payload,
             "xr_applications": self.xr_process_status(),
-            "setup": self.setup_report().to_dict(),
+            "setup": self.setup_report(status=status, tracking=tracking).to_dict(),
         }
 
     # ------------------------------------------------------------------

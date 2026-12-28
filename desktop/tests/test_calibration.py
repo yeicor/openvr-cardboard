@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -298,6 +299,48 @@ def test_calibration_store_reloads_external_changes(tmp_path):
     model = reader.get("phone:Test:0", 640, 360)
     assert model is not None
     assert model.fx == pytest.approx(475.0)
+
+
+def test_calibration_store_caches_models_and_invalidates(tmp_path):
+    path = tmp_path / "phone_calibrations.json"
+    store = CameraCalibrationStore(path)
+    store.save(
+        "phone:Cache:0",
+        CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0),
+    )
+    first = store.get("phone:Cache:0", 1280, 720)
+    assert first is not None
+    assert store.get("phone:Cache:0", 1280, 720) is first
+    scaled = store.get("phone:Cache:0", 640, 360)
+    assert scaled is not None and scaled is not first
+    assert scaled.fx == pytest.approx(450.0)
+    assert scaled.cx == pytest.approx(320.0)
+    assert store.get("phone:Cache:0", 640, 360) is scaled
+
+    writer = CameraCalibrationStore(path)
+    writer.save(
+        "phone:Cache:0",
+        CameraModel(1280, 720, 1000.0, 1000.0, 640.0, 360.0),
+    )
+    refreshed = store.get("phone:Cache:0", 1280, 720)
+    assert refreshed is not None and refreshed is not first
+    assert refreshed.fx == pytest.approx(1000.0)
+
+
+def test_calibration_store_revision_tracks_unreadable_files(tmp_path):
+    path = tmp_path / "phone_calibrations.json"
+    store = CameraCalibrationStore(path)
+    store.save(
+        "phone:Rev:0",
+        CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0),
+    )
+    valid_revision = store.revision
+    path.write_text("{not json", encoding="utf-8")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert store.revision != valid_revision
+    assert store.count() == 0
+    assert store.get("phone:Rev:0", 1280, 720) is None
 
 
 def test_calibration_store_moves_a_corrupt_file_aside(tmp_path):

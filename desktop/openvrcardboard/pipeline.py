@@ -498,6 +498,8 @@ class TrackingWorker:
         self._queue_wait_ema = 0.0
         self._last_preview_render = 0.0
         self._frame_models: dict[tuple, CameraModel] = {}
+        self._phone_model_cache: dict[tuple[int, int, str], Optional[CameraModel]] = {}
+        self._phone_models_revision: Optional[int] = None
         # Board primary marker ID -> OpenVR device ID whose composed pose is
         # compared with the board's raw detection on the preview overlay.
         self._marker_devices = {
@@ -570,6 +572,8 @@ class TrackingWorker:
         self._stop.clear()
         self._init_errors.clear()
         self._frame_models.clear()
+        self._phone_model_cache.clear()
+        self._phone_models_revision = None
         self._label_layout.clear()
         self.processed_fps = 0.0
         self.capture_age_ms = 0.0
@@ -816,25 +820,28 @@ class TrackingWorker:
             if self.phone_calibrations is not None and camera_key:
                 try:
                     revision = int(self.phone_calibrations.revision)
-                    model = self.phone_calibrations.get(
-                        camera_key, frame.width, frame.height
-                    )
                 except (AttributeError, TypeError, ValueError):
-                    model = None
-                    revision = 0
-                if model is not None:
-                    cache_key: tuple[Any, ...] = (
-                        "phone-calibrated",
+                    revision = None
+                if revision is not None:
+                    if self._phone_models_revision != revision:
+                        self._phone_model_cache.clear()
+                        self._phone_models_revision = revision
+                    phone_cache_key = (
                         int(frame.width),
                         int(frame.height),
                         camera_key,
-                        revision,
                     )
-                    cached = self._frame_models.get(cache_key)
-                    if cached is not None:
-                        return cached
-                    self._frame_models[cache_key] = model
-                    return model
+                    if phone_cache_key not in self._phone_model_cache:
+                        try:
+                            model = self.phone_calibrations.get(
+                                camera_key, frame.width, frame.height
+                            )
+                        except (AttributeError, TypeError, ValueError):
+                            model = None
+                        self._phone_model_cache[phone_cache_key] = model
+                    model = self._phone_model_cache[phone_cache_key]
+                    if model is not None:
+                        return model
             try:
                 fov = float(self.phone_camera.horizontal_fov())
             except (AttributeError, TypeError, ValueError):
@@ -848,18 +855,18 @@ class TrackingWorker:
                     )
                     or 65.0
                 )
-            cache_key = (
+            phone_fov_cache_key = (
                 "phone",
                 int(frame.width),
                 int(frame.height),
                 round(fov, 3),
             )
-            model = self._frame_models.get(cache_key)
+            model = self._frame_models.get(phone_fov_cache_key)
             if model is None:
                 model = CameraModel.estimate(
                     frame.width, frame.height, fov
                 )
-                self._frame_models[cache_key] = model
+                self._frame_models[phone_fov_cache_key] = model
             return model
         # The camera fallback ladder can negotiate a lower resolution than the
         # configured mode (for example 1280x720 instead of 1920x1080).  All
@@ -872,11 +879,11 @@ class TrackingWorker:
             return self.model
         if width == self.model.width and height == self.model.height:
             return self.model
-        cache_key = ("local", width, height)
-        cached = self._frame_models.get(cache_key)
+        local_cache_key = ("local", width, height)
+        cached = self._frame_models.get(local_cache_key)
         if cached is None:
             cached = self.model.scaled(width, height)
-            self._frame_models[cache_key] = cached
+            self._frame_models[local_cache_key] = cached
         return cached
 
     def _submit_preview(
