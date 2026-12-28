@@ -33,11 +33,15 @@ def _finite_vector(value, length: int, fallback=None) -> np.ndarray:
     return result
 
 
+_TWO_PI = 2.0 * math.pi
+_ISFINITE = math.isfinite
+
+
 def _smoothing_factor(cutoff_hz: float, dt: float) -> float:
     """One-Euro low-pass alpha. A zero cutoff disables smoothing."""
-    if not math.isfinite(cutoff_hz) or cutoff_hz <= 0.0 or dt <= 0.0:
+    if not _ISFINITE(cutoff_hz) or cutoff_hz <= 0.0 or dt <= 0.0:
         return 1.0
-    tau = 1.0 / (2.0 * math.pi * cutoff_hz)
+    tau = 1.0 / (_TWO_PI * cutoff_hz)
     return clamp(dt / (dt + tau), 0.0, 1.0)
 
 
@@ -67,17 +71,18 @@ class OneEuroFilter:
         return self._initialized
 
     def filter(self, value: float, timestamp: float) -> float:
+        isfinite = _ISFINITE
         try:
             value = float(value)
         except (TypeError, ValueError, OverflowError):
             return self._last_value if self._initialized else 0.0
-        if not math.isfinite(value):
+        if not isfinite(value):
             return self._last_value if self._initialized else 0.0
         try:
             timestamp = float(timestamp)
         except (TypeError, ValueError, OverflowError):
             timestamp = float("nan")
-        if not math.isfinite(timestamp):
+        if not isfinite(timestamp):
             # Without a usable clock, hold the smoothed value instead of
             # leaking a raw spike through the filter.
             return self._last_value if self._initialized else value
@@ -101,11 +106,20 @@ class OneEuroFilter:
             return self.filter(value, timestamp)
 
         raw_derivative = (value - self._last_raw) / dt
-        alpha_d = _smoothing_factor(self.derivative_cutoff, dt)
+        cutoff = self.derivative_cutoff
+        if not isfinite(cutoff) or cutoff <= 0.0:
+            alpha_d = 1.0
+        else:
+            tau = 1.0 / (_TWO_PI * cutoff)
+            alpha_d = dt / (dt + tau)
         self._derivative = alpha_d * raw_derivative + (1.0 - alpha_d) * self._derivative
 
         cutoff = self.min_cutoff + self.beta * abs(self._derivative)
-        alpha = _smoothing_factor(cutoff, dt)
+        if not isfinite(cutoff) or cutoff <= 0.0:
+            alpha = 1.0
+        else:
+            tau = 1.0 / (_TWO_PI * cutoff)
+            alpha = dt / (dt + tau)
         self._last_value = alpha * value + (1.0 - alpha) * self._last_value
         self._last_raw = value
         self._last_time = timestamp
@@ -145,10 +159,12 @@ class OneEuroVec3:
             vector = np.asarray(value, dtype=np.float64).reshape(3)
         except (TypeError, ValueError, OverflowError):
             vector = np.full(3, np.nan, dtype=np.float64)
-        return np.array(
-            [item.filter(vector[index], timestamp) for index, item in enumerate(self.filters)],
-            dtype=np.float64,
-        )
+        x_filter, y_filter, z_filter = self.filters
+        result = np.empty(3, dtype=np.float64)
+        result[0] = x_filter.filter(vector[0], timestamp)
+        result[1] = y_filter.filter(vector[1], timestamp)
+        result[2] = z_filter.filter(vector[2], timestamp)
+        return result
 
 
 class AdaptiveQuaternionFilter:
