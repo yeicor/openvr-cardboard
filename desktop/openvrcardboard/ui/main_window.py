@@ -723,8 +723,7 @@ class MainWindow(QMainWindow):
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:
-            for problem in problems:
-                self.statusBar().showMessage(problem, 8000)
+            self.statusBar().showMessage(" · ".join(problems), 8000)
         else:
             self.statusBar().showMessage(success, 3000)
 

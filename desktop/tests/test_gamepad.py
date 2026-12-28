@@ -196,6 +196,35 @@ def test_nonfinite_gamepad_inputs_are_sanitised(bad):
     assert int(item.buttons) == int(Buttons.A)
 
 
+def test_gamepad_rumble_rejects_nonfinite_and_malformed_requests():
+    import math
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager, SyntheticJoystick
+    from openvrcardboard.state import SharedState
+
+    joystick = SyntheticJoystick("left", 0)
+    manager = GamepadManager(SharedState(), GamepadConfig(synthetic=True))
+    manager._pads["left"] = SimpleNamespace(joystick=joystick)
+    for amplitude, duration in (
+        (math.nan, 0.05),
+        (math.inf, 0.05),
+        (0.5, math.nan),
+        (0.5, math.inf),
+        ("bad", 0.05),
+        (0.5, "bad"),
+    ):
+        assert manager.rumble(DeviceId.LEFT, amplitude, 0.0, duration) is False
+    assert joystick.rumble_events == []
+
+    assert manager.rumble(DeviceId.LEFT, 0.6, 0.0, 0.05) is True
+    assert len(joystick.rumble_events) == 1
+    event = joystick.rumble_events[0]
+    assert event.side == "left"
+    assert event.amplitude == pytest.approx(0.6)
+    assert event.duration_ms == 50
+
+
 def test_gamepad_scan_error_clears_after_recovery():
     from types import SimpleNamespace
 

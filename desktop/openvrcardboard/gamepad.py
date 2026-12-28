@@ -742,8 +742,12 @@ class GamepadManager:
         pad = self._pads.get(side)
         if pad is None or not self.config.rumble:
             return False
-        amplitude = clamp(float(amplitude), 0.0, 1.0)
-        duration_ms = int(max(10.0, min(2000.0, float(duration) * 1000.0)))
+        amplitude_value = _finite(amplitude, math.nan)
+        duration_value = _finite(duration, math.nan)
+        if not math.isfinite(amplitude_value) or not math.isfinite(duration_value):
+            return False
+        amplitude = clamp(amplitude_value, 0.0, 1.0)
+        duration_ms = int(max(10.0, min(2000.0, duration_value * 1000.0)))
         try:
             return bool(pad.joystick.rumble(amplitude, amplitude, duration_ms))
         except Exception as exc:

@@ -1635,6 +1635,35 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     assert window.phone_page.recenter_button.isEnabled()
 
 
+def test_diagnostics_video_telemetry_distinguishes_stopped_server(app, make_window):
+    runtime, window = make_window()
+    page = window.diagnostics_page
+    status = _status()
+    tracking = {"running": False, "phone_camera": {}}
+
+    runtime.video = SimpleNamespace(running=False, stop=lambda: None)
+    page.update_status(status, tracking, runtime)
+    assert page.rows["video"].value_label.text() == "stopped"
+    assert theme.color("muted") in page.rows["video"].dot.styleSheet()
+    assert page.video_button.text() == "Start phone video"
+
+    runtime.video.running = True
+    page.update_status(status, tracking, runtime)
+    assert page.rows["video"].value_label.text() == "stream running, no phone"
+    assert theme.color("warn") in page.rows["video"].dot.styleSheet()
+    assert page.video_button.text() == "Stop phone video"
+
+    failed = _status(
+        video_clients=1,
+        video_fps=0.0,
+        video_frames=0,
+        video_last_error="video source unavailable",
+    )
+    page.update_status(failed, tracking, runtime)
+    assert page.rows["video"].value_label.text() == "video source unavailable"
+    assert theme.color("bad") in page.rows["video"].dot.styleSheet()
+
+
 def test_diagnostics_phone_telemetry_marks_low_accuracy_as_warning(app, make_window):
     runtime, window = make_window()
     page = window.diagnostics_page
@@ -2374,6 +2403,14 @@ def test_main_window_async_errors_are_reported(app, make_window, monkeypatch):
     assert _pump_until(app, lambda: not window._busy)
     assert "RuntimeError: video broken" in window.statusBar().currentMessage()
     assert window.tracking_button.isEnabled()
+
+
+def test_main_window_reports_all_action_problems(app, make_window):
+    _runtime, window = make_window()
+    window._report(["first warning", "second warning"], "Settings applied")
+    message = window.statusBar().currentMessage()
+    assert "first warning" in message
+    assert "second warning" in message
 
 
 def test_main_window_follows_settings_navigation_links(

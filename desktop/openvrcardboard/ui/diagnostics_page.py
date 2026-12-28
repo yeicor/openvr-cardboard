@@ -393,7 +393,14 @@ class DiagnosticsPage(QWidget):
                 "ok" if gamepads else "warn",
             )
 
-        if status.video_clients:
+        video_running = bool(
+            runtime is not None
+            and getattr(runtime, "video", None) is not None
+            and getattr(runtime.video, "running", False)
+        )
+        if status.video_last_error:
+            self._set_status("video", str(status.video_last_error), "bad")
+        elif status.video_clients:
             self._set_status(
                 "video",
                 f"{status.video_clients} client(s) · "
@@ -401,9 +408,7 @@ class DiagnosticsPage(QWidget):
                 f"{int(status.video_frames or 0)} frames",
                 "ok",
             )
-        elif status.video_last_error:
-            self._set_status("video", str(status.video_last_error), "bad")
-        elif runtime is not None and getattr(runtime, "video", None) is not None:
+        elif video_running:
             self._set_status("video", "stream running, no phone", "warn")
         else:
             self._set_status("video", "stopped", "muted")
@@ -436,11 +441,6 @@ class DiagnosticsPage(QWidget):
             )
 
         self._update_phone_camera(tracking.get("phone_camera") or {})
-        video_running = bool(
-            runtime is not None
-            and getattr(runtime, "video", None) is not None
-            and getattr(runtime.video, "running", False)
-        )
         video_label = "Stop phone video" if video_running else "Start phone video"
         if self.video_button.text() != video_label:
             self.video_button.setText(video_label)
