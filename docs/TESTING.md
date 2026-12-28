@@ -4,7 +4,7 @@ The project has five test layers:
 
 | Layer | Command | Needs |
 | --- | --- | --- |
-| Lint, types and coverage | `cd desktop && uv run ruff check . && uv run mypy && uv run pytest -q --cov` | `uv` (or install the `dev` dependency group) |
+| Lint, types and coverage | `cd desktop && uv run ruff check . && uv run mypy && uv run pytest -q --ignore=tests/test_performance.py --cov && uv run pytest -q tests/test_performance.py` | `uv` (or install the `dev` dependency group) |
 | Python unit tests | `cd desktop && python3 -m pytest -q` | Python 3.12+ and the base dependencies |
 | C++ driver test | `ctest --test-dir driver/build --output-on-failure` | A built driver |
 | Container suites | `scripts/run-e2e.sh desktop` / `scripts/run-e2e.sh android` | Docker |
@@ -21,7 +21,8 @@ cd desktop
 uv sync --locked --all-extras
 uv run ruff check .
 uv run mypy
-uv run pytest -q --cov
+uv run pytest -q --ignore=tests/test_performance.py --cov
+uv run pytest -q tests/test_performance.py   # wall-clock guards, unbiased by coverage tracing
 ```
 
 `uv.lock` pins every dependency. Ruff checks correctness and import order,

@@ -707,7 +707,8 @@ cd desktop
 uv sync --locked --all-extras           # exact versions from uv.lock
 uv run ruff check .                     # lint
 uv run mypy                             # type-check the desktop package
-uv run pytest -q --cov                  # unit suite + coverage floor
+uv run pytest -q --ignore=tests/test_performance.py --cov  # unit suite + coverage floor
+uv run pytest -q tests/test_performance.py                 # wall-clock guards (no coverage tracing)
 ```
 ```bash
 # from the repository root, once:

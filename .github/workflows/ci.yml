@@ -313,7 +313,20 @@ jobs:
           OPENVRCARDBOARD_DISABLE_GPU: "1"
         run: >
           uv run --directory desktop --locked --all-extras pytest -o addopts= -q
-          -p no:cacheprovider --cov --cov-report=term-missing
+          -p no:cacheprovider --ignore=tests/test_performance.py --cov
+          --cov-report=term-missing
+
+      # Coverage tracing slows Python hot paths enough to invalidate wall-clock
+      # throughput guards, so run them without instrumentation.
+      - name: Wall-clock performance guards
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          OPENVRCARDBOARD_DISABLE_GPU: "1"
+        run: >
+          uv run --directory desktop --locked --all-extras pytest -o addopts= -q
+          -p no:cacheprovider tests/test_performance.py
 
   android-release:
     name: Android signed release
