@@ -380,6 +380,7 @@ class FfmpegVideoEncoder:
             raise EncoderError("ffmpeg is not installed or not bundled")
         self._preset = preset
         self._lifecycle_lock = threading.RLock()
+        self._queue_lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue(maxsize=8)
         self._process: Optional[subprocess.Popen] = None
         self._reader: Optional[threading.Thread] = None
@@ -494,6 +495,9 @@ class FfmpegVideoEncoder:
         with self._lifecycle_lock:
             if self._process is not None:
                 return
+            self._discard_packets()
+            self._error = ""
+            self._stderr = ""
             try:
                 process = subprocess.Popen(
                     self._command(),
@@ -518,6 +522,14 @@ class FfmpegVideoEncoder:
                 raise
             self._reader = reader
 
+    def _discard_packets(self) -> None:
+        with self._queue_lock:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    return
+
     def _read_loop(self) -> None:
         process = self._process
         if process is None or process.stdout is None:
@@ -539,7 +551,7 @@ class FfmpegVideoEncoder:
                     if not keyframe and self.codec == "av1":
                         keyframe = index % self.keyframe_interval == 0
                     index += 1
-                    self._enqueue(unit, keyframe)
+                    self._enqueue(process, unit, keyframe)
             if isinstance(demuxer, IvfDemuxer):
                 tail = [(unit, False) for unit in demuxer.feed(b"")]
             else:
@@ -550,13 +562,16 @@ class FfmpegVideoEncoder:
                 if not keyframe and self.codec == "av1":
                     keyframe = index % self.keyframe_interval == 0
                 index += 1
-                self._enqueue(unit, keyframe)
+                self._enqueue(process, unit, keyframe)
         except Exception as exc:  # pragma: no cover - reader thread guard
-            self._error = str(exc)
+            if self._process is process:
+                self._error = str(exc)
         finally:
-            self._stderr = self._read_stderr(process)
+            stderr = self._read_stderr(process)
+            if self._process is process:
+                self._stderr = stderr
 
-    def _enqueue(self, unit: bytes, keyframe: bool) -> None:
+    def _enqueue(self, process: subprocess.Popen, unit: bytes, keyframe: bool) -> None:
         packet = EncodedPacket(
             data=unit,
             codec=self.codec,
@@ -565,18 +580,21 @@ class FfmpegVideoEncoder:
             height=self.height,
             timestamp=time.monotonic(),
         )
-        try:
-            self._queue.put_nowait(packet)
-        except queue.Full:
-            # Drop the oldest packet, never stall the encoder.
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                pass
+        with self._queue_lock:
+            if self._process is not process:
+                return
             try:
                 self._queue.put_nowait(packet)
             except queue.Full:
-                pass
+                # Drop the oldest packet, never stall the encoder.
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._queue.put_nowait(packet)
+                except queue.Full:
+                    pass
 
     @staticmethod
     def _read_stderr(process: subprocess.Popen) -> str:
@@ -728,6 +746,7 @@ class FfmpegVideoEncoder:
             self._reader = None
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
+        self._discard_packets()
 
 
 def _stderr_now(process: subprocess.Popen) -> str:

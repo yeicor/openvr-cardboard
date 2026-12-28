@@ -515,6 +515,55 @@ def test_evaluate_setup_uses_default_phone_calibration_when_uncalibrated(tmp_pat
     assert "default calibration" in phone_camera.summary
 
 
+def test_evaluate_setup_reports_phone_camera_error(tmp_path):
+    config = _quiet_config()
+    config.phone.camera_enabled = True
+    runtime = types.SimpleNamespace(
+        base_dir=tmp_path,
+        warnings=[],
+        running=True,
+        pairing_store=_Store(0),
+        discovery=types.SimpleNamespace(running=True),
+        video=None,
+        phone_camera=types.SimpleNamespace(
+            status=lambda: {
+                "running": True,
+                "connected": False,
+                "error": "camera decoder unavailable",
+            },
+            camera_key=lambda: "",
+            camera_name=lambda: "",
+        ),
+        phone_calibrations=_Store(0, calibrated=False),
+        gamepads=None,
+    )
+    report = evaluate_setup(
+        config,
+        runtime=runtime,
+        check_integration=False,
+        validation_warnings=[],
+        status=_Status(),
+        tracking={
+            "running": True,
+            "camera": {
+                "error": "",
+                "opened": True,
+                "source": "webcam",
+                "width": 1280,
+                "height": 720,
+                "fps": 30.0,
+            },
+        },
+    )
+    item = report.item("phone_camera")
+    assert item is not None
+    assert item.state == SETUP_STATE_BAD
+    assert item.summary == "camera decoder unavailable"
+    assert item.action == "settings_phone"
+    assert report.next_item is not None
+    assert report.next_item.id == "phone_camera"
+
+
 def test_evaluate_setup_reports_unavailable_tracking_engines(tmp_path, monkeypatch):
     config = _quiet_config()
     config.tracking.markers_enabled = True

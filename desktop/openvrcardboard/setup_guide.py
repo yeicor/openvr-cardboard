@@ -725,7 +725,22 @@ def evaluate_setup(
                     camera_key = ""
         store = getattr(runtime, "phone_calibrations", None)
         calibration_count = _phone_calibration_count(store)
-        if runtime is not None and runtime_running and not receiver_running:
+        receiver_error = str(receiver_info.get("error") or "").strip()
+        if receiver_error:
+            items.append(
+                SetupItem(
+                    id="phone_camera",
+                    title="Phone as tracking camera",
+                    state=SETUP_STATE_BAD,
+                    summary=receiver_error,
+                    guidance="Reconnect the phone in Camera mode. If the error "
+                    "persists, check the camera port in Settings → Phone and "
+                    "restart the desktop app.",
+                    action="settings_phone",
+                    action_label="Phone settings…",
+                )
+            )
+        elif runtime is not None and runtime_running and not receiver_running:
             items.append(
                 SetupItem(
                     id="phone_camera",

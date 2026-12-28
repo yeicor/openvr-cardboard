@@ -420,6 +420,80 @@ def test_encoder_submit_payload_and_collect_packets(monkeypatch):
         encoder.close()
 
 
+def test_encoder_restart_clears_stale_packets_and_errors(monkeypatch):
+    import io
+
+    from openvrcardboard import encoder as encoder_module
+    from openvrcardboard.encoder import EncoderError
+
+    class FakeProcess:
+        def __init__(self, stdin):
+            self.stdin = stdin
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    class BrokenStdin:
+        closed = False
+
+        def write(self, payload):
+            raise BrokenPipeError("closed pipe")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    processes = []
+
+    def fake_popen(*args, **kwargs):
+        stdin = BrokenStdin() if not processes else io.BytesIO()
+        process = FakeProcess(stdin)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(encoder_module.subprocess, "Popen", fake_popen)
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    try:
+        encoder.start()
+        with pytest.raises(EncoderError, match="ffmpeg input closed"):
+            encoder.submit_payload(b"payload")
+        assert encoder.error
+        encoder._queue.put_nowait(SimpleNamespace(data=b"stale"))
+        encoder.close()
+        assert processes[0].stdin.closed
+        assert encoder.collect_packets() == []
+
+        encoder.start()
+        assert len(processes) == 2
+        assert encoder.error == ""
+        assert encoder.collect_packets() == []
+        encoder.submit_payload(b"fresh")
+        assert processes[1].stdin.getvalue() == b"fresh"
+    finally:
+        encoder.close()
+    assert processes[1].stdin.closed
+
+
 def test_encoder_start_and_close_are_serialized(monkeypatch):
     import io
     import threading

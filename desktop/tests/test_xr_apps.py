@@ -163,6 +163,15 @@ def test_find_and_resolve_launch_targets(tmp_path):
     with pytest.raises(xr_apps.XRLaunchError):
         xr_apps.resolve_launch_target('"unterminated')
 
+    unicode_app = xr_apps.XRApplication(
+        id="unicode.desktop",
+        name="Straße XR",
+        command=("strasse-xr",),
+    )
+    assert xr_apps.resolve_launch_target(
+        "STRASSE XR --fullscreen", [unicode_app]
+    ) == (("strasse-xr", "--fullscreen"), unicode_app)
+
 
 def test_build_openxr_environment_sets_runtime_shim_and_defaults(tmp_path):
     prefix = _fake_openxr_prefix(tmp_path)
@@ -297,6 +306,19 @@ def test_launch_xr_application_runs_with_built_environment(tmp_path):
     manifest = prefix / "share" / "openxr" / "1" / "openxr_monado.json"
     assert marker.read_text(encoding="utf-8") == f"{manifest}|39123"
     assert "launched ok" in output.read_text(encoding="utf-8")
+
+
+def test_launch_xr_application_reports_unusable_log_path(tmp_path):
+    from openvrcardboard.xr_apps import XRLaunchError
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(XRLaunchError, match="could not open launch log"):
+        xr_apps.launch_xr_application(
+            "/bin/true",
+            prefix=_fake_openxr_prefix(tmp_path),
+            log_path=blocker / "launch.log",
+        )
 
 
 def test_launch_xr_application_reports_missing_executable(tmp_path):

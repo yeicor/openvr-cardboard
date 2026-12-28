@@ -272,6 +272,20 @@ def find_xr_application(
     return None
 
 
+def _folded_prefix_end(text: str, folded_prefix: str) -> int:
+    """Return the original text index after ``folded_prefix`` or 0."""
+    if not folded_prefix:
+        return 0
+    folded = ""
+    for index, character in enumerate(text):
+        folded += character.casefold()
+        if folded == folded_prefix:
+            return index + 1
+        if not folded_prefix.startswith(folded):
+            return 0
+    return 0
+
+
 def resolve_launch_target(
     target: XRApplication | str | Sequence[str],
     applications: Optional[Sequence[XRApplication]] = None,
@@ -301,11 +315,13 @@ def resolve_launch_target(
         if whole_app is not None:
             return tuple(whole_app.command), whole_app
         # A multi-word display name may be followed by extra arguments.
-        folded = text.casefold()
         for candidate in apps:
             prefix = candidate.name.casefold() + " "
-            if prefix.strip() and folded.startswith(prefix):
-                remainder = text[len(candidate.name) :].strip()
+            if not prefix.strip():
+                continue
+            end = _folded_prefix_end(text, prefix)
+            if end:
+                remainder = text[end:].strip()
                 try:
                     extra = shlex.split(remainder, posix=True)
                 except ValueError as exc:
@@ -522,8 +538,13 @@ def launch_xr_application(
     stderr = None
     if log_path is not None:
         log_file = Path(log_path).expanduser()
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        open_log = log_file.open("ab")
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            open_log = log_file.open("ab")
+        except OSError as exc:
+            raise XRLaunchError(
+                f"could not open launch log {log_file}: {exc}"
+            ) from exc
         stdout = open_log
         stderr = subprocess.STDOUT
     try:
