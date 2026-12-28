@@ -3,6 +3,28 @@
 All notable changes to OpenVR Cardboard are documented here. The project
 follows semantic versioning for the desktop package and the release tags.
 
+## [1.2.3] - 2026-12-28
+
+### Fixed
+
+- Hardened protocol decoding, configuration validation, calibration and state
+  writes, and camera/phone setup against malformed or overflowing inputs.
+- Fixed stale pairing tokens and race conditions in the driver link, phone
+  receiver, rate limiter and OpenXR process cleanup. Integration config files
+  are now replaced atomically and symlinks are preserved and backed up.
+- Rejected horizontally overlapping board marker layouts and overflowing
+  measurement quaternions instead of accepting invalid tracking data.
+- Improved tracking stability for partial marker boards and coarse monotonic
+  timestamps.
+
+### Changed
+
+- Reduced preview and phone-capture latency and hot-path overhead across
+  fusion, filters, marker tracking, UI telemetry and adaptive prediction.
+- Added live preview sliders for prediction strength and movement smoothness.
+- Portable OpenXR runtime support now handles two tracked controllers and a
+  generic XR launch path.
+
 ## [1.2.2] - 2026-11-22
 
 ### Fixed
