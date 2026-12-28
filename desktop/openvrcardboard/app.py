@@ -21,6 +21,7 @@ from .config import (
     save_config,
     validate_config,
 )
+from .fsutil import atomic_write_text
 from .runtime import Runtime
 
 LOGGER = logging.getLogger(__name__)
@@ -321,11 +322,9 @@ class StatusJsonWriter:
     def _write(self) -> None:
         try:
             payload = self.runtime.diagnostics()
-            temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8"
+            atomic_write_text(
+                self.path, json.dumps(payload, separators=(",", ":")) + "\n"
             )
-            os.replace(temporary, self.path)
             self._error = ""
         except Exception as exc:  # never take the app down for diagnostics
             self._error = f"{type(exc).__name__}: {exc}"

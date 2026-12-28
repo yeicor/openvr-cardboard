@@ -433,6 +433,38 @@ def test_calibration_store_moves_a_corrupt_file_aside(tmp_path):
     assert len(backups) == 1
     assert backups[0].read_text() == "{not json"
     assert json.loads(path.read_text())["cameras"]["phone:Test:0"]
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_calibration_store_backup_avoids_existing_name_collision(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "phone_calibrations.json"
+    path.write_text("{not json", encoding="utf-8")
+    stamp = "20260102-030405"
+    monkeypatch.setattr(
+        "openvrcardboard.calibration.time.strftime",
+        lambda format_string: stamp,
+    )
+    existing_backup = tmp_path / f"{path.name}.corrupt-{stamp}"
+    existing_backup.write_text("previous corrupt file", encoding="utf-8")
+    store = CameraCalibrationStore(path)
+    assert store.get("phone:Test:0", 1280, 720) is None
+    store.save(
+        "phone:Test:0",
+        CameraModel(1280, 720, 900.0, 900.0, 640.0, 360.0),
+    )
+    assert existing_backup.read_text(encoding="utf-8") == "previous corrupt file"
+    backups = [
+        backup
+        for backup in tmp_path.glob(f"{path.name}.corrupt-*")
+        if backup != existing_backup
+    ]
+    assert [backup.name for backup in backups] == [
+        f"{path.name}.corrupt-{stamp}-1"
+    ]
+    assert backups[0].read_text(encoding="utf-8") == "{not json"
+    assert json.loads(path.read_text())["cameras"]["phone:Test:0"]
 
 
 def test_camera_pose_default_looks_towards_origin():

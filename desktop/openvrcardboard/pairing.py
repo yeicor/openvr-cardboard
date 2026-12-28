@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Iterable, Optional
 
+from .fsutil import atomic_write_text
 from .protocol import auth_tag
 
 PAIR_PROTOCOL = 2
@@ -294,20 +295,14 @@ class PairingStore:
             "desktop_name": self.desktop_name,
             "peers": self._peers,
         }
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp, self.path)
+            atomic_write_text(
+                self.path,
+                json.dumps(payload, indent=2, sort_keys=True),
+                mode=0o600,
+            )
         except OSError:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            pass
 
     def peer(self, phone_id: str) -> Optional[dict]:
         with self._lock:

@@ -22,6 +22,7 @@ from typing import Optional
 import numpy as np
 
 from .config import CameraConfig, _float_list, resolve_relative
+from .fsutil import atomic_write_text
 from .mathutil import (
     OPTICAL_TO_VIEW,
     camera_optical_to_play,
@@ -414,11 +415,9 @@ class CameraModel:
 
     def save(self, path: str | Path) -> Path:
         target = Path(path).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".tmp")
-        temporary.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
-        temporary.replace(target)
-        return target
+        return atomic_write_text(
+            target, json.dumps(self.to_dict(), indent=2) + "\n"
+        )
 
     @classmethod
     def load(cls, path: str | Path, width: int, height: int) -> "CameraModel":
@@ -663,13 +662,34 @@ class CameraCalibrationStore:
 
     def _backup_corrupt_locked(self) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
+        stem = f"{self.path.name}.corrupt-{stamp}"
+        backup: Optional[Path] = None
         try:
-            self.path.replace(backup)
+            for attempt in range(1000):
+                candidate = self.path.with_name(
+                    stem if attempt == 0 else f"{stem}-{attempt}"
+                )
+                try:
+                    fd = os.open(
+                        candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                    )
+                except FileExistsError:
+                    continue
+                os.close(fd)
+                backup = candidate
+                break
+            if backup is None:
+                raise OSError("could not choose a unique backup filename")
+            os.replace(self.path, backup)
             LOGGER.warning(
                 "moved unreadable calibration store %s to %s", self.path, backup
             )
         except OSError as exc:
+            if backup is not None:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
             LOGGER.warning(
                 "could not back up unreadable calibration store %s: %s",
                 self.path,
@@ -683,17 +703,13 @@ class CameraCalibrationStore:
         self._signature = None
 
     def _write_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": CALIBRATION_STORE_VERSION,
             "cameras": self._entries,
         }
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        atomic_write_text(
+            self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
         )
-        os.replace(temporary, self.path)
         self._signature = self._stat_signature()
         self._loaded = True
         self._parse_error = ""

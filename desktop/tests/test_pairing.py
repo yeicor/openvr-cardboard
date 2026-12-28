@@ -142,6 +142,7 @@ def test_pairing_store_persists_peers_and_identity(tmp_path):
     assert store.all_tokens() == [TOKEN]
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob(".*.tmp"))
 
     reloaded = PairingStore(path)
     assert reloaded.desktop_id == store.desktop_id
