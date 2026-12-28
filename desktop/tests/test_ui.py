@@ -25,7 +25,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEvent  # noqa: E402
+from PySide6.QtCore import QEvent, Qt  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
@@ -929,6 +929,10 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.tracking_shortcut_action.shortcut().toString() == "Ctrl+T"
         assert window.settings_shortcut_action.shortcut().toString() == "Ctrl+,"
         assert window.about_action.shortcut().toString() == "F1"
+        assert window.about_action in window.actions()
+        assert window.about_action.shortcutContext() == Qt.ShortcutContext.WindowShortcut
+        assert window.save_action in window.actions()
+        assert window._quit_action in window.actions()
 
         assert window.nav_buttons["preview"].toolTip() == "Show the preview page (Ctrl+1)"
         assert window.nav_buttons["phone"].accessibleName() == "Phone page"

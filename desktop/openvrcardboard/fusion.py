@@ -628,11 +628,16 @@ class PoseComposer:
 
     def update(self, snapshot: TrackingSnapshot, now: Optional[float] = None) -> ComposedFrame:
         now = _clock(now)
+        max_age = self.max_age
         frame = ComposedFrame()
-        frame.hmd = self._compose_hmd(snapshot, now, frame)
-        frame.left_controller = self._compose_controller("left", snapshot, now, frame)
-        frame.right_controller = self._compose_controller("right", snapshot, now, frame)
-        self._compose_trackers(snapshot, now, frame)
+        frame.hmd = self._compose_hmd(snapshot, now, frame, max_age)
+        frame.left_controller = self._compose_controller(
+            "left", snapshot, now, frame, max_age
+        )
+        frame.right_controller = self._compose_controller(
+            "right", snapshot, now, frame, max_age
+        )
+        self._compose_trackers(snapshot, now, frame, max_age)
         frame.inputs = self._compose_inputs(snapshot)
         return frame
 
@@ -643,9 +648,11 @@ class PoseComposer:
     def max_age(self) -> float:
         return max(0.0, float(self.tracking.pose_max_age_s))
 
-    def _fresh_marker(self, snapshot: TrackingSnapshot, marker_id: int, now: float) -> Optional[Pose]:
+    def _fresh_marker(
+        self, snapshot: TrackingSnapshot, marker_id: int, now: float, max_age: float
+    ) -> Optional[Pose]:
         pose = snapshot.markers.get(int(marker_id))
-        return pose if pose_is_fresh(pose, now, self.max_age) else None
+        return pose if pose_is_fresh(pose, now, max_age) else None
 
     def _smooth_board_output(self, marker_id: int, pose: Pose) -> Pose:
         """Optionally soften the final board pose for comfort tuning.
@@ -680,7 +687,7 @@ class PoseComposer:
         return result
 
     def _marker_pose(
-        self, snapshot: TrackingSnapshot, marker_id: int, now: float
+        self, snapshot: TrackingSnapshot, marker_id: int, now: float, max_age: float
     ) -> tuple[Optional[Pose], bool]:
         """Return ``(pose, from_board_filter)`` for one primary marker ID.
 
@@ -709,20 +716,24 @@ class PoseComposer:
                 ),
                 True,
             )
-        return self._fresh_marker(snapshot, marker_id, now), False
+        return self._fresh_marker(snapshot, marker_id, now, max_age), False
 
-    def _fresh_hand(self, snapshot: TrackingSnapshot, side: str, now: float) -> Optional[Pose]:
+    def _fresh_hand(
+        self, snapshot: TrackingSnapshot, side: str, now: float, max_age: float
+    ) -> Optional[Pose]:
         keys = (0, int(DeviceId.LEFT)) if side == "left" else (1, int(DeviceId.RIGHT))
         for key in keys:
             pose = snapshot.hands.get(key)
-            if pose_is_fresh(pose, now, self.max_age):
+            if pose_is_fresh(pose, now, max_age):
                 return pose
         return None
 
-    def _fresh_body(self, snapshot: TrackingSnapshot, names: Iterable[str], now: float) -> Optional[Pose]:
+    def _fresh_body(
+        self, snapshot: TrackingSnapshot, names: Iterable[str], now: float, max_age: float
+    ) -> Optional[Pose]:
         for name in names:
             pose = snapshot.body.get(name)
-            if pose_is_fresh(pose, now, self.max_age):
+            if pose_is_fresh(pose, now, max_age):
                 return pose
         return None
 
@@ -800,7 +811,11 @@ class PoseComposer:
     # HMD
     # ------------------------------------------------------------------
     def _compose_hmd(
-        self, snapshot: TrackingSnapshot, now: float, frame: ComposedFrame
+        self,
+        snapshot: TrackingSnapshot,
+        now: float,
+        frame: ComposedFrame,
+        max_age: float,
     ) -> Optional[Pose]:
         mode = (self.tracking.hmd_source or "auto").lower()
 
@@ -815,16 +830,22 @@ class PoseComposer:
         marker_filtered = False
         if self.tracking.markers_enabled and mode in ("auto", "markers"):
             marker, marker_filtered = self._marker_pose(
-                snapshot, self.tracking.hmd_marker_id, now
+                snapshot, self.tracking.hmd_marker_id, now, max_age
             )
         body = None
-        if self.tracking.body_enabled and mode in ("auto", "body"):
-            body = self._fresh_body(snapshot, ("head", "hmd", "neck", "nose"), now)
+        if (
+            marker is None
+            and self.tracking.body_enabled
+            and mode in ("auto", "body")
+        ):
+            body = self._fresh_body(
+                snapshot, ("head", "hmd", "neck", "nose"), now, max_age
+            )
         phone = None
         if mode in ("auto", "phone"):
             phone = (
                 snapshot.phone_pose
-                if pose_is_fresh(snapshot.phone_pose, now, self.max_age)
+                if pose_is_fresh(snapshot.phone_pose, now, max_age)
                 else None
             )
 
@@ -928,6 +949,7 @@ class PoseComposer:
         snapshot: TrackingSnapshot,
         now: float,
         frame: ComposedFrame,
+        max_age: float,
     ) -> Optional[Pose]:
         mode = (self.tracking.left_source if side == "left" else self.tracking.right_source)
         mode = (mode or "auto").lower()
@@ -936,13 +958,29 @@ class PoseComposer:
         marker = None
         marker_filtered = False
         if self.tracking.markers_enabled and mode in ("auto", "markers"):
-            marker, marker_filtered = self._marker_pose(snapshot, marker_id, now)
+            marker, marker_filtered = self._marker_pose(
+                snapshot, marker_id, now, max_age
+            )
         hand = None
-        if self.tracking.hands_enabled and mode in ("auto", "hands"):
-            hand = self._fresh_hand(snapshot, side, now)
+        if (
+            marker is None
+            and self.tracking.hands_enabled
+            and mode in ("auto", "hands")
+        ):
+            hand = self._fresh_hand(snapshot, side, now, max_age)
         body = None
-        if self.tracking.body_enabled and mode in ("auto", "body"):
-            body = self._fresh_body(snapshot, (f"{side}_hand", f"{side}_wrist", f"{side}_palm"), now)
+        if (
+            marker is None
+            and hand is None
+            and self.tracking.body_enabled
+            and mode in ("auto", "body")
+        ):
+            body = self._fresh_body(
+                snapshot,
+                (f"{side}_hand", f"{side}_wrist", f"{side}_palm"),
+                now,
+                max_age,
+            )
 
         pose: Optional[Pose] = None
         source = ""
@@ -988,7 +1026,11 @@ class PoseComposer:
     # Trackers
     # ------------------------------------------------------------------
     def _compose_trackers(
-        self, snapshot: TrackingSnapshot, now: float, frame: ComposedFrame
+        self,
+        snapshot: TrackingSnapshot,
+        now: float,
+        frame: ComposedFrame,
+        max_age: float,
     ) -> None:
         if self.tracker_count <= 0:
             return
@@ -1004,13 +1046,15 @@ class PoseComposer:
             source = ""
             body = None
             if self.tracking.body_enabled:
-                body = self._fresh_body(snapshot, self._body_names_for_role(role), now)
+                body = self._fresh_body(
+                    snapshot, self._body_names_for_role(role), now, max_age
+                )
             if body is not None:
                 pose = self._smooth(f"tracker:{device_id}:body", body, now)
                 source = f"body:{role}"
             else:
                 external = snapshot.tracker_poses.get(device_id)
-                if external is not None and pose_is_fresh(external, now, self.max_age):
+                if external is not None and pose_is_fresh(external, now, max_age):
                     pose = external.copy()
                     source = "tracker"
 
@@ -1021,18 +1065,20 @@ class PoseComposer:
             frame.trackers[device_id] = pose
             frame.sources[f"tracker:{device_id}"] = source
 
-    @staticmethod
-    def _body_names_for_role(role: str) -> tuple[str, ...]:
-        return {
-            "waist": ("hips", "pelvis", "spine_base", "waist"),
-            "chest": ("chest", "spine_chest", "neck", "upper_chest"),
-            "left_foot": ("left_foot", "left_ankle", "left_toe"),
-            "right_foot": ("right_foot", "right_ankle", "right_toe"),
-            "left_shoulder": ("left_shoulder", "left_clavicle"),
-            "right_shoulder": ("right_shoulder", "right_clavicle"),
-            "left_hand": ("left_hand", "left_wrist"),
-            "right_hand": ("right_hand", "right_wrist"),
-        }.get(role, (role,))
+    _BODY_NAMES_BY_ROLE = {
+        "waist": ("hips", "pelvis", "spine_base", "waist"),
+        "chest": ("chest", "spine_chest", "neck", "upper_chest"),
+        "left_foot": ("left_foot", "left_ankle", "left_toe"),
+        "right_foot": ("right_foot", "right_ankle", "right_toe"),
+        "left_shoulder": ("left_shoulder", "left_clavicle"),
+        "right_shoulder": ("right_shoulder", "right_clavicle"),
+        "left_hand": ("left_hand", "left_wrist"),
+        "right_hand": ("right_hand", "right_wrist"),
+    }
+
+    @classmethod
+    def _body_names_for_role(cls, role: str) -> tuple[str, ...]:
+        return cls._BODY_NAMES_BY_ROLE.get(role, (role,))
 
     # ------------------------------------------------------------------
     # Inputs

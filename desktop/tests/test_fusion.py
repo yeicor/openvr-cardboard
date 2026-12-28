@@ -753,6 +753,21 @@ def test_composer_rejects_stale_sources():
     assert not frame.left_controller.valid
 
 
+def test_composer_uses_live_pose_max_age_between_updates():
+    config = TrackingConfig(markers_enabled=True)
+    config.pose_max_age_s = 1.0
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.markers[5] = make_pose(position=(1.0, 1.0, 1.0), timestamp=10.0)
+    assert composer.update(snapshot, now=10.01).sources["left"] == "markers"
+    config.pose_max_age_s = 0.1
+    assert not composer.update(snapshot, now=10.5).left_controller.valid
+    config.pose_max_age_s = 1.0
+    recovered = composer.update(snapshot, now=10.5)
+    assert recovered.left_controller.valid
+    assert recovered.sources["left"] == "markers"
+
+
 def test_composer_uses_board_filter_output_without_extra_smoothing():
     config = TrackingConfig(markers_enabled=True)
     config.marker_output_smoothing_hz = 0.0

@@ -409,8 +409,9 @@ class MainWindow(QMainWindow):
         quit_action.triggered.connect(self.close)
         menu.addAction(quit_action)
 
-        self.addAction(save_action)
-        self.addAction(quit_action)
+        for action in (save_action, about_action, quit_action):
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            self.addAction(action)
         self.more_menu = menu
         self.save_action = save_action
         self.about_action = about_action
