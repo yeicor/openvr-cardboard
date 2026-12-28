@@ -236,7 +236,8 @@ class SliderField(QWidget):
             text = self._formatter(int(value))
         else:
             text = f"{int(value)}{self._suffix}"
-        self.value_label.setText(text)
+        if self.value_label.text() != text:
+            self.value_label.setText(text)
 
     def _on_slider_changed(self, value: int) -> None:
         self._update_value_label(int(value))
@@ -702,6 +703,7 @@ class AlertBanner(QFrame):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
+        self._tone_color = ""
         self.hide()
 
     def text(self) -> str:
@@ -709,13 +711,18 @@ class AlertBanner(QFrame):
 
     def show_message(self, text: str, tone: str = "info", timeout_ms: int = 0) -> None:
         tone = TONE_ALIASES.get(tone, "info")
-        self.setProperty("tone", tone)
-        repolish(self)
-        self.label.setText(text)
-        self._dot.setStyleSheet(
-            f"background: {theme.color(tone)}; border-radius: 4px;"
-        )
-        self.show()
+        tone_changed = self.property("tone") != tone
+        if tone_changed:
+            self.setProperty("tone", tone)
+            repolish(self)
+        color = theme.color(tone)
+        if tone_changed or color != self._tone_color:
+            self._tone_color = color
+            self._dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        if self.label.text() != text:
+            self.label.setText(text)
+        if self.isHidden():
+            self.show()
         self._hide_timer.stop()
         if timeout_ms > 0:
             self._hide_timer.start(int(timeout_ms))
@@ -761,7 +768,9 @@ class IssueRow(QFrame):
             self.action_clicked.emit(self._action)
 
     def set_enabled(self, enabled: bool) -> None:
-        self.button.setEnabled(bool(enabled) and bool(self._action))
+        target = bool(enabled) and bool(self._action)
+        if self.button.isEnabled() != target:
+            self.button.setEnabled(target)
 
     def set_content(
         self,

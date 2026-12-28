@@ -25,6 +25,13 @@ def _set_text(label: QLabel, text: str) -> None:
         label.setText(text)
 
 
+def _set_enabled(widget, enabled: bool) -> None:
+    """Update a widget's enabled state only when it changes."""
+    enabled = bool(enabled)
+    if widget.isEnabled() != enabled:
+        widget.setEnabled(enabled)
+
+
 class PhonePage(QWidget):
     """The Android companion app, kept to a few clear actions."""
 
@@ -139,11 +146,12 @@ class PhonePage(QWidget):
     # ------------------------------------------------------------------
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        self.settings_button.setEnabled(not self._busy)
-        self.guide_button.setEnabled(not self._busy)
-        self.video_button.setEnabled(not self._busy)
-        self.recenter_button.setEnabled(not self._busy)
-        self.forget_button.setEnabled(not self._busy and self._paired > 0)
+        enabled = not self._busy
+        _set_enabled(self.settings_button, enabled)
+        _set_enabled(self.guide_button, enabled)
+        _set_enabled(self.video_button, enabled)
+        _set_enabled(self.recenter_button, enabled)
+        _set_enabled(self.forget_button, enabled and self._paired > 0)
 
     def update_status(self, status, tracking: dict, runtime) -> None:
         # -- Phone link ------------------------------------------------------
@@ -183,8 +191,8 @@ class PhonePage(QWidget):
         video_label = "Stop phone video" if video_running else "Start phone video"
         if self.video_button.text() != video_label:
             self.video_button.setText(video_label)
-        self.video_button.setEnabled(not self._busy)
-        self.recenter_button.setEnabled(not self._busy)
+        _set_enabled(self.video_button, not self._busy)
+        _set_enabled(self.recenter_button, not self._busy)
 
         # -- Phone camera ----------------------------------------------------
         receiver_info = tracking.get("phone_camera") or {}
@@ -296,9 +304,7 @@ class PhonePage(QWidget):
             )
             if self.forget_button.text() != forget_label:
                 self.forget_button.setText(forget_label)
-        forget_enabled = paired > 0 and not self._busy
-        if self.forget_button.isEnabled() != forget_enabled:
-            self.forget_button.setEnabled(forget_enabled)
+        _set_enabled(self.forget_button, paired > 0 and not self._busy)
 
 
 __all__ = ["PhonePage"]

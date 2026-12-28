@@ -170,8 +170,11 @@ class DiagnosticsPage(QWidget):
     # ------------------------------------------------------------------
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        self.video_button.setEnabled(not self._busy)
-        self.copy_button.setEnabled(not self._busy)
+        enabled = not self._busy
+        if self.video_button.isEnabled() != enabled:
+            self.video_button.setEnabled(enabled)
+        if self.copy_button.isEnabled() != enabled:
+            self.copy_button.setEnabled(enabled)
 
     def _render_log(self) -> None:
         lines = [*self._last_notes, *self._appended_log]
@@ -346,12 +349,13 @@ class DiagnosticsPage(QWidget):
             self._set_status("body", detail, "muted")
 
         if formatting.phone_is_connected(status):
-            accuracy = "accurate" if status.phone_accurate else "low accuracy"
+            accurate = bool(getattr(status, "phone_accurate", True))
+            accuracy = "accurate" if accurate else "low accuracy"
             rate = float(status.phone_rate_hz or 0.0)
             self._set_status(
                 "phone",
                 f"{status.phone_address} · {rate:.1f} Hz · {accuracy}",
-                "ok" if rate > 5 else "warn",
+                "ok" if rate > 5 and accurate else "warn",
             )
         elif status.phone_address:
             last_seen = float(getattr(status, "phone_last_seen", 0.0) or 0.0)
@@ -428,10 +432,12 @@ class DiagnosticsPage(QWidget):
             and getattr(runtime, "video", None) is not None
             and getattr(runtime.video, "running", False)
         )
-        self.video_button.setText(
-            "Stop phone video" if video_running else "Start phone video"
-        )
-        self.video_button.setEnabled(not self._busy)
+        video_label = "Stop phone video" if video_running else "Start phone video"
+        if self.video_button.text() != video_label:
+            self.video_button.setText(video_label)
+        enabled = not self._busy
+        if self.video_button.isEnabled() != enabled:
+            self.video_button.setEnabled(enabled)
         self.set_notes(getattr(status, "notes", []))
 
     def _update_openxr(self, status, tracking: dict) -> None:

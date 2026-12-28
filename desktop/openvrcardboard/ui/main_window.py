@@ -686,27 +686,35 @@ class MainWindow(QMainWindow):
         self.home_page.set_busy(self._busy)
         self.phone_page.set_busy(self._busy)
         self.diagnostics_page.set_busy(self._busy)
+        enabled = not self._busy
         for button in self.nav_buttons.values():
-            button.setEnabled(not self._busy)
-        self.settings_button.setEnabled(not self._busy)
-        self.more_button.setEnabled(not self._busy)
+            if button.isEnabled() != enabled:
+                button.setEnabled(enabled)
+        if self.settings_button.isEnabled() != enabled:
+            self.settings_button.setEnabled(enabled)
+        if self.more_button.isEnabled() != enabled:
+            self.more_button.setEnabled(enabled)
         for action in getattr(self, "_menu_actions", []):
-            action.setEnabled(not self._busy)
+            if action.isEnabled() != enabled:
+                action.setEnabled(enabled)
         for action in getattr(self, "_shortcut_actions", []):
-            action.setEnabled(not self._busy)
-        self._set_top_buttons_enabled(not self._busy)
+            if action.isEnabled() != enabled:
+                action.setEnabled(enabled)
+        self._set_top_buttons_enabled(enabled)
 
     def _set_top_buttons_enabled(self, enabled: bool) -> None:
-        self.tracking_button.setEnabled(bool(enabled))
+        enabled = bool(enabled)
+        if self.tracking_button.isEnabled() != enabled:
+            self.tracking_button.setEnabled(enabled)
         if not enabled:
             return
         try:
             tracking_running = bool(self.runtime.tracking.running)
         except Exception:
             tracking_running = False
-        self.tracking_button.setText(
-            "Stop tracking" if tracking_running else "Start tracking"
-        )
+        label = "Stop tracking" if tracking_running else "Start tracking"
+        if self.tracking_button.text() != label:
+            self.tracking_button.setText(label)
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:
@@ -1179,12 +1187,28 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Periodic refresh
     # ------------------------------------------------------------------
+    def _sample_runtime_status(self):
+        runtime = self.runtime
+        snapshot = getattr(runtime, "status_snapshot", None)
+        status_method = getattr(runtime, "status", None)
+        tracking_method = getattr(runtime, "tracking_status", None)
+        if (
+            callable(snapshot)
+            and getattr(type(runtime), "status", None) is Runtime.status
+            and getattr(type(runtime), "tracking_status", None)
+            is Runtime.tracking_status
+            and getattr(status_method, "__func__", None) is Runtime.status
+            and getattr(tracking_method, "__func__", None)
+            is Runtime.tracking_status
+        ):
+            return snapshot()
+        return status_method(), tracking_method()
+
     def _refresh(self) -> None:
         if self._closing:
             return
         try:
-            status = self.runtime.status()
-            tracking = self.runtime.tracking_status()
+            status, tracking = self._sample_runtime_status()
         except Exception as exc:
             self.statusBar().showMessage(f"Status error: {exc}", 5000)
             return

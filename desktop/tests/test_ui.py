@@ -1593,6 +1593,204 @@ def test_status_pages_use_phone_freshness_and_busy_controls(app, make_window):
     assert window.phone_page.recenter_button.isEnabled()
 
 
+def test_diagnostics_phone_telemetry_marks_low_accuracy_as_warning(app, make_window):
+    runtime, window = make_window()
+    page = window.diagnostics_page
+    tracking = {"running": False, "camera": {}, "phone_camera": {}}
+    status = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=time.monotonic(),
+        phone_rate_hz=72.0,
+        phone_accurate=True,
+    )
+    page.update_status(status, tracking, runtime)
+    row = page.rows["phone"]
+    assert "accurate" in row.value_label.text()
+    assert theme.color("ok") in row.dot.styleSheet()
+
+    status = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=time.monotonic(),
+        phone_rate_hz=72.0,
+        phone_accurate=False,
+    )
+    page.update_status(status, tracking, runtime)
+    row = page.rows["phone"]
+    assert "low accuracy" in row.value_label.text()
+    assert theme.color("warn") in row.dot.styleSheet()
+
+
+def test_repeated_status_refreshes_skip_unchanged_widget_writes(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        status = _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=time.monotonic(),
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+            driver_connected=True,
+        )
+        tracking = {
+            "running": True,
+            "camera": {
+                "opened": True,
+                "fps": 60.0,
+                "width": 1920,
+                "height": 1080,
+            },
+            "phone_camera": {
+                "enabled": True,
+                "running": True,
+                "connected": False,
+            },
+        }
+        page = window.diagnostics_page
+        home = window.home_page
+        phone = window.phone_page
+        page.update_status(status, tracking, runtime)
+        home.update_status(status, tracking, runtime)
+        phone.update_status(status, tracking, runtime)
+
+        writes: list[tuple[str, object]] = []
+        for widget, method_name, label in (
+            (page.video_button, "setText", "diagnostics_video_text"),
+            (page.video_button, "setEnabled", "diagnostics_video_enabled"),
+            (page.copy_button, "setEnabled", "diagnostics_copy_enabled"),
+            (home.recenter_button, "setEnabled", "home_recenter_enabled"),
+            (phone.video_button, "setText", "phone_video_text"),
+            (phone.video_button, "setEnabled", "phone_video_enabled"),
+            (phone.recenter_button, "setEnabled", "phone_recenter_enabled"),
+        ):
+            original = getattr(widget, method_name)
+
+            def record(value, _original=original, _label=label):
+                writes.append((_label, value))
+                return _original(value)
+
+            monkeypatch.setattr(widget, method_name, record)
+
+        page.update_status(status, tracking, runtime)
+        page.set_busy(False)
+        home.update_status(status, tracking, runtime)
+        home.set_busy(False)
+        phone.update_status(status, tracking, runtime)
+        phone.set_busy(False)
+        assert writes == []
+
+        top_writes: list[tuple[str, object]] = []
+        original_text = window.tracking_button.setText
+        original_enabled = window.tracking_button.setEnabled
+
+        def record_text(text):
+            top_writes.append(("text", text))
+            return original_text(text)
+
+        def record_enabled(enabled):
+            top_writes.append(("enabled", enabled))
+            return original_enabled(enabled)
+
+        monkeypatch.setattr(window.tracking_button, "setText", record_text)
+        monkeypatch.setattr(window.tracking_button, "setEnabled", record_enabled)
+        window._set_top_buttons_enabled(True)
+        window._set_busy(False)
+        assert top_writes == []
+
+        runtime.tracking._running = True
+        try:
+            window._set_top_buttons_enabled(True)
+            assert top_writes == [("text", "Stop tracking")]
+        finally:
+            runtime.tracking._running = False
+    finally:
+        window.close()
+
+
+def test_main_window_refresh_uses_shared_runtime_snapshot(app, make_window, monkeypatch):
+    runtime, window = make_window()
+    try:
+        status = _status()
+        tracking = {"running": False, "camera": {}, "phone_camera": {}}
+        calls: list[str] = []
+
+        def snapshot():
+            calls.append("snapshot")
+            return status, tracking
+
+        monkeypatch.setattr(runtime, "status_snapshot", snapshot)
+        window._refresh()
+        assert calls == ["snapshot"]
+
+        status_calls: list[str] = []
+
+        def only_status():
+            status_calls.append("status")
+            return status
+
+        monkeypatch.setattr(runtime, "status", only_status)
+        monkeypatch.setattr(
+            runtime,
+            "status_snapshot",
+            lambda: (_ for _ in ()).throw(AssertionError("snapshot should be skipped")),
+        )
+        window._refresh()
+        assert status_calls == ["status"]
+    finally:
+        window.close()
+
+
+def test_alert_banner_and_slider_skip_unchanged_updates(app, monkeypatch):
+    from openvrcardboard.ui import components
+    from openvrcardboard.ui.components import AlertBanner, SliderField
+
+    banner = AlertBanner()
+    banner.show()
+    try:
+        polish_calls: list[object] = []
+        original_repolish = components.repolish
+
+        def record_repolish(widget):
+            polish_calls.append(widget)
+            return original_repolish(widget)
+
+        text_calls: list[str] = []
+        original_set_text = banner.label.setText
+
+        def record_set_text(text):
+            text_calls.append(text)
+            return original_set_text(text)
+
+        monkeypatch.setattr(components, "repolish", record_repolish)
+        monkeypatch.setattr(banner.label, "setText", record_set_text)
+        banner.show_message("Ready", "ok")
+        banner.show_message("Ready", "ok")
+        assert len(polish_calls) == 1
+        assert text_calls == ["Ready"]
+        banner.show_message("Ready", "warn")
+        assert len(polish_calls) == 2
+        assert text_calls == ["Ready"]
+    finally:
+        banner.close()
+
+    slider = SliderField("Strength", 0, 100, "%", value=50)
+    try:
+        label_calls: list[str] = []
+        original_label_text = slider.value_label.setText
+
+        def record_label_text(text):
+            label_calls.append(text)
+            return original_label_text(text)
+
+        monkeypatch.setattr(slider.value_label, "setText", record_label_text)
+        slider._update_value_label(50)
+        assert label_calls == []
+        slider._update_value_label(51)
+        assert label_calls == ["51%"]
+    finally:
+        slider.close()
+
+
 def test_diagnostics_surface_gamepad_and_openxr_component_errors(app, make_window):
     runtime, window = make_window()
     status = _status(

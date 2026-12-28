@@ -73,6 +73,20 @@ def _numpy_to_qimage(
     return None
 
 
+def _set_enabled(widget: QWidget, enabled: bool) -> None:
+    enabled = bool(enabled)
+    if widget.isEnabled() != enabled:
+        widget.setEnabled(enabled)
+
+
+def _set_visible(widget: QWidget, visible: bool) -> None:
+    visible = bool(visible)
+    # isHidden() is the explicit flag, so a parent being hidden does not make
+    # every refresh re-show its children.
+    if widget.isHidden() == visible:
+        widget.setVisible(visible)
+
+
 class HomePage(QWidget):
     """Camera preview with compact overlays for warnings and quick actions."""
 
@@ -232,11 +246,18 @@ class HomePage(QWidget):
             counts["bad" if state == SETUP_STATE_BAD else "warn"] += 1
         tone = "bad" if counts["bad"] else "warn"
         if not issues:
+            self._issue_counts = {"bad": 0, "warn": 0}
+            if (
+                not self.issue_rows
+                and not self._shown_issue_ids
+                and self.issue_overlay.isHidden()
+                and not self._issues_minimized
+            ):
+                return
             self.issue_overlay.hide()
             self._shown_issue_ids = ()
             self._displayed_issue_tone = None
             self._displayed_issue_counts = {"bad": 0, "warn": 0}
-            self._issue_counts = {"bad": 0, "warn": 0}
             self._set_minimized(False)
             for row in self.issue_rows.values():
                 self._issue_layout.removeWidget(row)
@@ -277,7 +298,8 @@ class HomePage(QWidget):
             # avoids dropping hover/focus on an issue's action button.
             if content_changed:
                 self.preview_widget.layout_overlays()
-            self.issue_overlay.show()
+            if self.issue_overlay.isHidden():
+                self.issue_overlay.show()
             return
         if not layout_matches:
             active_ids = set(desired_ids)
@@ -298,13 +320,15 @@ class HomePage(QWidget):
                 row.show()
         self._update_issue_summary(tone)
         if tone_changed:
-            self.issue_overlay.setProperty("tone", tone)
+            if self.issue_overlay.property("tone") != tone:
+                self.issue_overlay.setProperty("tone", tone)
             style = self.issue_overlay.style()
             if style is not None:
                 style.unpolish(self.issue_overlay)
                 style.polish(self.issue_overlay)
             self.issue_overlay.update()
-        self.issue_overlay.show()
+        if self.issue_overlay.isHidden():
+            self.issue_overlay.show()
         self.preview_widget.layout_overlays()
         self._shown_issue_ids = desired_ids
         self._displayed_issue_tone = tone
@@ -313,24 +337,34 @@ class HomePage(QWidget):
     def _update_issue_summary(self, tone: Optional[str] = None) -> None:
         bad = int(self._issue_counts.get("bad", 0))
         warn = int(self._issue_counts.get("warn", 0))
-        self.issue_bad_count.setText(f"✕ {bad}" if bad else "")
-        self.issue_bad_count.setVisible(bad > 0)
-        self.issue_warn_count.setText(f"⚠ {warn}" if warn else "")
-        self.issue_warn_count.setVisible(warn > 0)
-        self.issue_title.setVisible(not self._issues_minimized)
-        self._issue_body.setVisible(not self._issues_minimized)
-        self.minimize_button.setText("+" if self._issues_minimized else "−")
-        self.minimize_button.setToolTip(
+        bad_text = f"✕ {bad}" if bad else ""
+        if self.issue_bad_count.text() != bad_text:
+            self.issue_bad_count.setText(bad_text)
+        _set_visible(self.issue_bad_count, bad > 0)
+        warn_text = f"⚠ {warn}" if warn else ""
+        if self.issue_warn_count.text() != warn_text:
+            self.issue_warn_count.setText(warn_text)
+        _set_visible(self.issue_warn_count, warn > 0)
+        _set_visible(self.issue_title, not self._issues_minimized)
+        _set_visible(self._issue_body, not self._issues_minimized)
+        minimize_text = "+" if self._issues_minimized else "−"
+        if self.minimize_button.text() != minimize_text:
+            self.minimize_button.setText(minimize_text)
+        minimize_tip = (
             "Expand warnings" if self._issues_minimized else "Minimize warnings"
         )
-        self.issue_overlay.setMaximumWidth(760)
+        if self.minimize_button.toolTip() != minimize_tip:
+            self.minimize_button.setToolTip(minimize_tip)
         if self._issues_minimized:
             self.issue_summary_bar.adjustSize()
             compact_width = max(
                 68, int(self.issue_summary_bar.sizeHint().width()) + 12
             )
-            self.issue_overlay.setMaximumWidth(compact_width)
-        if tone is not None:
+            if self.issue_overlay.maximumWidth() != compact_width:
+                self.issue_overlay.setMaximumWidth(compact_width)
+        elif self.issue_overlay.maximumWidth() != 760:
+            self.issue_overlay.setMaximumWidth(760)
+        if tone is not None and self.issue_overlay.property("tone") != tone:
             self.issue_overlay.setProperty("tone", tone)
 
     def toggle_minimized(self) -> None:
@@ -358,11 +392,12 @@ class HomePage(QWidget):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
+        enabled = not self._busy
         for row in self.issue_rows.values():
-            row.set_enabled(not self._busy)
-        self.recenter_button.setEnabled(not self._busy)
-        self.prediction_slider.setEnabled(not self._busy)
-        self.smoothness_slider.setEnabled(not self._busy)
+            row.set_enabled(enabled)
+        _set_enabled(self.recenter_button, enabled)
+        _set_enabled(self.prediction_slider, enabled)
+        _set_enabled(self.smoothness_slider, enabled)
 
     def sync_tuning(self, prediction_strength: int, smoothness: int) -> None:
         """Sync the preview sliders with runtime config without re-emitting."""
@@ -420,7 +455,7 @@ class HomePage(QWidget):
                     "The live preview appears here as soon as the camera delivers a frame.",
                 )
 
-        self.recenter_button.setEnabled(not self._busy)
+        _set_enabled(self.recenter_button, not self._busy)
 
     def update_preview(
         self,

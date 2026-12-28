@@ -735,25 +735,30 @@ class Runtime:
     # ------------------------------------------------------------------
     # Status
     # ------------------------------------------------------------------
-    def status(self) -> RuntimeStatus:
-        status = self.state.status()
-        phone_stats = self.phone.stats()
+    def _status_from_samples(
+        self,
+        state_status: RuntimeStatus,
+        phone_stats,
+        driver_stats,
+        video_stats,
+        gamepad_status: dict,
+        openxr_stats: dict,
+    ) -> RuntimeStatus:
+        status = state_status
         status.phone_rate_hz = phone_stats.rate_hz
         status.phone_address = phone_stats.address
         status.phone_last_seen = phone_stats.last_seen
         status.phone_accurate = phone_stats.accurate
-        link_stats = self.driver.stats()
-        status.driver_connected = link_stats.connected
-        status.driver_packets = link_stats.send_packets
-        if link_stats.last_status is not None:
-            last = link_stats.last_status
+        status.driver_connected = driver_stats.connected
+        status.driver_packets = driver_stats.send_packets
+        if driver_stats.last_status is not None:
+            last = driver_stats.last_status
             status.driver_status = {
                 "device_count": int(last.device_count),
                 "uptime_ms": int(last.uptime_ms),
                 "state_packets": int(last.state_packets),
                 "parse_errors": int(last.parse_errors),
             }
-        video_stats = self.video_stats()
         if video_stats is not None:
             status.video_clients = video_stats.clients
             status.video_fps = video_stats.fps
@@ -761,20 +766,22 @@ class Runtime:
             status.video_last_error = video_stats.last_error
         status.gamepads = [
             f"{side}: {info['name']}"
-            for side, info in self.gamepads.status().get("pads", {}).items()
+            for side, info in gamepad_status.get("pads", {}).items()
         ]
-        status.openxr = self.openxr.stats()
+        status.openxr = openxr_stats
         if self._video_error:
             status.video_last_error = self._video_error
         return status
 
-    def tracking_status(self) -> dict:
-        state_status = self.state.status()
-        camera = self.tracking.camera.stats()
-        phone_stats = self.phone.stats()
-        driver_stats = self.driver.stats()
-        gamepad_status = self.gamepads.status()
-        openxr_stats = self.openxr.stats()
+    def _tracking_from_samples(
+        self,
+        state_status: RuntimeStatus,
+        camera,
+        phone_stats,
+        driver_stats,
+        gamepad_status: dict,
+        openxr_stats: dict,
+    ) -> dict:
         frames_processed = self.tracking.frames_processed
         frames_skipped = self.tracking.frames_skipped
         processed_fps = self.tracking.processed_fps
@@ -848,6 +855,70 @@ class Runtime:
             },
             "openxr": openxr_stats,
         }
+
+    def status(self) -> RuntimeStatus:
+        state_status = self.state.status()
+        phone_stats = self.phone.stats()
+        driver_stats = self.driver.stats()
+        video_stats = self.video_stats()
+        gamepad_status = self.gamepads.status()
+        openxr_stats = self.openxr.stats()
+        return self._status_from_samples(
+            state_status,
+            phone_stats,
+            driver_stats,
+            video_stats,
+            gamepad_status,
+            openxr_stats,
+        )
+
+    def tracking_status(self) -> dict:
+        state_status = self.state.status()
+        camera = self.tracking.camera.stats()
+        phone_stats = self.phone.stats()
+        driver_stats = self.driver.stats()
+        gamepad_status = self.gamepads.status()
+        openxr_stats = self.openxr.stats()
+        return self._tracking_from_samples(
+            state_status,
+            camera,
+            phone_stats,
+            driver_stats,
+            gamepad_status,
+            openxr_stats,
+        )
+
+    def status_snapshot(self) -> tuple[RuntimeStatus, dict]:
+        """Return status and tracking snapshots from one component sample.
+
+        The UI refreshes both views on the same timer tick; sampling each
+        component once avoids taking their locks and walking gamepad state
+        twice while keeping both views consistent at the same instant.
+        """
+        state_status = self.state.status()
+        camera = self.tracking.camera.stats()
+        phone_stats = self.phone.stats()
+        driver_stats = self.driver.stats()
+        video_stats = self.video_stats()
+        gamepad_status = self.gamepads.status()
+        openxr_stats = self.openxr.stats()
+        tracking = self._tracking_from_samples(
+            state_status,
+            camera,
+            phone_stats,
+            driver_stats,
+            gamepad_status,
+            openxr_stats,
+        )
+        status = self._status_from_samples(
+            state_status,
+            phone_stats,
+            driver_stats,
+            video_stats,
+            gamepad_status,
+            openxr_stats,
+        )
+        return status, tracking
 
     def markers_available(self) -> bool:
         return self.tracking.markers is not None
