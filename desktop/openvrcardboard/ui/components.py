@@ -52,6 +52,21 @@ def repolish(widget: QWidget) -> None:
     widget.update()
 
 
+def configure_dialog_default(dialog: QWidget, primary: QPushButton) -> None:
+    """Route Enter from input fields to *primary* instead of another button.
+
+    Qt gives dialog push buttons ``autoDefault`` behaviour unless told
+    otherwise, which makes Return in a line edit pick whichever button happens
+    to come first in the focus chain.  Keep only the intended primary action
+    as the default and stop secondary actions from stealing Enter.
+    """
+    for button in dialog.findChildren(QPushButton):
+        button.setDefault(False)
+        button.setAutoDefault(False)
+    primary.setAutoDefault(True)
+    primary.setDefault(True)
+
+
 class StatusPill(QLabel):
     """Small rounded status chip with semantic colouring."""
 

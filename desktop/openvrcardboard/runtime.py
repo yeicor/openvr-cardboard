@@ -583,7 +583,7 @@ class Runtime:
     def setup_report(
         self,
         *,
-        max_age_s: float = 2.0,
+        max_age_s: float = 2.5,
         check_integration: bool = True,
     ) -> SetupReport:
         """Return the ordered setup/health checklist for the UI.
@@ -769,7 +769,16 @@ class Runtime:
         return status
 
     def tracking_status(self) -> dict:
+        state_status = self.state.status()
         camera = self.tracking.camera.stats()
+        phone_stats = self.phone.stats()
+        driver_stats = self.driver.stats()
+        gamepad_status = self.gamepads.status()
+        openxr_stats = self.openxr.stats()
+        frames_processed = self.tracking.frames_processed
+        frames_skipped = self.tracking.frames_skipped
+        processed_fps = self.tracking.processed_fps
+        capture_age_ms = self.tracking.capture_age_ms
         return {
             "running": self.tracking.running,
             "camera": {
@@ -785,7 +794,7 @@ class Runtime:
                 "requested_width": camera.requested_width,
                 "requested_height": camera.requested_height,
                 "requested_fps": camera.requested_fps,
-                "inference_ms": self.state.status().inference_ms,
+                "inference_ms": state_status.inference_ms,
                 "timestamp_source": camera.timestamp_source,
                 "exposure": camera.exposure,
                 "gain": camera.gain,
@@ -799,10 +808,10 @@ class Runtime:
                 "dropped_frames": camera.dropped_frames,
                 "phone_connected": camera.phone_connected,
                 "phone_active": camera.phone_active,
-                "frames_processed": self.tracking.frames_processed,
-                "frames_skipped": self.tracking.frames_skipped,
-                "processed_fps": self.tracking.processed_fps,
-                "capture_age_ms": self.tracking.capture_age_ms,
+                "frames_processed": frames_processed,
+                "frames_skipped": frames_skipped,
+                "processed_fps": processed_fps,
+                "capture_age_ms": capture_age_ms,
             },
             "phone_camera": self.phone_camera.status(),
             "markers": self.markers_available(),
@@ -823,21 +832,21 @@ class Runtime:
                 if self.tracking.body is not None
                 else {}
             ),
-            "gamepads": self.gamepads.status(),
+            "gamepads": gamepad_status,
             "phone": {
-                "rate_hz": self.phone.stats().rate_hz,
-                "address": self.phone.stats().address,
-                "samples": self.phone.stats().samples,
+                "rate_hz": phone_stats.rate_hz,
+                "address": phone_stats.address,
+                "samples": phone_stats.samples,
             },
             "driver": {
-                "connected": self.driver.stats().connected,
-                "packets": self.driver.stats().send_packets,
-                "prediction_ms": self.driver.stats().prediction_ms,
+                "connected": driver_stats.connected,
+                "packets": driver_stats.send_packets,
+                "prediction_ms": driver_stats.prediction_ms,
                 "prediction_strength": self.config.tracking.pose_prediction_strength,
-                "capture_age_ms": self.tracking.capture_age_ms,
-                "processed_fps": self.tracking.processed_fps,
+                "capture_age_ms": capture_age_ms,
+                "processed_fps": processed_fps,
             },
-            "openxr": self.openxr.stats(),
+            "openxr": openxr_stats,
         }
 
     def markers_available(self) -> bool:

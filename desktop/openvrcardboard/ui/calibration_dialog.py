@@ -44,7 +44,13 @@ from ..calibration import (
 from ..camera import CameraCapture
 from ..config import CameraConfig
 from . import theme
-from .components import PreviewWidget, SectionCard, StatusPill, ToggleSwitch
+from .components import (
+    PreviewWidget,
+    SectionCard,
+    StatusPill,
+    ToggleSwitch,
+    configure_dialog_default,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -394,6 +400,7 @@ class CalibrationDialog(QDialog):
         footer.addWidget(self.cancel_button)
         footer.addWidget(self.finish_button)
         outer.addLayout(footer)
+        configure_dialog_default(self, self.finish_button)
 
         self.progress.setRange(0, max(3, int(self.config.calibration_min_views)))
         self.views_label.setText("0")

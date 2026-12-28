@@ -43,7 +43,12 @@ from ..tuning import (
     smoothness_params,
 )
 from . import theme
-from .components import SectionCard, SliderField, ToggleSwitch
+from .components import (
+    SectionCard,
+    SliderField,
+    ToggleSwitch,
+    configure_dialog_default,
+)
 
 CUSTOM_CAMERA_MODE_LABEL = "Custom…"
 
@@ -232,6 +237,7 @@ class SettingsDialog(QDialog):
         outer.addLayout(body, 1)
 
         outer.addLayout(self._build_footer())
+        configure_dialog_default(self, self.apply_button)
 
         self._load_bindings(self._base_config)
         self._sync_presets()

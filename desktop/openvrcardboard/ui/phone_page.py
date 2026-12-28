@@ -19,6 +19,12 @@ from . import formatting
 from .components import SectionCard, StatusPill
 
 
+def _set_text(label: QLabel, text: str) -> None:
+    """Update a label only when its text actually changed."""
+    if label.text() != text:
+        label.setText(text)
+
+
 class PhonePage(QWidget):
     """The Android companion app, kept to a few clear actions."""
 
@@ -146,10 +152,10 @@ class PhonePage(QWidget):
             rate = float(status.phone_rate_hz or 0.0)
             accuracy = "accurate" if status.phone_accurate else "low accuracy"
             self.link_pill.set_status("Connected", "ok" if status.phone_accurate else "warn")
-            self.link_detail.setText(f"{address} · {rate:.0f} Hz · {accuracy}")
+            _set_text(self.link_detail, f"{address} · {rate:.0f} Hz · {accuracy}")
         else:
             self.link_pill.set_status("Not connected", "muted")
-            self.link_detail.setText("Waiting for the Android app to connect.")
+            _set_text(self.link_detail, "Waiting for the Android app to connect.")
 
         # -- Video -----------------------------------------------------------
         video = getattr(runtime, "video", None)
@@ -158,22 +164,25 @@ class PhonePage(QWidget):
         clients = int(getattr(status, "video_clients", 0) or 0)
         fps = float(getattr(status, "video_fps", 0.0) or 0.0)
         if video_error:
-            self.video_status_label.setText(video_error)
+            _set_text(self.video_status_label, video_error)
         elif video_running and clients:
-            self.video_status_label.setText(
-                f"Streaming to {clients} phone(s) at {fps:.1f} fps."
+            _set_text(
+                self.video_status_label,
+                f"Streaming to {clients} phone(s) at {fps:.1f} fps.",
             )
         elif video_running:
-            self.video_status_label.setText(
-                "Phone video is ready. Choose Headset mode on the phone and tap Start."
+            _set_text(
+                self.video_status_label,
+                "Phone video is ready. Choose Headset mode on the phone and tap Start.",
             )
         else:
-            self.video_status_label.setText(
-                "Phone video is stopped. Start it before using Headset mode."
+            _set_text(
+                self.video_status_label,
+                "Phone video is stopped. Start it before using Headset mode.",
             )
-        self.video_button.setText(
-            "Stop phone video" if video_running else "Start phone video"
-        )
+        video_label = "Stop phone video" if video_running else "Start phone video"
+        if self.video_button.text() != video_label:
+            self.video_button.setText(video_label)
         self.video_button.setEnabled(not self._busy)
         self.recenter_button.setEnabled(not self._busy)
 
@@ -183,21 +192,24 @@ class PhonePage(QWidget):
         camera_enabled = bool(getattr(camera_cfg, "camera_enabled", True))
         if not camera_enabled:
             self.camera_pill.set_status("Disabled", "muted")
-            self.camera_detail.setText(
+            _set_text(
+                self.camera_detail,
                 "Enable phone camera mode in Settings to use the phone as the "
-                "desktop tracking camera."
+                "desktop tracking camera.",
             )
         elif not receiver_info.get("enabled", True):
             self.camera_pill.set_status("Disabled", "muted")
-            self.camera_detail.setText(
+            _set_text(
+                self.camera_detail,
                 "The phone camera listener is turned off. Enable phone camera "
-                "mode in Settings to use the phone as the desktop tracking camera."
+                "mode in Settings to use the phone as the desktop tracking camera.",
             )
         elif not receiver_info.get("running", False):
             self.camera_pill.set_status("Offline", "warn")
-            self.camera_detail.setText(
+            _set_text(
+                self.camera_detail,
                 "The phone camera listener is not running. Check the configured "
-                "port or restart the desktop app."
+                "port or restart the desktop app.",
             )
         elif receiver_info.get("connected", False):
             name = str(receiver_info.get("camera_name") or "Phone camera")
@@ -224,7 +236,8 @@ class PhonePage(QWidget):
                 "Calibrated" if calibrated else "Connected",
                 "ok",
             )
-            self.camera_detail.setText(
+            _set_text(
+                self.camera_detail,
                 f"{name} is connected and streaming ({' · '.join(detail_bits)}). "
                 + (
                     "Its saved lens calibration is in use."
@@ -233,7 +246,11 @@ class PhonePage(QWidget):
                     "in use; run the chessboard calibration from Settings → "
                     "Phone later for the best depth accuracy."
                 )
-                + (" The desktop webcam is released while frames arrive." if width else "")
+                + (
+                    " The desktop webcam is released while frames arrive."
+                    if width
+                    else ""
+                ),
             )
         else:
             store = getattr(runtime, "phone_calibrations", None)
@@ -246,10 +263,11 @@ class PhonePage(QWidget):
                     except Exception:
                         calibration_count = 0
             self.camera_pill.set_status("Waiting", "muted")
-            self.camera_detail.setText(
+            _set_text(
+                self.camera_detail,
                 "Choose Camera mode on the phone and tap Start. The desktop "
                 "releases its webcam while fresh phone frames arrive and reopens "
-                f"it after the phone stops. {calibration_count} saved calibration(s)."
+                f"it after the phone stops. {calibration_count} saved calibration(s).",
             )
 
         # -- Paired phones ---------------------------------------------------
@@ -260,18 +278,27 @@ class PhonePage(QWidget):
                 paired = int(store.count())
             except Exception:
                 paired = 0
+        paired_changed = paired != self._paired
         self._paired = paired
-        self.paired_detail.setText(
-            f"{paired} phone(s) are paired with this desktop. Forgetting them "
-            "requires a fresh 6-digit confirmation next time."
-            if paired
-            else "No phones are paired yet. Pairing happens automatically the "
-            "first time the Android app connects."
-        )
-        self.forget_button.setText(
-            f"Forget paired phones ({paired})" if paired else "Forget paired phones"
-        )
-        self.forget_button.setEnabled(paired > 0 and not self._busy)
+        if paired_changed:
+            _set_text(
+                self.paired_detail,
+                f"{paired} phone(s) are paired with this desktop. Forgetting them "
+                "requires a fresh 6-digit confirmation next time."
+                if paired
+                else "No phones are paired yet. Pairing happens automatically the "
+                "first time the Android app connects.",
+            )
+            forget_label = (
+                f"Forget paired phones ({paired})"
+                if paired
+                else "Forget paired phones"
+            )
+            if self.forget_button.text() != forget_label:
+                self.forget_button.setText(forget_label)
+        forget_enabled = paired > 0 and not self._busy
+        if self.forget_button.isEnabled() != forget_enabled:
+            self.forget_button.setEnabled(forget_enabled)
 
 
 __all__ = ["PhonePage"]

@@ -33,7 +33,13 @@ from PySide6.QtWidgets import (
 from .. import integration
 from ..config import AppConfig
 from . import theme
-from .components import AlertBanner, SectionCard, StatusPill, ToggleSwitch
+from .components import (
+    AlertBanner,
+    SectionCard,
+    StatusPill,
+    ToggleSwitch,
+    configure_dialog_default,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -258,6 +264,7 @@ class IntegrationDialog(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(self.close_button)
         outer.addLayout(buttons)
+        configure_dialog_default(self, self.close_button)
 
     def _status_label(self, text: str) -> QLabel:
         label = QLabel(text)

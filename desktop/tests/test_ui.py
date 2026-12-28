@@ -397,6 +397,51 @@ def test_settings_sections_navigation_reset_and_footer(app):
         accepted.close()
 
 
+def test_settings_enter_applies_primary_action(app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    prompts: list[tuple] = []
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append(args),
+            QMessageBox.StandardButton.Cancel,
+        )[1],
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    dialog = _dialog(app)
+    try:
+        assert dialog.apply_button.isDefault()
+        assert dialog.apply_button.autoDefault()
+        assert not dialog.reset_button.autoDefault()
+        assert not dialog.cancel_button.autoDefault()
+
+        field = dialog.field("camera.calibration_file")
+        field.setText("custom-calibration.json")
+        field.setFocus()
+        app.processEvents()
+        QTest.keyClick(field, Qt.Key.Key_Return)
+        app.processEvents()
+
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert not dialog.isVisible()
+        assert prompts == []
+        assert warnings == []
+        assert (
+            dialog.result_config().camera.calibration_file
+            == "custom-calibration.json"
+        )
+    finally:
+        dialog.close()
+
+
 def test_settings_unsaved_changes_guard_escape_and_cancel(app, monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QKeyEvent
@@ -2671,6 +2716,32 @@ def test_calibration_dialog_rejects_synthetic_camera():
         CalibrationDialog(CameraConfig(source="synthetic"))
 
 
+def test_calibration_dialog_enter_does_not_cancel(app, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    dialog.show()
+    app.processEvents()
+    try:
+        assert dialog.finish_button.isDefault()
+        assert dialog.finish_button.autoDefault()
+        assert not dialog.cancel_button.autoDefault()
+        assert not dialog.capture_button.autoDefault()
+        assert not dialog.reset_button.autoDefault()
+        dialog.board_cols.setFocus()
+        app.processEvents()
+        QTest.keyClick(dialog.board_cols.lineEdit(), Qt.Key.Key_Return)
+        app.processEvents()
+        assert dialog.isVisible()
+        assert dialog.board_cols.value() == config.calibration_board_cols
+    finally:
+        dialog.close()
+
+
 def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
     config = CameraConfig(
         source="webcam",
@@ -3701,6 +3772,21 @@ def test_main_window_preview_sliders_apply_live_and_persist(
         window.close()
 
 
+def test_main_window_setup_timer_ticks_faster_than_report_cache(app, make_window):
+    runtime, window = make_window()
+    try:
+        assert window._setup_timer.isActive()
+        interval = window._setup_timer.interval()
+        assert interval == main_window_module.SETUP_REFRESH_MS
+        # Runtime.setup_report() caches for a couple of seconds; a faster timer
+        # lets most ticks reuse the report instead of running integration
+        # discovery on every wake-up.
+        assert 0 < interval < 2000
+        assert main_window_module.STATUS_REFRESH_MS == 250
+    finally:
+        window.close()
+
+
 def test_integration_dialog_lists_and_launches_generic_xr_apps(
     app, integration_env, monkeypatch
 ):
@@ -3726,6 +3812,9 @@ def test_integration_dialog_lists_and_launches_generic_xr_apps(
     dialog.show()
     app.processEvents()
     try:
+        assert dialog.close_button.isDefault()
+        assert not dialog.install_button.autoDefault()
+        assert not dialog.uninstall_button.autoDefault()
         assert dialog.xr_app_combo.count() == 2
         assert dialog.xr_app_combo.currentText() == "Demo XR"
         assert "2 XR application(s) ready" in dialog.xr_app_status.text()

@@ -208,6 +208,45 @@ def test_runtime_starts_phone_camera_and_routes_tracking(monkeypatch):
     assert not runtime.phone_camera.running
 
 
+def test_tracking_status_samples_each_component_once(monkeypatch):
+    runtime = Runtime(make_config())
+    counts = {name: 0 for name in ("state", "phone", "driver", "gamepads", "openxr")}
+
+    def counted(name, original):
+        def wrapper(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    try:
+        monkeypatch.setattr(
+            runtime.state, "status", counted("state", runtime.state.status)
+        )
+        monkeypatch.setattr(runtime.phone, "stats", counted("phone", runtime.phone.stats))
+        monkeypatch.setattr(
+            runtime.driver, "stats", counted("driver", runtime.driver.stats)
+        )
+        monkeypatch.setattr(
+            runtime.gamepads, "status", counted("gamepads", runtime.gamepads.status)
+        )
+        monkeypatch.setattr(
+            runtime.openxr, "stats", counted("openxr", runtime.openxr.stats)
+        )
+        tracking = runtime.tracking_status()
+        assert counts == {
+            "state": 1,
+            "phone": 1,
+            "driver": 1,
+            "gamepads": 1,
+            "openxr": 1,
+        }
+        assert tracking["phone"]["address"] == runtime.phone.stats().address
+        assert tracking["openxr"]["enabled"] is False
+    finally:
+        runtime.stop()
+
+
 def test_runtime_uses_local_camera_when_phone_camera_is_disabled():
     runtime = Runtime(make_config())
     try:

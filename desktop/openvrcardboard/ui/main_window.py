@@ -92,6 +92,12 @@ TRACKING_SHORTCUT = "Ctrl+T"
 SETTINGS_SHORTCUT = "Ctrl+,"
 HELP_SHORTCUT = "F1"
 
+# Refresh cadence. The setup checklist is cached for a couple of seconds by
+# the runtime; ticking faster than that lets most ticks reuse the cached report
+# instead of re-running integration discovery.
+STATUS_REFRESH_MS = 250
+SETUP_REFRESH_MS = 1000
+
 
 class PairingDialog(QDialog):
     """Confirmation dialog for a new phone pairing request."""
@@ -216,10 +222,10 @@ class MainWindow(QMainWindow):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
-        self._timer.start(250)
+        self._timer.start(STATUS_REFRESH_MS)
         self._setup_timer = QTimer(self)
         self._setup_timer.timeout.connect(self._refresh_setup)
-        self._setup_timer.start(2000)
+        self._setup_timer.start(SETUP_REFRESH_MS)
         self._preview_timer = QTimer(self)
         self._preview_timer.timeout.connect(self._refresh_preview)
         self._configure_preview_timer()
