@@ -26,6 +26,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QEvent, Qt  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
@@ -62,6 +63,7 @@ from openvrcardboard.ui.calibration_dialog import (  # noqa: E402
     PhoneCameraCalibrationSource,
     calibrate_phone_camera,
 )
+from openvrcardboard.ui.components import PreviewWidget  # noqa: E402
 from openvrcardboard.ui.home_page import _numpy_to_qimage  # noqa: E402
 from openvrcardboard.ui.integration_dialog import IntegrationDialog  # noqa: E402
 from openvrcardboard.ui.main_window import (  # noqa: E402
@@ -1034,6 +1036,30 @@ def test_preview_status_skips_unchanged_badge_info_and_placeholder_layouts(
         window.close()
 
 
+def test_preview_overlays_reposition_while_widget_is_hidden(app):
+    preview = PreviewWidget()
+    preview.resize(420, 300)
+    assert preview.isHidden()
+    preview.set_badge("LIVE", "ok")
+    preview.set_info("1920×1080 · 60 fps")
+    width = preview._image.width()
+    assert (preview._badge.x(), preview._badge.y()) == (12, 12)
+    assert preview._info.x() == max(12, width - preview._info.width() - 12)
+    assert preview._info.y() == 12
+
+    preview.show()
+    app.processEvents()
+    preview.hide()
+    app.processEvents()
+    assert not preview.isVisible()
+    preview.set_badge("HIDDEN", "warn")
+    preview.set_info("updated info")
+    width = preview._image.width()
+    assert (preview._badge.x(), preview._badge.y()) == (12, 12)
+    assert preview._info.x() == max(12, width - preview._info.width() - 12)
+    assert preview._info.y() == 12
+
+
 def test_preview_issue_overlay_reuses_rows_for_unchanged_reports(
     app, make_window, monkeypatch
 ):
@@ -1131,6 +1157,42 @@ def test_home_page_preview_downscales_to_configured_width(app):
     gray_scaled = _numpy_to_qimage(gray, max_width=20)
     assert gray_scaled is not None
     assert (gray_scaled.width(), gray_scaled.height()) == (20, 15)
+    for max_width in (0, -1, -80):
+        unscaled_bgr = _numpy_to_qimage(image, max_width=max_width)
+        assert unscaled_bgr is not None
+        assert (unscaled_bgr.width(), unscaled_bgr.height()) == (160, 120)
+        unscaled_gray = _numpy_to_qimage(gray, max_width=max_width)
+        assert unscaled_gray is not None
+        assert (unscaled_gray.width(), unscaled_gray.height()) == (40, 30)
+
+
+def test_numpy_to_qimage_rejects_empty_frames(app):
+    assert _numpy_to_qimage(np.zeros((0, 6, 3), dtype=np.uint8)) is None
+    assert _numpy_to_qimage(np.zeros((6, 0, 3), dtype=np.uint8)) is None
+    assert _numpy_to_qimage(np.zeros((0, 6), dtype=np.uint8)) is None
+    assert _numpy_to_qimage(np.zeros((6, 0), dtype=np.uint8)) is None
+
+
+def test_preview_widget_treats_empty_frames_as_cleared(app):
+    preview = PreviewWidget()
+    image = QImage(8, 6, QImage.Format.Format_RGB888)
+    image.fill(0)
+    preview.set_frame(image)
+    assert preview.has_frame()
+    preview.set_frame(QImage())
+    assert not preview.has_frame()
+
+
+def test_home_page_clears_stale_preview_on_empty_frame(app, make_window):
+    runtime, window = make_window()
+    try:
+        home = window.home_page
+        home.update_preview(np.zeros((8, 6, 3), dtype=np.uint8), 1)
+        assert home.preview_widget.has_frame()
+        home.update_preview(np.zeros((0, 6, 3), dtype=np.uint8), 2)
+        assert not home.preview_widget.has_frame()
+    finally:
+        window.close()
 
 
 @pytest.mark.parametrize("channels", [3, 1])
@@ -2163,6 +2225,45 @@ def test_diagnostics_log_keeps_notes_when_appended_history_rolls(
     assert lines[-1] == "notice"
 
 
+def test_diagnostics_log_rollover_preserves_scroll_and_cursor(app, make_window):
+    runtime, window = make_window()
+    try:
+        page = window.diagnostics_page
+        window.select_page("diagnostics")
+        app.processEvents()
+        page.set_notes(["note one", "note two"])
+        for index in range(200):
+            page.append_log(f"event {index}")
+        app.processEvents()
+
+        document = page.log_view.document()
+        cursor_block = next(
+            document.findBlockByNumber(number)
+            for number in range(document.blockCount())
+            if document.findBlockByNumber(number).text() == "event 50"
+        )
+        cursor = page.log_view.textCursor()
+        cursor.setPosition(cursor_block.position())
+        page.log_view.setTextCursor(cursor)
+        scrollbar = page.log_view.verticalScrollBar()
+        assert scrollbar.maximum() > 2
+        target = scrollbar.maximum() // 2
+        scrollbar.setValue(target)
+        app.processEvents()
+        assert scrollbar.value() == target
+
+        page.append_log("event 200")
+        app.processEvents()
+        lines = page.log_view.toPlainText().splitlines()
+        assert len(lines) == 202
+        assert lines[:3] == ["note one", "note two", "event 1"]
+        assert lines[-1] == "event 200"
+        assert scrollbar.value() == target
+        assert page.log_view.textCursor().block().text() == "event 50"
+    finally:
+        window.close()
+
+
 def test_diagnostics_log_and_clipboard_copy(app, make_window, monkeypatch):
     runtime, window = make_window()
     page = window.diagnostics_page
@@ -2661,6 +2762,43 @@ def integration_env(tmp_path, monkeypatch):
         active_runtime=xdg / "openxr" / "1" / "active_runtime.json",
         xdg=xdg,
     )
+
+
+def test_integration_dialog_clears_refresh_warning_after_recovery(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    original_status = integration.status
+    failure = {"active": True}
+
+    def flaky_status(*args, **kwargs):
+        if failure["active"]:
+            raise RuntimeError("state unreadable")
+        return original_status(*args, **kwargs)
+
+    monkeypatch.setattr(integration, "status", flaky_status)
+    dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    dialog.show()
+    app.processEvents()
+    try:
+        assert (
+            "Could not read integration state: state unreadable"
+            in dialog.result_label.text()
+        )
+        assert not dialog.result_banner.isHidden()
+        failure["active"] = False
+        dialog.refresh_button.click()
+        app.processEvents()
+        assert dialog.result_label.text() == ""
+        assert dialog.result_banner.isHidden()
+
+        dialog._show_result("Integration installed.", "ok")
+        dialog.refresh_button.click()
+        app.processEvents()
+        assert dialog.result_label.text() == "Integration installed."
+        assert not dialog.result_banner.isHidden()
+    finally:
+        dialog.close()
 
 
 def test_integration_dialog_installs_and_uninstalls(
@@ -3371,6 +3509,26 @@ def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
         dialog.close()
 
 
+def test_calibration_dialog_reset_clears_capture_cooldown(app, tmp_path):
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    dialog.show()
+    app.processEvents()
+    try:
+        dialog._last_corners = _corners()
+        dialog._stable_frames = 2
+        dialog._last_capture_time = time.monotonic()
+        dialog.reset_button.click()
+        assert dialog.views == []
+        assert dialog._last_corners is None
+        assert dialog._stable_frames == 0
+        assert dialog._last_capture_time == 0.0
+    finally:
+        dialog.close()
+
+
 def test_calibration_dialog_board_size_change_clears_views_and_fixes_bgr(
     app, tmp_path
 ):
@@ -3455,6 +3613,65 @@ def test_calibration_dialog_tick_preview_error_and_board_detection(
         dialog.capture_button.click()
         assert len(dialog.views) == views_before
         assert "No chessboard detected" in dialog.status.text()
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_clears_stale_corners_when_frames_stop(
+    app, tmp_path
+):
+    config = CameraConfig(source="webcam", width=160, height=120)
+    frame = SimpleNamespace(
+        image=np.zeros((120, 160, 3), dtype=np.uint8),
+        width=160,
+        height=120,
+        timestamp=0.0,
+        sequence=1,
+        source="phone",
+    )
+    source = _FakeCalibrationSource(frame=frame, error="camera disconnected")
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    try:
+        dialog._last_corners = _corners()
+        dialog._stable_frames = 2
+        source.frame = None
+        dialog._tick()
+        assert dialog.status.text() == "camera disconnected"
+        assert dialog._last_corners is None
+        assert dialog._stable_frames == 0
+
+        dialog._last_corners = _corners()
+        dialog._stable_frames = 1
+        source.error = ""
+        dialog._tick()
+        assert dialog._last_corners is None
+        assert dialog._stable_frames == 0
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_clears_stale_corners_on_detection_failure(
+    app, tmp_path
+):
+    from concurrent.futures import Future
+
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    try:
+        dialog._last_corners = _corners()
+        dialog._stable_frames = 2
+        future: Future = Future()
+        future.set_exception(RuntimeError("detector crashed"))
+        dialog._detect_future = future
+        dialog._consume_detection(future)
+        assert dialog._detect_future is None
+        assert dialog._last_corners is None
+        assert dialog._stable_frames == 0
+        assert "Calibration frame failed: detector crashed" in dialog.status.text()
+        assert dialog.status_pill.tone() == "bad"
     finally:
         dialog.close()
 

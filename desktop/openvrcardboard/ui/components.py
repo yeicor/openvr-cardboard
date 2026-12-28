@@ -493,7 +493,19 @@ class PreviewWidget(QFrame):
     def set_frame(
         self, image: QImage, scene: Optional[OverlayScene] = None
     ) -> None:
-        self._source_pixmap = QPixmap.fromImage(image)
+        if (
+            image is None
+            or image.isNull()
+            or image.width() <= 0
+            or image.height() <= 0
+        ):
+            self.clear_frame()
+            return
+        pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            self.clear_frame()
+            return
+        self._source_pixmap = pixmap
         self._scene = scene
         if scene is not None and scene.width > 0 and scene.height > 0:
             self._source_size = (int(scene.width), int(scene.height))
@@ -562,7 +574,7 @@ class PreviewWidget(QFrame):
         self._layout_overlays()
 
     def has_frame(self) -> bool:
-        return self._source_pixmap is not None
+        return self._source_pixmap is not None and not self._source_pixmap.isNull()
 
     # -- Layout --------------------------------------------------------
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
@@ -595,11 +607,11 @@ class PreviewWidget(QFrame):
         width = self._image.width()
         height = self._image.height()
         margin = 12
-        if self._badge.isVisible():
+        if not self._badge.isHidden():
             self._badge.adjustSize()
             self._badge.move(margin, margin)
             self._badge.raise_()
-        if self._info.isVisible():
+        if not self._info.isHidden():
             self._info.adjustSize()
             self._info.move(max(margin, width - self._info.width() - margin), margin)
             self._info.raise_()

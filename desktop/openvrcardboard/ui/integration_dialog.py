@@ -67,6 +67,7 @@ class IntegrationDialog(QDialog):
         )
         self._platform = platform or sys.platform
         self._busy = False
+        self._refresh_warning_active = False
         self._runtime = None
         self._last_state: Optional[integration.InstallState] = None
         self._driver_source: Optional[Path] = None
@@ -317,6 +318,7 @@ class IntegrationDialog(QDialog):
         return frame
 
     def _show_result(self, message: str, tone: str = "info") -> None:
+        self._refresh_warning_active = False
         if not message:
             self.result_banner.hide()
             self.result_label.setText("")
@@ -343,6 +345,10 @@ class IntegrationDialog(QDialog):
         except Exception as exc:  # pragma: no cover - defensive
             state = integration.InstallState()
             self._show_result(f"Could not read integration state: {exc}", "warn")
+            self._refresh_warning_active = True
+        else:
+            if self._refresh_warning_active:
+                self._show_result("")
         self._last_state = state
         try:
             steamvr = integration.find_steamvr(self._steamvr_override())

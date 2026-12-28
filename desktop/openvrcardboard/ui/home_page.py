@@ -32,6 +32,8 @@ def _numpy_to_qimage(
     array = np.asarray(array)
     if array.ndim == 3 and array.shape[2] == 3:
         height, width = array.shape[:2]
+        if height <= 0 or width <= 0:
+            return None
         bgr_format = getattr(QImage.Format, "Format_BGR888", None)
         converted = not array.flags.c_contiguous or bgr_format is None
         if bgr_format is not None:
@@ -54,20 +56,22 @@ def _numpy_to_qimage(
                 rgb.strides[0],
                 QImage.Format.Format_RGB888,
             )
-        if max_width and width > max_width:
+        if max_width is not None and max_width > 0 and width > max_width:
             return image.scaledToWidth(
-                max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
+                int(max_width), Qt.TransformationMode.SmoothTransformation
             )
         # QImage does not own caller-provided buffers. When a contiguous or
         # channel-swapped copy was required, detach before the temporary
         # NumPy array goes out of scope.
         return image.copy() if copy or converted else image
     if array.ndim == 2:
+        height, width = array.shape[:2]
+        if height <= 0 or width <= 0:
+            return None
         converted = not array.flags.c_contiguous
         contiguous = (
             array if array.flags.c_contiguous else np.ascontiguousarray(array)
         )
-        height, width = contiguous.shape[:2]
         image = QImage(
             contiguous.data,
             width,
@@ -75,9 +79,9 @@ def _numpy_to_qimage(
             contiguous.strides[0],
             QImage.Format.Format_Grayscale8,
         )
-        if max_width and width > max_width:
+        if max_width is not None and max_width > 0 and width > max_width:
             return image.scaledToWidth(
-                max(1, int(max_width)), Qt.TransformationMode.SmoothTransformation
+                int(max_width), Qt.TransformationMode.SmoothTransformation
             )
         return image.copy() if copy or converted else image
     return None
@@ -493,6 +497,7 @@ class HomePage(QWidget):
         # pixels; avoid a redundant full-frame QImage copy first.
         qimage = _numpy_to_qimage(image, max_width=max_width, copy=False)
         if qimage is None:
+            self.preview_widget.clear_frame()
             return
         self.preview_widget.set_frame(qimage, scene)
 

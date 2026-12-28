@@ -6,6 +6,7 @@ import time
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -197,12 +198,27 @@ class DiagnosticsPage(QWidget):
             return
         lines = str(text).split("\n")
         self._appended_log.extend(lines)
-        if len(self._appended_log) > self._MAX_APPENDED_LINES:
-            del self._appended_log[: -self._MAX_APPENDED_LINES]
-            self._render_log()
-            return
         for line in lines:
             self.log_view.appendPlainText(line)
+        overflow = len(self._appended_log) - self._MAX_APPENDED_LINES
+        if overflow <= 0:
+            return
+        del self._appended_log[:overflow]
+        document = self.log_view.document()
+        start_number = max(0, document.blockCount() - len(self._appended_log) - overflow)
+        start_block = document.findBlockByNumber(start_number)
+        if not start_block.isValid():
+            return
+        cursor = QTextCursor(start_block)
+        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+        end_block = document.findBlockByNumber(start_number + overflow)
+        if end_block.isValid():
+            cursor.setPosition(end_block.position(), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            cursor.movePosition(
+                QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor
+            )
+        cursor.removeSelectedText()
 
     def _set_status(self, key: str, text: str, tone: str) -> None:
         row = self.rows.get(key)

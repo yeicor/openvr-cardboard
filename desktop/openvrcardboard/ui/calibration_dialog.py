@@ -494,6 +494,8 @@ class CalibrationDialog(QDialog):
                 return
         frame = self._capture.latest_copy()
         if frame is None:
+            self._last_corners = None
+            self._stable_frames = 0
             try:
                 stats = self._capture.stats()
             except Exception:
@@ -555,6 +557,8 @@ class CalibrationDialog(QDialog):
         try:
             result = future.result()
         except Exception as exc:  # pragma: no cover - defensive worker guard
+            self._last_corners = None
+            self._stable_frames = 0
             self.status.setText(f"Calibration frame failed: {exc}")
             self.status_pill.set_status("Error", "bad")
             self.preview.set_badge("ERROR", "bad")
@@ -685,6 +689,7 @@ class CalibrationDialog(QDialog):
         self.views.clear()
         self._last_corners = None
         self._stable_frames = 0
+        self._last_capture_time = 0.0
         self._update_progress()
 
     def _finish_clicked(self) -> None:
