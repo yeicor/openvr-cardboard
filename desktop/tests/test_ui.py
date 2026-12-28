@@ -1849,6 +1849,79 @@ def test_alert_banner_and_slider_skip_unchanged_updates(app, monkeypatch):
         slider.close()
 
 
+def test_issue_row_updates_only_changed_fields_and_tone_style(app, monkeypatch):
+    from openvrcardboard.ui import theme
+    from openvrcardboard.ui.components import IssueRow
+
+    row = IssueRow("camera")
+    row.show()
+    try:
+        assert row.set_content(
+            "Camera",
+            "No camera detected",
+            tone="bad",
+            action="settings_camera",
+            action_label="Camera settings…",
+            tooltip="Check the cable",
+        )
+        assert not row.set_content(
+            "Camera",
+            "No camera detected",
+            tone="bad",
+            action="settings_camera",
+            action_label="Camera settings…",
+            tooltip="Check the cable",
+        )
+
+        writes: list[tuple[str, object]] = []
+        for widget, method_name, label in (
+            (row.dot, "setStyleSheet", "style"),
+            (row.title_label, "setText", "title"),
+            (row.summary_label, "setText", "summary"),
+            (row, "setToolTip", "tooltip"),
+            (row.button, "setText", "button_text"),
+            (row.button, "setVisible", "button_visible"),
+            (row.button, "setEnabled", "button_enabled"),
+        ):
+            original = getattr(widget, method_name)
+
+            def record(value, _original=original, _label=label):
+                writes.append((_label, value))
+                return _original(value)
+
+            monkeypatch.setattr(widget, method_name, record)
+
+        assert row.set_content(
+            "Camera",
+            "No camera detected",
+            tone="bad",
+            action="settings_camera",
+            action_label="Retry",
+            tooltip="Check the cable",
+        )
+        assert writes == [("button_text", "Retry")]
+
+        writes.clear()
+        assert row.set_content(
+            "Camera",
+            "Still missing",
+            tone="warn",
+            action="",
+            action_label="Retry",
+            tooltip="",
+        )
+        assert writes == [
+            ("style", f"color: {theme.color('warn')}; font-size: 13px;"),
+            ("summary", "Still missing"),
+            ("tooltip", "Still missing"),
+            ("button_visible", False),
+            ("button_enabled", False),
+        ]
+        assert row._action == ""
+    finally:
+        row.close()
+
+
 def test_diagnostics_surface_gamepad_and_openxr_component_errors(app, make_window):
     runtime, window = make_window()
     status = _status(

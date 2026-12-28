@@ -1237,7 +1237,8 @@ class PhonePoseEstimator:
         quaternion = normalize(quaternion)
 
         q_play = android_quaternion_to_play(quaternion)
-        q_screen = multiply(q_play, screen_rotation_quaternion(sample.screen_rotation))
+        screen_rotation = screen_rotation_quaternion(sample.screen_rotation)
+        q_screen = multiply(q_play, screen_rotation)
         if self._filter is not None:
             q_screen = self._filter.filter(q_screen, now)
 
@@ -1266,7 +1267,6 @@ class PhonePoseEstimator:
         # screen rotation the sensor axes are the screen frame, hence the
         # inverse screen rotation on the angular velocity.
         gyroscope = _finite_vector(sample.gyroscope, 3)
-        screen_rotation = screen_rotation_quaternion(sample.screen_rotation)
         body_omega = rotate(conjugate(screen_rotation), gyroscope)
         if float(np.linalg.norm(body_omega)) < 1e-5 and self._base_rotation is not None:
             dt = now - self._base_timestamp

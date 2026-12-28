@@ -743,6 +743,7 @@ class IssueRow(QFrame):
         self.item_id = item_id
         self._action = ""
         self._content_key: Optional[tuple] = None
+        self._tone_color = ""
         self.setObjectName("issueRow")
         self.setProperty("setup_id", item_id)
         layout = QHBoxLayout(self)
@@ -793,14 +794,24 @@ class IssueRow(QFrame):
         if key == self._content_key:
             return False
         self._content_key = key
-        self.dot.setStyleSheet(f"color: {color}; font-size: 13px;")
-        self.title_label.setText(title)
-        self.summary_label.setText(summary)
-        self.setToolTip(tooltip or summary)
+        if color != self._tone_color:
+            self._tone_color = color
+            self.dot.setStyleSheet(f"color: {color}; font-size: 13px;")
+        if self.title_label.text() != title:
+            self.title_label.setText(title)
+        if self.summary_label.text() != summary:
+            self.summary_label.setText(summary)
+        tip = tooltip or summary
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
         self._action = action
-        self.button.setText(action_label)
-        self.button.setVisible(bool(action))
-        self.button.setEnabled(bool(action))
+        if self.button.text() != action_label:
+            self.button.setText(action_label)
+        enabled = bool(action)
+        if self.button.isHidden() == enabled:
+            self.button.setVisible(enabled)
+        if self.button.isEnabled() != enabled:
+            self.button.setEnabled(enabled)
         return True
 
     def update_item(self, item) -> bool:
