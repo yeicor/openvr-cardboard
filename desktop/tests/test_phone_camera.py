@@ -276,7 +276,11 @@ def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 status = receiver.status()
-                if status["info"].get("fps") == 120:
+                if (
+                    status["info"].get("fps") == 120
+                    and status["info"].get("hfov_deg") == 66.5
+                    and status["camera_key"] == "phone:Test Phone:0"
+                ):
                     break
                 time.sleep(0.02)
             assert status["info"]["fps"] == 120
