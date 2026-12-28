@@ -2048,6 +2048,32 @@ def test_diagnostics_surface_gamepad_and_openxr_component_errors(app, make_windo
     assert page.openxr_stat.value.text() == "Running"
 
 
+def test_diagnostics_log_keeps_notes_when_appended_history_rolls(
+    app, make_window
+):
+    runtime, window = make_window()
+    page = window.diagnostics_page
+    page.set_notes(["note one", "note two"])
+    for index in range(250):
+        page.append_log(f"event {index}")
+    lines = page.log_view.toPlainText().splitlines()
+    assert lines[:2] == ["note one", "note two"]
+    assert len(lines) == 202
+    assert lines[2] == "event 50"
+    assert lines[-1] == "event 249"
+
+    page.append_log("multi line\nnotice")
+    lines = page.log_view.toPlainText().splitlines()
+    assert lines[-2:] == ["multi line", "notice"]
+    assert len(lines) == 202
+
+    page.set_notes(["fresh note"])
+    lines = page.log_view.toPlainText().splitlines()
+    assert lines[0] == "fresh note"
+    assert lines[1] == "event 52"
+    assert lines[-1] == "notice"
+
+
 def test_diagnostics_log_and_clipboard_copy(app, make_window, monkeypatch):
     runtime, window = make_window()
     page = window.diagnostics_page

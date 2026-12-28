@@ -331,6 +331,39 @@ def test_driver_and_imu_udp_port_collision_repairs_imu_port():
     assert validate_config(config) == []
 
 
+def test_phone_video_port_collision_with_imu_disables_video():
+    config = AppConfig()
+    config.phone.video_port = config.phone.imu_port
+    warnings = validate_config(config)
+    assert config.phone.video_enabled is False
+    assert any(
+        "phone.video_port must differ from phone.imu_port" in warning
+        for warning in warnings
+    )
+
+
+@pytest.mark.parametrize("field", ("remote_port", "capture_port"))
+def test_imu_port_collision_with_openxr_repairs_imu_port(field):
+    config = AppConfig()
+    config.openxr.enabled = True
+    config.phone.imu_port = getattr(config.openxr, field)
+    warnings = validate_config(config)
+    assert config.phone.imu_port not in {
+        config.driver.udp_port,
+        config.phone.video_port,
+        config.phone.camera_port,
+        config.phone.discovery_port,
+        config.openxr.remote_port,
+        config.openxr.capture_port,
+    }
+    assert any(
+        "phone.imu_port must differ from openxr.capture_port and "
+        "openxr.remote_port" in warning
+        for warning in warnings
+    )
+    assert validate_config(config) == []
+
+
 def test_driver_udp_port_collision_disables_phone_discovery():
     config = AppConfig()
     config.phone.discovery_port = config.driver.udp_port

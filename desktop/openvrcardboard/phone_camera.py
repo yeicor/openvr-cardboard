@@ -1605,7 +1605,7 @@ class PhoneCameraReceiver:
                 if isinstance(message, bytes):
                     self._handle_binary(message, connection, session)
                 else:
-                    self._handle_text(message, session)
+                    self._handle_text(message, connection, session)
         finally:
             with self._client_lock:
                 current = self._connection is connection
@@ -1643,7 +1643,7 @@ class PhoneCameraReceiver:
     def _token_authorized(self, supplied: str) -> bool:
         return bool(self.token_registry.verify_token(str(supplied or "")))
 
-    def _handle_text(self, message: str, session: int = 0) -> None:
+    def _handle_text(self, message: str, connection: Any, session: int = 0) -> None:
         try:
             payload = json.loads(message)
         except (ValueError, TypeError):
@@ -1651,6 +1651,12 @@ class PhoneCameraReceiver:
         if not isinstance(payload, dict):
             return
         kind = payload.get("type")
+        if kind == "ping":
+            with self._lock:
+                if session and self._active_session != session:
+                    return
+            self._send_json({"type": "pong", "t": payload.get("t")}, connection)
+            return
         if kind in ("camera_hello", "hello"):
             info = dict(payload)
             try:
@@ -1705,8 +1711,6 @@ class PhoneCameraReceiver:
                 )
         elif kind == "camera_stats":
             LOGGER.debug("phone camera stats: %s", payload)
-        elif kind == "ping":
-            self._send_current_json({"type": "pong", "t": payload.get("t")})
 
     def _handle_binary(
         self, data: bytes, connection: Any, session: int = 0

@@ -483,6 +483,35 @@ def test_camera_router_stats_and_marker_reporting():
         router.stop()
 
 
+def test_text_ping_replies_on_originating_connection_and_validates_session():
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+
+    class RecordingConnection:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        def send(self, message: str) -> None:
+            self.sent.append(json.loads(message))
+
+    sender = RecordingConnection()
+    replacement = RecordingConnection()
+    with receiver._client_lock:
+        receiver._connection = replacement
+    receiver._active_session = 2
+    receiver._handle_text(
+        json.dumps({"type": "ping", "t": 1.5}), sender, session=2
+    )
+    assert sender.sent == [{"type": "pong", "t": 1.5}]
+    assert replacement.sent == []
+    receiver._handle_text(
+        json.dumps({"type": "ping", "t": 2.5}), sender, session=1
+    )
+    assert sender.sent == [{"type": "pong", "t": 1.5}]
+    assert replacement.sent == []
+
+
 def test_receiver_replacement_keeps_new_connection_and_decoder(monkeypatch):
     FakeDecoder.instances.clear()
     monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)

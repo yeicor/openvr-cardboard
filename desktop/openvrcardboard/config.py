@@ -994,6 +994,11 @@ def validate_config(config: AppConfig) -> list[str]:
             "phone.video_port; phone camera disabled"
         )
         cfg.phone.camera_enabled = False
+    if cfg.phone.video_enabled and cfg.phone.video_port == cfg.phone.imu_port:
+        warnings.append(
+            "phone.video_port must differ from phone.imu_port; phone video disabled"
+        )
+        cfg.phone.video_enabled = False
     if cfg.phone.discovery_enabled and cfg.phone.discovery_port in (
         cfg.phone.imu_port,
         cfg.phone.video_port,
@@ -1121,6 +1126,22 @@ def validate_config(config: AppConfig) -> list[str]:
             "openxr.remote_port; phone video disabled"
         )
         cfg.phone.video_enabled = False
+    if cfg.openxr.enabled and cfg.phone.imu_port in openxr_ports:
+        used_ports = {
+            cfg.driver.udp_port,
+            cfg.phone.video_port,
+            cfg.phone.camera_port,
+            cfg.phone.discovery_port,
+            *openxr_ports,
+        }
+        replacement = 39101
+        while replacement in used_ports:
+            replacement += 1
+        cfg.phone.imu_port = replacement
+        warnings.append(
+            "phone.imu_port must differ from openxr.capture_port and "
+            f"openxr.remote_port; using phone.imu_port={replacement}"
+        )
 
     cfg.ui.preview_width = int(_clamp(cfg.ui.preview_width, 240, 1920, int))
     cfg.ui.preview_fps = int(_clamp(cfg.ui.preview_fps, 1, 60, int))

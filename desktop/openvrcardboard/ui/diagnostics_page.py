@@ -73,6 +73,8 @@ class TelemetryRow(QFrame):
 class DiagnosticsPage(QWidget):
     """Live camera, tracker, phone, driver and OpenXR counters plus the log."""
 
+    _MAX_APPENDED_LINES = 200
+
     video_toggle_requested = Signal()
     copy_requested = Signal()
 
@@ -158,7 +160,7 @@ class DiagnosticsPage(QWidget):
         log_card.header_extra.addWidget(self.copy_button)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(200)
+        self.log_view.setMaximumBlockCount(0)
         self.log_view.setMinimumHeight(220)
         self.log_view.setPlaceholderText(
             "Startup notes and warnings appear here."
@@ -193,11 +195,14 @@ class DiagnosticsPage(QWidget):
     def append_log(self, text: str) -> None:
         if not text:
             return
-        line = str(text)
-        self._appended_log.append(line)
-        if len(self._appended_log) > 200:
-            del self._appended_log[:-200]
-        self.log_view.appendPlainText(line)
+        lines = str(text).split("\n")
+        self._appended_log.extend(lines)
+        if len(self._appended_log) > self._MAX_APPENDED_LINES:
+            del self._appended_log[: -self._MAX_APPENDED_LINES]
+            self._render_log()
+            return
+        for line in lines:
+            self.log_view.appendPlainText(line)
 
     def _set_status(self, key: str, text: str, tone: str) -> None:
         row = self.rows.get(key)
