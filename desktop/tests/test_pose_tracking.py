@@ -179,6 +179,44 @@ def test_body_scale_and_offset(camera):
     assert observation.joints["hips"][1] > 0.8
 
 
+def test_body_pose_sanitizes_invalid_scale_and_offset(camera):
+    model, position, rotation = camera
+    valid = body_pose_from_landmarks(make_body(), model, position, rotation)
+    assert valid is not None
+    for scale, offset in (
+        (float("nan"), (float("nan"), 0.0, 0.0)),
+        (float("inf"), (1.0, 2.0)),
+        ("bad", ("bad", 0.0, 0.0)),
+        (None, None),
+    ):
+        observation = body_pose_from_landmarks(
+            make_body(),
+            model,
+            position,
+            rotation,
+            body_scale=scale,
+            position_offset=offset,
+        )
+        assert observation is not None
+        assert observation.joints.keys() == valid.joints.keys()
+        for role, point in observation.joints.items():
+            assert np.all(np.isfinite(point))
+            assert np.allclose(point, valid.joints[role])
+
+
+def test_body_tracker_sanitizes_invalid_scale_and_offset(camera):
+    model, position, rotation = camera
+    tracker = BodyTracker(
+        model,
+        position,
+        rotation,
+        body_scale=float("nan"),
+        position_offset=(float("nan"), 1.0, 2.0),
+    )
+    assert tracker.body_scale == 1.0
+    assert tracker.position_offset == (0.0, 0.0, 0.0)
+
+
 def test_body_yaw_follows_shoulder_line(camera):
     model, position, rotation = camera
     observation = body_pose_from_landmarks(make_body(), model, position, rotation)

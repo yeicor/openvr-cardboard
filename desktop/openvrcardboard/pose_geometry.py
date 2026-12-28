@@ -510,6 +510,28 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
     return yaw_only(from_two_vectors(forward, normalize_vector(horizontal)))
 
 
+def sanitize_body_scale(value) -> float:
+    """Return a finite body scale, using the neutral value for bad input."""
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(scale):
+        return 1.0
+    return clamp(scale, 0.2, 3.0)
+
+
+def sanitize_position_offset(value) -> np.ndarray:
+    """Return a finite three-component play-space offset."""
+    try:
+        offset = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        return np.zeros(3, dtype=np.float64)
+    if offset.shape != (3,) or not np.all(np.isfinite(offset)):
+        return np.zeros(3, dtype=np.float64)
+    return offset.copy()
+
+
 def body_pose_from_landmarks(
     landmarks,
     model: CameraModel,
@@ -615,8 +637,8 @@ def body_pose_from_landmarks(
         anchor = hips_mid
     else:
         anchor = np.zeros(3, dtype=np.float64)
-    scale = clamp(float(body_scale), 0.2, 3.0)
-    offset = np.asarray(position_offset, dtype=np.float64).reshape(3)
+    scale = sanitize_body_scale(body_scale)
+    offset = sanitize_position_offset(position_offset)
 
     def scaled(point: np.ndarray) -> np.ndarray:
         return anchor + (point - anchor) * scale + offset

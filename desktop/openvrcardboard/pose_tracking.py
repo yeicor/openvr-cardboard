@@ -49,6 +49,8 @@ from .pose_geometry import (
     hand_inputs_from_landmarks,
     hand_model_points,
     hand_pose_from_landmarks,
+    sanitize_body_scale,
+    sanitize_position_offset,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -696,8 +698,10 @@ class BodyTracker:
         self.shoulder_width_m = float(shoulder_width_m)
         self.hip_width_m = float(hip_width_m)
         self._model_size = (int(model.width), int(model.height))
-        self.body_scale = float(body_scale)
-        self.position_offset = tuple(float(v) for v in position_offset)
+        self.body_scale = sanitize_body_scale(body_scale)
+        self.position_offset = tuple(
+            float(v) for v in sanitize_position_offset(position_offset)
+        )
         self.max_fps = max(1, int(max_fps))
         # None keeps every joint; an empty list disables body-driven trackers
         # while still reporting the body observation for HMD/controller
