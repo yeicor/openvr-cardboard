@@ -96,9 +96,23 @@ def _load_mediapipe():
     return _TASKS_API
 
 
+def _finite_timestamp(value) -> Optional[float]:
+    """Return *value* as a finite float timestamp, or None when unusable."""
+    if value is None:
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
 def _video_timestamp(now: float, last_ms: int) -> int:
     """Return a strictly increasing millisecond timestamp for VIDEO mode."""
-    value = int(round(float(now) * 1000.0))
+    try:
+        value = int(round(float(now) * 1000.0))
+    except (TypeError, ValueError, OverflowError):
+        value = last_ms + 1
     if value <= last_ms:
         value = last_ms + 1
     return value
@@ -273,9 +287,8 @@ class HandTracker:
         rgb=None,
         model: Optional[CameraModel] = None,
     ) -> dict[str, HandObservation]:
-        now = time.monotonic() if timestamp is None else float(timestamp)
-        if not math.isfinite(now):
-            now = time.monotonic()
+        stamp = _finite_timestamp(timestamp)
+        now = time.monotonic() if stamp is None else stamp
         if (
             self.max_fps > 0
             and self._last_time is not None
@@ -437,8 +450,9 @@ class HandTracker:
         style = OverlayStyle.for_frame(frame_bgr)
         if label_layout is None:
             label_layout = self._label_layout
+            label_now = _finite_timestamp(now)
             label_layout.begin_frame(
-                time.monotonic() if now is None else float(now),
+                time.monotonic() if label_now is None else label_now,
                 style.width,
                 style.height,
             )
@@ -792,9 +806,8 @@ class BodyTracker:
         rgb=None,
         model: Optional[CameraModel] = None,
     ) -> Optional[BodyObservation]:
-        now = time.monotonic() if timestamp is None else float(timestamp)
-        if not math.isfinite(now):
-            now = time.monotonic()
+        stamp = _finite_timestamp(timestamp)
+        now = time.monotonic() if stamp is None else stamp
         if (
             self.max_fps > 0
             and self._last_time is not None
@@ -952,8 +965,9 @@ class BodyTracker:
         style = OverlayStyle.for_frame(frame_bgr)
         if label_layout is None:
             label_layout = self._label_layout
+            label_now = _finite_timestamp(now)
             label_layout.begin_frame(
-                time.monotonic() if now is None else float(now),
+                time.monotonic() if label_now is None else label_now,
                 style.width,
                 style.height,
             )

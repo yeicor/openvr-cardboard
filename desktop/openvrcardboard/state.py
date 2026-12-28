@@ -495,8 +495,8 @@ class SharedState:
     def _hand_input(
         self, device_id: int, observation: HandObservation, trigger_pinch: float
     ) -> ControllerInput:
-        pinch = clamp(float(observation.pinch), 0.0, 1.0)
-        grip = clamp(float(observation.grip), 0.0, 1.0)
+        pinch = clamp(_finite_float(observation.pinch, 0.0), 0.0, 1.0)
+        grip = clamp(_finite_float(observation.grip, 0.0), 0.0, 1.0)
         buttons = Buttons(0)
         trigger = 0.0
         if pinch >= trigger_pinch:

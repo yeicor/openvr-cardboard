@@ -1148,3 +1148,37 @@ def test_composer_retunes_board_output_smoothing_live():
     composer.update(snapshot, now=10.04)
     assert 5 in composer._board_smoothers
     assert composer._board_smoothers[5] is not first
+
+
+def test_filters_ignore_malformed_and_overflowing_inputs():
+    scalar = OneEuroFilter(1.0, 0.0)
+    scalar.filter(1.0, 0.0)
+    for index in range(1, 50):
+        scalar.filter(1.0, index * 0.01)
+    for bad in ("bad", None, 10**400):
+        assert scalar.filter(bad, 1.0) == pytest.approx(1.0)
+    for bad in ("bad", None, 10**400):
+        assert scalar.filter(5.0, bad) == pytest.approx(1.0)
+
+    vector = OneEuroVec3(1.0, 0.0)
+    vector.filter((1.0, 2.0, 3.0), 0.0)
+    for index in range(1, 50):
+        vector.filter((1.0, 2.0, 3.0), index * 0.01)
+    for bad in (("bad", 0.0, 0.0), (10**400, 0.0, 0.0)):
+        assert vector.filter(bad, 1.0) == pytest.approx(
+            [1.0, 2.0, 3.0], abs=0.1
+        )
+    for bad in ("bad", None, 10**400):
+        assert vector.filter((8.0, 9.0, 10.0), bad) == pytest.approx(
+            [1.0, 2.0, 3.0], abs=0.1
+        )
+
+    quaternion = AdaptiveQuaternionFilter(1.0, 0.0)
+    target = from_euler_zyx_deg(20.0, 10.0, 5.0)
+    quaternion.filter(target, 0.0)
+    for index in range(1, 50):
+        result = quaternion.filter(target, index * 0.01)
+    for bad in ("bad", 10**400):
+        assert angle_between(quaternion.filter(bad, 1.0), result) < 1e-9
+    held = quaternion.filter(from_euler_zyx_deg(170.0, 0.0, 0.0), "bad")
+    assert angle_between(held, result) < 1e-9

@@ -210,9 +210,15 @@ class LabelLayout:
         width: int | None = None,
         height: int | None = None,
     ) -> None:
-        stamp = time.monotonic() if now is None else float(now)
-        if not math.isfinite(stamp):
+        if now is None:
             stamp = time.monotonic()
+        else:
+            try:
+                stamp = float(now)
+            except (TypeError, ValueError, OverflowError):
+                stamp = float("nan")
+            if not math.isfinite(stamp):
+                stamp = time.monotonic()
         if width is not None and height is not None:
             new_width, new_height = int(width), int(height)
             if new_width > 0 and new_height > 0:
@@ -275,9 +281,15 @@ class LabelLayout:
         """
         if not lines:
             return []
-        stamp = self._now if now is None else float(now)
-        if not math.isfinite(stamp):
+        if now is None:
             stamp = self._now
+        else:
+            try:
+                stamp = float(now)
+            except (TypeError, ValueError, OverflowError):
+                stamp = float("nan")
+            if not math.isfinite(stamp):
+                stamp = self._now
         width = self._width or int(style.width)
         height = self._height or int(style.height)
         margin = max(1.0, float(style.px(1)))

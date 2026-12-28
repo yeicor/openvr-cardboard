@@ -24,7 +24,7 @@ from .mathutil import (
 def _finite_vector(value, length: int, fallback=None) -> np.ndarray:
     try:
         result = np.asarray(value, dtype=np.float64).reshape(length)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         result = None
     if result is None or not np.all(np.isfinite(result)):
         if fallback is None:
@@ -67,10 +67,16 @@ class OneEuroFilter:
         return self._initialized
 
     def filter(self, value: float, timestamp: float) -> float:
-        value = float(value)
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return self._last_value if self._initialized else 0.0
         if not math.isfinite(value):
             return self._last_value if self._initialized else 0.0
-        timestamp = float(timestamp)
+        try:
+            timestamp = float(timestamp)
+        except (TypeError, ValueError, OverflowError):
+            timestamp = float("nan")
         if not math.isfinite(timestamp):
             # Without a usable clock, hold the smoothed value instead of
             # leaking a raw spike through the filter.
@@ -137,7 +143,7 @@ class OneEuroVec3:
         # others or drag valid filter state toward the origin.
         try:
             vector = np.asarray(value, dtype=np.float64).reshape(3)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             vector = np.full(3, np.nan, dtype=np.float64)
         return np.array(
             [item.filter(vector[index], timestamp) for index, item in enumerate(self.filters)],
@@ -177,7 +183,7 @@ class AdaptiveQuaternionFilter:
         held = self._last.copy() if self._initialized else IDENTITY.copy()
         try:
             raw = np.asarray(quaternion, dtype=np.float64).reshape(-1)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return held
         if raw.size < 4:
             return held
@@ -188,7 +194,10 @@ class AdaptiveQuaternionFilter:
         if not math.isfinite(length) or length < 1e-12:
             return held
         q = raw / length
-        timestamp = float(timestamp)
+        try:
+            timestamp = float(timestamp)
+        except (TypeError, ValueError, OverflowError):
+            timestamp = float("nan")
         if not math.isfinite(timestamp):
             return self._last.copy() if self._initialized else q
 
@@ -288,7 +297,10 @@ class LandmarkSmoother:
         weights: Optional[np.ndarray] = None,
         min_weight: float = 0.0,
     ) -> np.ndarray:
-        values = np.asarray(points, dtype=np.float64)
+        try:
+            values = np.asarray(points, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("landmarks must be numeric") from exc
         if values.ndim != 2 or values.shape[0] != self.count:
             raise ValueError(f"expected {self.count} landmarks")
         if values.shape[1] < self.dimensions:
@@ -298,7 +310,7 @@ class LandmarkSmoother:
             if weights is not None:
                 try:
                     weight = float(weights[index])
-                except (TypeError, ValueError, IndexError):
+                except (TypeError, ValueError, IndexError, OverflowError):
                     weight = 0.0
                 if not math.isfinite(weight) or weight <= 0.0 or weight < min_weight:
                     output[index] = np.nan

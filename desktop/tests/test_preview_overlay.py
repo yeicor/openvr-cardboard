@@ -833,3 +833,21 @@ def test_composed_frame_used_for_driver_previews_does_not_leak_offsets():
     assert previews[int(DeviceId.HMD)].pose.position[0] == pytest.approx(0.155)
     assert pose.position[0] == pytest.approx(0.1)
     assert math.isfinite(previews[int(DeviceId.HMD)].pose.position[1])
+
+
+def test_label_layout_ignores_malformed_timestamps():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    layout = LabelLayout()
+    layout.begin_frame(1.0, 800, 600)
+    layout.place_text(
+        ("a",), (300, 300), "label", metrics, style,
+        font_scale=1.0, thickness=2, now=1.0,
+    )
+    for bad in ("bad", None, float("nan"), 10**400):
+        layout.begin_frame(bad, 800, 600)
+        origin = layout.place_text(
+            ("a",), (340, 360), "label", metrics, style,
+            font_scale=1.0, thickness=2, now=bad,
+        )
+        assert all(math.isfinite(value) for value in origin)

@@ -994,3 +994,87 @@ def test_trackers_reset_stale_smoother_after_zero_timestamp(camera, monkeypatch)
     assert reset_calls == []
     assert body.process(None, timestamp=2.0, rgb=rgb) is not None
     assert reset_calls == [33]
+
+
+def test_landmark_smoother_rejects_overflowing_landmarks_and_weights():
+    smoother = LandmarkSmoother(2, 2, min_cutoff=4.0, beta=0.0)
+    with pytest.raises(ValueError):
+        smoother.filter([[10**400, 0.0], [1.0, 2.0]], 0.0)
+    filtered = smoother.filter(
+        [[1.0, 2.0], [3.0, 4.0]], 0.0, weights=[1.0, 10**400]
+    )
+    assert np.all(np.isfinite(filtered[0]))
+    assert np.isnan(filtered[1]).all()
+
+
+def test_trackers_replace_malformed_and_overflowing_timestamps(camera, monkeypatch):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    clock = iter([300.0, 301.0, 302.0, 303.0])
+
+    class FakeTime:
+        @staticmethod
+        def monotonic():
+            return next(clock)
+
+        @staticmethod
+        def perf_counter():
+            return 0.0
+
+    monkeypatch.setattr(pose_tracking, "time", FakeTime)
+    stamps = []
+    empty_hand = types.SimpleNamespace(hand_landmarks=[], handedness=[])
+    empty_body = types.SimpleNamespace(pose_landmarks=[])
+    hands = HandTracker(model, position, rotation)
+    hands._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: (
+            stamps.append(("hand", stamp)),
+            empty_hand,
+        )[1]
+    )
+    body = BodyTracker(model, position, rotation)
+    body._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: (
+            stamps.append(("body", stamp)),
+            empty_body,
+        )[1]
+    )
+    assert hands.process(None, timestamp="bad", rgb=rgb) == {}
+    assert hands.process(None, timestamp=10**400, rgb=rgb) == {}
+    assert body.process(None, timestamp="bad", rgb=rgb) is None
+    assert body.process(None, timestamp=10**400, rgb=rgb) is None
+    assert stamps == [
+        ("hand", 300000),
+        ("hand", 301000),
+        ("body", 302000),
+        ("body", 303000),
+    ]
+    assert pose_tracking._video_timestamp("bad", 5) == 6
+    assert pose_tracking._video_timestamp(10**400, 5) == 6
+    assert pose_tracking._video_timestamp(1e308, 5) == 6
+
+
+def test_tracker_draw_ignores_malformed_label_timestamp(camera, monkeypatch):
+    import sys
+    import types
+
+    model, position, rotation = camera
+    observation = hand_pose_from_landmarks(
+        make_hand(), model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    drawing = FakeCv2Drawing()
+    fake_cv2 = types.SimpleNamespace(
+        FONT_HERSHEY_SIMPLEX=FakeCv2Drawing.FONT_HERSHEY_SIMPLEX,
+        LINE_AA=FakeCv2Drawing.LINE_AA,
+        line=drawing.line,
+        circle=drawing.circle,
+        putText=drawing.putText,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    tracker = HandTracker(model, position, rotation)
+    for bad in ("bad", 10**400):
+        result = tracker.draw(frame, {"right": observation}, now=bad)
+        assert result is frame
+    assert drawing.texts

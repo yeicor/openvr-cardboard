@@ -316,3 +316,14 @@ def test_tracking_timing_is_published_clamped_and_in_status():
     assert state.tracking_timing() == (0.0, 0.0)
     state.set_tracking_timing(10**400, 10**400)
     assert state.tracking_timing() == (0.0, 0.0)
+
+
+def test_hand_inputs_sanitize_malformed_pinch_and_grip():
+    state = SharedState()
+    state.set_hand_input_options(True, 0.35)
+    for bad in ("bad", None, float("nan"), float("inf"), 10**400):
+        state.set_hands({"left": hand("left", pinch=bad, grip=bad)})
+        left = state.snapshot().hand_inputs[int(DeviceId.LEFT)]
+        assert left.trigger == pytest.approx(0.0)
+        assert left.grip == pytest.approx(0.0)
+        assert left.buttons == Buttons(0)
