@@ -914,6 +914,101 @@ def test_settings_driver_and_openxr_copy_points_to_integration(app):
         dialog.close()
 
 
+def test_settings_opens_lazily_and_keeps_edits_and_baseline(app):
+    config = AppConfig()
+    config.tracking.marker_process_noise = 1.234
+    config.tracking.tracker_roles = ["waist", "chest"]
+    config.tracking.boards.hmd.width_m = 0.222
+    dialog = _dialog(app, config)
+    try:
+        assert "camera" in dialog._built_pages
+        assert "tracking" not in dialog._built_pages
+        assert "boards" not in dialog._built_pages
+        assert "interface" not in dialog._built_pages
+        assert not dialog._has_unsaved_changes()
+
+        assert dialog.select_section("Tracking") is True
+        assert "tracking" in dialog._built_pages
+        assert "boards" not in dialog._built_pages
+        # A stored value rounded by the spin box must not look like a pending
+        # edit just because its page was built lazily.
+        assert not dialog._has_unsaved_changes()
+        assert dialog.track_marker_process.value() == pytest.approx(1.23)
+
+        dialog.track_marker_process.setValue(2.0)
+        assert dialog._has_unsaved_changes()
+        dialog.select_section("Phone")
+        dialog.select_section("Tracking")
+        assert dialog.track_marker_process.value() == pytest.approx(2.0)
+
+        cfg = dialog.result_config()
+        assert cfg.tracking.marker_process_noise == pytest.approx(2.0)
+        assert cfg.tracking.tracker_roles == ["waist", "chest"]
+        assert cfg.tracking.boards.hmd.width_m == pytest.approx(0.222)
+
+        # Visiting an unbuilt page later loads the original configuration,
+        # not another page's pending edits.
+        dialog.select_section("Boards")
+        assert "boards" in dialog._built_pages
+        assert dialog.field("tracking.boards.hmd.width_m").value() == pytest.approx(
+            222.0
+        )
+        assert dialog._has_unsaved_changes()
+        assert dialog.result_config().tracking.boards.hmd.width_m == pytest.approx(
+            0.222
+        )
+    finally:
+        dialog.close()
+
+
+def test_settings_lazy_pages_follow_advanced_visibility_and_reset(app):
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.boards.hmd.width_m = 0.222
+    dialog = _dialog(app, config)
+    try:
+        assert "gamepad" not in dialog._built_pages
+        assert dialog.select_section("Tracking") is True
+        assert "gamepad" not in dialog._built_pages
+        assert dialog.show_advanced.isChecked() is False
+
+        assert dialog.select_section("Gamepad") is True
+        assert dialog.show_advanced.isChecked() is True
+        assert "gamepad" in dialog._built_pages
+        assert "boards" not in dialog._built_pages
+        assert dialog.field("gamepad.poll_hz").isVisibleTo(dialog)
+
+        dialog.show_advanced.setChecked(False)
+        app.processEvents()
+        assert dialog.current_section in {"camera", "tracking", "phone"}
+        assert not dialog.field("gamepad.poll_hz").isVisibleTo(dialog)
+
+        # Reset applies to built and unvisited pages alike.
+        dialog.reset_button.click()
+        app.processEvents()
+        assert "boards" not in dialog._built_pages
+        assert dialog.select_section("Boards") is True
+        assert dialog.show_advanced.isChecked() is True
+        assert dialog.field("tracking.boards.hmd.width_m").value() == pytest.approx(
+            AppConfig().tracking.boards.hmd.width_m * 1000.0
+        )
+        assert dialog.result_config() == AppConfig()
+
+        # A page first built while advanced mode is hidden stays hidden until
+        # the disclosure is turned back on.
+        dialog.show_advanced.setChecked(False)
+        app.processEvents()
+        assert "interface" not in dialog._built_pages
+        hidden_field = dialog.field("ui.preview_width")
+        assert "interface" in dialog._built_pages
+        interface_page = dialog._page_scrolls["interface"].widget()
+        assert not hidden_field.isVisibleTo(interface_page)
+        dialog.show_advanced.setChecked(True)
+        assert hidden_field.isVisibleTo(interface_page)
+    finally:
+        dialog.close()
+
+
 # ---------------------------------------------------------------------------
 # Main window shell, navigation and setup checklist
 # ---------------------------------------------------------------------------

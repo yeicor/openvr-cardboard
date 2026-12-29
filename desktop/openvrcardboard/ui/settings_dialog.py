@@ -74,6 +74,10 @@ SECTION_DEFINITIONS: tuple[tuple[str, str], ...] = (
 # revealed by the single Advanced toggle so the dialog stays approachable.
 BASIC_SECTION_KEYS = frozenset({"camera", "tracking", "phone"})
 
+# The small integration-link pages stay eager so global label discovery sees
+# their navigation copy; everything else is built on first use.
+_EAGER_SECTION_KEYS = frozenset({"camera", "driver", "openxr"})
+
 
 def _vector_text(values) -> str:
     return ", ".join(f"{float(value):g}" for value in values)
@@ -199,8 +203,10 @@ class SettingsDialog(QDialog):
         self.base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
         self.initial_section = initial_section
         self.navigation_target: Optional[str] = None
-        self._bindings: dict[str, _Binding] = {}
-        self._advanced_sections: list[QWidget] = []
+        self._binding_map: dict[str, _Binding] = {}
+        self._advanced_widgets: list[QWidget] = []
+        self._built_pages: set[str] = set()
+        self._building_pages: set[str] = set()
         self._loading = True
         self._initial_config = copy.deepcopy(config)
         self._updating_camera_mode = False
@@ -236,8 +242,10 @@ class SettingsDialog(QDialog):
             self.section_keys.append(key)
             self.section_titles.append(title)
             self.nav_list.addItem(title)
-            self._stack.addWidget(self._build_page(key))
-        self.nav_list.currentRowChanged.connect(self._stack.setCurrentIndex)
+            scroll, _layout = self._new_page()
+            self._page_scrolls[key] = scroll
+            self._stack.addWidget(scroll)
+        self.nav_list.currentRowChanged.connect(self._activate_section)
         body.addWidget(self.nav_list)
         body.addWidget(self._stack, 1)
         outer.addLayout(body, 1)
@@ -245,18 +253,41 @@ class SettingsDialog(QDialog):
         outer.addLayout(self._build_footer())
         configure_dialog_default(self, self.apply_button)
 
-        self._load_bindings(self._base_config)
-        self._sync_presets()
-        self._loading = False
-        self._refresh_camera_modes()
+        for key, _title in SECTION_DEFINITIONS:
+            if key in _EAGER_SECTION_KEYS:
+                self._ensure_page(key)
         self._apply_advanced_visibility(self.show_advanced.isChecked())
+        self._loading = False
+
+        if self.initial_section is None or not self.select_section(self.initial_section):
+            self.nav_list.setCurrentRow(0)
+            self._activate_section(0)
         try:
             self._initial_config = self.result_config()
         except ValueError:
             self._initial_config = copy.deepcopy(config)
+        self._initial_config_ready = True
 
-        if self.initial_section is None or not self.select_section(self.initial_section):
-            self.nav_list.setCurrentRow(0)
+    @property
+    def _bindings(self) -> dict[str, _Binding]:
+        """Return every setting binding, building outstanding pages on demand."""
+        self._ensure_all_pages()
+        return self._binding_map
+
+    @property
+    def _advanced_sections(self) -> list[QWidget]:
+        self._ensure_all_pages()
+        return self._advanced_widgets
+
+    def __getattr__(self, name: str) -> Any:
+        # Page widgets are created lazily, so direct attribute access (public
+        # page-screen helpers and tests) must still materialize them.
+        if name.startswith("__") or "_built_pages" not in self.__dict__:
+            raise AttributeError(name)
+        self._ensure_all_pages()
+        if name in self.__dict__:
+            return self.__dict__[name]
+        raise AttributeError(name)
 
     # ------------------------------------------------------------------
     # Shell
@@ -321,22 +352,77 @@ class SettingsDialog(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(page)
         scroll.setObjectName("settingsPage")
-        self._page_layouts = getattr(self, "_page_layouts", {})
         return scroll, layout
 
+    def _activate_section(self, row: int) -> None:
+        if row < 0 or row >= len(self.section_keys):
+            return
+        self._ensure_page(self.section_keys[row])
+        if self._stack.currentIndex() != row:
+            self._stack.setCurrentIndex(row)
+
+    def _ensure_all_pages(self) -> None:
+        if len(self._built_pages) == len(SECTION_DEFINITIONS):
+            return
+        for key, _title in SECTION_DEFINITIONS:
+            self._ensure_page(key)
+
+    def _ensure_page(self, key: str) -> None:
+        if key in self._built_pages or key in self._building_pages:
+            return
+        self._building_pages.add(key)
+        previous_loading = self._loading
+        self._loading = True
+        advanced_start = len(self._advanced_widgets)
+        binding_start = len(self._binding_map)
+        try:
+            scroll = self._page_scrolls[key]
+            page = scroll.widget()
+            assert page is not None
+            layout = page.layout()
+            assert isinstance(layout, QVBoxLayout)
+            builder = getattr(self, f"_build_{key}_page")
+            builder(layout)
+            new_bindings = list(self._binding_map.items())[binding_start:]
+            for _path, binding in new_bindings:
+                self._load_binding(binding, self._base_config)
+            if self.__dict__.get("_initial_config_ready", False):
+                # A lazily created page must compare equal to the opening
+                # configuration after loading, even if a spin box rounds an
+                # otherwise valid stored value to its display precision.
+                # Normalize the initial baseline through the widget while
+                # restoring the active widget value afterwards.
+                for _path, binding in new_bindings:
+                    try:
+                        initial = _get_path(self._initial_config, binding.path)
+                        self._load_binding_value(binding, initial)
+                        normalized = self._collect_binding(binding)
+                        _set_path(self._initial_config, binding.path, normalized)
+                    except ValueError:
+                        pass
+                    self._load_binding(binding, self._base_config)
+            if key == "tracking":
+                self._sync_presets()
+            elif key == "camera":
+                self._refresh_camera_modes()
+            if not self.show_advanced.isChecked():
+                for widget in self._advanced_widgets[advanced_start:]:
+                    widget.setVisible(False)
+            self._built_pages.add(key)
+        finally:
+            self._loading = previous_loading
+            self._building_pages.discard(key)
+
     def _build_page(self, key: str) -> QScrollArea:
-        scroll, layout = self._new_page()
-        self._page_scrolls[key] = scroll
-        builder = getattr(self, f"_build_{key}_page")
-        builder(layout)
-        return scroll
+        self._ensure_page(key)
+        return self._page_scrolls[key]
 
     def _register_advanced(self, widget: QWidget) -> None:
-        self._advanced_sections.append(widget)
+        self._advanced_widgets.append(widget)
 
     def _apply_advanced_visibility(self, visible: bool) -> None:
         visible = bool(visible)
-        for section in self._advanced_sections:
+        for section in self._advanced_widgets:
             section.setVisible(visible)
         for row, key in enumerate(self.section_keys):
             self.nav_list.setRowHidden(
@@ -374,6 +460,7 @@ class SettingsDialog(QDialog):
                 if self.nav_list.isRowHidden(index):
                     self.show_advanced.setChecked(True)
                 self.nav_list.setCurrentRow(index)
+                self._activate_section(index)
                 return True
         return False
 
@@ -405,12 +492,16 @@ class SettingsDialog(QDialog):
         length: int = 0,
         label: str = "",
     ) -> Any:
-        self._bindings[path] = _Binding(path, widget, kind, scale, length, label)
+        self._binding_map[path] = _Binding(path, widget, kind, scale, length, label)
         return widget
 
     def field(self, path: str) -> Any:
         """Return the widget bound to *path* (for example ``camera.source``)."""
-        return self._bindings[path].widget
+        binding = self._binding_map.get(path)
+        if binding is None:
+            self._ensure_all_pages()
+            binding = self._binding_map[path]
+        return binding.widget
 
     def _spin(
         self,
@@ -556,52 +647,67 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------
     # Config <-> widgets
     # ------------------------------------------------------------------
+    def _load_binding_value(self, binding: _Binding, value: Any) -> None:
+        widget = binding.widget
+        kind = binding.kind
+        if kind == "bool":
+            widget.setChecked(bool(value))
+        elif kind == "int":
+            widget.setValue(int(value))
+        elif kind == "float":
+            widget.setValue(float(value) * binding.scale)
+        elif kind == "choice":
+            _set_combo(widget, str(value))
+        elif kind == "text":
+            widget.setText(str(value))
+        elif kind == "vector":
+            widget.setText(_vector_text(value or []))
+        elif kind == "list_text":
+            widget.setText(", ".join(str(item) for item in (value or [])))
+
+    def _load_binding(self, binding: _Binding, config: AppConfig) -> None:
+        self._load_binding_value(binding, _get_path(config, binding.path))
+
     def _load_bindings(self, config: AppConfig) -> None:
-        for binding in self._bindings.values():
-            value = _get_path(config, binding.path)
-            widget = binding.widget
-            kind = binding.kind
-            if kind == "bool":
-                widget.setChecked(bool(value))
-            elif kind == "int":
-                widget.setValue(int(value))
-            elif kind == "float":
-                widget.setValue(float(value) * binding.scale)
-            elif kind == "choice":
-                _set_combo(widget, str(value))
-            elif kind == "text":
-                widget.setText(str(value))
-            elif kind == "vector":
-                widget.setText(_vector_text(value or []))
-            elif kind == "list_text":
-                widget.setText(", ".join(str(item) for item in (value or [])))
+        for binding in self._binding_map.values():
+            self._load_binding(binding, config)
+
+    def _collect_binding(self, binding: _Binding) -> Any:
+        widget = binding.widget
+        kind = binding.kind
+        if kind == "bool":
+            return bool(widget.isChecked())
+        if kind == "int":
+            return int(widget.value())
+        if kind == "float":
+            return (
+                float(widget.value()) / binding.scale
+                if binding.scale
+                else float(widget.value())
+            )
+        if kind == "choice":
+            return widget.currentText()
+        if kind == "text":
+            return widget.text().strip()
+        if kind == "vector":
+            try:
+                return _parse_vector(widget.text(), binding.length)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{binding.label or binding.path}: {exc}"
+                ) from exc
+        if kind == "list_text":
+            return [
+                part.strip()
+                for part in widget.text().split(",")
+                if part.strip()
+            ]
+        return None  # pragma: no cover - defensive
 
     def _collect_into(self, config: AppConfig) -> None:
-        for binding in self._bindings.values():
-            widget = binding.widget
-            kind = binding.kind
-            if kind == "bool":
-                value: Any = bool(widget.isChecked())
-            elif kind == "int":
-                value = int(widget.value())
-            elif kind == "float":
-                value = float(widget.value()) / binding.scale if binding.scale else float(widget.value())
-            elif kind == "choice":
-                value = widget.currentText()
-            elif kind == "text":
-                value = widget.text().strip()
-            elif kind == "vector":
-                try:
-                    value = _parse_vector(widget.text(), binding.length)
-                except ValueError as exc:
-                    raise ValueError(f"{binding.label or binding.path}: {exc}") from exc
-            elif kind == "list_text":
-                value = [
-                    part.strip()
-                    for part in widget.text().split(",")
-                    if part.strip()
-                ]
-            else:  # pragma: no cover - defensive
+        for binding in self._binding_map.values():
+            value = self._collect_binding(binding)
+            if value is None:  # pragma: no cover - defensive
                 continue
             _set_path(config, binding.path, value)
 
@@ -671,10 +777,12 @@ class SettingsDialog(QDialog):
         self._loading = True
         try:
             self._load_bindings(defaults)
-            self._sync_presets()
+            if "tracking" in self._built_pages:
+                self._sync_presets()
         finally:
             self._loading = False
-        self._refresh_camera_modes()
+        if "camera" in self._built_pages:
+            self._refresh_camera_modes()
         if current:
             self.select_section(current)
 

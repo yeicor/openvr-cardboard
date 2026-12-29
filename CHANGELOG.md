@@ -7,6 +7,27 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Settings dialog pages are now built and loaded on first use instead of
+  constructing all nine pages eagerly, cutting the time to open the dialog by
+  about three quarters while keeping the complete section, binding and reset
+  API. Page scroll scaffolds, navigation, footer, advanced disclosure and the
+  Camera/Driver/OpenXR pages (kept eager for immediate label discovery and
+  setup actions) are available immediately; Boards, Tracking, Phone, Lens &
+  display, Gamepad and Interface materialize on navigation, `field()`,
+  `_bindings`, `_advanced_sections` or direct page-attribute access. Lazy pages
+  load from the opening configuration (or defaults after Reset), apply the
+  current advanced visibility, sync presets/camera probes and normalize their
+  initial baseline through the same widget precision so unedited pages do not
+  report false unsaved changes. Six alternating paired runs of the new
+  deterministic `scripts/benchmark_settings_ui.py` on the same machine
+  (`--repeats 5`, medians across the six runs) lowered default dialog
+  construction from 286.451 ms to 38.316 ms (-86.6%), default open+show from
+  304.225 ms to 68.160 ms (-77.6%), Phone open from 305.772 ms to 93.950 ms
+  (-69.3%) and Tracking open from 305.922 ms to 112.727 ms (-63.2%), with
+  widgets at open falling from 1082 to 377; opening and visiting every section
+  once still fell from 391.758 ms to 289.930 ms (-26.0%). New regression tests
+  cover lazy construction, edit persistence across section switches, initial
+  baseline precision, reset plus advanced visibility for unvisited pages.
 - Desktop UI status-refresh hot paths now avoid redundant Qt widget getters,
   repeated float formatting and repeated smoothness/anchor math while keeping
   every displayed string, tone, malformed/non-finite fallback, phone freshness

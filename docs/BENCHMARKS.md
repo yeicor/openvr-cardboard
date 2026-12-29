@@ -1611,6 +1611,53 @@ format helper output (including signed zero, overflow and malformed types),
 cached widget and `StatusPill` synchronization, `SliderField` updates, phone
 summary reuse and cached smoothness results against the reference formula.
 
+## Settings dialog startup and first visit
+
+`scripts/benchmark_settings_ui.py` constructs a real offscreen
+`SettingsDialog` with a deterministic camera-mode probe (no hardware access)
+and measures construction, open+show+processEvents and the first visit to every
+section, plus the widget count visible in the dialog tree. Timing excludes
+module import, includes one warm-up dialog and uses medians of repeated
+samples per run.
+
+```bash
+cd desktop
+QT_QPA_PLATFORM=offscreen python ../scripts/benchmark_settings_ui.py \
+  --repeats 5
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Construct (`default`) | 286.451 ms | **38.316 ms** |
+| Construct (`phone` initial section) | 287.925 ms | **54.647 ms** |
+| Construct (`tracking` initial section) | 285.971 ms | **65.616 ms** |
+| Open + show (`default`) | 304.225 ms | **68.160 ms** |
+| Open + show (`phone` initial section) | 305.772 ms | **93.950 ms** |
+| Open + show (`tracking` initial section) | 305.922 ms | **112.727 ms** |
+| Open and visit every section once | 391.758 ms | **289.930 ms** |
+| Widgets at open (`default` / `phone` / `tracking`) | 1082 / 1082 / 1082 | **377 / 535 / 656** |
+
+The paired median reductions were 248.136 ms (-86.6%) for default
+construction and 236.065 ms (-77.6%) for default open+show. The Camera, Driver
+and OpenXR pages stay eager so integration labels and setup actions are
+immediately discoverable; Boards, Tracking, Phone, Lens & display, Gamepad and
+Interface are created and loaded on first navigation, `field()`,
+`_bindings`/`_advanced_sections` inspection or direct page-attribute access.
+That deferred build now appears in measured first-visit navigation (for
+example Boards 27.0→48.8 ms, Tracking 17.6→68.5 ms, Phone 13.0→44.1 ms), while
+the total time to open and visit every section once still fell by 101.828 ms
+(-26.0%). Lazy pages load from the opening config, preserve pending edits on
+already-visited pages, sync presets/camera probes, follow the advanced
+disclosure and normalize the initial comparison baseline through the same
+widget precision so opening and closing unedited dialogs reports no false
+unsaved changes. Regression tests cover lazy page materialization, edit
+persistence across pages, reset on unvisited pages, advanced visibility and
+widget/label/first-use API compatibility.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling
