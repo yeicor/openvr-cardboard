@@ -7,6 +7,16 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Preview publication no longer allocates a full-resolution mirrored/copied
+  raw frame on the common single-pass scaling path: the immutable camera frame
+  is published directly (mirrored as a horizontal view) while the BGRA display
+  surface is still built off-thread. Larger reductions, missing targets,
+  missing OpenCV and overlay-bake failure keep contiguous full-frame copies
+  with identical pixels, and the camera frame stays unmodified. Seven
+  interleaved paired runs lowered the full preview worker render from 2.116 ms
+  to 1.783 ms (~16% faster), with marker and label paths at parity. New tests
+  cover direct mirrored/unmirrored output, exact fallback pixels, no-OpenCV
+  mirrored fallback and camera immutability.
 - Overlay recording and marker drawing now avoid hot-path allocations, Python
   wrappers and NumPy dispatch while preserving recorded primitives, rendered
   pixels and pose metadata. Overlay ops and `LabelLine` are NamedTuples,

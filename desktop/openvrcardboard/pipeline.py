@@ -105,6 +105,18 @@ def _downscale_preview(cv2, image, target_width: int, target_height: int):
     )
 
 
+def _copy_preview_image(cv2, image, mirrored: bool) -> np.ndarray:
+    """Return a contiguous full-resolution copy of the published preview."""
+    if mirrored:
+        if cv2 is not None:
+            try:
+                return cv2.flip(image, 1)
+            except Exception:
+                pass
+        return np.ascontiguousarray(image[:, ::-1])
+    return image.copy()
+
+
 def _scale_preview_surface_bgra(
     cv2,
     image,
@@ -1230,19 +1242,7 @@ class TrackingWorker:
             except Exception:
                 pass
         # The camera pixels stay unannotated.  Overlays are painted natively
-        # at widget resolution by the desktop preview from this vector scene;
-        # mirroring the base preview is still cheap with cv2.flip (or a numpy
-        # slice fallback) and keeps tracking on the physical camera frame.
-        if mirror:
-            if real_cv2 is not None:
-                try:
-                    preview_image = real_cv2.flip(job.image, 1)
-                except Exception:
-                    preview_image = np.ascontiguousarray(job.image[:, ::-1])
-            else:
-                preview_image = np.ascontiguousarray(job.image[:, ::-1])
-        else:
-            preview_image = job.image.copy()
+        # at widget resolution by the desktop preview from this vector scene.
         # The UI setting caps the displayed preview size and the Preview
         # widget reports the exact rectangle it paints.  Scaling here with cv2
         # (which releases the GIL and runs off the GUI thread) avoids a smooth
@@ -1269,14 +1269,17 @@ class TrackingWorker:
             preview_width,
             target,
         )
+        preview_image: Optional[np.ndarray] = None
+        preview_is_view = False
         display_image = None
         if real_cv2 is not None:
             try:
                 if target_width > 0 and target_height > 0:
-                    # ``preview_image`` already has the requested mirroring.
                     # Single-pass reductions can convert and resample the
-                    # original frame directly with warpAffine; larger
-                    # reductions keep the stepped INTER_AREA path.
+                    # original frame directly with warpAffine.  The camera
+                    # frame is immutable after publication, so the raw
+                    # preview can be published as a mirrored view without a
+                    # full-resolution copy or flip on this common path.
                     display_image = _scale_preview_surface_bgra(
                         real_cv2,
                         job.image,
@@ -1284,7 +1287,13 @@ class TrackingWorker:
                         target_height,
                         mirrored=mirror,
                     )
-                    if display_image is None:
+                if display_image is None:
+                    preview_image = _copy_preview_image(
+                        real_cv2, job.image, mirror
+                    )
+                    if target_width > 0 and target_height > 0:
+                        # Larger reductions keep the stepped INTER_AREA path
+                        # for anti-aliasing quality.
                         scaled = _downscale_preview(
                             real_cv2,
                             preview_image,
@@ -1292,10 +1301,20 @@ class TrackingWorker:
                             target_height,
                         )
                         display_image = _preview_surface_bgra(real_cv2, scaled)
-                else:
-                    display_image = _preview_surface_bgra(real_cv2, preview_image)
+                    else:
+                        display_image = _preview_surface_bgra(
+                            real_cv2, preview_image
+                        )
             except Exception:
                 display_image = None
+        if display_image is not None:
+            if preview_image is None:
+                preview_image = (
+                    job.image[:, ::-1] if mirror else job.image
+                )
+                preview_is_view = True
+        elif preview_image is None:
+            preview_image = _copy_preview_image(real_cv2, job.image, mirror)
         if display_image is None:
             display_image = preview_image
         overlays_baked = False
@@ -1316,6 +1335,10 @@ class TrackingWorker:
                 # A failed off-thread bake must not publish a half-painted
                 # surface; fall back to the full frame and let the GUI paint
                 # the vector scene.
+                if preview_is_view:
+                    preview_image = _copy_preview_image(
+                        real_cv2, job.image, mirror
+                    )
                 display_image = preview_image
                 overlays_baked = False
         self.state.set_preview(

@@ -1,4 +1,5 @@
 import math
+import sys
 import threading
 import time
 
@@ -705,6 +706,144 @@ def test_tracking_preview_uses_single_pass_mirrored_surface():
     assert np.all(display[..., 3] == 255)
     assert display[10, 10].tolist() == [200, 150, 100, 255]
     assert display[10, 90].tolist() == [10, 20, 30, 255]
+
+
+def _preview_worker_with_job(image, *, mirrored, preview_width, target=None):
+    frame_model = CameraModel.estimate(
+        int(image.shape[1]), int(image.shape[0]), 60.0
+    )
+    config = AppConfig()
+    config.camera.mirror_preview = mirrored
+    config.ui.preview_width = preview_width
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    if target is not None:
+        state.set_preview_target(*target)
+    worker = TrackingWorker(
+        state,
+        config,
+        frame_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=object(),
+    )
+    job = _PreviewJob(
+        image=image,
+        timestamp=1.0,
+        model=frame_model,
+        detections={},
+        hands={},
+        body=None,
+    )
+    return state, worker, job
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_tracking_preview_direct_surface_skips_full_frame_copy(
+    mirrored, monkeypatch
+):
+    cv2 = pytest.importorskip("cv2")
+    if mirrored:
+
+        def fail_flip(*args, **kwargs):
+            raise AssertionError("direct preview path flipped a full frame")
+
+        monkeypatch.setattr(cv2, "flip", fail_flip)
+    rng = np.random.default_rng(17)
+    image = rng.integers(0, 256, (90, 160, 3), dtype=np.uint8)
+    original = image.copy()
+    state, worker, job = _preview_worker_with_job(
+        image,
+        mirrored=mirrored,
+        preview_width=1280,
+        target=(100, 56),
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    assert sequence == 1
+    expected_preview = image[:, ::-1] if mirrored else image
+    assert preview is not None
+    assert preview.dtype == np.uint8
+    assert np.array_equal(preview, expected_preview)
+    assert np.shares_memory(preview, image)
+    assert np.array_equal(image, original)
+    assert display is not None and display.shape == (56, 100, 4)
+    assert np.array_equal(
+        display,
+        _scale_preview_surface_bgra(
+            cv2, original, 100, 56, mirrored=mirrored
+        ),
+    )
+
+
+def test_tracking_preview_large_reduction_fallback_keeps_exact_pixels():
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(23)
+    image = rng.integers(0, 256, (90, 160, 3), dtype=np.uint8)
+    state, worker, job = _preview_worker_with_job(
+        image,
+        mirrored=True,
+        preview_width=1280,
+        target=(60, 34),
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    legacy_preview = cv2.flip(image, 1)
+    legacy_display = _preview_surface_bgra(
+        cv2,
+        _downscale_preview(cv2, legacy_preview, 60, 34),
+    )
+    assert sequence == 1
+    assert preview is not None
+    assert np.array_equal(preview, legacy_preview)
+    assert not np.shares_memory(preview, image)
+    assert display is not None
+    assert np.array_equal(display, legacy_display)
+
+
+def test_tracking_preview_without_target_keeps_exact_full_frame_pixels():
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(29)
+    image = rng.integers(0, 256, (90, 160, 3), dtype=np.uint8)
+    state, worker, job = _preview_worker_with_job(
+        image,
+        mirrored=True,
+        preview_width=0,
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    legacy_preview = cv2.flip(image, 1)
+    assert sequence == 1
+    assert preview is not None
+    assert np.array_equal(preview, legacy_preview)
+    assert not np.shares_memory(preview, image)
+    assert display is not None
+    assert np.array_equal(
+        display,
+        _preview_surface_bgra(cv2, legacy_preview),
+    )
+
+
+def test_tracking_preview_without_cv2_keeps_mirrored_fallback(monkeypatch):
+    rng = np.random.default_rng(37)
+    image = rng.integers(0, 256, (90, 160, 3), dtype=np.uint8)
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    state, worker, job = _preview_worker_with_job(
+        image,
+        mirrored=True,
+        preview_width=1280,
+        target=(100, 56),
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    assert sequence == 1
+    assert preview is not None
+    assert preview.flags.c_contiguous
+    assert np.array_equal(preview, image[:, ::-1])
+    assert not np.shares_memory(preview, image)
+    assert display is preview
 
 
 def test_tracking_preview_skips_rendering_while_hidden():

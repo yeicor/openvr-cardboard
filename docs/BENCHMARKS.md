@@ -934,12 +934,35 @@ using `scripts/benchmark_ui.py` gave:
 | Unmirrored resize + BGRA | 796 µs | **644 µs** |
 | Mirrored flip + resize + BGRA | 894 µs | **713 µs** |
 
-The paired runs include the full-frame preview copy/flip that the pipeline
-still publishes, so the surface scaling itself improved by about 19–20% in the
-end-to-end preview path; isolated microbenchmarks of the surface step alone
-showed a 12–23% reduction. The new metrics are
+Those paired runs included the full-frame preview copy/flip that the pipeline
+published at the time, so the surface scaling itself improved by about 19–20%
+in the end-to-end preview path; isolated microbenchmarks of the surface step
+alone showed a 12–23% reduction. The new metrics are
 `preview_surface_legacy_us`, `preview_surface_warp_us`,
 `preview_surface_mirrored_legacy_us` and `preview_surface_mirrored_warp_us`.
+
+Preview publication now avoids materializing that full-resolution raw copy on
+the common single-pass scaling path. The camera frame is immutable after
+publication, so mirrored previews are published as a horizontal view and
+unmirrored previews reuse the frame directly while
+`_scale_preview_surface_bgra()` still produces the BGRA display surface from
+the original frame. Larger reductions, missing targets, missing OpenCV and
+bake failure keep contiguous full-frame copies with identical pixels. Seven
+interleaved paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Marker annotation draw, three boards plus driver previews (median) | 235.0 µs | **234.3 µs** |
+| Label placement, five mixed blocks (median) | 91.5 µs | **91.2 µs** |
+| Full preview worker render including scaling and bake (median) | 2.1157 ms | **1.7830 ms** |
+
+The full preview worker render fell by 15.7% (about 333 µs), matching the
+removed 283 µs full-frame `cv2.flip` measured in an isolated breakdown, while
+the marker and label paths stayed at parity. New regression tests verify
+direct mirrored and unmirrored output without a full-frame copy, exact legacy
+pixels for the large-reduction and no-target fallbacks, the mirrored no-OpenCV
+fallback, and that the camera frame stays unmodified. Overlay vector scenes
+remain byte-identical.
 
 A final painter-overhead pass removes Python work from the overlay hot loop.
 `paint_overlay_scene()` now reads the target origin and scale factors once per
