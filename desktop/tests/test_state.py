@@ -153,6 +153,30 @@ def test_preview_enabled_defaults_true_and_toggles():
     assert state.preview_enabled is True
 
 
+def test_preview_target_hint_validates_and_clears():
+    state = SharedState()
+    assert state.preview_target() is None
+
+    state.set_preview_target(1000, 562)
+    assert state.preview_target() == (1000, 562)
+
+    for width, height in (
+        (0, 562),
+        (-1, 562),
+        (1000, 0),
+        (None, 562),
+        (1000, None),
+        ("bad", 562),
+        (1000, float("inf")),
+    ):
+        state.set_preview_target(width, height)
+        assert state.preview_target() is None
+
+    state.set_preview_target(800, 450)
+    state.set_preview_target(None)
+    assert state.preview_target() is None
+
+
 def test_preview_bundle_returns_matching_frame_parts_atomically():
     state = SharedState()
     image = np.zeros((4, 4, 3), dtype=np.uint8)

@@ -73,8 +73,8 @@ def _finite_timestamp(value: Any) -> float:
 def _downscale_preview(cv2, image, target_width: int, target_height: int):
     """Return a smooth, inexpensive preview-sized copy of ``image``.
 
-    A direct ``INTER_AREA`` resize from 1080p to the ~560 px preview surface
-    takes several milliseconds in software.  Repeated exact halving with
+    A direct ``INTER_AREA`` resize from 1080p to the preview surface takes
+    several milliseconds in software.  Repeated exact halving with
     ``INTER_AREA`` (releasing the GIL) followed by one bilinear pass keeps the
     anti-aliased quality while cutting the cost to well under a millisecond.
     """
@@ -103,6 +103,51 @@ def _downscale_preview(cv2, image, target_width: int, target_height: int):
         (int(target_width), int(target_height)),
         interpolation=cv2.INTER_LINEAR,
     )
+
+
+def _preview_display_size(
+    image_width: int,
+    image_height: int,
+    preview_width: int,
+    target: Optional[tuple[int, int]] = None,
+) -> tuple[int, int]:
+    """Return the off-thread preview size, or ``(0, 0)`` if no resize is needed.
+
+    The Preview widget reports the exact rectangle it will paint, so the
+    tracking worker can scale the display copy to that size and the GUI does
+    a 1:1 blit instead of a smooth scale.  The configured ``ui.preview_width``
+    still caps the resolution and is used until the widget has reported a
+    size.  Small source frames are never upscaled here; Qt's smooth transform
+    handles that case on the GUI thread.
+    """
+    width = int(image_width)
+    height = int(image_height)
+    if width <= 0 or height <= 0:
+        return (0, 0)
+    cap = int(preview_width or 0)
+    desired_width = 0
+    if target is not None:
+        try:
+            target_width = int(target[0])
+        except (TypeError, ValueError, IndexError, OverflowError):
+            target_width = 0
+        if target_width > 0:
+            desired_width = target_width
+    if desired_width <= 0 and cap > 0:
+        desired_width = cap
+    if desired_width <= 0:
+        return (0, 0)
+    if cap > 0 and desired_width > cap:
+        desired_width = cap
+    if desired_width >= width:
+        return (0, 0)
+    desired_height = max(
+        1,
+        int(round(height * desired_width / max(1, width))),
+    )
+    if desired_height <= 0:
+        return (0, 0)
+    return (desired_width, desired_height)
 
 
 def gpu_artifact_rates(config: AppConfig) -> tuple[float, float]:
@@ -1053,10 +1098,11 @@ class TrackingWorker:
                 preview_image = np.ascontiguousarray(job.image[:, ::-1])
         else:
             preview_image = job.image.copy()
-        # The UI setting caps the displayed preview size.  Scaling here with
-        # cv2 (which releases the GIL and runs off the GUI thread) avoids a
-        # full-resolution Qt image scale on every preview update, which used
-        # to starve the tracking loop and cause visible pose hitching.
+        # The UI setting caps the displayed preview size and the Preview
+        # widget reports the exact rectangle it paints.  Scaling here with cv2
+        # (which releases the GIL and runs off the GUI thread) avoids a smooth
+        # Qt image scale on every preview update, which used to starve the
+        # tracking loop and cause visible pose hitching.
         preview_width = 0
         try:
             ui_config = getattr(self.config, "ui", None)
@@ -1065,30 +1111,31 @@ class TrackingWorker:
             )
         except (TypeError, ValueError):
             preview_width = 0
-        display_image = None
-        if preview_width > 0 and image_width > preview_width:
-            if real_cv2 is not None:
-                try:
-                    target_width = int(preview_width)
-                    target_height = max(
-                        1,
-                        int(
-                            round(
-                                image_height
-                                * target_width
-                                / max(1, image_width)
-                            )
-                        ),
-                    )
-                    # ``preview_image`` already has the requested mirroring.
-                    display_image = _downscale_preview(
-                        real_cv2,
-                        preview_image,
-                        target_width,
-                        target_height,
-                    )
-                except Exception:
-                    display_image = None
+        target = None
+        get_target = getattr(self.state, "preview_target", None)
+        if callable(get_target):
+            try:
+                target = get_target()
+            except Exception:
+                target = None
+        target_width, target_height = _preview_display_size(
+            image_width,
+            image_height,
+            preview_width,
+            target,
+        )
+        display_image = preview_image if target_width == 0 else None
+        if target_width > 0 and target_height > 0 and real_cv2 is not None:
+            try:
+                # ``preview_image`` already has the requested mirroring.
+                display_image = _downscale_preview(
+                    real_cv2,
+                    preview_image,
+                    target_width,
+                    target_height,
+                )
+            except Exception:
+                display_image = None
         self.state.set_preview(
             preview_image,
             job.timestamp,

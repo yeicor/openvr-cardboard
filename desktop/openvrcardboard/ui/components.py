@@ -435,6 +435,8 @@ def _fit_rect(source_width: int, source_height: int, area_width: int, area_heigh
 class PreviewWidget(QFrame):
     """Camera viewport with placeholder, live badge and overlay widgets."""
 
+    surface_resized = Signal(int, int)
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("previewFrame")
@@ -468,6 +470,7 @@ class PreviewWidget(QFrame):
         self._placeholder_subtitle.setObjectName("previewSubtitle")
         self._source_pixmap: Optional[QPixmap] = None
         self._source_size: tuple[int, int] = (0, 0)
+        self._surface_size: tuple[int, int] = (0, 0)
         self._scene: Optional[OverlayScene] = None
         self._badge_key: Optional[tuple[str, str]] = None
         self._info_key: Optional[str] = None
@@ -602,6 +605,10 @@ class PreviewWidget(QFrame):
         if target.isEmpty():
             return
         self._image.set_surface(pixmap, target, self._scene)
+        surface_size = (int(target.width()), int(target.height()))
+        if surface_size != self._surface_size:
+            self._surface_size = surface_size
+            self.surface_resized.emit(surface_size[0], surface_size[1])
 
     def _layout_overlays(self) -> None:
         width = self._image.width()

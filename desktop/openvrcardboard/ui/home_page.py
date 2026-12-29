@@ -109,6 +109,7 @@ class HomePage(QWidget):
     prediction_changed = Signal(int)
     smoothness_changed = Signal(int)
     tuning_committed = Signal()
+    preview_surface_resized = Signal(int, int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -131,6 +132,9 @@ class HomePage(QWidget):
         layout.setSpacing(0)
 
         self.preview_widget = PreviewWidget()
+        self.preview_widget.surface_resized.connect(
+            self.preview_surface_resized.emit
+        )
         layout.addWidget(self.preview_widget, 1)
 
         self.tuning_bar = QFrame()

@@ -1260,6 +1260,36 @@ def test_preview_widget_treats_empty_frames_as_cleared(app):
     assert not preview.has_frame()
 
 
+def test_preview_widget_reports_fitted_surface_size_once(app):
+    preview = PreviewWidget()
+    preview.resize(640, 360)
+    preview.show()
+    app.processEvents()
+    sizes: list[tuple[int, int]] = []
+    preview.surface_resized.connect(lambda width, height: sizes.append((width, height)))
+    image = QImage(1280, 720, QImage.Format.Format_RGB32)
+    image.fill(0)
+    scene = OverlayScene(width=1280, height=720)
+    preview.set_frame(image, scene)
+    app.processEvents()
+    assert sizes
+    assert sizes[-1] == preview._surface_size
+    assert sizes[-1][0] <= preview._image.width()
+    assert sizes[-1][1] <= preview._image.height()
+    count = len(sizes)
+    preview.set_frame(image, scene)
+    app.processEvents()
+    assert len(sizes) == count
+
+    # A different source aspect ratio changes the fitted rectangle.
+    preview.set_frame(image, OverlayScene(width=720, height=1280))
+    app.processEvents()
+    assert len(sizes) == count + 1
+    assert sizes[-1] == preview._surface_size
+    assert sizes[-1][0] < sizes[-1][1]
+    preview.close()
+
+
 def test_home_page_clears_stale_preview_on_empty_frame(app, make_window):
     runtime, window = make_window()
     try:
@@ -1384,6 +1414,33 @@ def test_main_window_preview_uses_prescaled_display_image(
         assert sequence == runtime.state.preview()[2]
         assert max_width == 240
         assert scene_arg is scene
+        assert (
+            runtime.state.preview_target()
+            == window.home_page.preview_widget._surface_size
+        )
+    finally:
+        window.close()
+
+
+def test_main_window_preview_falls_back_to_full_frame_without_display(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        full = np.zeros((60, 80, 3), dtype=np.uint8)
+        runtime.state.set_preview(full, 1.0)
+        calls: list[object] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append(image_arg)
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        window.select_page("preview")
+        calls.clear()
+        window._refresh_preview()
+        assert calls == [full]
     finally:
         window.close()
 

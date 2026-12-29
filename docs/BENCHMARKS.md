@@ -813,6 +813,36 @@ vary with CPU scheduling and are not treated as a regression gate, whereas
 active-page counts, hidden-timer state, lock counts, wake-up counts and the
 pipeline visibility flag are deterministic.
 
+A further preview-paint pass removes the GUI-thread smooth upscale. The
+Preview widget now reports its fitted paint rectangle through
+`PreviewWidget.surface_resized`; `SharedState.preview_target()` stores that hint
+for the tracking worker, and `_preview_display_size()` scales the display copy
+to the exact target rectangle while still honoring the `ui.preview_width` cap
+and preserving the source aspect ratio. The GUI therefore receives pixels at
+the size it will paint and performs a 1:1 blit rather than stretching a
+560 px-wide copy. The default `ui.preview_width` rises from 560 to 1280 px so
+normal window sizes keep native detail, while smaller source frames are left
+for Qt's smooth transform instead of being upscaled in the pipeline.
+
+`scripts/benchmark_ui.py` now feeds a real 1280×720 frame through
+`TrackingWorker._render_preview()` and the shown offscreen `MainWindow`,
+then renders the actual Preview widget. Five paired runs against the previous
+commit on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Preview paint rectangle in the default offscreen window | 1113×626 | 1113×626 |
+| Pre-scaled display copy published by the pipeline | 560×315 | **1113×626** |
+| Display copy exactly matches the painted surface | no | **yes** |
+| Preview widget paint time per frame (5-run median) | 1.865 ms | **0.573 ms** |
+
+The median preview paint fell by 69% (about 3.3× faster). The script's
+deterministic `preview_display_matches_surface`,
+`preview_display_width`/`preview_display_height` and
+`preview_surface_width`/`preview_surface_height` metrics capture the exact-blit
+behaviour; `preview_paint_us` is informational timing and varies with CPU
+scheduling like the other wall-clock values.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

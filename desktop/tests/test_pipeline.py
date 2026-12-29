@@ -22,6 +22,7 @@ from openvrcardboard.pipeline import (
     FusionWorker,
     TrackingWorker,
     _InferenceWorker,
+    _preview_display_size,
     _PreviewJob,
     _resize_for_inference,
     gpu_artifact_rates,
@@ -526,6 +527,77 @@ def test_tracking_preview_publishes_downscaled_mirrored_display_image():
         assert display[0, 2, 0] < 70
     finally:
         worker.stop()
+
+
+@pytest.mark.parametrize(
+    ("image_size", "preview_width", "target", "expected"),
+    [
+        ((1280, 720), 560, None, (560, 315)),
+        ((1280, 720), 1280, None, (0, 0)),
+        ((1280, 720), 1280, (1000, 562), (1000, 562)),
+        ((1280, 720), 240, (1000, 562), (240, 135)),
+        ((1280, 720), 0, (800, 450), (800, 450)),
+        ((640, 360), 1280, (1000, 562), (0, 0)),
+        ((1280, 720), 1280, (1280, 720), (0, 0)),
+        ((1280, 720), 1280, (1000, 900), (1000, 562)),
+        ((1280, 720), 1280, (None, 562), (0, 0)),
+        ((0, 720), 560, (1000, 562), (0, 0)),
+    ],
+)
+def test_preview_display_size_uses_surface_hint_without_upscaling(
+    image_size, preview_width, target, expected
+):
+    width, height = image_size
+    assert _preview_display_size(width, height, preview_width, target) == expected
+
+
+def test_tracking_preview_scales_to_reported_widget_surface():
+    image = np.zeros((72, 128, 3), dtype=np.uint8)
+    frame_model = CameraModel.estimate(128, 72, 60.0)
+    config = AppConfig()
+    config.ui.preview_width = 96
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    state.set_preview_target(80, 45)
+    worker = TrackingWorker(
+        state,
+        config,
+        frame_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(
+            CameraFrame(
+                image=image,
+                timestamp=1.0,
+                sequence=1,
+                width=128,
+                height=72,
+                source="webcam",
+            )
+        ),
+    )
+    job = _PreviewJob(
+        image=image,
+        timestamp=1.0,
+        model=frame_model,
+        detections={},
+        hands={},
+        body=None,
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    assert sequence == 1
+    assert preview is not None and preview.shape == image.shape
+    assert display is not None and display.shape == (45, 80, 3)
+
+    # The surface hint still obeys the configured preview width cap.
+    state.set_preview_target(120, 68)
+    worker._render_preview(job)
+    _, display, _, _, sequence = state.preview_bundle()
+    assert sequence == 2
+    assert display is not None and display.shape == (54, 96, 3)
 
 
 def test_tracking_preview_skips_rendering_while_hidden():

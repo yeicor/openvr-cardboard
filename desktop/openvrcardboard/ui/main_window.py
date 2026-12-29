@@ -393,6 +393,9 @@ class MainWindow(QMainWindow):
 
         self.diagnostics_page.video_toggle_requested.connect(self._toggle_video)
         self.diagnostics_page.copy_requested.connect(self._copy_diagnostics)
+        self.home_page.preview_surface_resized.connect(
+            self._preview_surface_resized
+        )
 
     def _build_menu(self) -> None:
         menu = QMenu(self)
@@ -1356,6 +1359,11 @@ class MainWindow(QMainWindow):
             return
         self._refresh_preview()
 
+    def _preview_surface_resized(self, width: int, height: int) -> None:
+        setter = getattr(self.runtime.state, "set_preview_target", None)
+        if callable(setter):
+            setter(width, height)
+
     def _refresh_preview(self) -> None:
         if self._closing or self.pages.currentWidget() is not self.home_page:
             return
@@ -1369,11 +1377,14 @@ class MainWindow(QMainWindow):
         )
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
-            max_width = int(getattr(ui_config, "preview_width", 560) or 0)
+            max_width = int(getattr(ui_config, "preview_width", 1280) or 0)
         except (TypeError, ValueError, OverflowError):
             max_width = 0
+        # States published by external callers may omit the pre-scaled display
+        # copy; fall back to the full frame instead of blanking the preview.
+        surface = display_image if display_image is not None else image
         self.home_page.update_preview(
-            display_image,
+            surface,
             sequence,
             max_width=max_width or None,
             scene=scene if image is not None else None,

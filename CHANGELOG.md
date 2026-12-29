@@ -34,6 +34,14 @@ follows semantic versioning for the desktop package and the release tags.
   identity to skip redundant Qt state changes between vector ops. A paired
   nine-run median overlay repaint improved from 1.980 ms to 1.915 ms (~3%) with
   byte-identical rendered output.
+- Preview frames are now scaled off the GUI thread to the exact rectangle the
+  Preview widget will paint, capped by `ui.preview_width` (default raised from
+  560 to 1280 px), then drawn as a 1:1 blit instead of smooth-upscaling a
+  560 px copy. On the default benchmark surface (1113×626), the pipeline
+  display copy changed from 560×315 (not matching) to 1113×626 (exact match)
+  and the five-run median preview paint time fell from 1.865 ms to 0.573 ms
+  (~69% faster). Small source frames are still smooth-scaled by Qt rather than
+  upscaled off-thread.
 
 ## [1.2.3] - 2026-12-28
 

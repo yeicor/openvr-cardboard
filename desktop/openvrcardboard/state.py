@@ -81,6 +81,7 @@ class SharedState:
         self._preview: Optional[np.ndarray] = None
         self._preview_display: Optional[np.ndarray] = None
         self._preview_scene = None
+        self._preview_target: Optional[tuple[int, int]] = None
         self._preview_time = 0.0
         self._preview_sequence = 0
         self._preview_listeners: list[Callable[[], None]] = []
@@ -370,6 +371,32 @@ class SharedState:
         """
         with self._lock:
             return self._preview_display, self._preview_sequence
+
+    def set_preview_target(
+        self, width: Optional[int], height: Optional[int] = None
+    ) -> None:
+        """Record the Preview widget's drawable pixel size.
+
+        The tracking preview worker scales the display copy to this exact
+        size off the GUI thread, so painting the frame is a 1:1 blit instead
+        of a smooth up/downscale on the GUI thread. Invalid sizes clear the
+        hint and fall back to the configured preview width.
+        """
+        target: Optional[tuple[int, int]] = None
+        try:
+            target_width = int(width) if width is not None else 0
+            target_height = int(height) if height is not None else 0
+        except (TypeError, ValueError, OverflowError):
+            target_width = target_height = 0
+        if target_width > 0 and target_height > 0:
+            target = (target_width, target_height)
+        with self._lock:
+            self._preview_target = target
+
+    def preview_target(self) -> Optional[tuple[int, int]]:
+        """Return the last preview widget size reported by the UI, if any."""
+        with self._lock:
+            return self._preview_target
 
     def preview_scene(self):
         """Return ``(scene, sequence)`` for the published preview frame."""

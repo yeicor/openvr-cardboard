@@ -404,7 +404,7 @@ class OpenXRConfig:
 
 @dataclass
 class UIConfig:
-    preview_width: int = 560
+    preview_width: int = 1280
     preview_fps: int = 30
     dark_theme: bool = True
     start_tracking_on_launch: bool = True

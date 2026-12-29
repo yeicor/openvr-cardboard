@@ -793,7 +793,7 @@ Configuration validation warns and disables discovery if
 | | `manage_service true`, `view_width 2400`, `view_height 1080`, `ipd_m 0.063` | Start/stop the bundled `monado-service` with the app |
 | `gamepad` | `enabled true`, `left_index 0`, `right_index 1` | Pad assignment |
 | | `deadzone 0.12`, `trigger_threshold 0.5`, `rumble true` | Input shaping |
-| `ui` | `start_tracking_on_launch true`, `preview_fps 30`, `preview_width 560` | Window behaviour |
+| `ui` | `start_tracking_on_launch true`, `preview_fps 30`, `preview_width 1280` | Window behaviour |
 
 The board-to-object transform is configured per board, for example:
 

@@ -30,6 +30,7 @@ from PySide6.QtCore import QRectF  # noqa: E402
 from PySide6.QtGui import QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from openvrcardboard.calibration import CameraModel  # noqa: E402
 from openvrcardboard.config import AppConfig  # noqa: E402
 from openvrcardboard.overlay import (  # noqa: E402
     CircleOp,
@@ -39,10 +40,15 @@ from openvrcardboard.overlay import (  # noqa: E402
     RectOp,
     TextOp,
 )
+from openvrcardboard.pipeline import (  # noqa: E402
+    TrackingWorker,
+    _PreviewJob,
+)
 from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
 from openvrcardboard.ui import theme  # noqa: E402
+from openvrcardboard.ui.components import _fit_rect  # noqa: E402
 from openvrcardboard.ui.main_window import MainWindow  # noqa: E402
 from openvrcardboard.ui.overlay_painter import paint_overlay_scene  # noqa: E402
 
@@ -135,6 +141,38 @@ def _measure_overlay_paint_us(iterations: int) -> float:
     return (time.perf_counter() - started) / max(1, iterations) * 1e6
 
 
+def _preview_image() -> np.ndarray:
+    height, width = 720, 1280
+    y, x = np.mgrid[0:height, 0:width]
+    return np.ascontiguousarray(
+        np.stack(
+            [
+                (x * 255 // width).astype(np.uint8),
+                (y * 255 // height).astype(np.uint8),
+                ((x + y) * 255 // (width + height)).astype(np.uint8),
+            ],
+            axis=2,
+        )
+    )
+
+
+def _measure_preview_paint_us(widget, iterations: int) -> float:
+    canvas = QImage(
+        widget._image.size(),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+
+    def paint() -> None:
+        widget._image.render(canvas)
+
+    for _ in range(10):
+        paint()
+    started = time.perf_counter()
+    for _ in range(max(1, iterations)):
+        paint()
+    return (time.perf_counter() - started) / max(1, iterations) * 1e6
+
+
 def measure(iterations: int, timer_seconds: float) -> dict:
     app = QApplication.instance() or QApplication([])
     theme.apply_theme(app, True)
@@ -158,6 +196,59 @@ def measure(iterations: int, timer_seconds: float) -> dict:
             app.processEvents()
             for _ in range(50):
                 window._refresh_preview()
+
+            # Feed two real preview publications through the pipeline.  The
+            # first lets the Preview widget report its paint rectangle; the
+            # second shows whether the pipeline scales the display copy to
+            # that exact rectangle so the widget can blit 1:1.
+            preview_widget = window.home_page.preview_widget
+            frame_model = CameraModel.estimate(1280, 720, 60.0)
+            worker = TrackingWorker(
+                runtime.state,
+                config,
+                frame_model,
+                [0.0, 1.5, -1.5],
+                [0.0, 1.0, 0.0, 0.0],
+                camera=object(),
+            )
+            preview_image = _preview_image()
+            job = _PreviewJob(
+                image=preview_image,
+                timestamp=1.0,
+                model=frame_model,
+                detections={},
+                hands={},
+                body=None,
+            )
+            worker._render_preview(job)
+            window._refresh_preview()
+            app.processEvents()
+            worker._render_preview(job)
+            window._refresh_preview()
+            app.processEvents()
+            display, _ = runtime.state.preview_display()
+            display_shape = (
+                (int(display.shape[0]), int(display.shape[1]))
+                if display is not None
+                else (0, 0)
+            )
+            canvas_size = preview_widget._image.size()
+            surface = _fit_rect(
+                1280,
+                720,
+                canvas_size.width(),
+                canvas_size.height(),
+            )
+            surface_height = int(surface.height())
+            surface_width = int(surface.width())
+            display_matches_surface = display_shape == (
+                surface_height,
+                surface_width,
+            )
+            preview_paint_us = _measure_preview_paint_us(
+                preview_widget,
+                min(max(1, iterations), 300),
+            )
 
             real_lock = runtime.state._lock
             counter = _CountingLock(real_lock)
@@ -293,6 +384,12 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 "off_page_publications": publications,
                 "overlay_paint_us": round(overlay_paint_us, 2),
                 "status_refresh_us": round(refresh_us, 2),
+                "preview_surface_width": surface_width,
+                "preview_surface_height": surface_height,
+                "preview_display_height": display_shape[0],
+                "preview_display_width": display_shape[1],
+                "preview_display_matches_surface": display_matches_surface,
+                "preview_paint_us": round(preview_paint_us, 2),
             }
         finally:
             window.close()
