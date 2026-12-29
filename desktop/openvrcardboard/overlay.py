@@ -138,18 +138,24 @@ def put_text(
     font_scale: float,
     thickness: int = 1,
     style: OverlayStyle | None = None,
+    size: tuple[int, int, int] | None = None,
 ) -> tuple[int, int]:
     """Draw left-baseline text, clamped inside ``frame``.
 
     Returns the final baseline position so callers can lay out subsequent
-    lines relative to the glyph box rather than the requested anchor.
+    lines relative to the glyph box rather than the requested anchor.  ``size``
+    may supply previously measured ``(width, height, baseline)`` metrics so
+    callers that already laid out the text do not measure it again.
     """
     if style is None:
         style = OverlayStyle.for_frame(frame)
     font = getattr(cv2, "FONT_HERSHEY_SIMPLEX", 0)
     line_type = getattr(cv2, "LINE_AA", 16)
     x, y = float(origin[0]), float(origin[1])
-    width, height, baseline = text_size(cv2, text, font_scale, thickness)
+    if size is None:
+        width, height, baseline = text_size(cv2, text, font_scale, thickness)
+    else:
+        width, height, baseline = size
     margin = max(1, style.px(1))
     max_x = max(margin, style.width - width - margin)
     min_y = min(style.height - margin, height + margin)
@@ -157,6 +163,20 @@ def put_text(
     x = min(max(margin, x), max_x)
     y = min(max(min_y, y), max_y)
     ix, iy = int(round(x)), int(round(y))
+    if isinstance(cv2, SceneCv2):
+        # Recording only needs the already measured width; skip a second
+        # text_size lookup and the generic putText compatibility call.
+        cv2.scene.ops.append(
+            TextOp(
+                str(text),
+                (float(ix), float(iy)),
+                float(font_scale),
+                _color(color),
+                int(thickness),
+                int(width),
+            )
+        )
+        return ix, iy
     cv2.putText(
         frame,
         text,
@@ -284,6 +304,7 @@ class LabelLayout:
         *,
         now: float | None = None,
         gap: float | None = None,
+        sizes: list[tuple[int, int, int]] | None = None,
     ) -> list[tuple[int, int]]:
         """Place a group of text rows sharing one left edge and return origins.
 
@@ -309,11 +330,11 @@ class LabelLayout:
         spacing = (
             max(pad, float(style.px(4))) if gap is None else max(0.0, float(gap))
         )
-        sizes: list[tuple[int, int, int]] = []
-        for line in lines:
-            sizes.append(
+        if sizes is None:
+            sizes = [
                 text_size(cv2, line.text, line.font_scale, line.thickness)
-            )
+                for line in lines
+            ]
         box_width = max(size[0] for size in sizes)
         box_top = min(
             line.dy - size[1] for line, size in zip(lines, sizes)
@@ -367,18 +388,12 @@ class LabelLayout:
         base_left = min(max(margin, smooth_x), max_left)
         base_top = min(max(margin, smooth_y + box_top), max_top)
 
-        switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
-            float(box_width), 260.0 * max(0.25, float(style.scale))
-        )
         previous_x, previous_y = previous_offset
         occupied = self._occupied
-        padded_occupied = [
-            (occ_left - pad, occ_top - pad, occ_right + pad, occ_bottom + pad)
-            for occ_left, occ_top, occ_right, occ_bottom in occupied
-        ]
         # Evaluate the retained slot first.  Most labels keep offset (0, 0)
         # without overlapping anything; accepting that slot immediately avoids
-        # building the full ring-candidate list and running the search loop.
+        # padding every occupied rectangle, computing the switch penalty,
+        # building the ring-candidate list and running the search loop.
         left = base_left + previous_x
         if left < margin:
             left = margin
@@ -392,7 +407,11 @@ class LabelLayout:
         right = left + box_width
         bottom = top + box_height
         overlap = 0.0
-        for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in padded_occupied:
+        for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in occupied:
+            occ_left_edge -= pad
+            occ_top_edge -= pad
+            occ_right_edge += pad
+            occ_bottom_edge += pad
             if right <= occ_left_edge or left >= occ_right_edge:
                 continue
             if bottom <= occ_top_edge or top >= occ_bottom_edge:
@@ -414,6 +433,13 @@ class LabelLayout:
         best_rect = (left, top, right, bottom)
 
         if best_score > 1e-6:
+            switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
+                float(box_width), 260.0 * max(0.25, float(style.scale))
+            )
+            padded_occupied = [
+                (occ_left - pad, occ_top - pad, occ_right + pad, occ_bottom + pad)
+                for occ_left, occ_top, occ_right, occ_bottom in occupied
+            ]
             horizontal = max(1.0, box_width + spacing)
             vertical = max(1.0, box_height + spacing)
             # Search a small neighbourhood around the smoothed anchor.

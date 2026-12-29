@@ -14,7 +14,7 @@ import math
 import threading
 from functools import lru_cache
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -156,9 +156,53 @@ def paint_overlay_scene(
     state.brush = _NO_BRUSH
     painter.setBrush(_NO_BRUSH)
 
-    for op in scene.ops:
-        if isinstance(op, LineOp):
-            _paint_line(
+    ops = scene.ops
+    index = 0
+    op_count = len(ops)
+    while index < op_count:
+        op = ops[index]
+        if isinstance(op, PolylineOp):
+            width = (
+                max(1.0, float(op.thickness) * scale)
+                if len(op.points) >= 2
+                else 0.0
+            )
+            if width > 1.0:
+                # Consecutive thick polylines sharing one colour and width are
+                # common for marker quads and board outlines.  Draw all their
+                # flat-capped segments in one QPainter call, then their round
+                # join discs with one pen/brush switch instead of switching
+                # the painter state for every quad.  Same-colour overlap is
+                # order-independent, so the pixels stay identical.
+                end = index + 1
+                while end < op_count:
+                    next_op = ops[end]
+                    if not isinstance(next_op, PolylineOp) or len(next_op.points) < 2:
+                        break
+                    if next_op.color != op.color:
+                        break
+                    if max(1.0, float(next_op.thickness) * scale) != width:
+                        break
+                    end += 1
+                if end - index > 1:
+                    _paint_thick_polylines(
+                        painter,
+                        state,
+                        ops,
+                        index,
+                        end,
+                        op.color,
+                        width,
+                        left,
+                        top,
+                        sx,
+                        sy,
+                        source_width,
+                        mirrored,
+                    )
+                    index = end
+                    continue
+            _paint_polyline(
                 painter,
                 state,
                 op,
@@ -170,8 +214,38 @@ def paint_overlay_scene(
                 mirrored,
                 scale,
             )
-        elif isinstance(op, PolylineOp):
-            _paint_polyline(
+        elif isinstance(op, LineOp):
+            if not op.arrow:
+                width = max(1.0, float(op.thickness) * scale)
+                end = index + 1
+                while end < op_count:
+                    next_op = ops[end]
+                    if not isinstance(next_op, LineOp) or next_op.arrow:
+                        break
+                    if next_op.color != op.color:
+                        break
+                    if max(1.0, float(next_op.thickness) * scale) != width:
+                        break
+                    end += 1
+                if end - index > 1:
+                    _paint_lines(
+                        painter,
+                        state,
+                        ops,
+                        index,
+                        end,
+                        op.color,
+                        width,
+                        left,
+                        top,
+                        sx,
+                        sy,
+                        source_width,
+                        mirrored,
+                    )
+                    index = end
+                    continue
+            _paint_line(
                 painter,
                 state,
                 op,
@@ -222,6 +296,7 @@ def paint_overlay_scene(
                 mirrored,
                 font_family,
             )
+        index += 1
 
     painter.restore()
 
@@ -239,6 +314,53 @@ class _PainterState:
         self.pen = None
         self.brush = None
         self.font = None
+
+
+def _paint_lines(
+    painter: QPainter,
+    state: _PainterState,
+    ops,
+    start: int,
+    end: int,
+    color: tuple[int, int, int],
+    width: float,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
+) -> None:
+    """Draw a run of same-colour plain lines in one QPainter call."""
+    pen = _pen(color, width)
+    if state.pen is not pen:
+        painter.setPen(pen)
+        state.pen = pen
+    if state.brush is not _NO_BRUSH:
+        painter.setBrush(_NO_BRUSH)
+        state.brush = _NO_BRUSH
+    if mirrored:
+        flip = source_width - 1.0
+        lines = [
+            QLineF(
+                left + (flip - op.start[0]) * sx,
+                top + op.start[1] * sy,
+                left + (flip - op.end[0]) * sx,
+                top + op.end[1] * sy,
+            )
+            for op in ops[start:end]
+        ]
+    else:
+        lines = [
+            QLineF(
+                left + op.start[0] * sx,
+                top + op.start[1] * sy,
+                left + op.end[0] * sx,
+                top + op.end[1] * sy,
+            )
+            for op in ops[start:end]
+        ]
+    painter.drawLines(lines)
 
 
 def _paint_line(
@@ -286,6 +408,99 @@ def _paint_line(
             end.y() - tip * math.sin(angle + offset),
         )
         painter.drawLine(end, barb)
+
+
+def _paint_thick_polylines(
+    painter: QPainter,
+    state: _PainterState,
+    ops,
+    start: int,
+    end: int,
+    color: tuple[int, int, int],
+    width: float,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
+) -> None:
+    pen = _flat_pen(color, width)
+    if state.pen is not pen:
+        painter.setPen(pen)
+        state.pen = pen
+    if state.brush is not _NO_BRUSH:
+        painter.setBrush(_NO_BRUSH)
+        state.brush = _NO_BRUSH
+    line_points: list[QPointF] = []
+    append_line = line_points.append
+    join_points: list[QPointF] = []
+    flip = source_width - 1.0 if mirrored else 0.0
+    half_width = width * 0.5
+    for index in range(start, end):
+        op = ops[index]
+        if mirrored:
+            points = [
+                QPointF(left + (flip - point[0]) * sx, top + point[1] * sy)
+                for point in op.points
+            ]
+        else:
+            points = [
+                QPointF(left + point[0] * sx, top + point[1] * sy)
+                for point in op.points
+            ]
+        count = len(points)
+        if op.closed and count == 4:
+            line_points.extend(
+                (
+                    points[0],
+                    points[1],
+                    points[1],
+                    points[2],
+                    points[2],
+                    points[3],
+                    points[3],
+                    points[0],
+                )
+            )
+            join_points.extend(points)
+            continue
+        for point_index in range(count - 1):
+            append_line(points[point_index])
+            append_line(points[point_index + 1])
+        if op.closed:
+            append_line(points[count - 1])
+            append_line(points[0])
+            join_points.extend(points)
+        else:
+            join_points.extend(points[1:-1])
+            for anchor, neighbor in (
+                (points[0], points[1]),
+                (points[-1], points[-2]),
+            ):
+                dx = anchor.x() - neighbor.x()
+                dy = anchor.y() - neighbor.y()
+                length = math.hypot(dx, dy)
+                if length > 0.0:
+                    extension = QPointF(
+                        anchor.x() + dx / length * half_width,
+                        anchor.y() + dy / length * half_width,
+                    )
+                    append_line(anchor)
+                    append_line(extension)
+    if line_points:
+        painter.drawLines(line_points)
+    if not join_points:
+        return
+    painter.setPen(_NO_PEN)
+    state.pen = _NO_PEN
+    brush = _qcolor(color)
+    if state.brush is not brush:
+        painter.setBrush(brush)
+        state.brush = brush
+    radius = width * 0.5
+    for point in join_points:
+        painter.drawEllipse(point, radius, radius)
 
 
 def _paint_polyline(

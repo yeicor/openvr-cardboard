@@ -30,12 +30,21 @@ from openvrcardboard.markers import (
     STRONG_DIFF_POSITION_M,
     BoardTracker,
 )
-from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize, to_matrix
+from openvrcardboard.mathutil import (
+    IDENTITY,
+    from_axis_angle,
+    multiply,
+    normalize,
+    rotate,
+    to_matrix,
+)
 from openvrcardboard.overlay import (
     LabelLayout,
     LabelLine,
     MirroredTextCv2,
+    OverlayScene,
     OverlayStyle,
+    SceneCv2,
     overlay_scale,
     put_text,
     text_size,
@@ -478,6 +487,89 @@ def test_draw_reuses_the_reserved_legend_layout(monkeypatch):
     recorder = _recording_draw(tracker, frame, detections, previews, marker_devices)
     assert calls == 1
     assert "RAW current detection" in _texts(recorder)
+
+
+def test_scene_legend_recording_cache_reuses_ops_per_style_and_horizon():
+    _scene, tracker, _boards, _config, _marker_devices = _setup()
+    style = OverlayStyle(1.0, 1280, 720)
+    first_scene = OverlayScene(1280, 720)
+    tracker._draw_legend(SceneCv2(first_scene, cv2), None, 35.0, style=style)
+    second_scene = OverlayScene(1280, 720)
+    tracker._draw_legend(SceneCv2(second_scene, cv2), None, 35.0, style=style)
+    assert first_scene.ops
+    assert first_scene.ops == second_scene.ops
+    assert any(
+        "DRIVER smooth+predict +35 ms" in op.text
+        for op in first_scene.ops
+        if hasattr(op, "text")
+    )
+
+    other_scene = OverlayScene(1280, 720)
+    tracker._draw_legend(SceneCv2(other_scene, cv2), None, 70.0, style=style)
+    assert other_scene.ops != first_scene.ops
+    assert any(
+        "DRIVER smooth+predict +70 ms" in op.text
+        for op in other_scene.ops
+        if hasattr(op, "text")
+    )
+
+
+def test_put_text_scene_fast_path_matches_scene_cv2_put_text():
+    style = OverlayStyle(1.0, 320, 240)
+    text = "near the edge of the frame"
+    scale = 0.72
+    thickness = 2
+    color = (255, 220, 0)
+    metrics = text_size(cv2, text, scale, thickness)
+    for origin in ((4.0, 30.0), (310.0, 235.0), (100.0, 80.0)):
+        fast_scene = OverlayScene(320, 240)
+        recorder = SceneCv2(fast_scene, cv2)
+        returned = put_text(
+            recorder,
+            None,
+            text,
+            origin,
+            color,
+            font_scale=scale,
+            thickness=thickness,
+            style=style,
+            size=metrics,
+        )
+        measured_scene = OverlayScene(320, 240)
+        measured = put_text(
+            SceneCv2(measured_scene, cv2),
+            None,
+            text,
+            origin,
+            color,
+            font_scale=scale,
+            thickness=thickness,
+            style=style,
+        )
+        assert returned == measured
+        assert fast_scene.ops == measured_scene.ops
+
+        reference_scene = OverlayScene(320, 240)
+        reference = SceneCv2(reference_scene, cv2)
+        width, height, baseline = metrics
+        margin = max(1, style.px(1))
+        x = min(max(margin, origin[0]), max(margin, style.width - width - margin))
+        min_y = min(style.height - margin, height + margin)
+        y = min(
+            max(min_y, origin[1]),
+            max(min_y, style.height - baseline - margin),
+        )
+        reference.putText(
+            None,
+            text,
+            (int(round(x)), int(round(y))),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            float(scale),
+            color,
+            int(thickness),
+            cv2.LINE_AA,
+        )
+        assert fast_scene.ops == reference_scene.ops
 
 
 class _TextMetrics:
@@ -1131,6 +1223,78 @@ def test_label_layout_matches_unpruned_reference_placements():
                     gap=gap,
                 )
                 assert actual == expected
+
+
+def test_place_block_accepts_precomputed_text_metrics():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 800, 600)
+    lines = (
+        LabelLine("HMD TRACKING n=5 err=0.3px conf=0.95", 0.78, 2, (255, 240, 180)),
+        LabelLine("d=1.50m sp=1.2mm sq=50deg", 0.72, 2, (220, 220, 220), 25.0),
+    )
+    default_layout = LabelLayout()
+    sized_layout = LabelLayout()
+    for layout in (default_layout, sized_layout):
+        layout.begin_frame(1.0, 800, 600)
+        layout.reserve(2.0, 2.0, 260.0, 80.0)
+    sizes = [text_size(metrics, line.text, line.font_scale, line.thickness) for line in lines]
+    expected = default_layout.place_block(
+        ("board", "hmd"), (300.0, 300.0), lines, metrics, style, now=1.0
+    )
+    actual = sized_layout.place_block(
+        ("board", "hmd"),
+        (300.0, 300.0),
+        lines,
+        metrics,
+        style,
+        now=1.0,
+        sizes=sizes,
+    )
+    assert actual == expected
+
+
+def test_project_board_debug_pinhole_matches_numpy_reference():
+    scene, tracker, _boards, _config, _marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = sorted(
+        tracker.detect(frame, timestamp=0.0).values(), key=lambda d: d.marker_id
+    )
+    detection = detections[0]
+    board = tracker.boards[detection.board]
+    model = CameraModel(1280, 720, 900.0, 910.0, 640.0, 360.0)
+    position = np.asarray(detection.raw_position, dtype=np.float64)
+    rotation = normalize(np.asarray(detection.raw_rotation, dtype=np.float64))
+    expected_outline = tracker._project_board_outline(board, position, rotation, model)
+    assert expected_outline.any()
+    matrix = to_matrix(multiply(rotation, board.object_quaternion))
+    origin = position + rotate(rotation, board.object_offset)
+    axis_points = tracker._axis_points[board.name] @ matrix.T + origin
+    expected_axes = tracker._project_play_points(axis_points, model)
+    assert expected_axes is not None
+    extra_point = origin + matrix @ np.array([0.02, 0.03, 0.0])
+    expected_extra = tracker._project_play_points(extra_point.reshape(1, 3), model)
+    assert expected_extra is not None
+
+    outline, triads, extras = tracker._project_board_debug(
+        board,
+        (position, rotation),
+        [(position, rotation), (position, rotation)],
+        [None, extra_point],
+        model,
+    )
+    assert np.allclose(outline, expected_outline, rtol=0.0, atol=1e-9)
+    expected_triad = [
+        (int(round(float(point[0]))), int(round(float(point[1]))))
+        for point in expected_axes
+    ]
+    assert triads == [expected_triad, expected_triad]
+    assert extras == [
+        None,
+        (
+            int(round(float(expected_extra[0, 0]))),
+            int(round(float(expected_extra[0, 1]))),
+        ),
+    ]
 
 
 def test_pose_axis_projection_matches_numpy_reference():

@@ -7,6 +7,25 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Further overlay hot-path work keeps recorded geometry and rendered pixels
+  intact while removing per-frame bookkeeping and Qt draw-call overhead. Marker
+  drawing now inlines the common pinhole projection, uses scalar quaternion
+  angles and rotation tuples, shares precomputed label text metrics between
+  placement and recording, appends `TextOp` directly, and caches legend layout
+  and recorded legend ops; `LabelLayout.place_block` defers switch-penalty and
+  padded-rectangle allocation until the fallback search. The native painter
+  batches consecutive same-colour plain lines into one `drawLines` call and
+  groups consecutive thick polylines into one segment batch plus shared join
+  discs. Seven paired runs of `scripts/benchmark_ui.py` lowered overlay repaint
+  from 1.034 ms to 0.914 ms (~12% faster), preview worker vector bake from
+  1.069 ms to 0.967 ms (~10% faster), and GUI vector paint from 1.468 ms to
+  1.353 ms (~8% faster), while the pre-baked blit stayed at 0.368 ms. Seven
+  interleaved marker-benchmark runs lowered annotation drawing with three
+  boards and driver previews from 418 µs to 326 µs (~22% faster) and the full
+  preview worker render from 2.371 ms to 2.325 ms (~2% faster). New tests
+  cover line and thick-polyline batching against individual ops, legend cache
+  reuse, the `put_text` recording fast path, precomputed label metrics, and
+  pinhole debug projection against a NumPy reference.
 - Preview overlay text now reuses per-thread cached `QStaticText` layouts
   positioned from cached font ascents, avoiding repeated glyph shaping on
   30 Hz repaints while preserving baseline `drawText` pixels for plain,

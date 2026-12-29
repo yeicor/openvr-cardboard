@@ -1049,6 +1049,37 @@ reference (including mirrored, scaled and fractional-origin text with
 markup-like characters) and verify concurrent overlay bakes match the
 single-threaded result.
 
+A follow-up overlay pass trims the remaining recording and placement
+bookkeeping while batching native painter strokes. The legend's layout and
+recorded ops are cached per resolution and prediction horizon, label rows are
+measured once and shared between placement and recording, `LabelLayout.place_block`
+only allocates its switch penalty and padded obstacle list when the retained
+slot collides, and marker drawing inlines pinhole projection with scalar
+quaternion math. In `paint_overlay_scene()`, consecutive plain lines with one
+colour and width are drawn with a single `drawLines` call, and consecutive
+thick polylines share one segment batch and join-disc pass instead of switching
+painter state per shape. Seven paired runs of `scripts/benchmark_ui.py` on the
+same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Overlay repaint, representative 57-op scene at 1120×630 (median) | 1.034 ms | **0.914 ms** |
+| Preview worker vector bake into BGRA surface (median) | 1.069 ms | **0.967 ms** |
+| GUI preview vector paint with overlays (median) | 1.468 ms | **1.353 ms** |
+| Pre-baked GUI blit path, no vector repaint (median, context) | 0.369 ms | **0.368 ms** |
+
+Overlay repaint is about 12% faster, preview worker vector bake about 10% faster
+and GUI vector paint about 8% faster; the pre-baked blit path is unchanged as
+expected because it skips vector painting. In a separate seven-run interleaved
+marker benchmark, annotation drawing with three boards plus driver previews
+fell from 418 µs to 326 µs (~22% faster), and the full preview worker render
+including scaling and bake fell from 2.371 ms to 2.325 ms (~2% faster).
+Recorded vector scenes remain identical apart from timestamp-dependent label
+text, and batching tests compare line and thick-polyline batches pixel-for-pixel
+against drawing each op individually in mirrored and unmirrored scenes. Other
+new tests cover legend cache reuse, the direct `TextOp` path, precomputed
+label metrics and pinhole debug projection parity.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

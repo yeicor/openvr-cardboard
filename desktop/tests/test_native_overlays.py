@@ -260,6 +260,72 @@ def test_fast_thick_polyline_keeps_round_joins_and_square_caps(app):
     assert not _is_blue(rendered, 331, 69)
 
 
+def test_native_line_batching_matches_individual_lines(app):
+    red = (0, 0, 255)
+    green = (0, 255, 0)
+    ops = [
+        LineOp((10.0, 12.0), (60.0, 12.0), red, 2),
+        LineOp((10.0, 22.0), (60.0, 22.0), red, 2),
+        LineOp((10.0, 32.0), (60.0, 32.0), red, 2),
+        LineOp((10.0, 42.0), (50.0, 42.0), green, 2),
+        LineOp((10.0, 52.0), (50.0, 52.0), green, 2, arrow=True, tip_length=0.2),
+        LineOp((10.0, 62.0), (50.0, 62.0), green, 2),
+    ]
+    for mirrored in (False, True):
+        scene = OverlayScene(80, 80, mirrored=mirrored, ops=ops)
+        rendered = _render_scene(scene, 320, 320)
+        reference = QImage(320, 320, QImage.Format.Format_RGB32)
+        reference.fill(QColor(0, 0, 0))
+        painter = QPainter(reference)
+        for op in ops:
+            paint_overlay_scene(
+                painter,
+                OverlayScene(80, 80, mirrored=mirrored, ops=[op]),
+                QRectF(0, 0, 320, 320),
+            )
+        painter.end()
+        got = _image_pixels(rendered)
+        assert np.array_equal(got, _image_pixels(reference))
+
+
+def test_native_thick_polyline_batching_matches_individual_shapes(app):
+    blue = (255, 0, 0)
+    ops = [
+        PolylineOp(
+            ((10.0, 10.0), (40.0, 12.0), (38.0, 42.0), (8.0, 40.0)),
+            blue,
+            3,
+            True,
+        ),
+        PolylineOp(
+            ((50.0, 10.0), (80.0, 14.0), (76.0, 44.0), (46.0, 40.0)),
+            blue,
+            3,
+            True,
+        ),
+        PolylineOp(
+            ((20.0, 50.0), (60.0, 55.0), (72.0, 76.0)),
+            blue,
+            3,
+            False,
+        ),
+    ]
+    for mirrored in (False, True):
+        scene = OverlayScene(90, 90, mirrored=mirrored, ops=ops)
+        rendered = _render_scene(scene, 360, 360)
+        reference = QImage(360, 360, QImage.Format.Format_RGB32)
+        reference.fill(QColor(0, 0, 0))
+        painter = QPainter(reference)
+        for op in ops:
+            paint_overlay_scene(
+                painter,
+                OverlayScene(90, 90, mirrored=mirrored, ops=[op]),
+                QRectF(0, 0, 360, 360),
+            )
+        painter.end()
+        assert np.array_equal(_image_pixels(rendered), _image_pixels(reference))
+
+
 def test_native_text_stays_upright_when_preview_is_mirrored(app):
     width = 240
     text = "DRIVER HMD +35ms"

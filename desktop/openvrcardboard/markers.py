@@ -48,14 +48,21 @@ from .calibration import CameraModel
 from .config import CUSTOM_DICTIONARY_3X3
 from .mathutil import (
     OPTICAL_TO_VIEW,
-    angle_between,
     conjugate,
     multiply,
     normalize,
     rotate,
     to_matrix,
 )
-from .overlay import LabelLayout, LabelLine, OverlayStyle, put_text, text_size
+from .overlay import (
+    LabelLayout,
+    LabelLine,
+    OverlayScene,
+    OverlayStyle,
+    SceneCv2,
+    put_text,
+    text_size,
+)
 from .protocol import DeviceId
 from .tracking_state import ObjectMeasurement, ObjectPose, TrackedObject, TrackingState
 
@@ -107,6 +114,23 @@ def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
         return (0.0, 0.0, 0.0, 1.0)
     inverse = 1.0 / length
     return (x * inverse, y * inverse, z * inverse, w * inverse)
+
+
+def _quaternion_angle_between(first, second) -> float:
+    """Return the absolute rotation angle between two quaternions.
+
+    Scalar arithmetic avoids building two normalized NumPy arrays and calling
+    ``np.dot`` for every board while matching ``angle_between`` semantics for
+    zero and non-finite inputs.
+    """
+    ax, ay, az, aw = _normalized_quaternion_tuple(first)
+    bx, by, bz, bw = _normalized_quaternion_tuple(second)
+    dot = ax * bx + ay * by + az * bz + aw * bw
+    if dot < 0.0:
+        dot = -dot
+    if dot > 1.0:
+        dot = 1.0
+    return 2.0 * math.acos(dot)
 
 
 def _rotation_matrix_from_quaternion(
@@ -401,6 +425,8 @@ class BoardTracker:
         self._last_previous_times: dict[str, float] = {}
         self._last_update_times: dict[str, float] = {}
         self._legend_cache: dict[tuple, np.ndarray] = {}
+        self._legend_layout_cache: dict[tuple, _LegendLayout] = {}
+        self._legend_recording_cache: dict[tuple, tuple] = {}
         self._label_layout = LabelLayout()
 
         self.objects: dict[int, TrackedObject] = {}
@@ -1084,7 +1110,7 @@ class BoardTracker:
     def _project_board_debug(
         self,
         board: BoardSpec,
-        outline_pose: tuple[np.ndarray, np.ndarray],
+        outline_pose: tuple[Any, Any],
         axis_poses,
         extra_points,
         model: CameraModel,
@@ -1305,48 +1331,7 @@ class BoardTracker:
             fy = float(projection_model.fy)
             cx = float(projection_model.cx)
             cy = float(projection_model.cy)
-
-            def transform(position, rotation):
-                rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
-                quaternion = (rx, ry, rz, rw)
-                r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
-                    _rotation_matrix_from_quaternion(
-                        rx, ry, rz, rw, board_quaternion
-                    )
-                )
-                offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
-                    quaternion, board_offset
-                )
-                return (
-                    float(position[0]) + offset_x,
-                    float(position[1]) + offset_y,
-                    float(position[2]) + offset_z,
-                    r00,
-                    r01,
-                    r02,
-                    r10,
-                    r11,
-                    r12,
-                    r20,
-                    r21,
-                    r22,
-                )
-
-            def project(wx, wy, wz):
-                vx = wx - cam_x
-                vy = wy - cam_y
-                vz = wz - cam_z
-                ox = vx * m00 + vy * m01 + vz * m02
-                oy = vx * m10 + vy * m11 + vz * m12
-                oz = vx * m20 + vy * m21 + vz * m22
-                if oz <= 1e-4:
-                    return None
-                inverse_depth = 1.0 / oz
-                u = fx * ox * inverse_depth + cx
-                v = fy * oy * inverse_depth + cy
-                if not (math.isfinite(u) and math.isfinite(v)):
-                    return None
-                return u, v
+            isfinite = math.isfinite
 
             def failed():
                 return (
@@ -1355,50 +1340,60 @@ class BoardTracker:
                     [None] * len(extra_points),
                 )
 
-            (
-                ox,
-                oy,
-                oz,
-                r00,
-                r01,
-                r02,
-                r10,
-                r11,
-                r12,
-                r20,
-                r21,
-                r22,
-            ) = transform(outline_pose[0], outline_pose[1])
-            last_position = outline_pose[0]
-            last_rotation = outline_pose[1]
+            position, rotation = outline_pose
+            rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+            quaternion = (rx, ry, rz, rw)
+            r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
+                _rotation_matrix_from_quaternion(
+                    rx, ry, rz, rw, board_quaternion
+                )
+            )
+            offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
+                quaternion, board_offset
+            )
+            ox = float(position[0]) + offset_x
+            oy = float(position[1]) + offset_y
+            oz = float(position[2]) + offset_z
+            last_position = position
+            last_rotation = rotation
+
             outline = np.empty((4, 2), dtype=np.float64)
             for row, (px, py, pz) in enumerate(outer_rows):
                 wx = r00 * px + r01 * py + r02 * pz + ox
                 wy = r10 * px + r11 * py + r12 * pz + oy
                 wz = r20 * px + r21 * py + r22 * pz + oz
-                point = project(wx, wy, wz)
-                if point is None:
+                vx = wx - cam_x
+                vy = wy - cam_y
+                vz = wz - cam_z
+                oxp = vx * m00 + vy * m01 + vz * m02
+                oyp = vx * m10 + vy * m11 + vz * m12
+                ozp = vx * m20 + vy * m21 + vz * m22
+                if ozp <= 1e-4:
                     return failed()
-                outline[row, 0] = point[0]
-                outline[row, 1] = point[1]
+                inverse_depth = 1.0 / ozp
+                u = fx * oxp * inverse_depth + cx
+                v = fy * oyp * inverse_depth + cy
+                if not (isfinite(u) and isfinite(v)):
+                    return failed()
+                outline[row, 0] = u
+                outline[row, 1] = v
 
             triads: list[Optional[list[tuple[int, int]]]] = []
             for position, rotation in axis_poses:
                 if position is not last_position or rotation is not last_rotation:
-                    (
-                        ox,
-                        oy,
-                        oz,
-                        r00,
-                        r01,
-                        r02,
-                        r10,
-                        r11,
-                        r12,
-                        r20,
-                        r21,
-                        r22,
-                    ) = transform(position, rotation)
+                    rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+                    quaternion = (rx, ry, rz, rw)
+                    r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
+                        _rotation_matrix_from_quaternion(
+                            rx, ry, rz, rw, board_quaternion
+                        )
+                    )
+                    offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
+                        quaternion, board_offset
+                    )
+                    ox = float(position[0]) + offset_x
+                    oy = float(position[1]) + offset_y
+                    oz = float(position[2]) + offset_z
                     last_position = position
                     last_rotation = rotation
                 quad: list[tuple[int, int]] = []
@@ -1406,10 +1401,20 @@ class BoardTracker:
                     wx = r00 * px + r01 * py + r02 * pz + ox
                     wy = r10 * px + r11 * py + r12 * pz + oy
                     wz = r20 * px + r21 * py + r22 * pz + oz
-                    point = project(wx, wy, wz)
-                    if point is None:
+                    vx = wx - cam_x
+                    vy = wy - cam_y
+                    vz = wz - cam_z
+                    oxp = vx * m00 + vy * m01 + vz * m02
+                    oyp = vx * m10 + vy * m11 + vz * m12
+                    ozp = vx * m20 + vy * m21 + vz * m22
+                    if ozp <= 1e-4:
                         return failed()
-                    quad.append((int(round(point[0])), int(round(point[1]))))
+                    inverse_depth = 1.0 / ozp
+                    u = fx * oxp * inverse_depth + cx
+                    v = fy * oyp * inverse_depth + cy
+                    if not (isfinite(u) and isfinite(v)):
+                        return failed()
+                    quad.append((int(round(u)), int(round(v))))
                 triads.append(quad)
 
             projected_extras: list[Optional[tuple[int, int]]] = []
@@ -1417,14 +1422,23 @@ class BoardTracker:
                 if point3 is None:
                     projected_extras.append(None)
                     continue
-                point = project(
-                    float(point3[0]), float(point3[1]), float(point3[2])
-                )
-                if point is None:
+                wx = float(point3[0])
+                wy = float(point3[1])
+                wz = float(point3[2])
+                vx = wx - cam_x
+                vy = wy - cam_y
+                vz = wz - cam_z
+                oxp = vx * m00 + vy * m01 + vz * m02
+                oyp = vx * m10 + vy * m11 + vz * m12
+                ozp = vx * m20 + vy * m21 + vz * m22
+                if ozp <= 1e-4:
                     return failed()
-                projected_extras.append(
-                    (int(round(point[0])), int(round(point[1])))
-                )
+                inverse_depth = 1.0 / ozp
+                u = fx * oxp * inverse_depth + cx
+                v = fy * oyp * inverse_depth + cy
+                if not (isfinite(u) and isfinite(v)):
+                    return failed()
+                projected_extras.append((int(round(u)), int(round(v))))
             return outline, triads, projected_extras
         except Exception:
             return (
@@ -1649,9 +1663,9 @@ class BoardTracker:
                 < 0.5
             ):
                 raw_position = np.asarray(detection.position, dtype=np.float64).reshape(3)
-                raw_rotation = normalize(detection.rotation)
+                raw_rotation = _normalized_quaternion_tuple(detection.rotation)
             else:
-                raw_rotation = normalize(raw_rotation_raw)
+                raw_rotation = _normalized_quaternion_tuple(raw_rotation_raw)
 
             device_id_opt = marker_devices.get(int(marker_id))
             device_key = int(device_id_opt) if device_id_opt is not None else None
@@ -1665,8 +1679,8 @@ class BoardTracker:
                 preview is not None and preview.pose.valid and marker_sourced
             )
             filtered = None
-            outline_position = raw_position
-            outline_rotation = raw_rotation
+            outline_position: Any = raw_position
+            outline_rotation: Any = raw_rotation
             if use_driver_pose and preview is not None:
                 outline_position = preview.pose.position
                 outline_rotation = preview.pose.rotation
@@ -1682,7 +1696,7 @@ class BoardTracker:
             # same origin: the amber centre line then stays visible inside the
             # two-pixel driver/RGB triad instead of being painted over.
             raw_thickness = medium
-            axis_poses: list[tuple[np.ndarray, np.ndarray]] = []
+            axis_poses: list[tuple[Any, Any]] = []
             axis_styles: list[tuple[object, int]] = []
             extras: list[Optional[np.ndarray]] = []
             strong = False
@@ -1695,8 +1709,8 @@ class BoardTracker:
                     float(preview.pose.position[1]) - float(raw_position[1]),
                     float(preview.pose.position[2]) - float(raw_position[2]),
                 )
-                delta_angle = float(
-                    angle_between(preview.pose.rotation, raw_rotation)
+                delta_angle = _quaternion_angle_between(
+                    preview.pose.rotation, raw_rotation
                 )
                 strong = (
                     delta_position >= STRONG_DIFF_POSITION_M
@@ -1808,13 +1822,13 @@ class BoardTracker:
                         style,
                     )
 
-            centre = (
-                detection.corners.mean(axis=0)
-                if detection.corners.size
-                else outline.mean(axis=0)
-                if outline.size
-                else np.zeros(2, dtype=np.float64)
-            )
+            if detection.corners.size:
+                corners = detection.corners
+                centre = np.add.reduce(corners, axis=0) / len(corners)
+            elif outline.size:
+                centre = np.add.reduce(outline, axis=0) / len(outline)
+            else:
+                centre = np.zeros(2, dtype=np.float64)
             x = int(centre[0]) + label_dx
             y = int(centre[1]) - label_dy
             label = (
@@ -1993,10 +2007,16 @@ class BoardTracker:
         for _priority, _sort_key, key, anchor, lines in sorted(
             label_blocks, key=lambda item: (item[0], item[1])
         ):
+            # Measure each label row once and share the metrics between layout
+            # and text recording instead of measuring it in both places.
+            line_sizes = [
+                text_size(cv2, line.text, line.font_scale, line.thickness)
+                for line in lines
+            ]
             origins = label_layout.place_block(
-                key, anchor, lines, cv2, style, now=stamp
+                key, anchor, lines, cv2, style, now=stamp, sizes=line_sizes
             )
-            for line, origin in zip(lines, origins):
+            for line, origin, size in zip(lines, origins, line_sizes):
                 put_text(
                     cv2,
                     frame_bgr,
@@ -2006,6 +2026,7 @@ class BoardTracker:
                     font_scale=line.font_scale,
                     thickness=line.thickness,
                     style=style,
+                    size=size,
                 )
         if previews:
             self._draw_legend(
@@ -2085,12 +2106,27 @@ class BoardTracker:
         except Exception:
             return None
 
+    @staticmethod
+    def _legend_cache_key(cv2, style: OverlayStyle, prediction_ms: float) -> tuple:
+        real_cv2 = getattr(cv2, "real_cv2", cv2)
+        return (
+            id(real_cv2),
+            round(float(style.scale), 6),
+            int(style.width),
+            int(style.height),
+            int(round(float(prediction_ms))),
+        )
+
     def _legend_layout(
         self,
         cv2,
         style: OverlayStyle,
         prediction_ms: float,
     ) -> _LegendLayout:
+        cache_key = self._legend_cache_key(cv2, style, prediction_ms)
+        cached = self._legend_layout_cache.get(cache_key)
+        if cached is not None:
+            return cached
         lines = (
             (RAW_AXIS_COLOR, "RAW current detection"),
             (
@@ -2127,7 +2163,7 @@ class BoardTracker:
             padding * 2 + swatch + gap + text_width,
         )
         height = padding * 2 + line_height * len(lines)
-        return _LegendLayout(
+        layout = _LegendLayout(
             left=size_margin,
             top=size_margin,
             width=width,
@@ -2142,6 +2178,10 @@ class BoardTracker:
             text_height=text_height,
             line_width=max(2, style.px(2)),
         )
+        if len(self._legend_layout_cache) >= 8:
+            self._legend_layout_cache.clear()
+        self._legend_layout_cache[cache_key] = layout
+        return layout
 
     def _draw_legend(
         self,
@@ -2229,6 +2269,47 @@ class BoardTracker:
                         top : top + patch.shape[0],
                         left : left + patch.shape[1],
                     ] = patch
+                return
+            if isinstance(cv2, SceneCv2):
+                # The vector recorder only needs the legend primitives once
+                # per resolution and prediction horizon.  Reuse the immutable
+                # recorded ops on later frames instead of re-measuring and
+                # re-creating seven ops at 30 Hz.
+                key = self._legend_cache_key(cv2, style, prediction_ms)
+                recorded = self._legend_recording_cache.get(key)
+                if recorded is None:
+                    legend_scene = OverlayScene(
+                        int(style.width), int(style.height)
+                    )
+                    recorder = SceneCv2(legend_scene, cv2.real_cv2)
+                    recorder.rectangle(
+                        None,
+                        (left, top),
+                        (left + width, top + height),
+                        LEGEND_BG_COLOR,
+                        -1,
+                    )
+                    self._paint_legend_rows(
+                        recorder,
+                        None,
+                        samples,
+                        font_scale=font_scale,
+                        thickness=thickness,
+                        style=style,
+                        left=left,
+                        top=top,
+                        padding=padding,
+                        swatch=swatch,
+                        gap=gap,
+                        line_height=line_height,
+                        text_height=text_height,
+                        line_width=line_width,
+                    )
+                    recorded = tuple(legend_scene.ops)
+                    if len(self._legend_recording_cache) >= 8:
+                        self._legend_recording_cache.clear()
+                    self._legend_recording_cache[key] = recorded
+                cv2.scene.ops.extend(recorded)
                 return
             cv2.rectangle(
                 frame,
