@@ -382,6 +382,25 @@ class SharedState:
                 self._preview_sequence,
             )
 
+    def preview_bundle(self):
+        """Return everything needed to draw one preview frame atomically.
+
+        The tuple is ``(image, display_image, scene, timestamp, sequence)``.
+        Reading the full-resolution image, the pre-downscaled display copy and
+        the overlay scene under one lock guarantees that a concurrent
+        publication can never mix an image from one frame with the scene or
+        downscaled copy from another.  It also replaces three separate lock
+        acquisitions on every UI preview tick with one.
+        """
+        with self._lock:
+            return (
+                self._preview,
+                self._preview_display,
+                self._preview_scene,
+                self._preview_time,
+                self._preview_sequence,
+            )
+
     def phone(self) -> Optional[PhoneSample]:
         with self._lock:
             return self._phone.copy() if self._phone is not None else None

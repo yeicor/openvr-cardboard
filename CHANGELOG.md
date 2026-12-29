@@ -3,6 +3,20 @@
 All notable changes to OpenVR Cardboard are documented here. The project
 follows semantic versioning for the desktop package and the release tags.
 
+## [Unreleased]
+
+### Changed
+
+- Preview refreshes now read the image, pre-downscaled display copy, overlay
+  scene, timestamp and sequence atomically from one state lock, eliminating
+  torn image/scene combinations and cutting preview lock traffic from three
+  acquisitions to one.
+- The desktop app stops the preview refresh timer and suppresses queued preview
+  wake-ups while another page is selected or the window is hidden/minimized,
+  then refreshes immediately when Preview becomes visible again. Measured with
+  `scripts/benchmark_ui.py`: 0 off-page timer ticks/s and 0 off-page queued
+  wake-ups for 100 preview publications, down from about 30/s and 100.
+
 ## [1.2.3] - 2026-12-28
 
 ### Fixed

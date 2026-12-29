@@ -743,6 +743,42 @@ invocation (4/frame ≈ 5.8 ms), `refine` 5.56, `primary.identify` 0.43,
 0.03. With skip-gray, per-frame `copy` p50 is 0.025 ms; the 3-frame mean is
 3.55 ms because the final flush always copies the full gray plane once.
 
+## Desktop UI refresh
+
+The desktop window samples runtime status at 4 Hz and the preview at the
+configured `ui.preview_fps` (30 Hz by default). Two costs matter when tracking
+runs at 120–240 Hz: the GUI's shared-state lock traffic per preview refresh and
+wake-ups that keep firing while the preview is hidden on the Phone or
+Diagnostics page. `scripts/benchmark_ui.py` runs the real `MainWindow` and
+`Runtime` offscreen with a temporary configuration and reports both without
+opening a camera or network port.
+
+```bash
+cd desktop
+QT_QPA_PLATFORM=offscreen uv run python ../scripts/benchmark_ui.py \
+  --iterations 1000 --timer-seconds 0.5
+```
+
+Reference measurement on the same x86_64 development machine before and after
+the preview publication polish:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| State lock acquisitions per preview refresh | 3.0 | **1.0** |
+| GUI wake-ups from 100 preview publications while off the Preview page | 100 | **0** |
+| Preview timer ticks per second while off the Preview page or hidden | 30–32 | **0** |
+
+`SharedState.preview_bundle()` now samples the full-resolution image, the
+pre-downscaled display image, the overlay scene, timestamp and sequence under
+one lock. The previous split reads could observe a new image with an older
+scene if publication landed between calls, forcing a retry; the atomic bundle
+removes both the mismatch and the extra lock acquisitions. `MainWindow` also
+stops the preview timer and skips queued preview wake-ups while another page is
+active or the window is hidden/minimized, then refreshes immediately when the
+Preview page becomes visible again. The script also prints wall-clock refresh
+times for information; those vary with CPU scheduling and are not treated as a
+regression gate, whereas lock counts and wake-up counts are deterministic.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

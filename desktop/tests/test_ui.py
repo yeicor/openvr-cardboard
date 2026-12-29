@@ -1331,7 +1331,11 @@ def test_main_window_preview_timer_follows_preview_config(
         assert window._preview_timer.isActive()
         assert window._preview_timer.interval() == 100
         image = np.zeros((4, 6, 3), dtype=np.uint8)
-        monkeypatch.setattr(runtime.state, "preview", lambda: (image, 0.0, 3))
+        monkeypatch.setattr(
+            runtime.state,
+            "preview_bundle",
+            lambda: (image, image, None, 0.0, 3),
+        )
         calls: list[tuple] = []
         original = window.home_page.update_preview
 
@@ -1380,6 +1384,143 @@ def test_main_window_preview_uses_prescaled_display_image(
         assert sequence == runtime.state.preview()[2]
         assert max_width == 240
         assert scene_arg is scene
+    finally:
+        window.close()
+
+
+def test_main_window_preview_timer_stops_off_preview_and_while_hidden(
+    app, make_window
+):
+    config = AppConfig()
+    config.ui.preview_fps = 10
+    runtime, window = make_window(config=config)
+    try:
+        assert window.current_page == "preview"
+        assert window.isVisible()
+        assert window._preview_timer.isActive()
+
+        # Leaving the preview page stops the 10 Hz timer entirely instead of
+        # waking the event loop only to return from _refresh_preview.
+        window.select_page("phone")
+        assert not window._preview_timer.isActive()
+        window.select_page("diagnostics")
+        assert not window._preview_timer.isActive()
+
+        # Returning to preview restarts at the configured cadence.
+        window.select_page("preview")
+        assert window._preview_timer.isActive()
+        assert window._preview_timer.interval() == 100
+
+        # Hiding the window also suspends polling; showing resumes it.
+        window.hide()
+        app.processEvents()
+        assert not window._preview_timer.isActive()
+        window.show()
+        app.processEvents()
+        assert window._preview_timer.isActive()
+
+        # Reconfiguring FPS while off the preview page must not revive the timer.
+        window.select_page("phone")
+        runtime.config.ui.preview_fps = 20
+        window._configure_preview_timer()
+        assert not window._preview_timer.isActive()
+        assert window._preview_timer.interval() == 50
+    finally:
+        window.close()
+
+
+def test_main_window_preview_publications_skip_wakeups_off_preview(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        published: list[bool] = []
+        window.preview_updated.connect(lambda: published.append(True))
+        window.select_page("phone")
+
+        worker = threading.Thread(
+            target=runtime.state.set_preview, args=(image, 1.0)
+        )
+        worker.start()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        app.processEvents()
+        assert published == []
+        assert not window._preview_updates_enabled
+
+        # Returning to the preview page still shows the newest publication
+        # immediately, without relying on a queued wake-up that was skipped.
+        calls: list[int] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append(sequence)
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        window.select_page("preview")
+        assert calls[-1] == runtime.state.preview_bundle()[4]
+        assert window._preview_updates_enabled
+
+        # Hiding the window suppresses queued wake-ups as well.
+        published.clear()
+        window.hide()
+        app.processEvents()
+        worker = threading.Thread(
+            target=runtime.state.set_preview, args=(image, 2.0)
+        )
+        worker.start()
+        worker.join(timeout=2.0)
+        app.processEvents()
+        assert published == []
+        assert not window._preview_updates_enabled
+    finally:
+        window.close()
+
+
+def test_main_window_preview_uses_one_atomic_state_read(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        full = np.zeros((120, 160, 3), dtype=np.uint8)
+        display = np.zeros((60, 80, 3), dtype=np.uint8)
+        scene = OverlayScene(width=160, height=120)
+        runtime.state.set_preview(
+            full, 1.0, scene=scene, display_image=display
+        )
+        calls: list[tuple] = []
+
+        def bundle():
+            calls.append(("bundle",))
+            return full, display, scene, 1.0, 7
+
+        monkeypatch.setattr(runtime.state, "preview_bundle", bundle)
+        monkeypatch.setattr(
+            runtime.state,
+            "preview",
+            lambda: (_ for _ in ()).throw(
+                AssertionError("split preview reader should not be used")
+            ),
+        )
+        monkeypatch.setattr(
+            runtime.state,
+            "preview_display",
+            lambda: (_ for _ in ()).throw(
+                AssertionError("split display reader should not be used")
+            ),
+        )
+        monkeypatch.setattr(
+            runtime.state,
+            "preview_scene",
+            lambda: (_ for _ in ()).throw(
+                AssertionError("split scene reader should not be used")
+            ),
+        )
+        window._refresh_preview()
+        assert calls == [("bundle",)]
+        assert window.home_page.preview_widget._scene is scene
     finally:
         window.close()
 
@@ -1737,7 +1878,9 @@ def test_main_window_refresh_updates_pages_and_status_pills(
     }
     monkeypatch.setattr(runtime, "status", lambda: status)
     monkeypatch.setattr(runtime, "tracking_status", lambda: tracking)
-    monkeypatch.setattr(runtime.state, "preview", lambda: (None, 0.0, 0))
+    monkeypatch.setattr(
+        runtime.state, "preview_bundle", lambda: (None, None, None, 0.0, 0)
+    )
     window._refresh()
 
     assert window.driver_pill.text() == "SteamVR connected"

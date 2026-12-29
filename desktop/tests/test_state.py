@@ -144,6 +144,81 @@ def test_preview_and_phone_are_shared():
     assert state.snapshot().phone is None
 
 
+def test_preview_bundle_returns_matching_frame_parts_atomically():
+    state = SharedState()
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    display = np.zeros((2, 2, 3), dtype=np.uint8)
+    scene = object()
+    state.set_preview(
+        image, timestamp=3.5, scene=scene, display_image=display
+    )
+    bundled_image, bundled_display, bundled_scene, stamp, sequence = (
+        state.preview_bundle()
+    )
+    assert bundled_image is image
+    assert bundled_display is display
+    assert bundled_scene is scene
+    assert stamp == pytest.approx(3.5)
+    assert sequence == 1
+
+    # Clearing the preview clears every part and advances the sequence.
+    state.set_preview(None, timestamp=4.0, scene=scene, display_image=display)
+    assert state.preview_bundle() == (None, None, None, pytest.approx(4.0), 2)
+
+
+def test_preview_bundle_never_mixes_parts_from_two_publications():
+    import threading
+
+    state = SharedState()
+    first = (
+        np.full((2, 2, 3), 1, dtype=np.uint8),
+        np.full((1, 1, 3), 11, dtype=np.uint8),
+        object(),
+    )
+    second = (
+        np.full((2, 2, 3), 2, dtype=np.uint8),
+        np.full((1, 1, 3), 22, dtype=np.uint8),
+        object(),
+    )
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def writer() -> None:
+        index = 0
+        while not stop.is_set() and index < 3000:
+            image, display, scene = first if index % 2 == 0 else second
+            state.set_preview(
+                image, timestamp=float(index), scene=scene, display_image=display
+            )
+            index += 1
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        while thread.is_alive():
+            image, display, scene, stamp, sequence = state.preview_bundle()
+            if image is None:
+                continue
+            expected = first if image is first[0] else second
+            if image is not expected[0]:
+                errors.append("unknown image")
+                break
+            if display is not expected[1]:
+                errors.append(f"display {display} did not match image at {sequence}")
+                break
+            if scene is not expected[2]:
+                errors.append(f"scene did not match image at {sequence}")
+                break
+            if int(stamp) % 2 != (0 if expected is first else 1):
+                errors.append("timestamp did not match publication")
+                break
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert errors == []
+
+
 def test_preview_listeners_are_notified_outside_the_lock_and_isolated():
     state = SharedState()
     image = np.zeros((4, 4, 3), dtype=np.uint8)

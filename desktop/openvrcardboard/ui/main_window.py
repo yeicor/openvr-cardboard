@@ -204,6 +204,10 @@ class MainWindow(QMainWindow):
         self._theme_applied = False
         self._preview_notify_lock = threading.Lock()
         self._preview_notify_pending = False
+        # Set while the preview page is visible and not minimized. Preview
+        # workers check this before queueing a GUI wake-up so hidden pages do
+        # not receive 30 needless queued signals per second.
+        self._preview_updates_enabled = False
 
         self._apply_theme_for_config()
         self.setWindowTitle("OpenVR Cardboard")
@@ -466,8 +470,12 @@ class MainWindow(QMainWindow):
         for page_key, button in self.nav_buttons.items():
             button.setChecked(page_key == key)
         self._nav_group.setExclusive(True)
-        if key == "preview" and hasattr(self, "_preview_timer"):
-            self._refresh_preview()
+        if hasattr(self, "_preview_timer"):
+            if key == "preview":
+                self._configure_preview_timer()
+                self._refresh_preview()
+            else:
+                self._sync_preview_timer()
         return True
 
     @property
@@ -1268,6 +1276,23 @@ class MainWindow(QMainWindow):
             self._set_top_buttons_enabled(True)
         self._refresh_preview()
 
+    def _preview_timer_should_run(self) -> bool:
+        return (
+            not self._closing
+            and self.pages.currentWidget() is self.home_page
+            and self.isVisible()
+            and not self.isMinimized()
+        )
+
+    def _sync_preview_timer(self) -> None:
+        active = self._preview_timer_should_run()
+        self._preview_updates_enabled = active
+        if active:
+            if not self._preview_timer.isActive():
+                self._preview_timer.start()
+        elif self._preview_timer.isActive():
+            self._preview_timer.stop()
+
     def _configure_preview_timer(self) -> None:
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
@@ -1275,13 +1300,14 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError, OverflowError):
             fps = 30
         fps = max(1, min(60, fps))
-        self._preview_timer.setInterval(max(16, int(round(1000.0 / fps))))
-        if not self._preview_timer.isActive():
-            self._preview_timer.start()
+        interval = max(16, int(round(1000.0 / fps)))
+        if self._preview_timer.interval() != interval:
+            self._preview_timer.setInterval(interval)
+        self._sync_preview_timer()
 
     def _notify_preview_threadsafe(self) -> None:
         """Coalesce preview publications into one queued GUI wake-up."""
-        if self._closing:
+        if self._closing or not self._preview_updates_enabled:
             return
         with self._preview_notify_lock:
             if self._preview_notify_pending:
@@ -1308,32 +1334,9 @@ class MainWindow(QMainWindow):
         # backgrounded app does not burn CPU scaling 30 preview frames/s.
         if not self.isVisible() or self.isMinimized():
             return
-        state = self.runtime.state
-        image, _, sequence = state.preview()
-        get_display = getattr(state, "preview_display", None)
-        display_image = image
-
-        def matching_display() -> None:
-            nonlocal display_image
-            if not callable(get_display) or image is None:
-                return
-            display_value, display_sequence = get_display()
-            if display_sequence == sequence and display_value is not None:
-                display_image = display_value
-
-        matching_display()
-        scene = None
-        get_scene = getattr(state, "preview_scene", None)
-        if callable(get_scene) and image is not None:
-            scene_value, scene_sequence = get_scene()
-            if scene_sequence != sequence:
-                # A new frame was published between the reads; re-read once
-                # so the overlay scene matches the image it belongs to.
-                image, _, sequence = state.preview()
-                display_image = image
-                matching_display()
-                scene_value, scene_sequence = get_scene()
-            scene = scene_value if scene_sequence == sequence else None
+        image, display_image, scene, _, sequence = (
+            self.runtime.state.preview_bundle()
+        )
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
             max_width = int(getattr(ui_config, "preview_width", 560) or 0)
@@ -1343,20 +1346,34 @@ class MainWindow(QMainWindow):
             display_image,
             sequence,
             max_width=max_width or None,
-            scene=scene,
+            scene=scene if image is not None else None,
         )
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
-        if not self._closing and self.pages.currentWidget() is self.home_page:
+        if self._closing:
+            return
+        if hasattr(self, "_preview_timer"):
+            self._configure_preview_timer()
+        if self.pages.currentWidget() is self.home_page:
             self._refresh_preview()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().hideEvent(event)
+        if hasattr(self, "_preview_timer"):
+            self._sync_preview_timer()
+        else:
+            self._preview_updates_enabled = False
 
     def changeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange or self._closing:
+            return
+        timer = getattr(self, "_preview_timer", None)
+        if timer is not None:
+            self._sync_preview_timer()
         if (
-            event.type() == QEvent.Type.WindowStateChange
-            and not self._closing
-            and self.isVisible()
+            self.isVisible()
             and not self.isMinimized()
             and self.pages.currentWidget() is self.home_page
         ):
