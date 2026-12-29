@@ -791,9 +791,27 @@ improved from 2.66 ms to 2.10 ms for a representative scene with 21 line ops,
 18 polylines, 12 text labels, 5 circles and 1 rectangle; native overlay tests
 verify the rendered geometry and fill coverage.
 
-The script also prints wall-clock refresh times for information; those vary
-with CPU scheduling and are not treated as a regression gate, whereas lock
-counts, wake-up counts and the pipeline visibility flag are deterministic.
+A further pass reduces background polling and repeated painter state changes.
+The status timer now updates only the visible page, hidden pages catch up
+immediately when selected, the setup checklist only refreshes while Preview is
+visible, and both status timers stop while the window is hidden or minimized.
+The overlay painter skips `setPen`/`setBrush`/`setFont` calls when consecutive
+vector ops reuse the same cached pen, brush or font. A fresh paired run against
+the previous commit on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Hidden-page status updates per Phone-page status tick | 2 | **0** |
+| Setup report refreshes per setup tick while on the Phone page | 1 | **0** |
+| Status and setup timers active while hidden | yes | **no** |
+| Native overlay repaint, representative 57-op scene at 1120×630 (9-run median) | 1.980 ms | **1.915 ms** |
+
+The overlay median improved by about 3%; rendered output was byte-identical to
+the previous painter for mirrored and unmirrored scenes at 800×450 and
+1120×630. The script also prints wall-clock refresh times for information; those
+vary with CPU scheduling and are not treated as a regression gate, whereas
+active-page counts, hidden-timer state, lock counts, wake-up counts and the
+pipeline visibility flag are deterministic.
 
 ## Limitations
 

@@ -95,19 +95,27 @@ def paint_overlay_scene(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
     painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+    # Consecutive vector ops usually share a pen, font or brush (axis triads,
+    # board outlines, labels).  Track the last object identity so the painter
+    # state is only changed when it actually differs; cached pens/colors/fonts
+    # make identity comparisons cheap and keep rendering pixel-identical.
+    state = _PainterState()
+    state.brush = Qt.BrushStyle.NoBrush
+    painter.setBrush(state.brush)
 
     for op in scene.ops:
         if isinstance(op, LineOp):
-            _paint_line(painter, op, map_point, scale)
+            _paint_line(painter, state, op, map_point, scale)
         elif isinstance(op, PolylineOp):
-            _paint_polyline(painter, op, map_point, scale)
+            _paint_polyline(painter, state, op, map_point, scale)
         elif isinstance(op, CircleOp):
-            _paint_circle(painter, op, map_x, map_y, scale)
+            _paint_circle(painter, state, op, map_x, map_y, scale)
         elif isinstance(op, RectOp):
-            _paint_rect(painter, op, map_x, map_y, scale)
+            _paint_rect(painter, state, op, map_x, map_y, scale)
         elif isinstance(op, TextOp):
             _paint_text(
                 painter,
+                state,
                 op,
                 scene,
                 target,
@@ -120,10 +128,36 @@ def paint_overlay_scene(
     painter.restore()
 
 
-def _paint_line(painter: QPainter, op: LineOp, map_point, scale: float) -> None:
+class _PainterState:
+    """Identity of the pen, brush and font last applied to the painter."""
+
+    __slots__ = ("pen", "brush", "font")
+
+    pen: object | None
+    brush: object | None
+    font: object | None
+
+    def __init__(self) -> None:
+        self.pen = None
+        self.brush = None
+        self.font = None
+
+
+def _paint_line(
+    painter: QPainter,
+    state: _PainterState,
+    op: LineOp,
+    map_point,
+    scale: float,
+) -> None:
     width = max(1.0, float(op.thickness) * scale)
-    painter.setPen(_pen(op.color, width))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
+    pen = _pen(op.color, width)
+    if state.pen is not pen:
+        painter.setPen(pen)
+        state.pen = pen
+    if state.brush is not Qt.BrushStyle.NoBrush:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        state.brush = Qt.BrushStyle.NoBrush
     start = map_point(op.start)
     end = map_point(op.end)
     painter.drawLine(start, end)
@@ -145,12 +179,21 @@ def _paint_line(painter: QPainter, op: LineOp, map_point, scale: float) -> None:
 
 
 def _paint_polyline(
-    painter: QPainter, op: PolylineOp, map_point, scale: float
+    painter: QPainter,
+    state: _PainterState,
+    op: PolylineOp,
+    map_point,
+    scale: float,
 ) -> None:
     if len(op.points) < 2:
         return
-    painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
+    pen = _pen(op.color, max(1.0, float(op.thickness) * scale))
+    if state.pen is not pen:
+        painter.setPen(pen)
+        state.pen = pen
+    if state.brush is not Qt.BrushStyle.NoBrush:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        state.brush = Qt.BrushStyle.NoBrush
     polygon = QPolygonF([map_point(point) for point in op.points])
     if op.closed:
         painter.drawPolygon(polygon)
@@ -159,7 +202,12 @@ def _paint_polyline(
 
 
 def _paint_circle(
-    painter: QPainter, op: CircleOp, map_x, map_y, scale: float
+    painter: QPainter,
+    state: _PainterState,
+    op: CircleOp,
+    map_x,
+    map_y,
+    scale: float,
 ) -> None:
     color = _qcolor(op.color)
     cx = map_x(op.center[0])
@@ -167,16 +215,30 @@ def _paint_circle(
     radius = max(0.5, float(op.radius) * scale)
     rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
     if op.thickness < 0:
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
+        if state.pen is not Qt.PenStyle.NoPen:
+            painter.setPen(Qt.PenStyle.NoPen)
+            state.pen = Qt.PenStyle.NoPen
+        if state.brush is not color:
+            painter.setBrush(color)
+            state.brush = color
     else:
-        painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pen = _pen(op.color, max(1.0, float(op.thickness) * scale))
+        if state.pen is not pen:
+            painter.setPen(pen)
+            state.pen = pen
+        if state.brush is not Qt.BrushStyle.NoBrush:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            state.brush = Qt.BrushStyle.NoBrush
     painter.drawEllipse(rect)
 
 
 def _paint_rect(
-    painter: QPainter, op: RectOp, map_x, map_y, scale: float
+    painter: QPainter,
+    state: _PainterState,
+    op: RectOp,
+    map_x,
+    map_y,
+    scale: float,
 ) -> None:
     color = _qcolor(op.color)
     x1 = map_x(op.start[0])
@@ -190,16 +252,26 @@ def _paint_rect(
         abs(y2 - y1),
     )
     if op.thickness < 0:
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
+        if state.pen is not Qt.PenStyle.NoPen:
+            painter.setPen(Qt.PenStyle.NoPen)
+            state.pen = Qt.PenStyle.NoPen
+        if state.brush is not color:
+            painter.setBrush(color)
+            state.brush = color
     else:
-        painter.setPen(_pen(op.color, max(1.0, float(op.thickness) * scale)))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pen = _pen(op.color, max(1.0, float(op.thickness) * scale))
+        if state.pen is not pen:
+            painter.setPen(pen)
+            state.pen = pen
+        if state.brush is not Qt.BrushStyle.NoBrush:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            state.brush = Qt.BrushStyle.NoBrush
     painter.drawRect(rect)
 
 
 def _paint_text(
     painter: QPainter,
+    state: _PainterState,
     op: TextOp,
     scene: OverlayScene,
     target: QRectF,
@@ -209,9 +281,14 @@ def _paint_text(
     font_family: str,
 ) -> None:
     pixel_size = max(1, int(round(float(op.font_scale) * FONT_PIXELS_PER_SCALE * sy)))
-    painter.setFont(_font(pixel_size, font_family))
+    font = _font(pixel_size, font_family)
+    if state.font is not font:
+        painter.setFont(font)
+        state.font = font
     color = _qcolor(op.color)
-    painter.setPen(color)
+    if state.pen is not color:
+        painter.setPen(color)
+        state.pen = color
     if mirrored:
         source_x = scene.width - 1.0 - float(op.origin[0]) - float(op.width)
     else:

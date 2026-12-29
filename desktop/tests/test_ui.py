@@ -1437,6 +1437,102 @@ def test_main_window_preview_timer_stops_off_preview_and_while_hidden(
         window.close()
 
 
+def test_main_window_status_timer_updates_only_visible_page(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        counts = {"preview": 0, "phone": 0, "diagnostics": 0}
+        pages = {
+            "preview": window.home_page,
+            "phone": window.phone_page,
+            "diagnostics": window.diagnostics_page,
+        }
+        for key, page in pages.items():
+            original = page.update_status
+
+            def record(*args, _key=key, _original=original, **kwargs):
+                counts[_key] += 1
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(page, "update_status", record)
+
+        window.select_page("phone")
+        counts.update(preview=0, phone=0, diagnostics=0)
+        window._timer.timeout.emit()
+        assert counts == {"preview": 0, "phone": 1, "diagnostics": 0}
+
+        # Direct _refresh() remains the full refresh used after startup and
+        # explicit actions, so hidden pages are still brought up to date.
+        window._refresh()
+        assert counts == {"preview": 1, "phone": 2, "diagnostics": 1}
+
+        # Navigating back to a page catches it up immediately instead of
+        # waiting up to one status timer interval.
+        counts.update(preview=0, phone=0, diagnostics=0)
+        window.select_page("diagnostics")
+        assert counts["diagnostics"] == 1
+        assert counts["preview"] == 0
+        assert counts["phone"] == 0
+    finally:
+        window.close()
+
+
+def test_main_window_setup_timer_only_refreshes_preview_page(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        calls: list[dict] = []
+        original = runtime.setup_report
+
+        def record(*args, **kwargs):
+            calls.append(kwargs)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(runtime, "setup_report", record)
+        window.select_page("phone")
+        calls.clear()
+        window._setup_timer.timeout.emit()
+        assert calls == []
+
+        window.select_page("preview")
+        calls.clear()
+        window._setup_timer.timeout.emit()
+        assert len(calls) == 1
+    finally:
+        window.close()
+
+
+def test_main_window_background_timers_pause_when_hidden_or_minimized(
+    app, make_window, monkeypatch
+):
+    _runtime, window = make_window()
+    try:
+        assert window._timer.isActive()
+        assert window._setup_timer.isActive()
+        window.hide()
+        app.processEvents()
+        assert not window._timer.isActive()
+        assert not window._setup_timer.isActive()
+        window.show()
+        app.processEvents()
+        assert window._timer.isActive()
+        assert window._setup_timer.isActive()
+
+        event = QEvent(QEvent.Type.WindowStateChange)
+        monkeypatch.setattr(window, "isMinimized", lambda: True)
+        QApplication.sendEvent(window, event)
+        assert not window._timer.isActive()
+        assert not window._setup_timer.isActive()
+        monkeypatch.setattr(window, "isMinimized", lambda: False)
+        QApplication.sendEvent(window, QEvent(QEvent.Type.WindowStateChange))
+        assert window._timer.isActive()
+        assert window._setup_timer.isActive()
+    finally:
+        window.close()
+
+
 def test_main_window_preview_publications_skip_wakeups_off_preview(
     app, make_window, monkeypatch
 ):

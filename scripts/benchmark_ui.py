@@ -184,6 +184,57 @@ def measure(iterations: int, timer_seconds: float) -> dict:
             window.select_page("phone")
             app.processEvents()
             preview_enabled_off_preview = bool(runtime.state.preview_enabled)
+
+            # One status timer tick on the Phone page must update that page
+            # only; hidden pages refresh immediately when navigated back to.
+            status_update_counts = {
+                "preview": 0,
+                "phone": 0,
+                "diagnostics": 0,
+            }
+            original_updates = {
+                "preview": window.home_page.update_status,
+                "phone": window.phone_page.update_status,
+                "diagnostics": window.diagnostics_page.update_status,
+            }
+            try:
+                for key, original in original_updates.items():
+                    def record_update(*args, _key=key, _original=original, **kwargs):
+                        status_update_counts[_key] += 1
+                        return _original(*args, **kwargs)
+
+                    if key == "preview":
+                        window.home_page.update_status = record_update
+                    elif key == "phone":
+                        window.phone_page.update_status = record_update
+                    else:
+                        window.diagnostics_page.update_status = record_update
+                window._timer.timeout.emit()
+            finally:
+                window.home_page.update_status = original_updates["preview"]
+                window.phone_page.update_status = original_updates["phone"]
+                window.diagnostics_page.update_status = original_updates[
+                    "diagnostics"
+                ]
+            hidden_page_status_updates_per_refresh = (
+                status_update_counts["preview"] + status_update_counts["diagnostics"]
+            )
+            visible_page_status_updates_per_refresh = status_update_counts["phone"]
+
+            setup_refreshes_off_preview = 0
+            original_setup_report = runtime.setup_report
+
+            def count_setup_report(*args, **kwargs):
+                nonlocal setup_refreshes_off_preview
+                setup_refreshes_off_preview += 1
+                return original_setup_report(*args, **kwargs)
+
+            runtime.setup_report = count_setup_report
+            try:
+                window._setup_timer.timeout.emit()
+            finally:
+                runtime.setup_report = original_setup_report
+
             timer_ticks = 0
 
             def count_tick() -> None:
@@ -217,12 +268,27 @@ def measure(iterations: int, timer_seconds: float) -> dict:
             refresh_us = (
                 (time.perf_counter() - started) / max(1, iterations) * 1e6
             )
+            # Hidden or minimized windows cannot show status or setup state;
+            # their polling timers should stop and resume on show/restore.
+            window.hide()
+            app.processEvents()
+            status_timer_active_hidden = window._timer.isActive()
+            setup_timer_active_hidden = window._setup_timer.isActive()
             return {
                 "preview_refresh_us": round(preview_refresh_us, 2),
                 "state_locks_per_preview_refresh": round(locks_per_refresh, 2),
                 "timer_wakeups_per_s_off_preview": round(timer_wakeups_per_s, 2),
                 "timer_active_off_preview": timer_active_off_preview,
                 "preview_enabled_off_preview": preview_enabled_off_preview,
+                "hidden_page_status_updates_per_refresh": (
+                    hidden_page_status_updates_per_refresh
+                ),
+                "visible_page_status_updates_per_refresh": (
+                    visible_page_status_updates_per_refresh
+                ),
+                "setup_refreshes_off_preview": setup_refreshes_off_preview,
+                "status_timer_active_hidden": status_timer_active_hidden,
+                "setup_timer_active_hidden": setup_timer_active_hidden,
                 "off_page_wakeups": off_page_wakeups,
                 "off_page_publications": publications,
                 "overlay_paint_us": round(overlay_paint_us, 2),

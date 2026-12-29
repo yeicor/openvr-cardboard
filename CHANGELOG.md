@@ -23,6 +23,17 @@ follows semantic versioning for the desktop package and the release tags.
   keeping full line-end coverage and rounded joins. A representative overlay
   repaint improved from 2.66 ms to 2.10 ms (about 21%) with identical geometry
   and fill coverage in the native overlay tests.
+- Background status polling now updates only the visible page on timer ticks;
+  hidden pages catch up immediately when selected, the setup checklist
+  refreshes only on the Preview page, and both poll timers pause while the
+  window is hidden or minimized. `scripts/benchmark_ui.py` measures 0 hidden
+  page status updates per phone-page tick (down from 2), 0 setup refreshes off
+  Preview (down from 1), and inactive status/setup timers while hidden. Direct
+  `_refresh()` still refreshes every page.
+- The native overlay painter caches the last applied pen, brush and font
+  identity to skip redundant Qt state changes between vector ops. A paired
+  nine-run median overlay repaint improved from 1.980 ms to 1.915 ms (~3%) with
+  byte-identical rendered output.
 
 ## [1.2.3] - 2026-12-28
 

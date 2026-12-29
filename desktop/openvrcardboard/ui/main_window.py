@@ -227,10 +227,10 @@ class MainWindow(QMainWindow):
             add_listener(self._notify_preview_threadsafe)
 
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self._refresh)
+        self._timer.timeout.connect(self._refresh_active_page)
         self._timer.start(STATUS_REFRESH_MS)
         self._setup_timer = QTimer(self)
-        self._setup_timer.timeout.connect(self._refresh_setup)
+        self._setup_timer.timeout.connect(self._refresh_setup_if_visible)
         self._setup_timer.start(SETUP_REFRESH_MS)
         self._preview_timer = QTimer(self)
         self._preview_timer.timeout.connect(self._refresh_preview)
@@ -476,6 +476,11 @@ class MainWindow(QMainWindow):
                 self._refresh_preview()
             else:
                 self._sync_preview_timer()
+            if not self._closing:
+                # Bring the newly visible page up to date immediately; the
+                # periodic timer only refreshes whichever page is on screen.
+                self._refresh_active_page(refresh_preview=False)
+                self._refresh_setup_if_visible()
         return True
 
     @property
@@ -489,6 +494,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Setup status
     # ------------------------------------------------------------------
+    def _refresh_setup_if_visible(self) -> None:
+        """Refresh the setup checklist only while the Preview page is shown."""
+        if self._closing:
+            return
+        if self.pages.currentWidget() is not self.home_page:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        self._refresh_setup()
+
     def _refresh_setup(self, invalidate: bool = False) -> None:
         if self._closing:
             return
@@ -1234,7 +1249,16 @@ class MainWindow(QMainWindow):
             return snapshot()
         return status_method(), tracking_method()
 
-    def _refresh(self) -> None:
+    def _refresh_active_page(self, *, refresh_preview: bool = True) -> None:
+        """Timer tick that only updates the page currently on screen."""
+        self._refresh(update_all_pages=False, refresh_preview=refresh_preview)
+
+    def _refresh(
+        self,
+        *,
+        update_all_pages: bool = True,
+        refresh_preview: bool = True,
+    ) -> None:
         if self._closing:
             return
         try:
@@ -1262,19 +1286,24 @@ class MainWindow(QMainWindow):
         else:
             self.tracking_pill.set_status("Tracking paused", "muted")
 
-        self.home_page.update_status(status, tracking, self.runtime)
-        try:
-            prediction, smoothness = self.runtime.motion_tuning()
-        except Exception:
-            pass
-        else:
-            self.home_page.sync_tuning(prediction, smoothness)
-        self.phone_page.update_status(status, tracking, self.runtime)
-        self.diagnostics_page.update_status(status, tracking, self.runtime)
+        current = self.pages.currentWidget()
+        if update_all_pages or current is self.home_page:
+            self.home_page.update_status(status, tracking, self.runtime)
+            try:
+                prediction, smoothness = self.runtime.motion_tuning()
+            except Exception:
+                pass
+            else:
+                self.home_page.sync_tuning(prediction, smoothness)
+        if update_all_pages or current is self.phone_page:
+            self.phone_page.update_status(status, tracking, self.runtime)
+        if update_all_pages or current is self.diagnostics_page:
+            self.diagnostics_page.update_status(status, tracking, self.runtime)
 
         if not self._busy:
             self._set_top_buttons_enabled(True)
-        self._refresh_preview()
+        if refresh_preview:
+            self._refresh_preview()
 
     def _preview_timer_should_run(self) -> bool:
         return (
@@ -1350,14 +1379,30 @@ class MainWindow(QMainWindow):
             scene=scene if image is not None else None,
         )
 
+    def _sync_background_timers(self) -> None:
+        """Pause status/setup polling while the window cannot be seen."""
+        active = not self._closing and self.isVisible() and not self.isMinimized()
+        for name in ("_timer", "_setup_timer"):
+            timer = getattr(self, name, None)
+            if timer is None:
+                continue
+            if active:
+                if not timer.isActive():
+                    timer.start(timer.interval())
+            elif timer.isActive():
+                timer.stop()
+
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
         if self._closing:
             return
         if hasattr(self, "_preview_timer"):
             self._configure_preview_timer()
+        self._sync_background_timers()
         if self.pages.currentWidget() is self.home_page:
             self._refresh_preview()
+            if self._setup_report is not None:
+                self._refresh_setup_if_visible()
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().hideEvent(event)
@@ -1365,6 +1410,7 @@ class MainWindow(QMainWindow):
             self._sync_preview_timer()
         else:
             self._preview_updates_enabled = False
+        self._sync_background_timers()
 
     def changeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().changeEvent(event)
@@ -1373,12 +1419,15 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "_preview_timer", None)
         if timer is not None:
             self._sync_preview_timer()
+        self._sync_background_timers()
         if (
             self.isVisible()
             and not self.isMinimized()
             and self.pages.currentWidget() is self.home_page
         ):
             self._refresh_preview()
+            if self._setup_report is not None:
+                self._refresh_setup_if_visible()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True
