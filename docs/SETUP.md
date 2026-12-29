@@ -328,8 +328,10 @@ ready-to-run smoke test:
 ./openvrcardboard-*.AppImage demo
 ```
 
-On Windows the demo is a separate CI-built ZIP and uses SteamVR as the OpenXR
-runtime.
+On Linux the standalone `openxr-simple-example-<version>-linux-x86_64.tar.gz`
+release asset provides the same demo with the portable Monado runtime outside
+the app package. On Windows the demo is a separate CI-built ZIP and uses
+SteamVR as the OpenXR runtime.
 
 ## 5. Boards and camera
 

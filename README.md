@@ -89,9 +89,10 @@ API 37 with AGP 9.5.1 and Gradle 9.9.1.
 Tagged builds are published under
 [**GitHub Releases**](https://github.com/yeicor/openvr-cardboard/releases).
 Each release includes the Windows setup executable, portable Windows and Linux
-packages, the signed Android APK, the Python wheel/source distribution, the
-standalone SteamVR drivers, a CycloneDX SBOM and `SHA256SUMS`. No Python
-installation is required for the packaged builds.
+packages, the signed Android APK, the Python source distribution, the
+standalone SteamVR drivers, standalone Linux and Windows OpenXR demo archives,
+a CycloneDX SBOM and `SHA256SUMS`. No Python installation is required for the
+packaged builds.
 
 Every push to `main` also produces an untagged CI artifact. Open the
 **Actions** tab, select the latest successful **CI** run and download
@@ -104,8 +105,9 @@ Every push to `main` also produces an untagged CI artifact. Open the
 | `OpenVR-Cardboard-<version>-linux-x86_64.tar.gz` | Portable Linux folder + installer executable + bundled demo |
 | `OpenVR-Cardboard-<version>-linux-x86_64.AppImage` | Linux single-file app |
 | `OpenVR-Cardboard-<version>-android.apk` | Signed Android phone app |
-| `openvrcardboard-<version>-<python>-<abi>-<platform>.whl` | Python wheel (includes the native C hot-path extension when built; the optional CUDA extension is built from source when a CUDA toolkit and ffmpeg development libraries are present; pure-Python/ffmpeg fallbacks still work) |
-| `openxr-simple-example-<version>-windows-x64.zip` | Free/open-source OpenXR demo for Windows |
+| `openvrcardboard-<version>.tar.gz` | Python source distribution for source builds and packagers (the packaged builds need no Python) |
+| `openxr-simple-example-<version>-linux-x86_64.tar.gz` | Free/open-source OpenXR demo + portable Monado runtime for Linux |
+| `openxr-simple-example-<version>-windows-x64.zip` | Free/open-source OpenXR demo for Windows (uses SteamVR) |
 | `openvrcardboard-steamvr-driver-<version>-linux-x64.tar.gz` | Standalone SteamVR driver for Linux |
 | `openvrcardboard-steamvr-driver-<version>-windows-x64.zip` | Standalone SteamVR driver for Windows |
 | `sbom.cdx.json`, `SHA256SUMS` | Dependency inventory and SHA-256 checksums |
@@ -152,9 +154,12 @@ colourful cubes and tracked controller blocks, prints the OpenXR runtime, and
 exercises grabbing and haptics. It is small enough to read and modify, runs on
 Linux and Windows, and behaves like a normal standalone VR application.
 
-Linux packages bundle the demo and the Monado runtime. Windows packages install
-the SteamVR driver; take `demo-windows/openxr-simple-example-windows-x64.zip`
-from the same CI build artifact and use SteamVR as the OpenXR runtime.
+Linux packages bundle the demo and the Monado runtime; the standalone
+`openxr-simple-example-<version>-linux-x86_64.tar.gz` release asset contains
+the same demo and runtime for running it outside the app bundle. Windows
+packages install the SteamVR driver; take
+`openxr-simple-example-<version>-windows-x64.zip` from the release and use
+SteamVR as the OpenXR runtime.
 
 ### 1. Prepare the VR runtime
 
@@ -669,8 +674,10 @@ scripts/build-openxr-docker.sh
 
 `openxr-simple-example` is pinned in `scripts/build-openxr.sh` (the
 in-container build step) and installed by Linux packages as
-`openvrcardboard-demo`. On Windows CI builds it with CMake, SDL2 and the
-OpenXR loader from vcpkg:
+`openvrcardboard-demo`. CI also packages the portable runtime and launcher as
+`openxr-simple-example-<version>-linux-x86_64.tar.gz` with
+`scripts/package_demo_linux.sh`. On Windows CI builds it with CMake, SDL2 and
+the OpenXR loader from vcpkg:
 
 ```powershell
 scripts\build_demo_windows.ps1
@@ -678,7 +685,9 @@ scripts\build_demo_windows.ps1
 
 The resulting `out/openxr-simple-example-windows-x64.zip` contains
 `openxr-example.exe`, SDL2, the OpenXR loader and the upstream Boost license.
-It runs against SteamVR as the OpenXR runtime.
+It runs against SteamVR as the OpenXR runtime. The Linux archive contains an
+`openxr-example` launcher, the example binary, the portable Monado runtime and
+loader, the capture shim and the upstream documentation/licenses.
 
 ### Windows setup executable
 
@@ -741,8 +750,8 @@ records the desktop and emulator screens and writes `combined-session.mp4` under
 CI builds the pinned OpenXR stack, runs the driver tests on Linux and Windows,
 runs the desktop suite on Linux and Windows, runs the Android JVM tests and APK
 build, runs the OpenXR emulator E2E, and produces the Linux tar/AppImage, the
-Windows portable zip, the Windows setup executable and the Windows OpenXR demo
-archive. Each successful run also publishes one consolidated
+Windows portable zip, the Windows setup executable and the Linux and Windows
+OpenXR demo archives. Each successful run also publishes one consolidated
 `openvrcardboard-build-<commit>` artifact. See
 [`docs/TESTING.md`](docs/TESTING.md) for the matrix and artifact list.
 

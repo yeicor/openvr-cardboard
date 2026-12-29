@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
@@ -41,6 +42,7 @@ def _fixture_assets(tmp_path: Path) -> Path:
     write("package-linux/openvrcardboard-1.2.3-linux-x86_64.AppImage")
     write("desktop-package/openvrcardboard-1.2.3-py3-none-any.whl")
     write("desktop-package/openvrcardboard-1.2.3.tar.gz")
+    write("demo-linux/openxr-simple-example-linux-x64.tar.gz")
     write("demo-windows/openxr-simple-example-windows-x64.zip")
     # upload-artifact strips the uploaded directory, so CI driver artifacts
     # contain these files at their root rather than under openvrcardboard/.
@@ -62,7 +64,10 @@ def test_prepare_release_flattens_names_and_archives_drivers(tmp_path):
     assert "OpenVR-Cardboard-1.2.3-windows-x64-Setup.exe" in names
     assert "OpenVR-Cardboard-1.2.3-linux-x86_64.AppImage" in names
     assert "OpenVR-Cardboard-1.2.3-android.apk" in names
-    assert "openvrcardboard-1.2.3-py3-none-any.whl" in names
+    assert "openvrcardboard-1.2.3.tar.gz" in names
+    assert not any(name.endswith(".whl") for name in names)
+    assert "openxr-simple-example-1.2.3-linux-x86_64.tar.gz" in names
+    assert "openxr-simple-example-1.2.3-windows-x64.zip" in names
     assert "openvrcardboard-steamvr-driver-1.2.3-linux-x64.tar.gz" in names
     assert "openvrcardboard-steamvr-driver-1.2.3-windows-x64.zip" in names
     assert all(path.parent == output for path in paths)
@@ -73,7 +78,7 @@ def test_prepare_release_flattens_names_and_archives_drivers(tmp_path):
         assert "openvrcardboard/driver.vrdrivermanifest" in archive.namelist()
 
 
-def test_prepare_release_preserves_platform_wheel_tags(tmp_path):
+def test_prepare_release_ignores_python_wheel(tmp_path):
     assets = _fixture_assets(tmp_path)
     pure_wheel = assets / "desktop-package" / "openvrcardboard-1.2.3-py3-none-any.whl"
     pure_wheel.unlink()
@@ -82,9 +87,70 @@ def test_prepare_release_preserves_platform_wheel_tags(tmp_path):
     ).write_bytes(b"wheel")
     output = tmp_path / "out"
     prepare_release.collect(assets, None, output, "1.2.3")
-    assert (
-        output / "openvrcardboard-1.2.3-cp312-cp312-linux_x86_64.whl"
-    ).is_file()
+    assert not list(output.glob("*.whl"))
+    assert (output / "openvrcardboard-1.2.3.tar.gz").is_file()
+
+
+def test_prepare_release_reports_missing_linux_demo(tmp_path):
+    assets = _fixture_assets(tmp_path)
+    (assets / "demo-linux" / "openxr-simple-example-linux-x64.tar.gz").unlink()
+    with pytest.raises(prepare_release.ReleaseError, match="Linux OpenXR demo"):
+        prepare_release.collect(assets, None, tmp_path / "out", "1.2.3")
+
+
+def test_package_demo_linux_script_creates_standalone_bundle(tmp_path):
+    prefix = tmp_path / "openxr"
+    (prefix / "bin").mkdir(parents=True)
+    for name in ("openxr-example", "monado-service"):
+        binary = prefix / "bin" / name
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
+    (prefix / "lib").mkdir()
+    for name in ("libopenxr_loader.so.1", "libopenxr_monado.so", "libmonado.so"):
+        (prefix / "lib" / name).write_bytes(b"library")
+    manifest = prefix / "share" / "openxr" / "1" / "openxr_monado.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}", encoding="utf-8")
+    docs = prefix / "share" / "doc" / "openxr-simple-example"
+    docs.mkdir(parents=True)
+    (docs / "LICENSE").write_text("license", encoding="utf-8")
+    (docs / "Readme.md").write_text("readme", encoding="utf-8")
+
+    output = tmp_path / "demo.tar.gz"
+    subprocess.run(
+        [
+            "bash",
+            str(ROOT / "scripts" / "package_demo_linux.sh"),
+            "--root",
+            str(prefix),
+            "--output",
+            str(output),
+        ],
+        check=True,
+    )
+
+    assert output.is_file()
+    with tarfile.open(output) as archive:
+        members = {member.name: member for member in archive.getmembers()}
+        root = "openxr-simple-example"
+        for name in (
+            f"{root}/openxr-example",
+            f"{root}/bin/openxr-example",
+            f"{root}/bin/monado-service",
+            f"{root}/lib/libopenxr_loader.so.1",
+            f"{root}/share/openxr/1/openxr_monado.json",
+            f"{root}/LICENSE",
+            f"{root}/Readme.md",
+            f"{root}/README.txt",
+        ):
+            assert name in members
+        assert members[f"{root}/openxr-example"].mode & 0o111
+        assert members[f"{root}/bin/openxr-example"].mode & 0o111
+        wrapper = archive.extractfile(f"{root}/openxr-example")
+        assert wrapper is not None
+        text = wrapper.read().decode("utf-8")
+        assert "XR_RUNTIME_JSON" in text
+        assert "bin/openxr-example" in text
 
 
 def test_prepare_release_reports_missing_windows_installer(tmp_path):

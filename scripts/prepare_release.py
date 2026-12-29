@@ -76,7 +76,6 @@ def collect(
     windows = build_assets / "package-windows"
     linux = build_assets / "package-linux"
     python = build_assets / "desktop-package"
-    demo = build_assets / "demo-windows"
 
     windows_setup = _require(
         _first(windows, "OpenVR-Cardboard-*-Setup.exe"),
@@ -111,26 +110,24 @@ def collect(
         )
     )
 
-    wheel = _require(_first(python, "*.whl"), "Python wheel")
     sdist = _require(_first(python, "*.tar.gz"), "Python source distribution")
-    # Preserve the wheel's compatibility tags: when the optional native
-    # extension is compiled the wheel is platform/ABI-specific, while a
-    # pure-Python build stays ``py3-none-any``.
-    tags = wheel.name.split("-")[2:]
-    wheel_suffix = "-".join(tags) if tags else "py3-none-any.whl"
-    if not wheel_suffix.endswith(".whl"):
-        wheel_suffix = f"{wheel_suffix}.whl"
-    outputs.append(
-        _copy(wheel, output / f"openvrcardboard-{version}-{wheel_suffix}")
-    )
     outputs.append(
         _copy(sdist, output / f"openvrcardboard-{version}.tar.gz")
     )
 
-    demo_zip = _require(_first(demo, "*.zip"), "OpenXR demo archive")
-    outputs.append(
-        _copy(demo_zip, output / f"openxr-simple-example-{version}-windows-x64.zip")
+    demos = (
+        ("linux", "*.tar.gz", "linux-x86_64.tar.gz", "Linux OpenXR demo archive"),
+        ("windows", "*.zip", "windows-x64.zip", "Windows OpenXR demo archive"),
     )
+    for platform_name, pattern, suffix, description in demos:
+        source = build_assets / f"demo-{platform_name}"
+        archive = _require(_first(source, pattern), description)
+        outputs.append(
+            _copy(
+                archive,
+                output / f"openxr-simple-example-{version}-{suffix}",
+            )
+        )
 
     if android_apk is not None:
         outputs.append(

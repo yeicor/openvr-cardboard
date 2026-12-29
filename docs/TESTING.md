@@ -285,9 +285,10 @@ python3 scripts/emulator_e2e.py --artifacts artifacts/emulator-e2e
 | `desktop-windows` | Qt/OpenCV/MediaPipe/pygame suite on Windows with an offscreen platform | `desktop-windows-test-results` |
 | `android` | JVM tests + debug APK | `android-debug-apk`, `android-test-results` |
 | `emulator-e2e` | Recorded Android OpenXR E2E on a KVM runner | `emulator-e2e-video` |
-| `desktop-package` | Wheel and source distribution | `desktop-package` |
+| `desktop-package` | Wheel smoke test + source distribution | `desktop-package` |
 | `package-linux` | Frozen onedir app + driver + Monado runtime, tar.gz and AppImage | `package-linux` |
 | `package-windows` | Frozen onedir app + driver, portable zip and Inno Setup `.exe` | `package-windows` |
+| `demo-linux` | `openxr-simple-example` packaged with the portable Monado runtime and launcher | `demo-linux` |
 | `demo-windows` | `openxr-simple-example` built with vcpkg and VS 2022 | `demo-windows` |
 
 The OpenXR runtime is built in a pinned Ubuntu 22.04 Docker image with bundled
@@ -304,18 +305,20 @@ JSON, OpenXR logs, logcat and JUnit results even when the test fails.
 The portable package jobs download the driver and OpenXR artifacts, build a
 PyInstaller onedir folder, add `openvrcardboard-install` and (on Linux)
 `openvrcardboard-openxr`, then smoke-test the frozen executables. The Linux job
-also builds an AppImage when `appimagetool` is available. The Windows job wraps
-the same folder in an Inno Setup installer and verifies that
-`OpenVR-Cardboard-<version>-Setup.exe` was produced. These packages are
-self-contained: they need no Python installation, and the Linux bundle includes
-the pinned Monado runtime.
+also builds an AppImage when `appimagetool` is available. CI smoke-tests the
+unpacked portable folder instead of executing the AppImage, which may require
+desktop-integration/user interaction. The Windows job wraps the same folder in
+an Inno Setup installer and verifies that `OpenVR-Cardboard-<version>-Setup.exe`
+was produced. These packages are self-contained: they need no Python
+installation, and the Linux bundle includes the pinned Monado runtime.
 
 Every successful push to `main` (and every manual run) additionally runs the
 `build-artifacts` job. It downloads every job artifact and publishes one
 consolidated `openvrcardboard-build-<commit>` workflow artifact containing the
-driver builds, wheel/sdist, portable tar/AppImage/zip, Windows setup executable,
-APK, demo archive, test reports and videos. GitHub releases and tags are not
-used; download the artifact from the **Actions** tab instead.
+driver builds, source distribution, portable tar/AppImage/zip, Windows setup
+executable, APK, Linux and Windows demo archives, test reports and videos.
+GitHub releases and tags are not used; download the artifact from the
+**Actions** tab instead.
 
 ## Not covered by automation
 
