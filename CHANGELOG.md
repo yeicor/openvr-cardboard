@@ -7,6 +7,32 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Temporal filter and pose-smoothing hot paths now avoid redundant
+  normalization, temporary quaternion arrays and NumPy indexing while keeping
+  outputs bit-exact. `AdaptiveQuaternionFilter` normalizes each quaternion once
+  with scalar float64 arithmetic, shares one NumPy dot reduction for the angle,
+  pending-glitch check and slerp branch, and inlines the slerp step with the
+  original near-identity threshold and final normalization; `LandmarkSmoother`
+  drives its live nested `OneEuroFilter` objects directly while preserving
+  weight, missing-coordinate, duplicate-timestamp, long-gap, reset and public
+  filter mutation semantics; `PoseSmoother.update` derives angular velocity
+  with a scalar relative-quaternion rotvec helper matching
+  `to_rotvec(multiply(current, conjugate(previous)))` and scalar position
+  velocity while keeping `pose.copy()` validation of malformed pose fields.
+  Six alternating paired runs of the new deterministic
+  `scripts/benchmark_filters.py` on the same machine (`--iterations 5000
+  --repeats 7`, medians across runs) lowered `AdaptiveQuaternionFilter.filter`
+  from 18.355 µs to 8.659 µs (2.19×, −54.3%), `PoseSmoother.update` from
+  42.353 µs to 24.232 µs (1.76×, −43.0%), 21-landmark smoothing from 33.593 µs
+  to 27.313 µs (1.26×, −20.3%) and 33-landmark weighted smoothing from
+  51.762 µs to 42.189 µs (1.25×, −19.8%); unchanged scalar/vector One-Euro
+  timings stayed within run noise. A deterministic parity harness covering
+  randomized, malformed, overflow, non-finite, duplicate and long-gap
+  timestamps, missing landmarks, weights, antipodal and near-threshold
+  rotations, extra columns, reset/public filter mutation and malformed pose
+  fields stayed byte-identical, with new regression tests for bit-exact
+  adaptive filtering, relative rotvec parity, live nested filter mutations and
+  `PoseSmoother` malformed-pose validation.
 - Fusion and phone IMU hot paths now avoid temporary quaternion arrays,
   repeated scalar/NumPy normalization dispatch and redundant copies while
   keeping outputs bit-exact. `_finite_quaternion_components` uses the same

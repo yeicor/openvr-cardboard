@@ -1412,6 +1412,58 @@ false. Every encoded float and array field was byte-identical. New regression
 tests cover those helper vectors and masks, near-threshold slerp fallbacks,
 bit-exact estimator update state, snapshot isolation and `ObjectPose.copy`.
 
+## Temporal filters and pose smoothing
+
+`scripts/benchmark_filters.py` isolates the temporal filters that run on every
+hand/body landmark frame and composed device pose using deterministic synthetic
+landmark tables, 3-vectors, quaternions and poses with monotonic timestamps.
+
+```bash
+cd desktop
+python ../scripts/benchmark_filters.py --iterations 3000 --repeats 7
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved and run order alternated,
+`--iterations 5000 --repeats 7`, medians across the six runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| `AdaptiveQuaternionFilter.filter` | 18.355 µs | **8.659 µs** |
+| `PoseSmoother.update` | 42.353 µs | **24.232 µs** |
+| `LandmarkSmoother.filter` (hand, 21×2) | 33.593 µs | **27.313 µs** |
+| `LandmarkSmoother.filter` (body, 33×2 weighted) | 51.762 µs | **42.189 µs** |
+| `OneEuroFilter.filter` (scalar, unchanged) | 0.547 µs | 0.550 µs |
+| `OneEuroVec3.filter` (unchanged) | 2.603 µs | 2.602 µs |
+
+The paired median improvements were 54.3% (2.19×) for the adaptive quaternion
+filter, 43.0% (1.76×) for pose smoothing, 20.3% (1.26×) for hand landmarks and
+19.8% (1.25×) for weighted body landmarks; scalar and 3-vector One-Euro
+timings stayed within run noise. `AdaptiveQuaternionFilter` normalizes once with
+scalar float64 arithmetic, reuses a single NumPy dot reduction for the angle,
+pending-glitch check and slerp sign/threshold, and inlines the slerp update
+with the original near-identity branch and final normalization.
+`LandmarkSmoother` iterates its live nested `OneEuroFilter` objects directly
+instead of indexing NumPy arrays per coordinate, while reading and mutating
+their public parameters/state so direct calls, resets and live tuning keep
+working. `PoseSmoother.update` computes position velocity with scalar float64
+components and world angular velocity with a scalar relative-quaternion
+`to_rotvec` helper in the same operation order as
+`to_rotvec(multiply(current, conjugate(previous)))`, while keeping the baseline
+`pose.copy()` plus field assignment so malformed pose fields raise the same
+way.
+
+A deterministic parity harness compared baseline and optimized packages across
+randomized and malformed scalar/vector/quaternion/landmark/pose sequences,
+including non-finite and overflowing inputs, non-finite/duplicate/out-of-order/
+long-gap timestamps, missing coordinates, invalid weights, extra columns,
+antipodal and near-threshold rotations, reset and public nested-filter
+mutation, and malformed pose fields. Every encoded float, array and filter
+state field stayed byte-identical. New regression tests cover the adaptive
+filter against a reference `angle_between`/`slerp` implementation, scalar
+relative-rotvec parity with `mathutil`, live nested landmark filter mutations
+and `PoseSmoother` malformed-pose validation.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

@@ -1,4 +1,5 @@
 
+import math
 import types
 
 import numpy as np
@@ -7,7 +8,7 @@ import pytest
 import openvrcardboard.pose_tracking as pose_tracking
 from openvrcardboard.calibration import CameraModel, camera_pose
 from openvrcardboard.config import CameraConfig
-from openvrcardboard.filters import LandmarkSmoother
+from openvrcardboard.filters import LandmarkSmoother, OneEuroFilter
 from openvrcardboard.mathutil import rotate
 from openvrcardboard.pose_geometry import (
     _body_depth,
@@ -1168,3 +1169,97 @@ def test_hand_inputs_and_pose_ignore_extra_landmark_columns(camera):
     assert np.array_equal(plain.position, extra.position)
     assert np.array_equal(plain.rotation, extra.rotation)
     assert np.array_equal(plain.landmarks, extra.landmarks)
+
+
+def test_landmark_smoother_matches_direct_typed_filters_bit_exactly():
+    rng = np.random.default_rng(97531)
+    smoother = LandmarkSmoother(
+        3, 2, min_cutoff=5.0, beta=0.7, derivative_cutoff=1.2
+    )
+    reference = LandmarkSmoother(
+        3, 2, min_cutoff=5.0, beta=0.7, derivative_cutoff=1.2
+    ).filters
+    base = rng.uniform(50.0, 500.0, size=(3, 2))
+    for step in range(60):
+        stamp = 2.0 + step / 60.0
+        if step % 19 == 0:
+            stamp = float("nan")
+        elif step % 17 == 0:
+            stamp = 2.0
+        elif step % 29 == 0:
+            stamp += 3.0
+        points = base + rng.normal(size=(3, 2)) * 0.5 + step * 0.02
+        if step % 7 == 0:
+            points[1, 0] = float("nan")
+        if step % 11 == 0:
+            points[2, 1] = float("inf")
+        weights = None
+        min_weight = 0.0
+        if step % 3 == 0:
+            weights = np.array([rng.uniform(-0.2, 1.2), 0.8, 0.5])
+            if step % 9 == 0:
+                weights[2] = float("nan")
+            min_weight = 0.25
+
+        expected = np.asarray(points, dtype=np.float64)[:, :2].copy()
+        for row_idx in range(3):
+            if weights is not None:
+                try:
+                    weight = float(weights[row_idx])
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    weight = 0.0
+                if (
+                    not math.isfinite(weight)
+                    or weight <= 0.0
+                    or weight < min_weight
+                ):
+                    expected[row_idx] = np.nan
+                    continue
+            for axis in range(2):
+                value = float(expected[row_idx, axis])
+                if not math.isfinite(value):
+                    expected[row_idx, axis] = np.nan
+                    continue
+                expected[row_idx, axis] = reference[row_idx][axis].filter(
+                    value, stamp
+                )
+        result = smoother.filter(
+            points, stamp, weights=weights, min_weight=min_weight
+        )
+        assert np.array_equal(result, expected, equal_nan=True)
+        assert smoother.filters is smoother.filters
+
+
+def test_landmark_smoother_exposes_live_nested_filters():
+    smoother = LandmarkSmoother(1, 2, min_cutoff=1.0, beta=0.0)
+    smoother.filter([[1.0, 2.0]], 0.0)
+    x_filter = smoother.filters[0][0]
+    assert isinstance(x_filter, OneEuroFilter)
+    assert x_filter.initialized
+
+    # Mutating the public per-axis filter state must be visible to filter().
+    x_filter._last_value = 12.0
+    reference = OneEuroFilter(1.0, 0.0, 1.5)
+    reference._initialized = True
+    reference._last_time = 0.0
+    reference._last_raw = 1.0
+    reference._last_value = 12.0
+    reference._derivative = 0.0
+    expected = reference.filter(20.0, 0.1)
+    result = smoother.filter([[20.0, 2.0]], 0.1)
+    assert result[0, 0] == expected
+
+    # Direct calls on an exposed filter update the state used by filter().
+    smoother.reset()
+    y_filter = smoother.filters[0][1]
+    reference_y = OneEuroFilter(1.0, 0.0, 1.5)
+    first_x = y_filter.filter(4.0, 1.0)
+    second_x = y_filter.filter(6.0, 1.1)
+    assert first_x == reference_y.filter(4.0, 1.0)
+    assert second_x == reference_y.filter(6.0, 1.1)
+    expected_y = OneEuroFilter(1.0, 0.0, 1.5)
+    expected_y.filter(4.0, 1.0)
+    expected_y.filter(6.0, 1.1)
+    result = smoother.filter([[3.0, 5.0]], 1.2)
+    assert result[0, 0] == pytest.approx(3.0)
+    assert result[0, 1] == expected_y.filter(5.0, 1.2)

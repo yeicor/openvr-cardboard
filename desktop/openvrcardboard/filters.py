@@ -15,9 +15,7 @@ import numpy as np
 
 from .mathutil import (
     IDENTITY,
-    angle_between,
     clamp,
-    slerp,
 )
 
 _TWO_PI = 2.0 * math.pi
@@ -196,6 +194,23 @@ class OneEuroVec3:
         return result
 
 
+def _normalize4_components(
+    x: float, y: float, z: float, w: float
+) -> tuple[float, float, float, float]:
+    """Component form of :func:`mathutil.normalize` for a 4-vector."""
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < 1e-12:
+        return 0.0, 0.0, 0.0, 1.0
+    inv = 1.0 / length
+    return x * inv, y * inv, z * inv, w * inv
+
+
+def _quat4_array(
+    x: float, y: float, z: float, w: float
+) -> np.ndarray:
+    return np.array([x, y, z, w], dtype=np.float64)
+
+
 class AdaptiveQuaternionFilter:
     """One-Euro-style adaptive low-pass filter on orientations.
 
@@ -221,28 +236,46 @@ class AdaptiveQuaternionFilter:
         self._pending: Optional[np.ndarray] = None
         self._pending_count = 0
 
+    def _held(self) -> np.ndarray:
+        return self._last.copy() if self._initialized else IDENTITY.copy()
+
     def filter(self, quaternion, timestamp: float) -> np.ndarray:
         # Reject non-finite or degenerate quaternions before normalize() can
         # substitute identity: a corrupt sample must hold the last orientation
         # rather than pull the filter toward identity.
-        held = self._last.copy() if self._initialized else IDENTITY.copy()
-        try:
-            raw = np.asarray(quaternion, dtype=np.float64).reshape(-1)
-        except (TypeError, ValueError, OverflowError):
-            return held
-        if raw.size < 4:
-            return held
-        raw = raw[:4]
-        if not np.all(np.isfinite(raw)):
-            return held
+        if (
+            type(quaternion) is np.ndarray
+            and quaternion.dtype is _FLOAT64_DTYPE
+            and quaternion.ndim == 1
+            and quaternion.shape[0] >= 4
+        ):
+            raw = quaternion if quaternion.shape[0] == 4 else quaternion[:4]
+            if not (
+                _ISFINITE(raw[0])
+                and _ISFINITE(raw[1])
+                and _ISFINITE(raw[2])
+                and _ISFINITE(raw[3])
+            ):
+                return self._held()
+        else:
+            try:
+                raw = np.asarray(quaternion, dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError, OverflowError):
+                return self._held()
+            if raw.size < 4:
+                return self._held()
+            raw = raw[:4]
+            if not np.all(np.isfinite(raw)):
+                return self._held()
         length = float(np.linalg.norm(raw))
         if not math.isfinite(length) or length < 1e-12:
-            return held
+            return self._held()
         q = raw / length
-        try:
-            timestamp = float(timestamp)
-        except (TypeError, ValueError, OverflowError):
-            timestamp = float("nan")
+        if type(timestamp) is not float:
+            try:
+                timestamp = float(timestamp)
+            except (TypeError, ValueError, OverflowError):
+                timestamp = float("nan")
         if not math.isfinite(timestamp):
             return self._last.copy() if self._initialized else q
 
@@ -261,16 +294,44 @@ class AdaptiveQuaternionFilter:
             self.reset()
             return self.filter(q, timestamp)
 
-        angle = angle_between(self._last, q)
+        # angle_between() and slerp() both normalize their inputs.  Compute the
+        # normalized arrays once with the exact same scalar arithmetic and reuse
+        # them for both the angle and the slerp dot product.  The dot product is
+        # a single reduction shared by both, matching the two identical NumPy
+        # reductions performed by the original helper calls.
+        last = self._last
+        ax, ay, az, aw = _normalize4_components(
+            float(last[0]), float(last[1]), float(last[2]), float(last[3])
+        )
+        bx, by, bz, bw = _normalize4_components(
+            float(q[0]), float(q[1]), float(q[2]), float(q[3])
+        )
+        a_norm = _quat4_array(ax, ay, az, aw)
+        b_norm = _quat4_array(bx, by, bz, bw)
+        dot = float(np.dot(a_norm, b_norm))
+        angle = 2.0 * math.acos(max(-1.0, min(1.0, abs(dot))))
         if angle > math.radians(140.0):
             # A >140 degree single-frame jump is almost always a decoding or
             # tracking glitch.  Never raise alpha to chase it: hold the last
             # good orientation and wait for a short run of consistent samples
             # before accepting that the device really was teleported.
-            if (
-                self._pending is not None
-                and angle_between(self._pending, q) <= math.radians(25.0)
-            ):
+            pending = self._pending
+            consistent = False
+            if pending is not None:
+                px, py, pz, pw = _normalize4_components(
+                    float(pending[0]),
+                    float(pending[1]),
+                    float(pending[2]),
+                    float(pending[3]),
+                )
+                pending_dot = float(
+                    np.dot(_quat4_array(px, py, pz, pw), b_norm)
+                )
+                pending_angle = 2.0 * math.acos(
+                    max(-1.0, min(1.0, abs(pending_dot)))
+                )
+                consistent = pending_angle <= math.radians(25.0)
+            if consistent:
                 self._pending_count += 1
                 self._pending = q
             else:
@@ -292,7 +353,35 @@ class AdaptiveQuaternionFilter:
         else:
             alpha = clamp(1.0 - math.exp(-2.0 * math.pi * cutoff * dt), 0.0, 1.0)
 
-        self._last = slerp(self._last, q, alpha)
+        # Inline slerp(a_norm, b_norm, alpha) using the same operation order
+        # as mathutil.slerp.  The near-identity and spherical interpolation
+        # branches keep their exact arithmetic and final normalization.
+        if dot < 0.0:
+            bx = -bx
+            by = -by
+            bz = -bz
+            bw = -bw
+            dot = -dot
+        if dot > 0.9995:
+            fx, fy, fz, fw = _normalize4_components(
+                ax + alpha * (bx - ax),
+                ay + alpha * (by - ay),
+                az + alpha * (bz - az),
+                aw + alpha * (bw - aw),
+            )
+        else:
+            theta_0 = math.acos(max(-1.0, min(1.0, dot)))
+            sin_theta_0 = math.sin(theta_0)
+            theta = theta_0 * alpha
+            s0 = math.sin(theta_0 - theta) / sin_theta_0
+            s1 = math.sin(theta) / sin_theta_0
+            fx, fy, fz, fw = _normalize4_components(
+                s0 * ax + s1 * bx,
+                s0 * ay + s1 * by,
+                s0 * az + s1 * bz,
+                s0 * aw + s1 * bw,
+            )
+        self._last = _quat4_array(fx, fy, fz, fw)
         self._last_time = timestamp
         return self._last.copy()
 
@@ -348,27 +437,94 @@ class LandmarkSmoother:
             raise ValueError("landmarks must be numeric") from exc
         if values.ndim != 2 or values.shape[0] != self.count:
             raise ValueError(f"expected {self.count} landmarks")
-        if values.shape[1] < self.dimensions:
-            raise ValueError(f"expected at least {self.dimensions} coordinates")
-        output = values[:, : self.dimensions].copy()
+        dimensions = self.dimensions
+        if values.shape[1] < dimensions:
+            raise ValueError(f"expected at least {dimensions} coordinates")
+
+        rows = values[:, :dimensions].tolist()
+        has_weights = weights is not None
+        try:
+            stamp = float(timestamp)
+        except (TypeError, ValueError, OverflowError):
+            stamp = float("nan")
+        finite_time = _ISFINITE(stamp)
+        nan = float("nan")
+        isfinite = _ISFINITE
+        two_pi = _TWO_PI
+        filters = self.filters
+
         for index in range(self.count):
-            if weights is not None:
+            row = rows[index]
+            if has_weights:
                 try:
-                    weight = float(weights[index])
+                    weight = float(weights[index])  # type: ignore[index]
                 except (TypeError, ValueError, IndexError, OverflowError):
                     weight = 0.0
-                if not math.isfinite(weight) or weight <= 0.0 or weight < min_weight:
-                    output[index] = np.nan
+                if not isfinite(weight) or weight <= 0.0 or weight < min_weight:
+                    for axis in range(dimensions):
+                        row[axis] = nan
                     continue
-            for axis in range(self.dimensions):
-                value = float(output[index, axis])
-                if not math.isfinite(value):
+            items = filters[index]
+            for axis in range(dimensions):
+                value = row[axis]
+                if not isfinite(value):
                     # Preserve missing coordinates as NaN so geometry skips
                     # them instead of filtering a fabricated zero or holding a
                     # stale point forever.
-                    output[index, axis] = np.nan
+                    row[axis] = nan
                     continue
-                output[index, axis] = self.filters[index][axis].filter(
-                    value, timestamp
+                item = items[axis]
+                if not finite_time:
+                    if item._initialized:
+                        row[axis] = item._last_value
+                    continue
+                if not item._initialized:
+                    item._initialized = True
+                    item._last_time = stamp
+                    item._last_raw = value
+                    item._last_value = value
+                    item._derivative = 0.0
+                    continue
+                dt = stamp - item._last_time
+                if dt <= 0.0:
+                    # Duplicate or out-of-order sample: hold without mutating
+                    # state so the rejected value cannot contaminate the next
+                    # derivative.
+                    row[axis] = item._last_value
+                    continue
+                if dt > 1.0:
+                    # Reacquisition after a long gap restarts this coordinate.
+                    item._initialized = True
+                    item._last_time = stamp
+                    item._last_raw = value
+                    item._last_value = value
+                    item._derivative = 0.0
+                    continue
+                raw_derivative = (value - item._last_raw) / dt
+                cutoff = item.derivative_cutoff
+                if not isfinite(cutoff) or cutoff <= 0.0:
+                    alpha_d = 1.0
+                else:
+                    tau = 1.0 / (two_pi * cutoff)
+                    alpha_d = dt / (dt + tau)
+                derivative = (
+                    alpha_d * raw_derivative
+                    + (1.0 - alpha_d) * item._derivative
                 )
-        return output
+                item._derivative = derivative
+                cutoff = item.min_cutoff + item.beta * abs(derivative)
+                if not isfinite(cutoff) or cutoff <= 0.0:
+                    alpha = 1.0
+                else:
+                    tau = 1.0 / (two_pi * cutoff)
+                    alpha = dt / (dt + tau)
+                filtered = (
+                    alpha * value
+                    + (1.0 - alpha) * item._last_value
+                )
+                item._last_value = filtered
+                item._last_raw = value
+                item._last_time = stamp
+                row[axis] = filtered
+
+        return np.asarray(rows, dtype=np.float64)

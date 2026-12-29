@@ -22,6 +22,7 @@ from openvrcardboard.fusion import (
     _quat_normalize_components,
     _quat_slerp_components,
     _quat_yaw_only_components,
+    _relative_rotvec_components,
     _screen_body_omega,
     _screen_rotation_components,
     android_quaternion_to_play,
@@ -1991,3 +1992,116 @@ def test_fusion_helpers_reject_overflowing_numeric_inputs():
     assert result is not None
     assert math.isfinite(result.timestamp) and result.timestamp > 0.0
     assert math.isfinite(fusion.prediction_horizon_ms(10**400, 50.0))
+
+
+def test_adaptive_quaternion_filter_fast_path_is_bit_exact():
+    rng = np.random.default_rng(4242)
+    inputs = []
+    target = from_euler_zyx_deg(25.0, -15.0, 10.0)
+    for index in range(80):
+        if index % 17 == 0:
+            quaternion = target.copy()
+        elif index % 23 == 0:
+            quaternion = multiply(
+                from_axis_angle((0.0, 1.0, 0.0), math.pi), target
+            )
+        elif index % 11 == 0:
+            quaternion = np.concatenate((target, np.array([1.0])))
+        else:
+            quaternion = from_axis_angle(
+                tuple(rng.normal(size=3)), rng.uniform(-2.4, 2.4)
+            )
+        inputs.append((quaternion, index / 60.0))
+
+    smooth = AdaptiveQuaternionFilter(3.0, 0.4)
+    last = IDENTITY.copy()
+    last_time = 0.0
+    pending = None
+    pending_count = 0
+    initialized = False
+    for quaternion, timestamp in inputs:
+        raw = np.asarray(quaternion, dtype=np.float64).reshape(-1)[:4]
+        length = float(np.linalg.norm(raw))
+        sample = raw / length
+        if not initialized:
+            initialized = True
+            last = sample
+            last_time = timestamp
+            expected = sample.copy()
+        else:
+            dt = timestamp - last_time
+            angle = angle_between(last, sample)
+            if angle > math.radians(140.0):
+                if (
+                    pending is not None
+                    and angle_between(pending, sample) <= math.radians(25.0)
+                ):
+                    pending_count += 1
+                    pending = sample
+                else:
+                    pending = sample
+                    pending_count = 1
+                last_time = timestamp
+                if pending_count >= 3:
+                    last = sample
+                    pending = None
+                    pending_count = 0
+                expected = last.copy()
+            else:
+                pending = None
+                pending_count = 0
+                cutoff = 3.0 + 0.4 * (angle / dt)
+                alpha = max(
+                    0.0,
+                    min(1.0, 1.0 - math.exp(-2.0 * math.pi * cutoff * dt)),
+                )
+                last = slerp(last, sample, alpha)
+                last_time = timestamp
+                expected = last.copy()
+        actual = smooth.filter(quaternion, timestamp)
+        assert np.array_equal(actual, expected)
+
+
+def test_relative_rotvec_components_matches_mathutil():
+    rng = np.random.default_rng(777)
+    pairs = [
+        (IDENTITY.copy(), IDENTITY.copy()),
+        (
+            from_axis_angle((1.0, 0.0, 0.0), math.radians(179.9)),
+            IDENTITY.copy(),
+        ),
+        (
+            from_axis_angle((0.0, 1.0, 0.0), math.pi),
+            from_axis_angle((0.0, 1.0, 0.0), -math.pi / 2.0),
+        ),
+        (
+            multiply(
+                from_axis_angle((0.3, 0.5, 0.8), 0.9),
+                from_axis_angle((1.0, 0.0, 0.0), -0.4),
+            ),
+            from_axis_angle((0.3, 0.5, 0.8), 0.9),
+        ),
+    ]
+    for _ in range(80):
+        previous = from_axis_angle(tuple(rng.normal(size=3)), rng.uniform(-3.0, 3.0))
+        current = from_axis_angle(tuple(rng.normal(size=3)), rng.uniform(-3.0, 3.0))
+        pairs.append((current, previous))
+    for current, previous in pairs:
+        expected = to_rotvec(multiply(current, conjugate(previous)))
+        actual = np.array(_relative_rotvec_components(current, previous))
+        assert np.array_equal(actual, expected)
+
+
+def test_pose_smoother_preserves_pose_copy_validation_errors():
+    smoother = PoseSmoother()
+    smoother.update(make_pose(position=(0.0, 0.0, 0.0), timestamp=1.0), 1.0)
+
+    bad_velocity = make_pose(position=(0.1, 0.0, 0.0))
+    bad_velocity.velocity = "bad"
+    with pytest.raises(ValueError):
+        smoother.update(bad_velocity, 2.0)
+
+    bad_timestamp = make_pose(position=(0.1, 0.0, 0.0), timestamp=2.0)
+    bad_timestamp.timestamp = None
+    with pytest.raises(TypeError):
+        smoother.update(bad_timestamp, 2.0)

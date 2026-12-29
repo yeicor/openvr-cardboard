@@ -156,6 +156,47 @@ def _quat_multiply_components(
     )
 
 
+def _relative_rotvec_components(
+    current: np.ndarray, previous: np.ndarray
+) -> tuple[float, float, float]:
+    """Return ``to_rotvec(multiply(current, conjugate(previous)))``.
+
+    The scalar arithmetic mirrors :func:`mathutil.multiply`,
+    :func:`mathutil.conjugate` and :func:`mathutil.to_rotvec` operation for
+    operation so pose smoothing derives bit-identical angular velocities
+    without allocating the intermediate quaternion arrays.
+    """
+    ax = float(current[0])
+    ay = float(current[1])
+    az = float(current[2])
+    aw = float(current[3])
+    bx = -float(previous[0])
+    by = -float(previous[1])
+    bz = -float(previous[2])
+    bw = float(previous[3])
+    qx = aw * bx + ax * bw + ay * bz - az * by
+    qy = aw * by - ax * bz + ay * bw + az * bx
+    qz = aw * bz + ax * by - ay * bx + az * bw
+    qw = aw * bw - ax * bx - ay * by - az * bz
+    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isfinite(length) or length < 1e-12:
+        return 0.0, 0.0, 0.0
+    inv = 1.0 / length
+    qx *= inv
+    qy *= inv
+    qz *= inv
+    qw *= inv
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    w = max(-1.0, min(1.0, qw))
+    angle = 2.0 * math.acos(w)
+    s = math.sqrt(max(0.0, 1.0 - w * w))
+    if s < 1e-8:
+        return 0.0, 0.0, 0.0
+    scale = angle / s
+    return qx * scale, qy * scale, qz * scale
+
+
 def _quat_slerp_components(
     a: tuple[float, float, float, float],
     b: tuple[float, float, float, float],
@@ -324,12 +365,28 @@ class PoseSmoother:
 
         stamp = _clock(timestamp if timestamp is not None else pose.timestamp)
 
-        try:
-            position = np.asarray(pose.position, dtype=np.float64).reshape(3)
-        except (TypeError, ValueError, OverflowError):
-            position = None
-        if position is not None and not np.all(np.isfinite(position)):
-            position = None
+        raw_position = pose.position
+        if (
+            type(raw_position) is np.ndarray
+            and raw_position.dtype == np.float64
+            and raw_position.ndim == 1
+            and raw_position.shape == (3,)
+        ):
+            px = float(raw_position[0])
+            py = float(raw_position[1])
+            pz = float(raw_position[2])
+            position = (
+                raw_position
+                if math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)
+                else None
+            )
+        else:
+            try:
+                position = np.asarray(pose.position, dtype=np.float64).reshape(3)
+            except (TypeError, ValueError, OverflowError):
+                position = None
+            if position is not None and not np.all(np.isfinite(position)):
+                position = None
         rotation = _finite_quaternion(pose.rotation)
         if position is None or rotation is None:
             # Reject a corrupt measurement instead of feeding a zeroed
@@ -389,14 +446,24 @@ class PoseSmoother:
         filtered_position = self.position_filter.filter(position, stamp)
         filtered_rotation = self.rotation_filter.filter(rotation, stamp)
 
-        velocity = (filtered_position - self._last_position) / dt
+        previous_position = self._last_position
+        velocity = np.array(
+            (
+                (float(filtered_position[0]) - float(previous_position[0])) / dt,
+                (float(filtered_position[1]) - float(previous_position[1])) / dt,
+                (float(filtered_position[2]) - float(previous_position[2])) / dt,
+            ),
+            dtype=np.float64,
+        )
         # The wire format carries angular velocity in the tracking frame.
         # Compute the world-frame increment directly from the old and new
         # orientations; rotating a body-frame increment by the new orientation
         # introduces error on large per-step corrections.
-        angular_velocity = (
-            to_rotvec(multiply(filtered_rotation, conjugate(self._last_rotation)))
-            / dt
+        rx, ry, rz = _relative_rotvec_components(
+            filtered_rotation, self._last_rotation
+        )
+        angular_velocity = np.array(
+            (rx / dt, ry / dt, rz / dt), dtype=np.float64
         )
 
         result = pose.copy()
