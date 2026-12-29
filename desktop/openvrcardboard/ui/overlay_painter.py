@@ -41,10 +41,13 @@ def _qcolor(color: tuple[int, int, int]) -> QColor:
 def _pen(color: tuple[int, int, int], width: float) -> QPen:
     # QPen/QColor are copy-on-write in Qt; the painter copies the pen state,
     # so caching avoids allocating Python/Qt objects for every vector op on
-    # every 30 Hz repaint.
+    # every 30 Hz repaint.  SquareCap avoids Qt's raster path-stroker slow path
+    # for wide antialiased RoundCap lines (about 8x slower for 2 px axis and
+    # skeleton segments) while keeping full line-end coverage; joins stay
+    # rounded for smooth polylines.
     pen = QPen(_qcolor(color))
     pen.setWidthF(max(1.0, float(width)))
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setCapStyle(Qt.PenCapStyle.SquareCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
 

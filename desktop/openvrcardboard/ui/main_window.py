@@ -1287,6 +1287,7 @@ class MainWindow(QMainWindow):
     def _sync_preview_timer(self) -> None:
         active = self._preview_timer_should_run()
         self._preview_updates_enabled = active
+        self.runtime.state.set_preview_enabled(active)
         if active:
             if not self._preview_timer.isActive():
                 self._preview_timer.start()
@@ -1381,6 +1382,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._closing = True
+        self._preview_updates_enabled = False
+        self.runtime.state.set_preview_enabled(False)
         remove_listener = getattr(self.runtime.state, "remove_preview_listener", None)
         if callable(remove_listener):
             remove_listener(self._notify_preview_threadsafe)

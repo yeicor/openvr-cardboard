@@ -767,6 +767,8 @@ the preview publication polish:
 | State lock acquisitions per preview refresh | 3.0 | **1.0** |
 | GUI wake-ups from 100 preview publications while off the Preview page | 100 | **0** |
 | Preview timer ticks per second while off the Preview page or hidden | 30–32 | **0** |
+| Tracking pipeline preview work enabled while off the Preview page | yes | **no** |
+| Native overlay repaint, representative 57-op scene at 1120×630 (median) | 2.66 ms | **2.10 ms** |
 
 `SharedState.preview_bundle()` now samples the full-resolution image, the
 pre-downscaled display image, the overlay scene, timestamp and sequence under
@@ -775,9 +777,23 @@ scene if publication landed between calls, forcing a retry; the atomic bundle
 removes both the mismatch and the extra lock acquisitions. `MainWindow` also
 stops the preview timer and skips queued preview wake-ups while another page is
 active or the window is hidden/minimized, then refreshes immediately when the
-Preview page becomes visible again. The script also prints wall-clock refresh
-times for information; those vary with CPU scheduling and are not treated as a
-regression gate, whereas lock counts and wake-up counts are deterministic.
+Preview page becomes visible again. The same visibility signal disables the
+pipeline preview path in `SharedState`, so the tracking and preview workers do
+not spend time recording overlays, mirroring or downscaling frames that no page
+will display.
+
+The native overlay painter uses square line caps instead of round caps for
+antialiased strokes wider than one pixel. Qt's raster path stroker takes a much
+slower branch for wide round-capped lines (about 8× slower for a batch of
+2 px segments), while square caps preserve full line-end coverage and rounded
+joins still keep polylines smooth. The five-run median on the same machine
+improved from 2.66 ms to 2.10 ms for a representative scene with 21 line ops,
+18 polylines, 12 text labels, 5 circles and 1 rectangle; native overlay tests
+verify the rendered geometry and fill coverage.
+
+The script also prints wall-clock refresh times for information; those vary
+with CPU scheduling and are not treated as a regression gate, whereas lock
+counts, wake-up counts and the pipeline visibility flag are deterministic.
 
 ## Limitations
 

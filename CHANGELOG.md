@@ -13,9 +13,16 @@ follows semantic versioning for the desktop package and the release tags.
   acquisitions to one.
 - The desktop app stops the preview refresh timer and suppresses queued preview
   wake-ups while another page is selected or the window is hidden/minimized,
-  then refreshes immediately when Preview becomes visible again. Measured with
-  `scripts/benchmark_ui.py`: 0 off-page timer ticks/s and 0 off-page queued
-  wake-ups for 100 preview publications, down from about 30/s and 100.
+  then refreshes immediately when Preview becomes visible again. The tracking
+  pipeline also skips preview overlay recording, mirroring and downscaling while
+  Preview is hidden. Measured with `scripts/benchmark_ui.py`: 0 off-page timer
+  ticks/s, 0 off-page queued wake-ups for 100 preview publications and preview
+  work disabled off-page, down from about 30/s, 100 and always enabled.
+- Native overlay rendering uses square line caps instead of round caps for
+  antialiased strokes, avoiding Qt's slow wide round-cap raster path while
+  keeping full line-end coverage and rounded joins. A representative overlay
+  repaint improved from 2.66 ms to 2.10 ms (about 21%) with identical geometry
+  and fill coverage in the native overlay tests.
 
 ## [1.2.3] - 2026-12-28
 

@@ -26,14 +26,25 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np  # noqa: E402
+from PySide6.QtCore import QRectF  # noqa: E402
+from PySide6.QtGui import QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from openvrcardboard.config import AppConfig  # noqa: E402
+from openvrcardboard.overlay import (  # noqa: E402
+    CircleOp,
+    LineOp,
+    OverlayScene,
+    PolylineOp,
+    RectOp,
+    TextOp,
+)
 from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
 from openvrcardboard.ui import theme  # noqa: E402
 from openvrcardboard.ui.main_window import MainWindow  # noqa: E402
+from openvrcardboard.ui.overlay_painter import paint_overlay_scene  # noqa: E402
 
 
 def _free_port() -> int:
@@ -67,9 +78,67 @@ def _pump(app: QApplication, seconds: float) -> None:
         time.sleep(0.005)
 
 
+def _representative_scene() -> OverlayScene:
+    """Scene with the op mix recorded by a three-board tracking preview."""
+    ops = [
+        LineOp((80.0 + 7 * index, 120.0), (200.0 + 5 * index, 280.0), (40, 220, 40), 2)
+        for index in range(21)
+    ]
+    ops.extend(
+        PolylineOp(
+            (
+                (120.0 + 12 * index, 150.0),
+                (210.0 + 9 * index, 130.0),
+                (260.0 + 8 * index, 220.0),
+                (150.0 + 12 * index, 260.0),
+            ),
+            (0, 200, 255),
+            2,
+            True,
+        )
+        for index in range(18)
+    )
+    ops.extend(
+        TextOp(
+            "DRIVER HMD markers +35ms",
+            (60.0, 90.0 + 24 * index),
+            0.6,
+            (255, 255, 255),
+            1,
+            200,
+        )
+        for index in range(12)
+    )
+    ops.extend(
+        CircleOp((300.0 + 25 * index, 350.0), 6.0, (0, 0, 255), 2)
+        for index in range(5)
+    )
+    ops.append(RectOp((40.0, 40.0), (260.0, 130.0), (60, 60, 60), -1))
+    return OverlayScene(width=1280, height=720, ops=ops)
+
+
+def _measure_overlay_paint_us(iterations: int) -> float:
+    scene = _representative_scene()
+    canvas = QImage(1120, 630, QImage.Format.Format_ARGB32_Premultiplied)
+    target = QRectF(0.0, 0.0, 1120.0, 630.0)
+
+    def paint() -> None:
+        painter = QPainter(canvas)
+        paint_overlay_scene(painter, scene, target)
+        painter.end()
+
+    for _ in range(20):
+        paint()
+    started = time.perf_counter()
+    for _ in range(iterations):
+        paint()
+    return (time.perf_counter() - started) / max(1, iterations) * 1e6
+
+
 def measure(iterations: int, timer_seconds: float) -> dict:
     app = QApplication.instance() or QApplication([])
     theme.apply_theme(app, True)
+    overlay_paint_us = _measure_overlay_paint_us(min(iterations, 500))
     with tempfile.TemporaryDirectory() as directory:
         config = AppConfig()
         config.driver.udp_port = _free_port()
@@ -114,6 +183,7 @@ def measure(iterations: int, timer_seconds: float) -> dict:
             window.preview_updated.connect(count_wakeup)
             window.select_page("phone")
             app.processEvents()
+            preview_enabled_off_preview = bool(runtime.state.preview_enabled)
             timer_ticks = 0
 
             def count_tick() -> None:
@@ -152,8 +222,10 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 "state_locks_per_preview_refresh": round(locks_per_refresh, 2),
                 "timer_wakeups_per_s_off_preview": round(timer_wakeups_per_s, 2),
                 "timer_active_off_preview": timer_active_off_preview,
+                "preview_enabled_off_preview": preview_enabled_off_preview,
                 "off_page_wakeups": off_page_wakeups,
                 "off_page_publications": publications,
+                "overlay_paint_us": round(overlay_paint_us, 2),
                 "status_refresh_us": round(refresh_us, 2),
             }
         finally:

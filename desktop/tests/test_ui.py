@@ -1398,26 +1398,33 @@ def test_main_window_preview_timer_stops_off_preview_and_while_hidden(
         assert window.current_page == "preview"
         assert window.isVisible()
         assert window._preview_timer.isActive()
+        assert runtime.state.preview_enabled
 
         # Leaving the preview page stops the 10 Hz timer entirely instead of
-        # waking the event loop only to return from _refresh_preview.
+        # waking the event loop only to return from _refresh_preview, and lets
+        # the tracking pipeline skip preview mirroring/overlay work.
         window.select_page("phone")
         assert not window._preview_timer.isActive()
+        assert not runtime.state.preview_enabled
         window.select_page("diagnostics")
         assert not window._preview_timer.isActive()
+        assert not runtime.state.preview_enabled
 
         # Returning to preview restarts at the configured cadence.
         window.select_page("preview")
         assert window._preview_timer.isActive()
         assert window._preview_timer.interval() == 100
+        assert runtime.state.preview_enabled
 
         # Hiding the window also suspends polling; showing resumes it.
         window.hide()
         app.processEvents()
         assert not window._preview_timer.isActive()
+        assert not runtime.state.preview_enabled
         window.show()
         app.processEvents()
         assert window._preview_timer.isActive()
+        assert runtime.state.preview_enabled
 
         # Reconfiguring FPS while off the preview page must not revive the timer.
         window.select_page("phone")
@@ -1425,6 +1432,7 @@ def test_main_window_preview_timer_stops_off_preview_and_while_hidden(
         window._configure_preview_timer()
         assert not window._preview_timer.isActive()
         assert window._preview_timer.interval() == 50
+        assert not runtime.state.preview_enabled
     finally:
         window.close()
 

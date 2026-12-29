@@ -950,7 +950,7 @@ class TrackingWorker:
                 self._preview_ready.clear()
             if self._preview_stop.is_set():
                 return
-            if job is None:
+            if job is None or not self.state.preview_enabled:
                 continue
             now = time.monotonic()
             if self._pipeline_backpressure and (
@@ -967,6 +967,8 @@ class TrackingWorker:
             self._last_preview_render = time.monotonic()
 
     def _render_preview(self, job: _PreviewJob) -> None:
+        if not self.state.preview_enabled:
+            return
         preview_started = time.perf_counter()
         now = time.monotonic()
         driver_poses = None
@@ -1277,7 +1279,7 @@ class TrackingWorker:
             # On the CUDA path ``image`` is only present at the preview
             # cadence, so frames without BGR are simply skipped without
             # advancing the schedule (which would lose the next colored frame).
-            if image is not None:
+            if image is not None and self.state.preview_enabled:
                 now = time.monotonic()
                 if now + preview_interval * 0.5 >= next_preview:
                     # Advance the schedule from the previous tick instead of

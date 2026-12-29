@@ -84,6 +84,10 @@ class SharedState:
         self._preview_time = 0.0
         self._preview_sequence = 0
         self._preview_listeners: list[Callable[[], None]] = []
+        # Written by the desktop window when the Preview page becomes
+        # visible/hidden.  Read without a lock on every tracking frame, so it
+        # is a plain bool assignment rather than a contended state lock.
+        self._preview_enabled = True
         # Latest composed frame actually handed to the driver link.  The frame
         # is published by reference (it is immutable after composer.update) so
         # the 250 Hz fusion loop pays for one assignment, not a deep copy.
@@ -381,6 +385,20 @@ class SharedState:
                 self._preview_time,
                 self._preview_sequence,
             )
+
+    @property
+    def preview_enabled(self) -> bool:
+        """Whether a UI is currently consuming preview frames.
+
+        Defaults to true so headless callers and API users keep receiving
+        previews.  The desktop window turns it off while the Preview page is
+        hidden or minimized so the tracking pipeline can skip mirroring,
+        downscaling and overlay recording.
+        """
+        return self._preview_enabled
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        self._preview_enabled = bool(enabled)
 
     def preview_bundle(self):
         """Return everything needed to draw one preview frame atomically.

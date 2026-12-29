@@ -144,6 +144,15 @@ def test_preview_and_phone_are_shared():
     assert state.snapshot().phone is None
 
 
+def test_preview_enabled_defaults_true_and_toggles():
+    state = SharedState()
+    assert state.preview_enabled is True
+    state.set_preview_enabled(False)
+    assert state.preview_enabled is False
+    state.set_preview_enabled(True)
+    assert state.preview_enabled is True
+
+
 def test_preview_bundle_returns_matching_frame_parts_atomically():
     state = SharedState()
     image = np.zeros((4, 4, 3), dtype=np.uint8)

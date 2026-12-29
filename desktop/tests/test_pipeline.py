@@ -528,6 +528,50 @@ def test_tracking_preview_publishes_downscaled_mirrored_display_image():
         worker.stop()
 
 
+def test_tracking_preview_skips_rendering_while_hidden():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame_model = CameraModel.estimate(6, 4, 60.0)
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    state.set_preview_enabled(False)
+    worker = TrackingWorker(
+        state,
+        config,
+        frame_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(
+            CameraFrame(
+                image=image,
+                timestamp=1.0,
+                sequence=1,
+                width=6,
+                height=4,
+                source="webcam",
+            )
+        ),
+    )
+    job = _PreviewJob(
+        image=image,
+        timestamp=1.0,
+        model=frame_model,
+        detections={},
+        hands={},
+        body=None,
+    )
+    worker._render_preview(job)
+    assert state.preview()[2] == 0
+    assert worker.preview_stats()["count"] == 0
+
+    state.set_preview_enabled(True)
+    worker._render_preview(job)
+    assert state.preview()[2] == 1
+    assert worker.preview_stats()["count"] == 1
+
+
 def test_tracking_preview_mirrors_the_base_frame_and_keeps_camera_unmodified():
     image = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
     frame = CameraFrame(
