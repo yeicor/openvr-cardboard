@@ -342,25 +342,27 @@ class ObjectPose:
         return math.degrees(self.orientation_sigma)
 
     def copy(self) -> "ObjectPose":
+        # Positional construction avoids building a keyword dictionary for
+        # every object copied into a public snapshot.
         return ObjectPose(
-            position=self.position.copy(),
-            rotation=self.rotation.copy(),
-            velocity=self.velocity.copy(),
-            angular_velocity=self.angular_velocity.copy(),
-            linear_acceleration=self.linear_acceleration.copy(),
-            angular_acceleration=self.angular_acceleration.copy(),
-            position_sigma=float(self.position_sigma),
-            orientation_sigma=float(self.orientation_sigma),
-            confidence=float(self.confidence),
-            state=self.state,
-            timestamp=float(self.timestamp),
-            capture_time=float(self.capture_time),
-            last_detection_time=float(self.last_detection_time),
-            measurement_confidence=float(self.measurement_confidence),
-            reprojection_error=float(self.reprojection_error),
-            marker_count=int(self.marker_count),
-            distance=float(self.distance),
-            valid=bool(self.valid),
+            self.position.copy(),
+            self.rotation.copy(),
+            self.velocity.copy(),
+            self.angular_velocity.copy(),
+            self.linear_acceleration.copy(),
+            self.angular_acceleration.copy(),
+            float(self.position_sigma),
+            float(self.orientation_sigma),
+            float(self.confidence),
+            self.state,
+            float(self.timestamp),
+            float(self.capture_time),
+            float(self.last_detection_time),
+            float(self.measurement_confidence),
+            float(self.reprojection_error),
+            int(self.marker_count),
+            float(self.distance),
+            bool(self.valid),
         )
 
 
@@ -1689,24 +1691,24 @@ class TrackedObject:
             )
             confidence = float(max(0.0, min(1.0, confidence)))
             output = ObjectPose(
-                position=output_arrays[0],
-                rotation=output_arrays[1],
-                velocity=output_arrays[2],
-                angular_velocity=output_arrays[3],
-                linear_acceleration=self.filter.linear_acceleration.copy(),
-                angular_acceleration=self.filter.angular_acceleration.copy(),
-                position_sigma=float(position_sigma),
-                orientation_sigma=float(orientation_sigma),
-                confidence=confidence,
-                state=self.state,
-                timestamp=stamp,
-                capture_time=self.last_capture_time,
-                last_detection_time=self.last_detection_time,
-                measurement_confidence=self.last_measurement_confidence,
-                reprojection_error=self.last_reprojection_error,
-                marker_count=self.last_marker_count,
-                distance=self.last_distance,
-                valid=self.state != TrackingState.LOST,
+                output_arrays[0],
+                output_arrays[1],
+                output_arrays[2],
+                output_arrays[3],
+                self.filter.linear_acceleration.copy(),
+                self.filter.angular_acceleration.copy(),
+                float(position_sigma),
+                float(orientation_sigma),
+                confidence,
+                self.state,
+                stamp,
+                self.last_capture_time,
+                self.last_detection_time,
+                self.last_measurement_confidence,
+                self.last_reprojection_error,
+                self.last_marker_count,
+                self.last_distance,
+                self.state != TrackingState.LOST,
             )
             if self._blend is not None:
                 blend = self._blend

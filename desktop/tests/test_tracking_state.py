@@ -16,6 +16,7 @@ from openvrcardboard.mathutil import (
 )
 from openvrcardboard.tracking_state import (
     ObjectMeasurement,
+    ObjectPose,
     TrackedObject,
     TrackingState,
     _ErrorStateEkf,
@@ -65,6 +66,58 @@ def feed(tracked, times, position, rotation=(0.0, 0.0, 0.0, 1.0)):
         turn = rotation(index) if callable(rotation) else rotation
         states.append(tracked.observe(measurement(stamp, value, turn)))
     return states
+
+
+def test_object_pose_copy_preserves_fields_and_isolates_arrays():
+    source = ObjectPose(
+        np.array([0.1, 1.5, -0.2]),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        np.array([0.3, -0.4, 0.5]),
+        np.array([0.6, -0.7, 0.8]),
+        np.array([0.9, -1.0, 1.1]),
+        np.array([-1.2, 1.3, -1.4]),
+        0.003,
+        0.01,
+        0.85,
+        TrackingState.DEGRADED,
+        12.5,
+        12.25,
+        12.4,
+        0.75,
+        0.45,
+        4,
+        1.9,
+        True,
+    )
+    copied = source.copy()
+    assert copied is not source
+    for field in (
+        "position",
+        "rotation",
+        "velocity",
+        "angular_velocity",
+        "linear_acceleration",
+        "angular_acceleration",
+    ):
+        original = getattr(source, field)
+        clone = getattr(copied, field)
+        assert clone is not original
+        assert not np.shares_memory(clone, original)
+        assert clone.tobytes() == original.tobytes()
+        clone[0] = 99.0
+        assert np.array_equal(getattr(source, field), original)
+    assert copied.position_sigma == source.position_sigma
+    assert copied.orientation_sigma == source.orientation_sigma
+    assert copied.confidence == source.confidence
+    assert copied.state == source.state
+    assert copied.timestamp == source.timestamp
+    assert copied.capture_time == source.capture_time
+    assert copied.last_detection_time == source.last_detection_time
+    assert copied.measurement_confidence == source.measurement_confidence
+    assert copied.reprojection_error == source.reprojection_error
+    assert copied.marker_count == source.marker_count
+    assert copied.distance == source.distance
+    assert copied.valid is source.valid
 
 
 def test_first_measurement_acquires_tracking():

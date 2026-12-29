@@ -531,9 +531,13 @@ class SharedState:
     ) -> TrackingSnapshot:
         stamp = _timestamp(now)
         with self._lock:
-            detections = dict(self._markers)
-            marker_time = self._marker_time
             board_tracker = self._board_tracker
+            # When the live board tracker is attached, its predicted objects
+            # replace the raw detections entirely, so skip copying that dict.
+            detections = (
+                dict(self._markers) if board_tracker is None else None
+            )
+            marker_time = self._marker_time
             hands_observations = dict(self._hands)
             hand_time = self._hand_time
             hand_inputs_enabled = self._hand_inputs_enabled
@@ -590,6 +594,7 @@ class SharedState:
                         source="markers",
                     )
         else:
+            assert detections is not None
             markers = {
                 marker_id: _pose(
                     detection.position,

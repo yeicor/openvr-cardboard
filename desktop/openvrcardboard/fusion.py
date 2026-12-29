@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Iterable, Optional, cast
 
 import numpy as np
 
@@ -122,12 +122,12 @@ def _finite_quaternion_components(value):
     # Match the original ``np.linalg.norm(raw); raw / length`` path bit for
     # bit on every platform.  BLAS/SIMD reduction order can differ from a
     # scalar sum by an ulp on some targets (notably Windows), so keep the
-    # norm and division in NumPy while the finite checks stay scalar.
-    length = float(np.linalg.norm(raw))
+    # NumPy dot reduction while the divisions and finite checks stay scalar.
+    flat = raw.ravel(order="K")
+    length = math.sqrt(float(flat.dot(flat)))
     if not math.isfinite(length) or length < 1e-12:
         return None
-    values = raw / length
-    return (float(values[0]), float(values[1]), float(values[2]), float(values[3]))
+    return (x / length, y / length, z / length, w / length)
 
 
 def _quat_normalize_components(x: float, y: float, z: float, w: float):
@@ -164,6 +164,26 @@ def _quat_slerp_components(
     ax, ay, az, aw = _quat_normalize_components(*a)
     bx, by, bz, bw = _quat_normalize_components(*b)
     t = max(0.0, min(1.0, float(t)))
+    # The branch decision only needs the sign of the dot product and whether
+    # it exceeds 0.9995.  A scalar preview avoids two temporary arrays and a
+    # NumPy dot call on the common near-identity path; borderline values fall
+    # back to the exact NumPy dot used by ``mathutil.slerp`` so cross-platform
+    # reduction order can never change the chosen branch.
+    rough_dot = ax * bx + ay * by + az * bz + aw * bw
+    if rough_dot > 0.999500001:
+        return _quat_normalize_components(
+            ax + t * (bx - ax),
+            ay + t * (by - ay),
+            az + t * (bz - az),
+            aw + t * (bw - aw),
+        )
+    if rough_dot < -0.999500001:
+        return _quat_normalize_components(
+            ax + t * (-bx - ax),
+            ay + t * (-by - ay),
+            az + t * (-bz - az),
+            aw + t * (-bw - aw),
+        )
     # Use NumPy's dot here to reproduce ``slerp`` bit for bit on every
     # platform regardless of its reduction order or FMA contraction.
     dot = float(
@@ -406,6 +426,112 @@ def screen_rotation_quaternion(rotation: int) -> np.ndarray:
 def android_quaternion_to_play(quaternion) -> np.ndarray:
     """Convert an Android rotation-vector quaternion to OpenVR play space."""
     return normalize(multiply(ANDROID_TO_OPENVR, normalize(quaternion)))
+
+
+_ANDROID_TO_OPENVR_COMPONENTS = tuple(float(v) for v in ANDROID_TO_OPENVR)
+_SCREEN_ROTATION_COMPONENTS = {
+    index: tuple(
+        float(v)
+        for v in from_axis_angle((0.0, 0.0, 1.0), angle)
+    )
+    for index, angle in SCREEN_ROTATIONS.items()
+}
+
+
+def _screen_rotation_components(rotation: int) -> tuple[float, float, float, float]:
+    try:
+        index = int(rotation) & 0x03
+    except (TypeError, ValueError, OverflowError):
+        index = 0
+    return cast(
+        tuple[float, float, float, float],
+        _SCREEN_ROTATION_COMPONENTS[index],
+    )
+
+
+def _phone_screen_quaternion_components(
+    quaternion: tuple[float, float, float, float],
+    screen: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Return the equivalent of ``multiply(android_to_play(q), screen(q))``.
+
+    ``PhonePoseEstimator.update`` runs this conversion on every 240 Hz IMU
+    sample.  Each intermediate normalization and multiplication uses the same
+    scalar arithmetic and expression order as ``normalize``/``multiply``/
+    ``from_axis_angle`` so the resulting components are bit-for-bit identical,
+    without allocating the three temporary quaternion arrays.
+    """
+    qx, qy, qz, qw = quaternion
+    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isfinite(length) or length < 1e-12:
+        nx = ny = nz = 0.0
+        nw = 1.0
+    else:
+        inv = 1.0 / length
+        nx = qx * inv
+        ny = qy * inv
+        nz = qz * inv
+        nw = qw * inv
+
+    ax, ay, az, aw = _ANDROID_TO_OPENVR_COMPONENTS
+    mx = aw * nx + ax * nw + ay * nz - az * ny
+    my = aw * ny - ax * nz + ay * nw + az * nx
+    mz = aw * nz + ax * ny - ay * nx + az * nw
+    mw = aw * nw - ax * nx - ay * ny - az * nz
+
+    length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
+    if not math.isfinite(length) or length < 1e-12:
+        px = py = pz = 0.0
+        pw = 1.0
+    else:
+        inv = 1.0 / length
+        px = mx * inv
+        py = my * inv
+        pz = mz * inv
+        pw = mw * inv
+
+    sx, sy, sz, sw = screen
+    return (
+        pw * sx + px * sw + py * sz - pz * sy,
+        pw * sy - px * sz + py * sw + pz * sx,
+        pw * sz + px * sy - py * sx + pz * sw,
+        pw * sw - px * sx - py * sy - pz * sz,
+    )
+
+
+def _screen_body_omega(
+    screen: tuple[float, float, float, float],
+    gyroscope: np.ndarray,
+) -> np.ndarray:
+    """Return ``rotate(conjugate(screen), gyroscope)`` without temporaries."""
+    vx = float(gyroscope[0])
+    vy = float(gyroscope[1])
+    vz = float(gyroscope[2])
+    rx = -screen[0]
+    ry = -screen[1]
+    rz = -screen[2]
+    rw = screen[3]
+    length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+    if not math.isfinite(length) or length < 1e-12:
+        qx = qy = qz = 0.0
+        qw = 1.0
+    else:
+        inv = 1.0 / length
+        qx = rx * inv
+        qy = ry * inv
+        qz = rz * inv
+        qw = rw * inv
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return np.array(
+        [
+            vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx),
+        ],
+        dtype=np.float64,
+    )
 
 
 def apply_local_offset(pose: Pose, offset) -> Pose:
@@ -1560,7 +1686,10 @@ class PhonePoseEstimator:
             if self._sample_timestamp > 0.0
             else self._base_timestamp
         )
-        self._base_rotation = rotation.copy()
+        # ``_predict`` returns a fresh array (or a copy on the zero-horizon
+        # path), so the freshly built rotation can be stored without another
+        # defensive copy.
+        self._base_rotation = rotation
         self._base_timestamp = sample_stamp
         horizon = min(max(0.0, stamp - sample_stamp), self.max_prediction_s)
         return self._predict(rotation, self._body_angular_velocity, horizon)
@@ -1569,13 +1698,15 @@ class PhonePoseEstimator:
         """Process a new IMU sample and return the current predicted pose."""
         now = _clock(now)
 
-        quaternion = _finite_quaternion(sample.quaternion)
+        quaternion = _finite_quaternion_components(sample.quaternion)
         if quaternion is None:
             return self._last_pose
 
-        q_play = android_quaternion_to_play(quaternion)
-        screen_rotation = screen_rotation_quaternion(sample.screen_rotation)
-        q_screen = multiply(q_play, screen_rotation)
+        screen_components = _screen_rotation_components(sample.screen_rotation)
+        q_screen = np.array(
+            _phone_screen_quaternion_components(quaternion, screen_components),
+            dtype=np.float64,
+        )
         if self._filter is not None:
             q_screen = self._filter.filter(q_screen, now)
 
@@ -1595,17 +1726,30 @@ class PhonePoseEstimator:
             self._marker_initialized = False
             self._recenter_pending = False
 
-        q_relative = (
-            multiply(conjugate(self._reference), q_screen)
-            if self._reference is not None
-            else q_screen.copy()
-        )
+        if self._reference is not None:
+            ref = self._reference
+            rx = float(ref[0])
+            ry = float(ref[1])
+            rz = float(ref[2])
+            rw = float(ref[3])
+            sx = float(q_screen[0])
+            sy = float(q_screen[1])
+            sz = float(q_screen[2])
+            sw = float(q_screen[3])
+            q_relative = np.array(
+                _quat_multiply_components(
+                    -rx, -ry, -rz, rw, sx, sy, sz, sw
+                ),
+                dtype=np.float64,
+            )
+        else:
+            q_relative = q_screen.copy()
 
         # Gyroscope values are in the physical device frame. After applying the
         # screen rotation the sensor axes are the screen frame, hence the
         # inverse screen rotation on the angular velocity.
         gyroscope = _finite_vector(sample.gyroscope, 3)
-        body_omega = rotate(conjugate(screen_rotation), gyroscope)
+        body_omega = _screen_body_omega(screen_components, gyroscope)
         if float(np.linalg.norm(body_omega)) < 1e-5 and self._base_rotation is not None:
             dt = now - self._base_timestamp
             if 0.0 < dt < 0.5:
@@ -1627,7 +1771,7 @@ class PhonePoseEstimator:
                     )
             self._last_sample_time = rate_stamp
 
-        self._base_rotation = q_relative.copy()
+        self._base_rotation = q_relative
         self._base_timestamp = now
         self._sample_timestamp = now
         self._body_angular_velocity = body_omega

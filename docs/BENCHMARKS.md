@@ -1359,6 +1359,106 @@ identical. New regression tests cover the scalar fast paths, near-threshold
 quaternions, malformed vectors, bytes-like/auth packets, stable equal-timestamp
 reordering and Fortran-order/non-contiguous copies.
 
+## Fusion and phone IMU hot paths
+
+`scripts/benchmark_fusion.py` measures the 250 Hz fusion composition loop and
+phone IMU update path with deterministic synthetic board detections, phone
+samples and a fixed clock. The worker tick includes marker/phone fusion,
+prediction and composition on every step; microbenchmarks isolate the
+quaternion helpers, phone update/pose, marker alignment, composer snapshot and
+composer update.
+
+```bash
+cd desktop
+python ../scripts/benchmark_fusion.py --iterations 1000 --repeats 5
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Fusion worker step (250 Hz) | 169.511 µs | **141.012 µs** |
+| `PhonePoseEstimator.update` | 32.460 µs | **16.761 µs** |
+| `align_to_marker_orientation` | 17.976 µs | **11.657 µs** |
+| `_snapshot_for_composer` | 23.452 µs | **21.169 µs** |
+| `_finite_quaternion_components` | 3.737 µs | **1.685 µs** |
+| `_quat_slerp_components` | 2.853 µs | **1.028 µs** |
+| `PhonePoseEstimator.pose` | 5.792 µs | 5.685 µs |
+| `PoseComposer.update` | 14.694 µs | 14.390 µs |
+
+The paired median reductions were 28.5 µs (-16.8%) for the full worker step,
+15.6 µs (-48.4%, 1.94×) for the phone update, 6.3 µs (-35.1%) for marker
+alignment, 2.1 µs (-9.7%) for the composer snapshot, 2.0 µs (-54.9%) for
+finite quaternion normalization and 1.8 µs (-64.0%) for quaternion slerp;
+phone pose and composer update stayed within noise. `PhonePoseEstimator.update`
+now avoids temporary quaternion arrays by inlining Android-to-play/screen
+conversion, relative product and conjugate screen gyro rotation with the same
+scalar expression order as `normalize`/`multiply`/`rotate`; slerp uses a
+scalar branch preview away from the 0.9995 threshold and falls back to NumPy
+dot near it; finite quaternion normalization uses the same NumPy dot reduction
+as `np.linalg.norm`. `SharedState._snapshot` also skips copying raw marker
+detections when the live board tracker supersedes them, and `ObjectPose`
+copy/pose construction avoids keyword-dict overhead.
+
+A deterministic bit-parity harness compared baseline and optimized packages
+end-to-end across three tracker scenarios and six direct composer scenarios
+(including a marker ID reused by HMD and controllers), plus randomized helper
+sweeps over strided/non-contiguous quaternion views, tiny/huge scales, near-threshold
+and antipodal slerp, malformed screen rotations, phone conversion/body omega
+vectors and full estimator update state for `recenter_on_start` both true and
+false. Every encoded float and array field was byte-identical. New regression
+tests cover those helper vectors and masks, near-threshold slerp fallbacks,
+bit-exact estimator update state, snapshot isolation and `ObjectPose.copy`.
+
+## Fusion worker and phone IMU hot path
+
+`scripts/benchmark_fusion.py` isolates the 250 Hz fusion worker tick, the
+240 Hz phone IMU update, marker-yaw alignment, composer snapshot/update and
+quaternion helpers with a deterministic synthetic board tracker and phone
+samples. It does not touch sockets, cameras or wall-clock capture timestamps.
+
+```bash
+cd desktop
+python ../scripts/benchmark_fusion.py --iterations 3000 --repeats 7
+```
+
+Five alternating paired runs against the previous commit on the same machine
+(median per-call time across runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Full `FusionWorker` step (paired median delta) | 206.297 µs | **165.867 µs** (−15.9%) |
+| `PhonePoseEstimator.update` | 38.191 µs | **19.945 µs** (1.91×) |
+| `align_to_marker_orientation` | 18.857 µs | **13.425 µs** (1.40×) |
+| Composer snapshot | 26.474 µs | **24.060 µs** (1.10×) |
+| `_finite_quaternion_components` | 3.864 µs | **2.100 µs** (1.84×) |
+| `_quat_slerp_components` | 3.015 µs | **1.328 µs** (2.27×) |
+
+The host was running concurrent background jobs during these runs; unchanged
+control paths (`phone_pose` and `composer_update`) fluctuated in both
+directions by up to about 15%, so the paired deltas above are more meaningful
+than absolute cross-session comparisons. Quaternion normalization keeps the
+same NumPy dot reduction as `np.linalg.norm` and scalar divisions; slerp uses
+a scalar preview only outside a safe margin around the `0.9995` branch
+threshold and falls back to the exact NumPy dot near it; phone conversion and
+inverse-screen gyroscope rotation use scalar components in the same operation
+order as `normalize`/`multiply`/`rotate`; and `PhonePoseEstimator` stores its
+freshly allocated rotation arrays without another copy. `ObjectPose`
+construction/copy use positional dataclass arguments, and the composer
+snapshot skips copying raw marker detections when the live board tracker is
+attached.
+
+A deterministic end-to-end parity harness compared baseline and optimized
+packages on 120 moving synthetic board/phone frames, including public and
+composer snapshots, composed frames, marker alignment, every tracked object's
+`pose_at` at immediate/future/past horizons and `ObjectPose.copy()`. Every
+encoded float and array field was byte-identical. New regression tests cover
+strided views, near-zero/huge quaternion scales, near-threshold and antipodal
+slerp, NaN inputs, screen-rotation masking values, body-omega conversion and
+full phone estimator state parity against the legacy formulas.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

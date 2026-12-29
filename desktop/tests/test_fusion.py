@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from openvrcardboard.config import TrackingConfig
+from openvrcardboard.filters import _finite_vector
 from openvrcardboard.fusion import (
     PREVIEW_STALE_AFTER_S,
     AdaptiveQuaternionFilter,
@@ -16,10 +17,13 @@ from openvrcardboard.fusion import (
     PoseSmoother,
     _finite_quaternion,
     _finite_quaternion_components,
+    _phone_screen_quaternion_components,
     _quat_multiply_components,
     _quat_normalize_components,
     _quat_slerp_components,
     _quat_yaw_only_components,
+    _screen_body_omega,
+    _screen_rotation_components,
     android_quaternion_to_play,
     apply_local_offset,
     apply_local_rotation,
@@ -27,6 +31,7 @@ from openvrcardboard.fusion import (
     extrapolate_pose,
     pose_is_fresh,
     prediction_horizon_ms,
+    screen_rotation_quaternion,
 )
 from openvrcardboard.mathutil import (
     IDENTITY,
@@ -682,6 +687,352 @@ def test_finite_quaternion_helpers_match_reference_bit_for_bit():
         assert actual.dtype == np.float64
         assert actual.tobytes() == expected.tobytes()
         assert not np.shares_memory(actual, np.asarray(value))
+
+
+def test_finite_quaternion_components_strided_views_and_extremes_match_reference():
+    base = np.array(
+        [0.5, -1.25, 0.75, 2.0, 3.0, -0.125, 0.625, 1.5], dtype=np.float64
+    )
+    views = [
+        base[::2],
+        base[1::2],
+        base[::-2],
+        np.asfortranarray(base[:4]).reshape(1, 4)[0],
+    ]
+    for view in views:
+        assert not view.flags.c_contiguous or view is views[-1]
+        expected = _reference_finite_quaternion(view)
+        components = _finite_quaternion_components(view)
+        assert components is not None
+        assert expected is not None
+        assert (
+            np.array(components, dtype=np.float64).tobytes()
+            == expected.tobytes()
+        )
+    with np.errstate(over="ignore", invalid="ignore"):
+        for scale in (1e-200, 1e-13, 1e-12, 1e-11, 1.0, 1e154, 1e155, 1e200):
+            raw = np.array([1.0, -2.0, 0.5, 0.75], dtype=np.float64) * scale
+            expected = _reference_finite_quaternion(raw)
+            components = _finite_quaternion_components(raw)
+            if expected is None:
+                assert components is None
+            else:
+                assert components is not None
+                assert (
+                    np.array(components, dtype=np.float64).tobytes()
+                    == expected.tobytes()
+                )
+
+
+def test_quat_slerp_components_near_threshold_and_edges_match_reference():
+    rng = np.random.default_rng(20261230)
+    a = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    threshold = math.acos(0.9995)
+    b_cases = [
+        a.copy(),
+        np.array([0.0, math.sin(threshold), 0.0, math.cos(threshold)]),
+        np.array([0.0, 1.0, 0.0, 0.0]),
+        -a,
+        np.zeros(4, dtype=np.float64),
+        np.array([np.nan, 0.0, 0.0, 1.0], dtype=np.float64),
+    ]
+    for delta in (
+        -1e-6,
+        -2e-9,
+        -5e-10,
+        -1e-10,
+        -1e-12,
+        0.0,
+        1e-12,
+        1e-10,
+        5e-10,
+        2e-9,
+        1e-6,
+    ):
+        angle = threshold + delta
+        b_cases.append(
+            normalize(
+                np.array(
+                    [0.0, math.sin(angle), 0.0, math.cos(angle)],
+                    dtype=np.float64,
+                )
+            )
+        )
+        b_cases.append(
+            normalize(
+                np.array(
+                    [0.0, -math.sin(angle), 0.0, -math.cos(angle)],
+                    dtype=np.float64,
+                )
+            )
+        )
+    for _ in range(40):
+        qa = rng.standard_normal(4)
+        qb = rng.standard_normal(4)
+        b_cases.append(qa)
+        b_cases.append(qb)
+    pairs = [(a, b) for b in b_cases]
+    pairs.extend(
+        (
+            (b_cases[2], b_cases[3]),
+            (b_cases[-2], b_cases[-1]),
+            (np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 2.0, 3.0, 4.0])),
+        )
+    )
+    for qa, qb in pairs:
+        for t in (-0.5, 0.0, 0.25, 0.5, 1.0, 1.5, float("nan")):
+            expected = slerp(qa, qb, t)
+            actual = np.array(
+                _quat_slerp_components(
+                    tuple(float(value) for value in qa),
+                    tuple(float(value) for value in qb),
+                    t,
+                ),
+                dtype=np.float64,
+            )
+            assert actual.tobytes() == expected.tobytes()
+
+
+def test_phone_screen_conversion_helpers_match_mathutil_bit_for_bit():
+    rng = np.random.default_rng(20261231)
+    rotations = [
+        0,
+        1,
+        2,
+        3,
+        -1,
+        4,
+        7,
+        1.9,
+        3.9,
+        True,
+        "bad",
+        None,
+        float("nan"),
+        float("inf"),
+    ]
+    quaternions = [
+        np.zeros(4, dtype=np.float64),
+        np.array([0.0, 0.0, 0.0, 2.0], dtype=np.float64),
+        np.array([np.nan, 0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([np.inf, 0.0, 0.0, 1.0], dtype=np.float64),
+        IDENTITY,
+    ]
+    for scale in (1e-13, 1e-6, 1.0, 1e6, 1e150):
+        for _ in range(10):
+            quaternions.append(rng.standard_normal(4) * scale)
+    for rotation in rotations:
+        screen = screen_rotation_quaternion(rotation)
+        screen_components = _screen_rotation_components(rotation)
+        assert (
+            np.array(screen_components, dtype=np.float64).tobytes()
+            == screen.tobytes()
+        )
+        for quaternion in quaternions:
+            expected = multiply(
+                android_quaternion_to_play(quaternion), screen
+            )
+            actual = np.array(
+                _phone_screen_quaternion_components(
+                    tuple(float(value) for value in quaternion),
+                    screen_components,
+                ),
+                dtype=np.float64,
+            )
+            assert actual.tobytes() == expected.tobytes()
+
+    gyro_base = np.array(
+        [0.1, 9.0, -0.2, 8.0, 0.3, 7.0], dtype=np.float64
+    )
+    gyroscopes = [
+        np.zeros(3, dtype=np.float64),
+        np.array([0.01, -0.02, 0.1], dtype=np.float64),
+        gyro_base[::2],
+        np.array([1e-150, -1e-150, 5e-151], dtype=np.float64),
+        np.array([1e6, -2e6, 3e6], dtype=np.float64),
+    ]
+    for rotation in rotations:
+        screen = screen_rotation_quaternion(rotation)
+        for gyro in gyroscopes:
+            expected = rotate(conjugate(screen), gyro)
+            actual = _screen_body_omega(
+                _screen_rotation_components(rotation), gyro
+            )
+            assert actual.dtype == np.float64
+            assert actual.tobytes() == expected.tobytes()
+
+
+def _reference_phone_update(state, sample, now, neutral_position, recenter_on_start):
+    quaternion = _finite_quaternion(sample.quaternion)
+    if quaternion is None:
+        return state["last_pose"]
+    q_play = android_quaternion_to_play(quaternion)
+    screen_rotation = screen_rotation_quaternion(sample.screen_rotation)
+    q_screen = multiply(q_play, screen_rotation)
+    state["last_sample"] = sample
+    state["last_q_screen"] = q_screen
+    if state["reference"] is None:
+        if state["recenter_pending"] or recenter_on_start:
+            state["reference"] = q_screen.copy()
+            state["reference_base"] = state["reference"].copy()
+            state["recenter_pending"] = False
+    elif state["recenter_pending"]:
+        state["reference"] = q_screen.copy()
+        state["reference_base"] = state["reference"].copy()
+        state["recenter_pending"] = False
+    q_relative = (
+        multiply(conjugate(state["reference"]), q_screen)
+        if state["reference"] is not None
+        else q_screen.copy()
+    )
+    gyroscope = _finite_vector(sample.gyroscope, 3)
+    body_omega = rotate(conjugate(screen_rotation), gyroscope)
+    if (
+        float(np.linalg.norm(body_omega)) < 1e-5
+        and state["base_rotation"] is not None
+    ):
+        dt = now - state["base_timestamp"]
+        if 0.0 < dt < 0.5:
+            body_omega = (
+                to_rotvec(
+                    multiply(conjugate(state["base_rotation"]), q_relative)
+                )
+                / dt
+            )
+    try:
+        rate_stamp = float(sample.timestamp)
+    except (TypeError, ValueError, OverflowError):
+        rate_stamp = float("nan")
+    if math.isfinite(rate_stamp) and rate_stamp > 0.0:
+        if state["last_sample_time"] > 0.0:
+            delta = rate_stamp - state["last_sample_time"]
+            if 1e-4 < delta < 1.0:
+                instant = 1.0 / delta
+                state["rate_hz"] = (
+                    instant
+                    if state["rate_hz"] <= 0.0
+                    else 0.9 * state["rate_hz"] + 0.1 * instant
+                )
+        state["last_sample_time"] = rate_stamp
+    state["base_rotation"] = q_relative.copy()
+    state["base_timestamp"] = now
+    state["sample_timestamp"] = now
+    state["body_angular_velocity"] = body_omega
+    pose = Pose(
+        position=neutral_position.copy(),
+        rotation=normalize(q_relative),
+        velocity=np.zeros(3, dtype=np.float64),
+        angular_velocity=rotate(q_relative, body_omega),
+        timestamp=float(now),
+        valid=True,
+        orientation_only=True,
+        source="phone",
+    )
+    state["last_pose"] = pose
+    return pose
+
+
+@pytest.mark.parametrize("recenter_on_start", (True, False))
+def test_phone_estimator_update_and_state_match_legacy_formulas(recenter_on_start):
+    estimator = PhonePoseEstimator(
+        neutral_position=(0.2, 1.7, -0.3),
+        recenter_on_start=recenter_on_start,
+    )
+    state = {
+        "reference": None,
+        "reference_base": None,
+        "recenter_pending": recenter_on_start,
+        "last_sample": None,
+        "last_q_screen": None,
+        "base_rotation": None,
+        "base_timestamp": 0.0,
+        "sample_timestamp": 0.0,
+        "body_angular_velocity": np.zeros(3, dtype=np.float64),
+        "last_pose": None,
+        "rate_hz": 0.0,
+        "last_sample_time": 0.0,
+    }
+    samples = []
+    for index in range(18):
+        screen_rotation = (0, 1, 2, 3, "bad", 1, 0)[index % 7]
+        yaw = 20.0 + index * 1.7
+        gyro = (
+            (0.0, 0.0, 0.0)
+            if index % 5 == 0
+            else (0.03 * (index + 1), -0.02, 0.15)
+        )
+        sample = phone_sample(
+            world_yaw_phone_quaternion(yaw),
+            gyroscope=gyro,
+            screen_rotation=screen_rotation,
+        )
+        sample.sequence = index + 1
+        sample.timestamp = (
+            "bad" if index == 9 else 10.0 + index * (1.0 / 240.0)
+        )
+        sample.received_at = 10.0 + index * (1.0 / 240.0)
+        samples.append(sample)
+    samples.insert(
+        6,
+        phone_sample(
+            np.array([np.nan, 0.0, 0.0, 1.0]), screen_rotation=0
+        ),
+    )
+    samples[6].timestamp = 10.02
+
+    now = 10.0
+    for sample in samples:
+        now += 1.0 / 240.0
+        expected = _reference_phone_update(
+            state, sample, now, estimator.neutral_position, recenter_on_start
+        )
+        actual = estimator.update(sample, now=now)
+        if expected is None:
+            assert actual is None
+        else:
+            assert actual is not None
+            assert actual.rotation.tobytes() == expected.rotation.tobytes()
+            assert (
+                actual.angular_velocity.tobytes()
+                == expected.angular_velocity.tobytes()
+            )
+            assert actual.position.tobytes() == expected.position.tobytes()
+            assert actual.velocity.tobytes() == expected.velocity.tobytes()
+            assert actual.timestamp == expected.timestamp
+            assert actual.valid is expected.valid
+            assert actual.orientation_only is expected.orientation_only
+            assert actual.source == expected.source
+        assert estimator._last_sample is state["last_sample"]
+        assert estimator._last_q_screen is not None
+        assert (
+            estimator._last_q_screen.tobytes()
+            == state["last_q_screen"].tobytes()
+        )
+        assert estimator._base_rotation is not None
+        assert (
+            estimator._base_rotation.tobytes()
+            == state["base_rotation"].tobytes()
+        )
+        assert estimator._base_timestamp == state["base_timestamp"]
+        assert estimator._sample_timestamp == state["sample_timestamp"]
+        assert (
+            estimator._body_angular_velocity.tobytes()
+            == state["body_angular_velocity"].tobytes()
+        )
+        assert estimator._rate_hz == state["rate_hz"]
+        assert estimator._last_sample_time == state["last_sample_time"]
+        for key, attr in (
+            ("reference", "_reference"),
+            ("reference_base", "_reference_base"),
+        ):
+            expected_array = state[key]
+            actual_array = getattr(estimator, attr)
+            if expected_array is None:
+                assert actual_array is None
+            else:
+                assert actual_array is not None
+                assert actual_array.tobytes() == expected_array.tobytes()
+        assert estimator._recenter_pending is state["recenter_pending"]
 
 
 def test_quaternion_component_helpers_match_mathutil_bit_for_bit():

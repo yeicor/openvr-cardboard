@@ -7,6 +7,59 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Fusion worker and phone IMU hot paths now avoid NumPy dispatch, temporary
+  quaternion arrays and redundant copies while preserving bit-exact poses,
+  snapshots and composed frames. Quaternion normalization once again uses the
+  same NumPy dot reduction as `np.linalg.norm` with scalar divisions,
+  quaternion slerp takes a scalar near-identity preview with an exact NumPy
+  fallback around the branch threshold, phone Android-to-play/screen
+  conversion and inverse-screen gyroscope rotation run without intermediate
+  quaternion arrays, and `PhonePoseEstimator.update` /
+  `align_to_marker_orientation` reuse their freshly allocated rotation arrays.
+  `ObjectPose` construction/copy and the composer snapshot path use positional
+  dataclass arguments and skip copying unused raw marker detections while the
+  live board tracker is attached. Five alternating paired runs of the new
+  deterministic `scripts/benchmark_fusion.py` on the same machine lowered the
+  `FusionWorker` step by a paired median of 15.9% (1.19x), phone IMU update
+  38.191 → 19.945 µs (1.91x), marker yaw alignment 18.857 → 13.425 µs
+  (1.40x), composer snapshot 26.474 → 24.060 µs (1.10x), quaternion
+  normalization 3.864 → 2.100 µs (1.84x) and scalar slerp 3.015 → 1.328 µs
+  (2.27x); unchanged control paths (`phone_pose` and `composer_update`)
+  fluctuated within concurrent host load and are not claimed as improvements.
+  A deterministic end-to-end parity harness over synthetic board/phone
+  tracking, public/composer snapshots, composed frames, marker alignment,
+  `pose_at` and copies compared every encoded float and array field against
+  the previous commit and was byte-identical. New regression tests cover
+  strided and extreme quaternions, near-threshold/antipodal/NaN slerp, weird
+  screen rotation masks, body-omega conversion, full estimator state parity
+  and legacy phone update formulas.
+- Fusion and phone IMU hot paths now avoid temporary quaternion arrays,
+  repeated scalar/NumPy normalization dispatch and redundant copies while
+  keeping outputs bit-exact. `_finite_quaternion_components` uses the same
+  NumPy dot reduction as `np.linalg.norm` with scalar checks/divisions,
+  `_quat_slerp_components` adds a scalar near-identity branch fast path with
+  exact fallback near the `0.9995` threshold, and `PhonePoseEstimator.update`
+  inlines Android-to-play/screen conversion, relative quaternion product and
+  conjugate screen-frame gyro rotation; redundant `_base_rotation` copies were
+  removed where the source/result arrays are already freshly allocated.
+  `SharedState._snapshot` skips copying raw marker detections when the live
+  board tracker supplies predicted objects, and `ObjectPose.copy`/`pose_at`
+  construct poses positionally. Six alternating paired runs of the new
+  deterministic `scripts/benchmark_fusion.py` on the same machine lowered the
+  250 Hz fusion worker step from 169.511 µs to 141.012 µs (paired median
+  -28.499 µs, -16.8%), `PhonePoseEstimator.update` from 32.460 µs to
+  16.761 µs (-48.4%, 1.94×), marker alignment from 17.976 µs to 11.657 µs
+  (-35.1%), `_snapshot_for_composer` from 23.452 µs to 21.169 µs (-9.7%),
+  `_finite_quaternion_components` from 3.737 µs to 1.685 µs (-54.9%) and
+  `_quat_slerp_components` from 2.853 µs to 1.028 µs (-64.0%); unchanged
+  phone-pose/composer metrics stayed within run noise. A deterministic
+  end-to-end parity sweep across three tracker scenarios and six direct
+  composer scenarios (including a marker ID shared by multiple devices)
+  stayed byte-identical, and new regression tests cover strided/extreme
+  quaternion normalization, near-threshold/antipodal/NaN slerp, screen
+  rotation masks and malformed values, scalar phone conversion/body-omega
+  vectors, bit-exact full estimator update state and isolated `ObjectPose`
+  copies.
 - Driver STATE and phone IMU packet hot paths now avoid per-field NumPy
   dispatch, temporary generators and redundant array copies while preserving
   exact wire bytes, validation, ordering and copy semantics. `build_state_packet`
