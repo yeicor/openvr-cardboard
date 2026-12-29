@@ -117,6 +117,26 @@ def test_synthetic_boards_decode_into_six_dof_poses(scene):
     assert np.linalg.norm(last[5].position - first[5].position) > 0.03
 
 
+def test_finish_detection_skips_malformed_and_unknown_corner_arrays(scene):
+    tracker = make_tracker(scene)
+    prepared = tracker._prepare_detection(scene.render(0.0), timestamp=0.0)
+    assert prepared is not None
+    ids = prepared.ids.reshape(-1).tolist()
+    corners = list(prepared.corners)
+    corrupt_index = ids.index(1)
+    corners[corrupt_index] = corners[corrupt_index].copy()
+    corners[corrupt_index][0, 0] = np.nan
+    corners.append(np.zeros((4, 3), dtype=np.float64))
+    prepared.corners = corners
+    prepared.ids = np.array(ids + [999], dtype=np.int32).reshape(-1, 1)
+    detections = tracker._finish_detection(prepared)
+    assert set(detections) == {0, 5, 10}
+    hmd = detections[0]
+    assert 1 not in hmd.marker_ids
+    assert hmd.marker_count == 4
+    assert hmd.valid
+
+
 def test_synthetic_board_rotation_stays_continuous_under_noise(scene):
     tracker = make_tracker(scene)
     rng = np.random.default_rng(7)

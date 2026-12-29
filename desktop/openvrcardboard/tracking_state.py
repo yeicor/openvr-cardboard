@@ -71,6 +71,12 @@ _MOTION_MOVING_SPEED_M_S = 0.12
 _MOTION_ANGULAR_TAU_S = 0.08
 _MOTION_STATIONARY_ANGULAR_RAD_S = 0.15
 _MOTION_MOVING_ANGULAR_RAD_S = 1.0
+_MOTION_LINEAR_SPAN_M_S = max(
+    1e-6, _MOTION_MOVING_SPEED_M_S - _MOTION_STATIONARY_SPEED_M_S
+)
+_MOTION_ANGULAR_SPAN_RAD_S = max(
+    1e-6, _MOTION_MOVING_ANGULAR_RAD_S - _MOTION_STATIONARY_ANGULAR_RAD_S
+)
 
 
 class TrackingState(str, Enum):
@@ -184,10 +190,11 @@ class ObjectMeasurement:
         ):
             position = np.asarray(position, dtype=np.float64).reshape(3)
         self.position = position
+        px, py, pz = position.tolist()
         if not (
-            math.isfinite(float(position[0]))
-            and math.isfinite(float(position[1]))
-            and math.isfinite(float(position[2]))
+            math.isfinite(px)
+            and math.isfinite(py)
+            and math.isfinite(pz)
         ):
             valid = False
         rotation_input = self.rotation
@@ -203,10 +210,7 @@ class ObjectMeasurement:
             except (TypeError, ValueError, OverflowError):
                 raw_rotation = None
         if raw_rotation is not None:
-            rx = float(raw_rotation[0])
-            ry = float(raw_rotation[1])
-            rz = float(raw_rotation[2])
-            rw = float(raw_rotation[3])
+            rx, ry, rz, rw = raw_rotation.tolist()
             if (
                 math.isfinite(rx)
                 and math.isfinite(ry)
@@ -280,7 +284,7 @@ class ObjectMeasurement:
             valid = False
         if not math.isfinite(reprojection):
             valid = False
-        self.marker_ids = tuple(int(value) for value in self.marker_ids)
+        self.marker_ids = tuple(map(int, self.marker_ids))
         self.primary_marker_side_px = max(0.0, float(self.primary_marker_side_px))
         self.primary_marker_fraction = max(0.0, float(self.primary_marker_fraction))
         if self.raw_position is not None:
@@ -1322,12 +1326,18 @@ class TrackedObject:
             return
         max_dt = min(dt, 0.5)
         alpha = 1.0 - math.exp(-max_dt / _MOTION_POSITION_TAU_S)
-        delta = measurement.position - previous
-        self._motion_position = previous + alpha * delta
+        position = measurement.position
+        px = float(previous[0])
+        py = float(previous[1])
+        pz = float(previous[2])
+        dx = float(position[0]) - px
+        dy = float(position[1]) - py
+        dz = float(position[2]) - pz
+        self._motion_position = np.array(
+            [px + alpha * dx, py + alpha * dy, pz + alpha * dz],
+            dtype=np.float64,
+        )
         self._motion_time = capture
-        dx = float(delta[0])
-        dy = float(delta[1])
-        dz = float(delta[2])
         instantaneous = (
             math.sqrt(dx * dx + dy * dy + dz * dz) / _MOTION_POSITION_TAU_S
         )
@@ -1352,23 +1362,21 @@ class TrackedObject:
             angular_instant - self._motion_angular_speed
         )
 
-        span = max(
-            1e-6, _MOTION_MOVING_SPEED_M_S - _MOTION_STATIONARY_SPEED_M_S
-        )
-        linear_amount = clamp(
-            (self._motion_speed - _MOTION_STATIONARY_SPEED_M_S) / span, 0.0, 1.0
-        )
+        linear_amount = (
+            self._motion_speed - _MOTION_STATIONARY_SPEED_M_S
+        ) / _MOTION_LINEAR_SPAN_M_S
+        if math.isnan(linear_amount) or linear_amount < 0.0:
+            linear_amount = 0.0
+        elif linear_amount > 1.0:
+            linear_amount = 1.0
         linear_amount = linear_amount * linear_amount * (3.0 - 2.0 * linear_amount)
-        angular_span = max(
-            1e-6,
-            _MOTION_MOVING_ANGULAR_RAD_S - _MOTION_STATIONARY_ANGULAR_RAD_S,
-        )
-        angular_amount = clamp(
-            (self._motion_angular_speed - _MOTION_STATIONARY_ANGULAR_RAD_S)
-            / angular_span,
-            0.0,
-            1.0,
-        )
+        angular_amount = (
+            self._motion_angular_speed - _MOTION_STATIONARY_ANGULAR_RAD_S
+        ) / _MOTION_ANGULAR_SPAN_RAD_S
+        if math.isnan(angular_amount) or angular_amount < 0.0:
+            angular_amount = 0.0
+        elif angular_amount > 1.0:
+            angular_amount = 1.0
         angular_amount = (
             angular_amount * angular_amount * (3.0 - 2.0 * angular_amount)
         )
@@ -1391,18 +1399,36 @@ class TrackedObject:
     # ------------------------------------------------------------------
     # Observation handling
     # ------------------------------------------------------------------
-    def observe(self, measurement: ObjectMeasurement, now: Optional[float] = None) -> TrackingState:
+    def observe(
+        self, measurement: ObjectMeasurement, now: Optional[float] = None
+    ) -> TrackingState:
         """Feed one validated board measurement into the filter/state machine.
 
         ``now`` defaults to the measurement's capture timestamp.  Every
         timestamp in the tracker therefore shares one timebase; processing
         time is carried separately in ``measurement.detection_time``.
         """
+        return self._observe_internal(measurement, now)[0]
+
+    def _observe_internal(
+        self,
+        measurement: ObjectMeasurement,
+        now: Optional[float] = None,
+        *,
+        remember_output: bool = True,
+    ) -> tuple[TrackingState, bool]:
+        """Observe one measurement and report whether it was accepted.
+
+        The internal return value lets the tracking hot path learn whether
+        the state machine accepted the measurement without re-acquiring the
+        state lock through :attr:`accepted_count`.  Public callers keep the
+        :meth:`observe` signature and return value.
+        """
         capture = float(measurement.capture_time)
         stamp = capture if now is None else float(now)
         with self._lock:
             if not (math.isfinite(capture) and math.isfinite(stamp)):
-                return self.state
+                return self.state, False
             if (
                 not measurement.valid
                 or not math.isfinite(measurement.confidence)
@@ -1411,7 +1437,7 @@ class TrackedObject:
                 # ObjectMeasurement.__post_init__ validates all array fields
                 # and sets ``valid``; avoid re-running the same finite scans
                 # on every accepted frame.
-                return self.state
+                return self.state, False
             had_state = self.filter.initialized
             if had_state and (
                 capture < self.last_capture_time
@@ -1419,7 +1445,7 @@ class TrackedObject:
             ):
                 # An out-of-order measurement must not roll the state machine
                 # or filter back behind already-processed frames.
-                return self.state
+                return self.state, False
             gap = (
                 capture - self.last_detection_time
                 if self._accepted_count > 0
@@ -1463,7 +1489,7 @@ class TrackedObject:
                 # the field of view while the board remains perfectly usable.
                 if not acceptable_measurement:
                     self.rejected_streak += 1
-                    return self.state
+                    return self.state, False
                 self.filter.reset(
                     measurement.position,
                     measurement.rotation,
@@ -1477,8 +1503,9 @@ class TrackedObject:
                 self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
                 self._reset_motion_estimate(measurement, capture)
-                self._remember_output()
-                return self.state
+                if remember_output:
+                    self._remember_output()
+                return self.state, True
 
             reinitialize = (
                 previous_state == TrackingState.LOST
@@ -1495,7 +1522,7 @@ class TrackedObject:
                         TrackingState.DEGRADED,
                     ):
                         self.state = TrackingState.DEGRADED
-                    return self.state
+                    return self.state, False
                 # A long interruption invalidates velocity.  Restart from the
                 # measurement and blend the visible output over a short window
                 # so the virtual object does not snap.
@@ -1520,16 +1547,20 @@ class TrackedObject:
                 self._mark_accepted(capture, stamp)
                 self._accept_metadata(measurement)
                 self._reset_motion_estimate(measurement, capture)
-                self._remember_output()
-                return self.state
+                if remember_output:
+                    self._remember_output()
+                return self.state, True
 
             # During prediction/reacquisition the estimate is already
             # uncertain; inflate the measurement covariance so the correction
-            # is gradual instead of a snap.
-            position_covariance = measurement.position_covariance.copy()
-            orientation_covariance = measurement.orientation_covariance.copy()
+            # is gradual instead of a snap.  On the common TRACKING path the
+            # filter only reads the covariances, so skip the two copies.
+            position_covariance = measurement.position_covariance
+            orientation_covariance = measurement.orientation_covariance
             confidence = measurement.confidence
             if previous_state in (TrackingState.PREDICTING, TrackingState.REACQUIRING):
+                position_covariance = position_covariance.copy()
+                orientation_covariance = orientation_covariance.copy()
                 position_covariance *= 2.5
                 orientation_covariance *= 2.5
                 confidence *= 0.8
@@ -1552,7 +1583,7 @@ class TrackedObject:
                 )
                 if self.rejected_streak >= self.reacquire_frames:
                     self.state = TrackingState.REACQUIRING
-                return self.state
+                return self.state, False
 
             self.rejected_streak = 0
             self._mark_accepted(capture, stamp)
@@ -1580,8 +1611,9 @@ class TrackedObject:
                 self.state = TrackingState.TRACKING
             else:
                 self.state = TrackingState.DEGRADED
-            self._remember_output()
-            return self.state
+            if remember_output:
+                self._remember_output()
+            return self.state, True
 
     def _accept_metadata(self, measurement: ObjectMeasurement) -> None:
         self.last_measurement_confidence = float(measurement.confidence)

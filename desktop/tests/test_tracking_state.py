@@ -624,6 +624,66 @@ def test_tracked_object_acceptance_counter_and_clock_monotonicity():
     assert np.linalg.norm(pose.position - [0.0, 1.5, 0.0]) < 1e-6
 
 
+def test_internal_observe_reports_acceptance_and_defers_output_copy():
+    reference = tracker()
+    deferred = tracker()
+    times = np.arange(0.0, 0.2, 1.0 / 30.0)
+    accepted_flags = []
+    for index, stamp in enumerate(times):
+        position = (0.01 * index, 1.5, 0.0)
+        expected_state = reference.observe(measurement(stamp, position))
+        accepted_before = deferred.accepted_count
+        state, accepted = deferred._observe_internal(
+            measurement(stamp, position), remember_output=False
+        )
+        assert state == expected_state
+        assert accepted is (deferred.accepted_count != accepted_before)
+        accepted_flags.append(accepted)
+    assert accepted_flags and all(accepted_flags)
+    assert deferred._last_output is None
+
+    pose = deferred.pose_at(times[-1])
+    assert pose is not None
+    assert deferred._last_output is pose
+    reference_pose = reference.pose_at(times[-1])
+    assert reference_pose is not None
+    for field in (
+        "position",
+        "rotation",
+        "velocity",
+        "angular_velocity",
+        "linear_acceleration",
+        "angular_acceleration",
+    ):
+        assert np.array_equal(
+            getattr(pose, field), getattr(reference_pose, field)
+        )
+    assert pose.position_sigma == reference_pose.position_sigma
+    assert pose.orientation_sigma == reference_pose.orientation_sigma
+    assert pose.confidence == reference_pose.confidence
+    assert pose.state == reference_pose.state
+    assert pose.timestamp == reference_pose.timestamp
+
+    # A rejected observation reports ``False`` and must not replace the last
+    # public output snapshot.
+    state_before = deferred.state
+    _, accepted = deferred._observe_internal(
+        measurement(times[0], (5.0, 1.5, 0.0)), remember_output=True
+    )
+    assert accepted is False
+    assert deferred.state == state_before
+    assert deferred._last_output is pose
+
+    # The default internal path remembers the output like public observe().
+    defaulted = tracker()
+    state, accepted = defaulted._observe_internal(
+        measurement(0.0, (0.0, 1.5, 0.0))
+    )
+    assert accepted is True
+    assert state == TrackingState.TRACKING
+    assert defaulted._last_output is not None
+
+
 def test_out_of_order_measurement_does_not_mutate_tracking_state():
     tracked = tracker()
     feed(tracked, [0.0, 0.1, 0.2, 0.3], (0.0, 1.5, 0.0))

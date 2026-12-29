@@ -7,6 +7,25 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Marker/board tracking hot paths now avoid redundant per-frame copies,
+  keyword dataclass dictionaries, repeated dict lookups and per-marker NumPy
+  dispatch while preserving exact poses, filter state and decisions. Corner
+  rows are validated/coerced in one batch with a per-marker fallback,
+  `BoardPoseEstimator` keeps public input validation and corner copies while
+  using an internal prevalidated path for sorted tracker corners, board marker
+  caches fast-path canonical tuple keys, and `TrackedObject` defers the
+  duplicate `_remember_output` copy until the immediate `pose_at()` call and
+  skips covariance copies on the common TRACKING path. Seven interleaved paired
+  runs on the same machine lowered `_finish_detection` from a 1.1195 ms median
+  to 0.9165 ms at 720p (paired median delta -148.2 µs, -13.9%) and from
+  1.1305 ms to 0.9734 ms at 1080p (paired median delta -142.3 µs, -13.2%);
+  full `detect()` remained dominated by native ArUco detector noise. A
+  deterministic 45-frame synthetic parity sweep (including noise, blank frames
+  and state transitions) plus a 60-step direct tracking sequence remained
+  byte-identical in every hex-encoded float and array field, with new
+  regression tests for deferred observation output, public estimate copy
+  isolation, validated-solve parity, cache normalization, non-finite corner
+  rejection, malformed detection fallback and GPU input validation.
 - Fusion hot-path math and publication now avoid NumPy dispatch, redundant
   array copies and temporary quaternion arrays while preserving bit-exact
   composed frames and public snapshot isolation. `PhonePoseEstimator`

@@ -712,16 +712,16 @@ class BoardTracker:
         detection_ms = (time.perf_counter() - detection_started) * 1000.0
         prepare_ms = (time.perf_counter() - total_started) * 1000.0
         return _PreparedDetection(
-            capture_time=capture_time,
-            detection_end=detection_end,
-            model=scaled_model,
-            corners=corners,
-            ids=ids,
-            error=error,
-            failed=failed,
-            detection_ms=detection_ms,
-            prepare_ms=prepare_ms,
-            backend=backend,
+            capture_time,
+            detection_end,
+            scaled_model,
+            corners,
+            ids,
+            error,
+            failed,
+            detection_ms,
+            prepare_ms,
+            backend,
         )
 
     def _finish_detection(
@@ -739,24 +739,25 @@ class BoardTracker:
             ) * 1000.0
             self._record_full_detect_ms(elapsed_ms)
             return {}
+        corners = prepared.corners
+        ids = prepared.ids
+        empty = ids is None or len(ids) == 0
         with self._lock:
             self._error = ""
             self._backend = backend
             self._detection_ms = prepared.detection_ms
             self._timings.append(self._detection_ms)
-        corners = prepared.corners
-        ids = prepared.ids
-        if ids is None or len(ids) == 0:
-            with self._lock:
+            if empty:
                 self._empty_frames += 1
+            else:
+                self._empty_frames = 0
+        if empty:
             elapsed_ms = prepared.prepare_ms + (
                 time.perf_counter() - finish_started
             ) * 1000.0
             self._record_full_detect_ms(elapsed_ms)
             return {}
 
-        with self._lock:
-            self._empty_frames = 0
         capture_time = float(prepared.capture_time)
         if not math.isfinite(capture_time) or capture_time < 0.0:
             capture_time = time.monotonic()
@@ -765,53 +766,98 @@ class BoardTracker:
         # Store (corners, mean side length) together: the side gate and the
         # close-range primary-marker evidence otherwise recomputed the same
         # four edges with np.roll twice per marker per frame.
-        grouped: dict[str, dict[int, tuple[np.ndarray, float]]] = {}
-        for marker_corners, marker_id in zip(corners, ids.flatten()):
-            marker_id = int(marker_id)
-            board_name = self._marker_to_board.get(marker_id)
-            if board_name is None:
-                continue
-            points = np.asarray(marker_corners, dtype=np.float64).reshape(4, 2)
-            if not np.isfinite(points).all():
-                continue
-            x0 = float(points[0, 0])
-            y0 = float(points[0, 1])
-            x1 = float(points[1, 0])
-            y1 = float(points[1, 1])
-            x2 = float(points[2, 0])
-            y2 = float(points[2, 1])
-            x3 = float(points[3, 0])
-            y3 = float(points[3, 1])
-            # ArUco corners are ordered around the square, so pair 0-1, 1-2,
-            # 2-3 and 3-0 are the four marker sides.
-            mean_side = 0.25 * (
-                math.hypot(x1 - x0, y1 - y0)
-                + math.hypot(x2 - x1, y2 - y1)
-                + math.hypot(x3 - x2, y3 - y2)
-                + math.hypot(x0 - x3, y0 - y3)
-            )
-            if self.min_marker_side_px > 0.0 and mean_side < self.min_marker_side_px:
-                continue
-            board_group = grouped.get(board_name)
-            if board_group is None:
-                board_group = {}
-                grouped[board_name] = board_group
-            board_group[marker_id] = (points, mean_side)
+        grouped: dict[str, dict[int, np.ndarray]] = {}
+        marker_sides: dict[int, float] = {}
+        marker_ids_array = (
+            ids.reshape(-1)
+            if isinstance(ids, np.ndarray)
+            else np.asarray(ids).reshape(-1)
+        )
+        marker_id_values = marker_ids_array.tolist()
+        marker_to_board = self._marker_to_board
+        min_marker_side_px = self.min_marker_side_px
+        # OpenCV normally hands back a clean list of finite (4, 2) corner
+        # arrays.  Validate and coerce the whole frame in one NumPy pass;
+        # fall back to per-marker checking for malformed/corrupt input.
+        marker_points = None
+        try:
+            candidate_points = np.asarray(corners, dtype=np.float64)
+            if (
+                candidate_points.shape == (len(marker_id_values), 4, 2)
+                and bool(np.isfinite(candidate_points).all())
+            ):
+                marker_points = candidate_points
+        except (TypeError, ValueError, OverflowError):
+            marker_points = None
+        if marker_points is not None:
+            for index, marker_id in enumerate(marker_id_values):
+                marker_id = int(marker_id)
+                board_name = marker_to_board.get(marker_id)
+                if board_name is None:
+                    continue
+                points = marker_points[index]
+                # ArUco corners are ordered around the square, so pair 0-1,
+                # 1-2, 2-3 and 3-0 are the four marker sides.  ``ravel`` +
+                # ``tolist`` converts all eight coordinates in C with the
+                # exact same Python floats as repeated scalar indexing.
+                x0, y0, x1, y1, x2, y2, x3, y3 = points.ravel().tolist()
+                mean_side = 0.25 * (
+                    math.hypot(x1 - x0, y1 - y0)
+                    + math.hypot(x2 - x1, y2 - y1)
+                    + math.hypot(x3 - x2, y3 - y2)
+                    + math.hypot(x0 - x3, y0 - y3)
+                )
+                if min_marker_side_px > 0.0 and mean_side < min_marker_side_px:
+                    continue
+                board_group = grouped.get(board_name)
+                if board_group is None:
+                    board_group = {}
+                    grouped[board_name] = board_group
+                board_group[marker_id] = points
+                marker_sides[marker_id] = mean_side
+        else:
+            for marker_corners, marker_id in zip(corners, marker_id_values):
+                marker_id = int(marker_id)
+                board_name = marker_to_board.get(marker_id)
+                if board_name is None:
+                    continue
+                if (
+                    isinstance(marker_corners, np.ndarray)
+                    and marker_corners.dtype == np.float64
+                    and marker_corners.shape == (4, 2)
+                ):
+                    points = marker_corners
+                else:
+                    points = np.asarray(marker_corners, dtype=np.float64).reshape(
+                        4, 2
+                    )
+                if not np.isfinite(points).all():
+                    continue
+                x0, y0, x1, y1, x2, y2, x3, y3 = points.ravel().tolist()
+                mean_side = 0.25 * (
+                    math.hypot(x1 - x0, y1 - y0)
+                    + math.hypot(x2 - x1, y2 - y1)
+                    + math.hypot(x3 - x2, y3 - y2)
+                    + math.hypot(x0 - x3, y0 - y3)
+                )
+                if min_marker_side_px > 0.0 and mean_side < min_marker_side_px:
+                    continue
+                board_group = grouped.get(board_name)
+                if board_group is None:
+                    board_group = {}
+                    grouped[board_name] = board_group
+                board_group[marker_id] = points
+                marker_sides[marker_id] = mean_side
 
         results: dict[int, MarkerDetection] = {}
+        frame_extent = max(1.0, float(min(model.width, model.height)))
         for name, board in self.boards.items():
-            board_group = grouped.get(name)
-            if not board_group:
+            board_corners = grouped.get(name)
+            if not board_corners:
                 continue
-            board_corners = {
-                marker_id: value[0] for marker_id, value in board_group.items()
-            }
             state = self.object_names[name]
-            primary_entry = board_group.get(board.primary_id)
-            primary_side_px = float(primary_entry[1]) if primary_entry is not None else 0.0
-            primary_fraction = primary_side_px / max(
-                1.0, float(min(model.width, model.height))
-            )
+            primary_side_px = float(marker_sides.get(board.primary_id, 0.0))
+            primary_fraction = primary_side_px / frame_extent
             # The prior for the planar-ambiguity tie-break is the last
             # *accepted raw* orientation, advanced by the filter's angular
             # velocity over the gap.  Using the filtered pose itself would let
@@ -833,7 +879,7 @@ class BoardTracker:
                     )
                 else:
                     prior_time = None
-            estimate = self.estimator.estimate(
+            estimate = self.estimator._estimate_validated(
                 board,
                 board_corners,
                 model,
@@ -877,34 +923,38 @@ class BoardTracker:
             confidence = self._measurement_confidence(
                 estimate, board, model, speed, angular_speed
             )
+            # Positional dataclass construction avoids building the keyword
+            # arguments dictionary for every board on every frame.
             measurement = ObjectMeasurement(
-                position=raw_position,
-                rotation=raw_rotation,
-                position_covariance=position_covariance,
-                orientation_covariance=orientation_covariance,
-                confidence=confidence,
-                capture_time=capture_time,
-                detection_time=detection_end,
-                pose_time=pose_time,
-                reprojection_error=estimate.reprojection_error,
-                marker_count=estimate.marker_count,
-                distance=estimate.distance,
-                incidence_rad=estimate.incidence_rad,
-                image_sigma_px=estimate.image_sigma_px,
-                board_area_fraction=estimate.board_area_fraction,
-                marker_ids=estimate.marker_ids,
-                primary_marker_side_px=primary_side_px,
-                primary_marker_fraction=primary_fraction,
-                raw_position=raw_position,
-                raw_rotation=raw_rotation,
+                raw_position,
+                raw_rotation,
+                position_covariance,
+                orientation_covariance,
+                confidence,
+                capture_time,
+                detection_end,
+                pose_time,
+                estimate.reprojection_error,
+                estimate.marker_count,
+                estimate.distance,
+                estimate.incidence_rad,
+                estimate.image_sigma_px,
+                estimate.board_area_fraction,
+                estimate.marker_ids,
+                primary_side_px,
+                primary_fraction,
+                raw_position,
+                raw_rotation,
             )
             update_time = time.monotonic()
             # The filter advances on capture time, never on processing time:
             # a delayed frame must not look like a long prediction step.  The
             # driver applies the only configured prediction horizon.
-            accepted_before = state.accepted_count
-            state.observe(measurement, now=capture_time)
-            accepted = state.accepted_count != accepted_before
+            # The tracking worker reads the filtered pose immediately below;
+            # defer the extra ``_remember_output`` pose copy to that call.
+            _, accepted = state._observe_internal(
+                measurement, now=capture_time, remember_output=False
+            )
             with self._lock:
                 self._last_update_times[name] = max(
                     float(self._last_update_times.get(name, capture_time)),
@@ -923,45 +973,49 @@ class BoardTracker:
                         self._last_previous_object[name] = raw_rotation.copy()
                         self._last_previous_times[name] = capture_time
 
+            # ``estimate.corners`` is built from the sorted marker map, so its
+            # insertion order already matches the previous sorted-key order.
             all_corners = np.concatenate(
-                [estimate.corners[marker_id] for marker_id in sorted(estimate.corners)],
+                tuple(estimate.corners.values()),
                 axis=0,
             )
             # ``pose_at`` already returns fresh arrays; keep them directly
             # instead of copying every vector a second time on each frame.
+            # Positional construction of the 30-field result avoids building
+            # a keyword-argument dictionary per visible board per frame.
             results[board.primary_id] = MarkerDetection(
-                marker_id=board.primary_id,
-                position=filtered.position,
-                rotation=filtered.rotation,
-                optical_position=estimate.tvec.copy(),
-                optical_rotation=estimate.rotation.copy(),
-                reprojection_error=float(estimate.reprojection_error),
-                distance=float(estimate.distance),
-                corners=all_corners,
-                valid=bool(filtered.valid),
-                board=name,
-                marker_ids=tuple(estimate.corners.keys()),
-                inlier_ids=tuple(estimate.marker_ids),
-                outlier_ids=tuple(estimate.outlier_ids),
-                marker_count=int(estimate.marker_count),
-                confidence=float(confidence),
-                state=filtered.state,
-                position_sigma=float(filtered.position_sigma),
-                orientation_sigma=float(filtered.orientation_sigma),
-                velocity=filtered.velocity,
-                angular_velocity=filtered.angular_velocity,
-                linear_acceleration=filtered.linear_acceleration,
-                angular_acceleration=filtered.angular_acceleration,
-                raw_position=raw_position,
-                raw_rotation=raw_rotation,
-                capture_time=capture_time,
-                detection_time=detection_end,
-                pose_time=pose_time,
-                update_time=update_time,
-                per_marker_error=dict(estimate.per_marker_error),
+                board.primary_id,
+                filtered.position,
+                filtered.rotation,
+                estimate.tvec.copy(),
+                estimate.rotation.copy(),
+                float(estimate.reprojection_error),
+                float(estimate.distance),
+                all_corners,
+                bool(filtered.valid),
+                name,
+                tuple(estimate.corners.keys()),
+                tuple(estimate.marker_ids),
+                tuple(estimate.outlier_ids),
+                int(estimate.marker_count),
+                float(confidence),
+                filtered.state,
+                float(filtered.position_sigma),
+                float(filtered.orientation_sigma),
+                filtered.velocity,
+                filtered.angular_velocity,
+                filtered.linear_acceleration,
+                filtered.angular_acceleration,
+                raw_position,
+                raw_rotation,
+                capture_time,
+                detection_end,
+                pose_time,
+                update_time,
+                dict(estimate.per_marker_error),
                 # Filled lazily by draw(); projecting debug geometry on
                 # every detection frame wasted time when no preview was due.
-                board_corners=np.zeros((4, 2), dtype=np.float64),
+                np.zeros((4, 2), dtype=np.float64),
             )
         elapsed_ms = prepared.prepare_ms + (
             time.perf_counter() - finish_started
@@ -1002,7 +1056,7 @@ class BoardTracker:
             marker_id = int(marker_id)
             if marker_id not in self._marker_to_board:
                 continue
-            points = np.asarray(corner, dtype=np.float64).reshape(4, 2)
+            points = corner.reshape(4, 2)
             if scale != 1.0:
                 points = points / scale
             kept_corners.append(points)
@@ -1091,19 +1145,37 @@ class BoardTracker:
         # Ignore unrelated ArUco tags before copying/refining corners.  In a
         # cluttered room the detector can report dozens of tags that this app
         # does not track, and sub-pixel refinement is the expensive part.
-        kept_corners = []
+        marker_ids = np.asarray(ids).reshape(-1).tolist()
+        marker_to_board = self._marker_to_board
         kept_ids = []
-        for corner, marker_id in zip(corners, np.asarray(ids).reshape(-1)):
+        for marker_id in marker_ids:
             marker_id = int(marker_id)
-            if marker_id not in self._marker_to_board:
-                continue
-            points = np.asarray(corner, dtype=np.float64).reshape(4, 2)
-            if scale != 1.0:
-                points = points / scale
-            kept_corners.append(points)
-            kept_ids.append(marker_id)
+            if marker_id in marker_to_board:
+                kept_ids.append(marker_id)
         if not kept_ids:
             return [], None
+        kept_corners = []
+        if len(kept_ids) == len(marker_ids):
+            # In the common all-markers-tracked case, casting the detector's
+            # tuple in one call avoids 15 separate NumPy array allocations;
+            # each row is a separate (4, 2) float64 view into that array.
+            try:
+                detected = np.asarray(corners, dtype=np.float64).reshape(-1, 4, 2)
+                kept_corners = [
+                    detected[index] if scale == 1.0 else detected[index] / scale
+                    for index in range(len(kept_ids))
+                ]
+            except (TypeError, ValueError, OverflowError):
+                kept_corners = []
+        if not kept_corners:
+            for corner, marker_id in zip(corners, marker_ids):
+                marker_id = int(marker_id)
+                if marker_id not in marker_to_board:
+                    continue
+                points = np.asarray(corner, dtype=np.float64).reshape(4, 2)
+                if scale != 1.0:
+                    points = points / scale
+                kept_corners.append(points)
         if scale < 1.0:
             # Refine the downscaled initial corners on the full-resolution
             # image.  A small 3x3 search window reaches sub-pixel accuracy on
@@ -1140,9 +1212,10 @@ class BoardTracker:
         # modified during tracking.
         f = max(1.0, 0.5 * (model.fx + model.fy))
         distance = max(0.1, estimate.distance)
+        span = estimate.board_span_px
         blur_px = self.exposure_s * (
             speed * f / distance
-            + angular_speed * max(1.0, estimate.board_span_px * 0.5)
+            + angular_speed * max(1.0, span * 0.5)
         )
         blur_score = math.exp(-blur_px / 8.0)
         # Compare the detected span with the physical span of the markers
@@ -1152,8 +1225,7 @@ class BoardTracker:
         observed_span_m = board.observed_span_for(estimate.marker_ids)
         spread_score = min(
             1.0,
-            estimate.board_span_px
-            / max(1.0, f * observed_span_m / distance),
+            span / max(1.0, f * observed_span_m / distance),
         )
         quality = error_score * count_score * incidence_score * blur_score * spread_score
         return float(max(0.02, min(1.0, quality)))

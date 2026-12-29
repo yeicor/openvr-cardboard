@@ -1390,6 +1390,12 @@ def test_prepare_gpu_markers_scales_filters_and_refines():
             fake_cv2, gray, np.array([[5]], dtype=np.int32), corners[1:2],
             float("nan"),
         )
+    nonfinite = corners[1:2].copy()
+    nonfinite[0, 0, 0] = np.nan
+    with pytest.raises(ValueError):
+        tracker._prepare_gpu_markers(
+            fake_cv2, gray, np.array([[5]], dtype=np.int32), nonfinite, 1.0,
+        )
 
 
 def test_prepare_detection_trusts_empty_gpu_result_and_falls_back_when_malformed():

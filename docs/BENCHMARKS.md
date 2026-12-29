@@ -1229,6 +1229,51 @@ scalar quaternion helpers and estimator math, copy/ownership accessors,
 internal composer snapshot sharing, duplicate-marker per-device wrapper
 isolation, the copy fallback and pipeline publication isolation.
 
+A tracking hot-path pass targets the Python post-detection work that runs on
+the tracking thread after OpenCV's ArUco detector returns corners. The
+detection stage now validates and casts the whole frame's corner list in one
+NumPy pass with a per-marker fallback for malformed or irregular input,
+`_finish_detection` reuses the already validated marker dictionaries, sorts
+board marker IDs only when the incoming order is not ascending, and constructs
+marker/board/measurement results positionally. Board solving and finalization
+skip redundant dtype conversions, reuse a shared board normal, fast-path the
+all-inlier case and let the internal tracker skip copying corners that it
+never mutates; the public estimator still validates inputs and returns copied
+corner arrays. On the state side, the public `observe()` contract is unchanged
+while an internal deferred-output path avoids copying the output pose that
+`pose_at()` immediately replaces, acceptance is returned without re-reading a
+counter, the TRACKING filter path skips covariance copies, and scalar motion
+bookkeeping avoids temporary arrays. The seven-run paired benchmark used the
+realistic synthetic tracker at 1280×720 and 1920×1080, three boards, 250 timed
+frames after 30 warm-up frames, alternating baseline and optimized runs on the
+same machine:
+
+| Metric (median per frame) | Before | After |
+| --- | ---: | ---: |
+| `_finish_detection`, 1280×720 | 1119.5 µs | **916.5 µs** |
+| `_finish_detection`, 1920×1080 | 1130.5 µs | **973.4 µs** |
+| Nested board estimation, 1280×720 | 719.7 µs | **635.3 µs** |
+| Nested confidence calculation, 1280×720 | 17.9 µs | **13.3 µs** |
+| Nested debug projection, 1280×720 | 22.0 µs | **19.4 µs** |
+| Full `detect()` including native ArUco, 1280×720 (context) | 3651.0 µs | **3567.0 µs** |
+| Full `detect()` including native ArUco, 1920×1080 (context) | 5855.9 µs | **5827.7 µs** |
+
+The paired per-run median reduction in `_finish_detection` was 148.2 µs
+(-13.9%) at 720p and 142.3 µs (-13.2%) at 1080p, removing roughly 1.7% of the
+8.33 ms 120 Hz budget from the tracking-thread finish stage; the full-frame
+medians are dominated by native OpenCV detector variance and moved within run
+noise. A deterministic parity harness rendered 45 moving synthetic frames with
+noise, blank/dropout frames crossing TRACKING → PREDICTING → REACQUIRING →
+TRACKING, plus a 60-step direct `TrackedObject` sequence with rejections and
+gap queries. Every float and array field (solved poses, candidate decisions,
+filter state, motion estimates and detections) was hex-encoded and compared
+byte-for-byte against the previous commit, with bit-identical output. New
+regression tests cover acceptance reporting and deferred `_last_output`
+behavior, public corner-copy isolation versus the validated solve path,
+cache normalization for reordered/duplicate/iterable marker IDs, non-finite
+corner rejection, malformed/unknown corner fallbacks and non-finite GPU
+marker rejection.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

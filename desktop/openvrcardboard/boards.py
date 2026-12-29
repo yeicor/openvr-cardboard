@@ -41,7 +41,7 @@ from .config import (
     DEFAULT_BOARD_PERIPHERAL_Y_M,
     DEFAULT_BOARD_WIDTH_M,
 )
-from .mathutil import normalize, rotate
+from .mathutil import conjugate, multiply, normalize, rotate, to_matrix
 
 # ---------------------------------------------------------------------------
 # Default physical layout
@@ -52,6 +52,7 @@ CENTRAL_MARKER_M = DEFAULT_BOARD_CENTRAL_M
 PERIPHERAL_MARKER_M = DEFAULT_BOARD_PERIPHERAL_M
 PERIPHERAL_X_M = DEFAULT_BOARD_PERIPHERAL_X_M
 PERIPHERAL_Y_M = DEFAULT_BOARD_PERIPHERAL_Y_M
+_BOARD_NORMAL = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
 
 def _vec3(values: Iterable[float]) -> tuple[float, float, float]:
@@ -254,8 +255,16 @@ class BoardSpec:
 
     def object_points_for(self, marker_ids) -> np.ndarray:
         """Return cached board-frame corners for a set of marker IDs."""
+        cache = self._object_points_cache
+        if type(marker_ids) is tuple:
+            try:
+                cached = cache.get(marker_ids)
+            except TypeError:
+                cached = None
+            if cached is not None:
+                return cached
         key = tuple(sorted(int(value) for value in marker_ids))
-        cached = self._object_points_cache.get(key)
+        cached = cache.get(key)
         if cached is None:
             if not key:
                 cached = np.empty((0, 3), dtype=np.float64)
@@ -264,13 +273,21 @@ class BoardSpec:
                     [self._marker_lookup[marker_id].object_points() for marker_id in key],
                     axis=0,
                 )
-            self._object_points_cache[key] = cached
+            cache[key] = cached
         return cached
 
     def observed_span_for(self, marker_ids) -> float:
         """Physical diagonal span of the marker subset that was solved."""
+        cache = self._observed_span_cache
+        if type(marker_ids) is tuple:
+            try:
+                cached = cache.get(marker_ids)
+            except TypeError:
+                cached = None
+            if cached is not None:
+                return cached
         key = tuple(sorted(int(value) for value in marker_ids))
-        cached = self._observed_span_cache.get(key)
+        cached = cache.get(key)
         if cached is not None:
             return cached
         points = self.object_points_for(key)
@@ -452,23 +469,51 @@ def _projected_points(
 ) -> np.ndarray:
     if _native is not None:
         try:
-            objects = np.asarray(points, dtype=np.float64)
+            objects = (
+                points
+                if type(points) is np.ndarray and points.dtype == np.float64
+                else np.asarray(points, dtype=np.float64)
+            )
             npoints = objects.size // 3
             if (
                 npoints > 0
                 and objects.shape == (npoints, 3)
                 and objects.flags.c_contiguous
             ):
-                rot = np.asarray(rvec, dtype=np.float64).reshape(3)
-                trans = np.asarray(tvec, dtype=np.float64).reshape(3)
-                camera_matrix = np.asarray(matrix, dtype=np.float64)
+                rot = (
+                    rvec
+                    if type(rvec) is np.ndarray
+                    and rvec.dtype == np.float64
+                    and rvec.shape == (3,)
+                    else np.asarray(rvec, dtype=np.float64).reshape(3)
+                )
+                trans = (
+                    tvec
+                    if type(tvec) is np.ndarray
+                    and tvec.dtype == np.float64
+                    and tvec.shape == (3,)
+                    else np.asarray(tvec, dtype=np.float64).reshape(3)
+                )
+                camera_matrix = (
+                    matrix
+                    if type(matrix) is np.ndarray and matrix.dtype == np.float64
+                    else np.asarray(matrix, dtype=np.float64)
+                )
                 if camera_matrix.shape != (3, 3):
                     camera_matrix = camera_matrix.reshape(3, 3)
-                dist = (
-                    None
-                    if distortion is None
-                    else np.asarray(distortion, dtype=np.float64).reshape(-1)
-                )
+                if distortion is None:
+                    dist = None
+                elif (
+                    type(distortion) is np.ndarray
+                    and distortion.dtype == np.float64
+                ):
+                    dist = (
+                        distortion
+                        if distortion.ndim == 1
+                        else distortion.reshape(-1)
+                    )
+                else:
+                    dist = np.asarray(distortion, dtype=np.float64).reshape(-1)
                 projected_out = np.empty((npoints, 2), dtype=np.float64)
                 result = _native.project_points(
                     objects, rot, trans, camera_matrix, dist, projected_out
@@ -644,9 +689,61 @@ class BoardPoseEstimator:
             known[int(marker_id)] = points
         if not known:
             return None
+        return self._estimate_known(
+            cv2,
+            board,
+            known,
+            model,
+            matrix,
+            distortion,
+            previous_rotation,
+            previous_time,
+            now,
+        )
 
-        # Sort IDs for deterministic solving and debug output.
-        known = dict(sorted(known.items()))
+    def _estimate_validated(
+        self,
+        board: BoardSpec,
+        corners: dict[int, np.ndarray],
+        model: CameraModel,
+        previous_rotation: Optional[np.ndarray] = None,
+        previous_time: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> Optional[BoardPoseEstimate]:
+        """Solve validated float64 corners already mapped by the board tracker."""
+        cv2 = self._load_cv2()
+        return self._estimate_known(
+            cv2,
+            board,
+            corners,
+            model,
+            model.matrix,
+            model.distortion,
+            previous_rotation,
+            previous_time,
+            now,
+            copy_corners=False,
+        )
+
+    def _estimate_known(
+        self,
+        cv2,
+        board: BoardSpec,
+        known: dict[int, np.ndarray],
+        model: CameraModel,
+        matrix: np.ndarray,
+        distortion: np.ndarray,
+        previous_rotation: Optional[np.ndarray],
+        previous_time: Optional[float],
+        now: Optional[float],
+        copy_corners: bool = True,
+    ) -> Optional[BoardPoseEstimate]:
+        # Sort IDs for deterministic solving and debug output.  OpenCV
+        # normally reports marker IDs in ascending order already, so avoid
+        # rebuilding the dict when insertion order is already sorted.
+        sorted_ids = sorted(known)
+        if list(known) != sorted_ids:
+            known = {marker_id: known[marker_id] for marker_id in sorted_ids}
         inlier_ids = tuple(known.keys())
         object_points = board.object_points_for(inlier_ids)
         if len(inlier_ids) == 1:
@@ -794,6 +891,7 @@ class BoardPoseEstimator:
             distortion,
             model,
             diagnostics=diagnostics,
+            copy_corners=copy_corners,
         )
 
     # ------------------------------------------------------------------
@@ -813,10 +911,18 @@ class BoardPoseEstimator:
                         flags=cv2.SOLVEPNP_IPPE_SQUARE,
                     )
                     for index in range(int(count)):
+                        raw_rvec = rvecs[index]
+                        raw_tvec = tvecs[index]
                         candidates.append(
                             (
-                                np.asarray(rvecs[index], dtype=np.float64).reshape(3),
-                                np.asarray(tvecs[index], dtype=np.float64).reshape(3),
+                                raw_rvec.reshape(3)
+                                if isinstance(raw_rvec, np.ndarray)
+                                and raw_rvec.dtype == np.float64
+                                else np.asarray(raw_rvec, dtype=np.float64).reshape(3),
+                                raw_tvec.reshape(3)
+                                if isinstance(raw_tvec, np.ndarray)
+                                and raw_tvec.dtype == np.float64
+                                else np.asarray(raw_tvec, dtype=np.float64).reshape(3),
                             )
                         )
                 except Exception:
@@ -848,10 +954,18 @@ class BoardPoseEstimator:
                     flags=cv2.SOLVEPNP_IPPE,
                 )
                 for index in range(int(count)):
+                    raw_rvec = rvecs[index]
+                    raw_tvec = tvecs[index]
                     candidates.append(
                         (
-                            np.asarray(rvecs[index], dtype=np.float64).reshape(3),
-                            np.asarray(tvecs[index], dtype=np.float64).reshape(3),
+                            raw_rvec.reshape(3)
+                            if isinstance(raw_rvec, np.ndarray)
+                            and raw_rvec.dtype == np.float64
+                            else np.asarray(raw_rvec, dtype=np.float64).reshape(3),
+                            raw_tvec.reshape(3)
+                            if isinstance(raw_tvec, np.ndarray)
+                            and raw_tvec.dtype == np.float64
+                            else np.asarray(raw_tvec, dtype=np.float64).reshape(3),
                         )
                     )
             except Exception:
@@ -944,16 +1058,43 @@ class BoardPoseEstimator:
                 rvecs = np.empty((n_candidates, 3), dtype=np.float64)
                 tvecs = np.empty((n_candidates, 3), dtype=np.float64)
                 for index, (rvec, tvec) in enumerate(solutions):
-                    rvecs[index] = np.asarray(rvec, dtype=np.float64).reshape(3)
-                    tvecs[index] = np.asarray(tvec, dtype=np.float64).reshape(3)
-                objects = np.asarray(object_points, dtype=np.float64)
-                images = np.asarray(image_points, dtype=np.float64)
-                camera_matrix = np.asarray(matrix, dtype=np.float64)
-                dist = (
-                    None
-                    if distortion is None
-                    else np.asarray(distortion, dtype=np.float64).reshape(-1)
+                    rvecs[index] = (
+                        rvec
+                        if isinstance(rvec, np.ndarray)
+                        and rvec.dtype == np.float64
+                        and rvec.shape == (3,)
+                        else np.asarray(rvec, dtype=np.float64).reshape(3)
+                    )
+                    tvecs[index] = (
+                        tvec
+                        if isinstance(tvec, np.ndarray)
+                        and tvec.dtype == np.float64
+                        and tvec.shape == (3,)
+                        else np.asarray(tvec, dtype=np.float64).reshape(3)
+                    )
+                objects = (
+                    object_points
+                    if isinstance(object_points, np.ndarray)
+                    and object_points.dtype == np.float64
+                    else np.asarray(object_points, dtype=np.float64)
                 )
+                images = (
+                    image_points
+                    if isinstance(image_points, np.ndarray)
+                    and image_points.dtype == np.float64
+                    else np.asarray(image_points, dtype=np.float64)
+                )
+                camera_matrix = (
+                    matrix
+                    if isinstance(matrix, np.ndarray) and matrix.dtype == np.float64
+                    else np.asarray(matrix, dtype=np.float64)
+                )
+                if distortion is None:
+                    dist = None
+                elif isinstance(distortion, np.ndarray) and distortion.dtype == np.float64:
+                    dist = distortion if distortion.ndim == 1 else distortion.reshape(-1)
+                else:
+                    dist = np.asarray(distortion, dtype=np.float64).reshape(-1)
                 projected_buffer = np.empty(
                     (n_candidates, count * 4, 2), dtype=np.float64
                 )
@@ -1041,15 +1182,31 @@ class BoardPoseEstimator:
         if not evaluated:
             return None
 
+        if usable:
+            previous_values = (
+                previous_rotation.tolist()
+                if isinstance(previous_rotation, np.ndarray)
+                else previous_rotation
+            )
+            prev_x = float(previous_values[0])
+            prev_y = float(previous_values[1])
+            prev_z = float(previous_values[2])
+            prev_w = float(previous_values[3])
+        else:
+            prev_x = prev_y = prev_z = prev_w = 0.0
+
         def continuity_angle(rvec) -> float:
             if not usable:
                 return 0.0
             # Inline scalar rotation-vector -> quaternion conversion so the
             # candidate loop does not allocate an intermediate array for
             # every continuity check.
-            rx = float(rvec[0])
-            ry = float(rvec[1])
-            rz = float(rvec[2])
+            if type(rvec) is np.ndarray and rvec.dtype == np.float64:
+                rx, ry, rz = rvec.tolist()
+            else:
+                rx = float(rvec[0])
+                ry = float(rvec[1])
+                rz = float(rvec[2])
             magnitude = math.sqrt(rx * rx + ry * ry + rz * rz)
             if magnitude < 1e-12:
                 qx = qy = qz = 0.0
@@ -1062,20 +1219,12 @@ class BoardPoseEstimator:
                 qz = rz * scale
                 qw = math.cos(half)
             dot = abs(
-                float(previous_rotation[0]) * qx
-                + float(previous_rotation[1]) * qy
-                + float(previous_rotation[2]) * qz
-                + float(previous_rotation[3]) * qw
+                prev_x * qx
+                + prev_y * qy
+                + prev_z * qz
+                + prev_w * qw
             )
             return math.degrees(2.0 * math.acos(min(1.0, max(-1.0, dot))))
-
-        def rank_key(error: float, angle: float) -> float:
-            # The two planar solutions reproject almost identically, so
-            # sub-pixel noise alone can flip the board orientation by tens of
-            # degrees.  Continuity is therefore a strong tie-breaker; it still
-            # accepts a candidate up to two pixels worse, which covers fast
-            # motion and partial occlusion without following random flips.
-            return error + 0.12 * min(angle, 90.0) if usable else error
 
         minimum_error = min(item[0] for item in evaluated)
         raw_scored = []
@@ -1092,9 +1241,17 @@ class BoardPoseEstimator:
                 if native_evaluated
                 else continuity_angle(rvec)
             )
+            # The two planar solutions reproject almost identically, so
+            # sub-pixel noise alone can flip the board orientation by tens of
+            # degrees.  Continuity is therefore a strong tie-breaker; it still
+            # accepts a candidate up to two pixels worse, which covers fast
+            # motion and partial occlusion without following random flips.
+            score = (
+                error + 0.12 * min(angle, 90.0) if usable else error
+            )
             raw_scored.append(
                 (
-                    rank_key(error, angle),
+                    score,
                     error,
                     rvec,
                     tvec,
@@ -1196,7 +1353,8 @@ class BoardPoseEstimator:
             chosen = best
             if usable:
                 winner = min(
-                    refined_entries, key=lambda item: rank_key(item[0], item[3])
+                    refined_entries,
+                    key=lambda item: item[0] + 0.12 * min(item[3], 90.0),
                 )
                 if winner[0] <= best[0] + 2.0:
                     chosen = winner
@@ -1216,13 +1374,27 @@ class BoardPoseEstimator:
         if not self.refine_pose or not hasattr(cv2, "solvePnPRefineLM"):
             return None
         try:
+            rvec_input = (
+                rvec.reshape(3, 1)
+                if isinstance(rvec, np.ndarray)
+                and rvec.dtype == np.float64
+                and rvec.shape == (3,)
+                else np.asarray(rvec, dtype=np.float64).reshape(3, 1)
+            )
+            tvec_input = (
+                tvec.reshape(3, 1)
+                if isinstance(tvec, np.ndarray)
+                and tvec.dtype == np.float64
+                and tvec.shape == (3,)
+                else np.asarray(tvec, dtype=np.float64).reshape(3, 1)
+            )
             refined_rvec, refined_tvec = cv2.solvePnPRefineLM(
                 object_points,
                 image_points,
                 matrix,
                 distortion,
-                np.asarray(rvec, dtype=np.float64).reshape(3, 1),
-                np.asarray(tvec, dtype=np.float64).reshape(3, 1),
+                rvec_input,
+                tvec_input,
                 # IPPE is already within millimetres on a planar board; a
                 # 15-iteration, 0.1 mm convergence LM reaches the same
                 # solution in half the time of the old 40-iteration 1e-5 run.
@@ -1231,8 +1403,14 @@ class BoardPoseEstimator:
         except Exception:
             return None
         return (
-            np.asarray(refined_rvec, dtype=np.float64).reshape(3),
-            np.asarray(refined_tvec, dtype=np.float64).reshape(3),
+            refined_rvec.reshape(3)
+            if isinstance(refined_rvec, np.ndarray)
+            and refined_rvec.dtype == np.float64
+            else np.asarray(refined_rvec, dtype=np.float64).reshape(3),
+            refined_tvec.reshape(3)
+            if isinstance(refined_tvec, np.ndarray)
+            and refined_tvec.dtype == np.float64
+            else np.asarray(refined_tvec, dtype=np.float64).reshape(3),
         )
 
     def _projection_diagnostics(
@@ -1304,6 +1482,7 @@ class BoardPoseEstimator:
         distortion,
         model,
         diagnostics=None,
+        copy_corners=True,
     ):
         rvec, tvec = solution
         if diagnostics is None:
@@ -1316,12 +1495,22 @@ class BoardPoseEstimator:
         distance = math.hypot(
             float(tvec[0]), float(tvec[1]), float(tvec[2])
         )
-        initial_ids = set(original_ids)
-        outlier_ids = tuple(sorted(initial_ids - set(inlier_ids)))
+        if tuple(inlier_ids) == tuple(original_ids):
+            outlier_ids = ()
+        else:
+            initial_ids = set(original_ids)
+            outlier_ids = tuple(sorted(initial_ids - set(inlier_ids)))
 
         # Incidence angle between the board normal and the line of sight.
-        normal = rotate(rotation, np.array([0.0, 0.0, 1.0]))
-        line_of_sight = np.asarray(tvec, dtype=np.float64).reshape(3) / max(distance, 1e-6)
+        normal = rotate(rotation, _BOARD_NORMAL)
+        tvec_array = (
+            tvec
+            if isinstance(tvec, np.ndarray)
+            and tvec.dtype == np.float64
+            and tvec.shape == (3,)
+            else np.asarray(tvec, dtype=np.float64).reshape(3)
+        )
+        line_of_sight = tvec_array / max(distance, 1e-6)
         incidence = math.acos(max(-1.0, min(1.0, abs(float(np.dot(normal, line_of_sight))))))
         summary = None
         if _native is not None and all_points.size:
@@ -1340,23 +1529,41 @@ class BoardPoseEstimator:
                 1.0, float(model.width * model.height)
             )
         image_sigma = max(0.1, float(error))
+        # Positional construction avoids a 15-key keyword-argument dictionary
+        # on every solved board.
         return BoardPoseEstimate(
-            board=board.name,
-            marker_ids=tuple(int(value) for value in inlier_ids),
-            outlier_ids=outlier_ids,
-            corners={key: value.copy() for key, value in corners.items()},
-            rvec=np.asarray(rvec, dtype=np.float64).reshape(3).copy(),
-            tvec=np.asarray(tvec, dtype=np.float64).reshape(3).copy(),
-            rotation=normalize(rotation),
-            reprojection_error=float(error),
-            per_marker_error=per_marker,
-            marker_count=len(inlier_ids),
-            distance=distance,
-            incidence_rad=float(incidence),
-            inlier_ratio=float(len(inlier_ids)) / max(1, len(original_ids)),
-            board_span_px=float(span_px),
-            image_sigma_px=float(image_sigma),
-            board_area_fraction=float(area_fraction),
+            board.name,
+            tuple(int(value) for value in inlier_ids),
+            outlier_ids,
+            (
+                {key: value.copy() for key, value in corners.items()}
+                if copy_corners
+                else corners
+            ),
+            (
+                rvec.copy()
+                if isinstance(rvec, np.ndarray)
+                and rvec.dtype == np.float64
+                and rvec.shape == (3,)
+                else np.asarray(rvec, dtype=np.float64).reshape(3).copy()
+            ),
+            (
+                tvec.copy()
+                if isinstance(tvec, np.ndarray)
+                and tvec.dtype == np.float64
+                and tvec.shape == (3,)
+                else np.asarray(tvec, dtype=np.float64).reshape(3).copy()
+            ),
+            normalize(rotation),
+            float(error),
+            per_marker,
+            len(inlier_ids),
+            distance,
+            float(incidence),
+            float(len(inlier_ids)) / max(1, len(original_ids)),
+            float(span_px),
+            float(image_sigma),
+            float(area_fraction),
         )
 
     @staticmethod
@@ -1395,8 +1602,6 @@ def board_optical_rotation(
     PnP solution, so the estimated object pose is converted back here instead
     of comparing quaternions expressed in two different frames.
     """
-    from .mathutil import conjugate, multiply
-
     if q_camera is None:
         q_camera = normalize(multiply(camera_rotation, optical_to_view))
     if _native is not None:
@@ -1433,8 +1638,6 @@ def board_object_pose(
     transform is applied here so callers never have to know whether the board
     origin coincides with the device origin.
     """
-    from .mathutil import multiply
-
     if q_camera is None:
         q_camera = normalize(multiply(camera_rotation, optical_to_view))
     if _native is not None:
@@ -1484,8 +1687,6 @@ def board_measurement_covariance(
     lateral uncertainty grows with ``z``, which is the behaviour that keeps a
     Kalman filter from trusting a distant board too much.
     """
-    from .mathutil import multiply, to_matrix
-
     if camera_rotation_matrix is None:
         rotation = to_matrix(multiply(camera_rotation, optical_to_view))
     else:

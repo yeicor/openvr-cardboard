@@ -215,6 +215,94 @@ def test_board_covariance_is_positive_definite_and_range_aware():
     assert np.linalg.eigvalsh(far_position)[-1] > 2.5 * np.linalg.eigvalsh(near_position)[-1]
 
 
+def test_board_marker_caches_handle_order_duplicates_and_iterables():
+    board = default_boards()["hmd"]
+    ordered = tuple(board.marker_ids)
+    reference_points = board.object_points_for(ordered)
+    reference_span = board.observed_span_for(ordered)
+    for marker_ids in (
+        tuple(reversed(ordered)),
+        (marker_id for marker_id in reversed(ordered)),
+        [np.int64(marker_id) for marker_id in reversed(ordered)],
+    ):
+        assert np.array_equal(board.object_points_for(marker_ids), reference_points)
+    assert (
+        board.observed_span_for(
+            (marker_id for marker_id in reversed(ordered))
+        )
+        == reference_span
+    )
+
+    # Unsorted duplicate marker IDs retain the historical sorted expansion.
+    duplicate_ids = (ordered[4], ordered[1], ordered[4], ordered[0])
+    expected_points = np.concatenate(
+        [
+            board.marker(marker_id).object_points()
+            for marker_id in sorted(duplicate_ids)
+        ],
+        axis=0,
+    )
+    duplicate_points = board.object_points_for(duplicate_ids)
+    assert np.array_equal(duplicate_points, expected_points)
+    expected_span = max(
+        1e-4,
+        float(
+            np.hypot(
+                expected_points[:, 0].max() - expected_points[:, 0].min(),
+                expected_points[:, 1].max() - expected_points[:, 1].min(),
+            )
+        ),
+    )
+    assert board.observed_span_for(duplicate_ids) == pytest.approx(expected_span)
+    with pytest.raises(TypeError):
+        board.object_points_for((ordered[0], []))
+    with pytest.raises(TypeError):
+        board.observed_span_for((ordered[0], []))
+
+
+def test_validated_estimator_matches_public_estimate_and_public_copies_corners():
+    scene, boards = make_scene()
+    board = boards["hmd"]
+    position, rotation = scene.object_poses(0.0)["hmd"]
+    corners = exact_corners(scene, board, position, rotation)
+    reverse = {
+        marker_id: np.asarray(corners[marker_id], dtype=np.float64)
+        for marker_id in reversed(board.marker_ids)
+    }
+    originals = {marker_id: value.copy() for marker_id, value in reverse.items()}
+    estimator = BoardPoseEstimator(max_reprojection_error=2.0)
+    public = estimator.estimate(board, reverse, scene.model)
+    validated = estimator._estimate_validated(board, reverse, scene.model)
+    assert public is not None and validated is not None
+    for field in ("rvec", "tvec", "rotation"):
+        assert np.array_equal(getattr(public, field), getattr(validated, field))
+    assert public.marker_ids == validated.marker_ids == tuple(sorted(board.marker_ids))
+    assert public.outlier_ids == validated.outlier_ids == ()
+    assert list(public.corners) == list(validated.corners) == sorted(board.marker_ids)
+    for marker_id in board.marker_ids:
+        assert np.array_equal(public.corners[marker_id], validated.corners[marker_id])
+        assert not np.shares_memory(public.corners[marker_id], reverse[marker_id])
+        assert not np.shares_memory(public.corners[marker_id], validated.corners[marker_id])
+        assert np.array_equal(reverse[marker_id], originals[marker_id])
+
+
+def test_board_estimate_rejects_non_finite_corners():
+    scene, boards = make_scene()
+    board = boards["hmd"]
+    position, rotation = scene.object_poses(0.0)["hmd"]
+    corners = exact_corners(scene, board, position, rotation)
+    corrupt = dict(corners)
+    corrupt[1] = np.full((4, 2), np.nan, dtype=np.float64)
+    corrupt[2] = np.full((4, 2), np.inf, dtype=np.float64)
+    estimate = BoardPoseEstimator(max_reprojection_error=2.0).estimate(
+        board, corrupt, scene.model
+    )
+    assert estimate is not None
+    assert estimate.marker_ids == (0, 3, 4)
+    assert estimate.marker_count == 3
+    assert estimate.outlier_ids == ()
+
+
 def test_board_from_config_uses_every_custom_field():
     config = AppConfig().tracking
     board = board_from_config("custom", 20, config.boards.left)
