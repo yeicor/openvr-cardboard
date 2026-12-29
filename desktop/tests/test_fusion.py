@@ -979,6 +979,110 @@ def test_extrapolate_pose_handles_nonpositive_invalid_and_nonfinite_horizon():
     assert result.position == pytest.approx(pose.position)
 
 
+@pytest.mark.parametrize(
+    "rotation",
+    (
+        np.array([0.36, -0.48, 0.6, 0.52], dtype=np.float64),
+        np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        [0.25, 0.5, -0.25, 0.75],
+    ),
+)
+def test_extrapolate_pose_fast_paths_match_vector_reference_exactly(rotation):
+    pose = Pose(
+        position=np.array([0.125, -1.75, 3.5], dtype=np.float64),
+        rotation=rotation,
+        velocity=np.array([0.25, -0.5, 1.25], dtype=np.float64),
+        angular_velocity=np.array([-0.75, 1.5, 0.375], dtype=np.float64),
+        timestamp=12.5,
+        valid=True,
+        orientation_only=True,
+        source="markers",
+    )
+    horizon = 0.0875
+    result = extrapolate_pose(pose, horizon)
+    expected_position = pose.position + pose.velocity * horizon
+    expected_rotation = normalize(
+        multiply(
+            from_rotvec(pose.angular_velocity * horizon),
+            normalize(pose.rotation),
+        )
+    )
+    assert result.position.tobytes() == expected_position.tobytes()
+    assert result.rotation.tobytes() == expected_rotation.tobytes()
+    assert result.timestamp == pytest.approx(12.5875)
+    assert result.valid is True
+    assert result.orientation_only is True
+    assert result.source == "markers"
+    assert np.shares_memory(result.velocity, pose.velocity)
+    assert np.shares_memory(result.angular_velocity, pose.angular_velocity)
+
+
+def test_extrapolate_pose_nonfinite_velocities_and_foreign_inputs_fallback():
+    pose = Pose(
+        position=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        rotation=[0.0, 0.0, 0.0, 1.0],
+        velocity=np.array([np.nan, 1.0, np.inf], dtype=np.float64),
+        angular_velocity=np.array([1.0, -np.inf, 0.0], dtype=np.float64),
+        timestamp=5.0,
+        valid=True,
+    )
+    result = extrapolate_pose(pose, 0.25)
+    assert result.position.tobytes() == np.array(
+        [1.0, 2.0, 3.0], dtype=np.float64
+    ).tobytes()
+    assert result.rotation.tobytes() == IDENTITY.tobytes()
+    assert result.velocity.tobytes() == np.zeros(3, dtype=np.float64).tobytes()
+    assert (
+        result.angular_velocity.tobytes()
+        == np.zeros(3, dtype=np.float64).tobytes()
+    )
+    assert result.timestamp == pytest.approx(5.25)
+
+
+def test_finite_vector_fast_path_preserves_views_and_fallback_semantics():
+    from openvrcardboard.filters import _finite_vector
+
+    source = np.array([1.0, -2.0, 3.5], dtype=np.float64)
+    result = _finite_vector(source, 3)
+    assert result.dtype == np.float64
+    assert result.shape == (3,)
+    assert result.tobytes() == source.tobytes()
+    assert np.shares_memory(result, source)
+    result[1] = 7.0
+    assert source[1] == 7.0
+
+    fallback = [9.0, 8.0, 7.0]
+    for bad in (
+        np.array([1.0, np.nan, 3.0], dtype=np.float64),
+        np.array([1.0, np.inf, 3.0], dtype=np.float64),
+        np.array([1.0, -np.inf, 3.0], dtype=np.float64),
+    ):
+        zeros = _finite_vector(bad, 3)
+        assert zeros.tobytes() == np.zeros(3, dtype=np.float64).tobytes()
+        filled = _finite_vector(bad, 3, fallback)
+        assert filled.tobytes() == np.array(fallback).tobytes()
+        filled[0] = 0.0
+        assert fallback == [9.0, 8.0, 7.0]
+
+    assert _finite_vector([1, 2, 3], 3).dtype == np.float64
+    assert _finite_vector((1.0, 2.0, 3.0), 3).tobytes() == np.array(
+        [1.0, 2.0, 3.0]
+    ).tobytes()
+    assert _finite_vector(
+        np.array([1.0, 2.0, 3.0], dtype=np.float32), 3
+    ).tobytes() == np.array([1.0, 2.0, 3.0]).tobytes()
+    assert _finite_vector(
+        np.array([1.0, 2.0], dtype=np.float64), 3
+    ).tobytes() == np.zeros(3, dtype=np.float64).tobytes()
+    assert _finite_vector(
+        np.array([1.0, 2.0], dtype=np.float64), 3, fallback
+    ).tobytes() == np.array(fallback).tobytes()
+    assert _finite_vector([10**400, 0.0, 0.0], 3).tobytes() == np.zeros(
+        3, dtype=np.float64
+    ).tobytes()
+
+
 def test_build_driver_previews_reports_age_horizon_sources_and_lost_devices():
     hmd = make_pose(
         position=(0.0, 1.6, -0.2),

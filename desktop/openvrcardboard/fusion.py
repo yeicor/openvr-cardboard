@@ -423,6 +423,81 @@ class DriverPosePreview:
     stale: bool = False
 
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+
+
+def _extrapolated_rotation(rotation_value, angular, horizon: float) -> np.ndarray:
+    """Rotate a pose by the world angular velocity over ``horizon``.
+
+    The common NumPy-array path keeps normalization and quaternion
+    composition in scalar Python floats, avoiding three temporary arrays per
+    device per preview frame.  Each arithmetic expression keeps the same
+    operation order as ``normalize``/``multiply``/``from_rotvec`` so the
+    result is bit-for-bit identical to those helpers.
+    """
+    a0 = float(angular[0])
+    a1 = float(angular[1])
+    a2 = float(angular[2])
+    if (
+        type(rotation_value) is np.ndarray
+        and rotation_value.dtype is _FLOAT64_DTYPE
+        and rotation_value.ndim == 1
+        and rotation_value.shape[0] == 4
+    ):
+        rx = float(rotation_value[0])
+        ry = float(rotation_value[1])
+        rz = float(rotation_value[2])
+        rw = float(rotation_value[3])
+        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not math.isfinite(length) or length < 1e-12:
+            rx = 0.0
+            ry = 0.0
+            rz = 0.0
+            rw = 1.0
+            rotation = IDENTITY.copy()
+        else:
+            inverse = 1.0 / length
+            rx *= inverse
+            ry *= inverse
+            rz *= inverse
+            rw *= inverse
+            rotation = np.array([rx, ry, rz, rw], dtype=np.float64)
+        if math.hypot(a0, a1, a2) <= 1e-12:
+            return rotation
+        sx = a0 * horizon
+        sy = a1 * horizon
+        sz = a2 * horizon
+        angle = math.sqrt(sx * sx + sy * sy + sz * sz)
+        if not math.isfinite(angle) or angle < 1e-12:
+            qx = 0.0
+            qy = 0.0
+            qz = 0.0
+            qw = 1.0
+        else:
+            half = 0.5 * angle
+            scale = math.sin(half) / angle
+            qx = sx * scale
+            qy = sy * scale
+            qz = sz * scale
+            qw = math.cos(half)
+        mx = qw * rx + qx * rw + qy * rz - qz * ry
+        my = qw * ry - qx * rz + qy * rw + qz * rx
+        mz = qw * rz + qx * ry - qy * rx + qz * rw
+        mw = qw * rw - qx * rx - qy * ry - qz * rz
+        length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
+        if not math.isfinite(length) or length < 1e-12:
+            return IDENTITY.copy()
+        inverse = 1.0 / length
+        return np.array(
+            [mx * inverse, my * inverse, mz * inverse, mw * inverse],
+            dtype=np.float64,
+        )
+    rotation = normalize(rotation_value)
+    if math.hypot(a0, a1, a2) > 1e-12:
+        rotation = normalize(multiply(from_rotvec(angular * horizon), rotation))
+    return rotation
+
+
 def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
     """Extrapolate ``pose`` with the velocity fields sent to the driver.
 
@@ -440,10 +515,28 @@ def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
         return pose.copy()
     velocity = _finite_vector(pose.velocity, 3)
     angular = _finite_vector(pose.angular_velocity, 3)
-    position = np.asarray(pose.position, dtype=np.float64).reshape(3) + velocity * horizon
-    rotation = normalize(pose.rotation)
-    if math.hypot(float(angular[0]), float(angular[1]), float(angular[2])) > 1e-12:
-        rotation = normalize(multiply(from_rotvec(angular * horizon), rotation))
+    position_value = pose.position
+    if (
+        type(position_value) is np.ndarray
+        and position_value.dtype is _FLOAT64_DTYPE
+        and position_value.shape == (3,)
+    ):
+        # Scalar arithmetic matches the elementwise NumPy result bit-for-bit
+        # without dispatching a three-element ufunc for every device.
+        position = np.array(
+            [
+                float(position_value[0]) + float(velocity[0]) * horizon,
+                float(position_value[1]) + float(velocity[1]) * horizon,
+                float(position_value[2]) + float(velocity[2]) * horizon,
+            ],
+            dtype=np.float64,
+        )
+    else:
+        position = (
+            np.asarray(pose.position, dtype=np.float64).reshape(3)
+            + velocity * horizon
+        )
+    rotation = _extrapolated_rotation(pose.rotation, angular, horizon)
     timestamp = float(pose.timestamp)
     if timestamp > 0.0:
         timestamp += horizon

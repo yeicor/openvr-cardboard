@@ -1160,6 +1160,29 @@ across dtypes, non-finite and overflow inputs, centroid fast-path and fallback
 parity, text-size cache FIFO eviction and proxy metadata sharing, explicit text
 margins and extrapolated pose metadata preservation.
 
+A driver-preview extrapolation pass removes NumPy overhead from the per-frame
+overlay reconciliation of every device pose. `_finite_vector` fast-paths finite
+one-dimensional float64 vectors with scalar checks while keeping the existing
+zero-filled defaults, copied fallbacks and reshaped views for every other
+input. `extrapolate_pose` computes the extrapolated position and world
+angular-velocity quaternion propagation in scalar float64 arithmetic using the
+same operation order as `normalize`/`multiply`/`from_rotvec`. Seven interleaved
+paired runs on the same machine measured:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Driver preview extrapolation, three devices with non-zero velocity (median) | 48.54 µs | **21.62 µs** |
+| Full preview worker render including scaling and bake (median, nine paired runs, context) | 1.764 ms | **1.742 ms** |
+
+Driver preview extrapolation fell by 55.5% (about 27 µs per frame); marker and
+label benchmark paths stayed at parity within run noise. A 600-case randomized
+extrapolation sweep (covering non-finite values, zero and fallback-like
+vectors, foreign dtypes/lists and degenerate or non-normalised quaternions),
+the recorded 55-op preview scene and the baked display pixels remained
+byte-identical to the previous implementation. New regression tests cover
+bit-exact scalar parity against the vector helpers, shared reshaped views,
+non-finite default/fallback behaviour and foreign input conversion.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

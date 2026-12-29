@@ -7,6 +7,21 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Driver-preview pose extrapolation now avoids NumPy dispatch and temporary
+  quaternion arrays on the hot path. `_finite_vector` fast-paths finite 1-D
+  float64 vectors with scalar checks while preserving reshaped views,
+  zero-filled defaults and copied fallbacks for every other input, and
+  `extrapolate_pose` computes extrapolated positions and world angular-velocity
+  rotations with scalar float64 arithmetic in the same operation order as
+  `normalize`, `multiply` and `from_rotvec`. Seven interleaved paired runs
+  lowered `build_driver_previews` for three devices from 48.54 µs to 21.62 µs
+  (~55% faster); nine paired end-to-end preview runs lowered the worker render
+  median from 1.764 ms to 1.742 ms (~1.3% faster) while marker and label paths
+  stayed at parity. A 600-case randomized extrapolation sweep including
+  non-finite, zero, fallback dtype/list and degenerate-quaternion inputs, the
+  recorded 55-op scene and the baked preview pixels remained byte-identical.
+  New tests cover exact scalar parity, shared views, non-finite defaults,
+  copied fallbacks and foreign input dtypes.
 - Preview publication no longer allocates a full-resolution mirrored/copied
   raw frame on the common single-pass scaling path: the immutable camera frame
   is published directly (mirrored as a horizontal view) while the BGRA display

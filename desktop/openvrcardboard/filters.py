@@ -20,8 +20,41 @@ from .mathutil import (
     slerp,
 )
 
+_TWO_PI = 2.0 * math.pi
+_ISFINITE = math.isfinite
+_FLOAT64_DTYPE = np.dtype(np.float64)
+
 
 def _finite_vector(value, length: int, fallback=None) -> np.ndarray:
+    # Pose velocities and other tracking vectors are already contiguous
+    # float64 arrays on the hot path.  Scalar checks avoid the NumPy
+    # ``isfinite``/``all`` dispatch that dominated this helper in preview pose
+    # extrapolation while preserving the exact view, dtype and fallback
+    # semantics for every other input.
+    if (
+        type(value) is np.ndarray
+        and value.dtype is _FLOAT64_DTYPE
+        and value.ndim == 1
+    ):
+        if length == 3 and value.shape == (3,):
+            if (
+                _ISFINITE(value[0])
+                and _ISFINITE(value[1])
+                and _ISFINITE(value[2])
+            ):
+                return value.reshape(3)
+            if fallback is None:
+                return np.zeros(3, dtype=np.float64)
+        elif value.shape[0] == length:
+            finite = True
+            for item in value:
+                if not _ISFINITE(item):
+                    finite = False
+                    break
+            if finite:
+                return value.reshape(length)
+            if fallback is None:
+                return np.zeros(length, dtype=np.float64)
     try:
         result = np.asarray(value, dtype=np.float64).reshape(length)
     except (TypeError, ValueError, OverflowError):
@@ -31,10 +64,6 @@ def _finite_vector(value, length: int, fallback=None) -> np.ndarray:
             return np.zeros(length, dtype=np.float64)
         return np.asarray(fallback, dtype=np.float64).reshape(length).copy()
     return result
-
-
-_TWO_PI = 2.0 * math.pi
-_ISFINITE = math.isfinite
 
 
 def _smoothing_factor(cutoff_hz: float, dt: float) -> float:
