@@ -12,14 +12,20 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from . import formatting, theme
-from .components import SectionCard, StatCard
+from .components import (
+    CachedButton,
+    CachedLabel,
+    SectionCard,
+    StatCard,
+    set_enabled_if_changed,
+    set_text_if_changed,
+)
 
 
 def _text(value, fallback: str = "—") -> str:
@@ -48,7 +54,7 @@ class TelemetryRow(QFrame):
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
         )
         layout.addWidget(self.title_label)
-        self.value_label = QLabel("—")
+        self.value_label = CachedLabel("—")
         self.value_label.setWordWrap(True)
         self.value_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -64,8 +70,7 @@ class TelemetryRow(QFrame):
         if key == self._value_cache:
             return
         self._value_cache = key
-        if self.value_label.text() != text:
-            self.value_label.setText(text)
+        set_text_if_changed(self.value_label, text)
         if color != self._tone_color:
             self._tone_color = color
             self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
@@ -125,7 +130,7 @@ class DiagnosticsPage(QWidget):
             "Sampled from the runtime while the app is open. Select any value "
             "to copy it.",
         )
-        self.video_button = QPushButton("Start phone video")
+        self.video_button = CachedButton("Start phone video")
         self.video_button.setProperty("compact", "true")
         self.video_button.clicked.connect(self.video_toggle_requested.emit)
         telemetry_card.header_extra.addWidget(self.video_button)
@@ -151,7 +156,7 @@ class DiagnosticsPage(QWidget):
             "Activity log",
             "Startup notes, warnings and runtime events.",
         )
-        self.copy_button = QPushButton("Copy diagnostics")
+        self.copy_button = CachedButton("Copy diagnostics")
         self.copy_button.setProperty("variant", "ghost")
         self.copy_button.setProperty("compact", "true")
         self.copy_button.setToolTip(
@@ -177,10 +182,8 @@ class DiagnosticsPage(QWidget):
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         enabled = not self._busy
-        if self.video_button.isEnabled() != enabled:
-            self.video_button.setEnabled(enabled)
-        if self.copy_button.isEnabled() != enabled:
-            self.copy_button.setEnabled(enabled)
+        set_enabled_if_changed(self.video_button, enabled)
+        set_enabled_if_changed(self.copy_button, enabled)
 
     def _render_log(self) -> None:
         lines = [*self._last_notes, *self._appended_log]
@@ -226,6 +229,10 @@ class DiagnosticsPage(QWidget):
             row.set_value(text, tone)
 
     def update_status(self, status, tracking: dict, runtime=None) -> None:
+        finite_float = formatting.finite_float
+        finite_int = formatting.finite_int
+        format_float_0 = formatting.format_float_0
+        format_float_1 = formatting.format_float_1
         now = time.monotonic()
         camera_summary = formatting.camera_summary(tracking)
         link_summary = formatting.link_summary(status)
@@ -240,62 +247,63 @@ class DiagnosticsPage(QWidget):
             phone_summary.value, phone_summary.detail, phone_summary.tone
         )
         self._update_openxr(status, tracking)
+        set_status = self._set_status
+        tracking_get = tracking.get
 
-        camera = tracking.get("camera") or {}
+        camera = tracking_get("camera") or {}
         if camera.get("error"):
-            self._set_status("camera", str(camera["error"]), "bad")
+            set_status("camera", str(camera["error"]), "bad")
         elif camera.get("opened"):
             source = camera.get("source") or "webcam"
             detail = (
-                f"{source} · {formatting.finite_float(camera.get('fps')):.1f} fps · "
-                f"{formatting.finite_int(camera.get('width'))}×"
-                f"{formatting.finite_int(camera.get('height'))}"
-                f" · {formatting.finite_float(camera.get('frame_ms')):.1f} ms"
+                f"{source} · {format_float_1(camera.get('fps'))} fps · "
+                f"{finite_int(camera.get('width'))}×"
+                f"{finite_int(camera.get('height'))}"
+                f" · {format_float_1(camera.get('frame_ms'))} ms"
             )
             fourcc = camera.get("fourcc") or ""
             if fourcc:
                 detail += f" · {fourcc}"
-            dropped = formatting.finite_int(camera.get("dropped_frames"))
+            dropped = finite_int(camera.get("dropped_frames"))
             if dropped:
                 detail += f" · dropped {dropped}"
-            if not camera.get("mode_ok", True):
+            mode_ok = camera.get("mode_ok", True)
+            if not mode_ok:
                 requested = (
                     f"{camera.get('requested_width', '?')}×"
                     f"{camera.get('requested_height', '?')}@"
                     f"{camera.get('requested_fps', '?')}"
                 )
                 detail += f" (requested {requested}; camera chose a lower mode)"
-            inference = formatting.finite_float(camera.get("inference_ms"))
+            inference = finite_float(camera.get("inference_ms"))
             if inference:
-                detail += f" · inference {inference:.1f} ms"
-            processed = formatting.finite_float(camera.get("processed_fps"))
+                detail += f" · inference {format_float_1(inference)} ms"
+            processed = finite_float(camera.get("processed_fps"))
             if processed:
-                detail += f" · processed {processed:.1f} fps"
-            capture_age = formatting.finite_float(camera.get("capture_age_ms"))
+                detail += f" · processed {format_float_1(processed)} fps"
+            capture_age = finite_float(camera.get("capture_age_ms"))
             if capture_age:
-                detail += f" · capture age {capture_age:.1f} ms"
+                detail += f" · capture age {format_float_1(capture_age)} ms"
             if camera.get("auto_control"):
-                exposure = formatting.finite_float(camera.get("exposure"), -1.0)
-                gain = formatting.finite_float(camera.get("gain"), -1.0)
-                detected = formatting.finite_int(camera.get("detected_markers"))
-                visible = formatting.finite_int(camera.get("visible_markers"))
+                exposure = finite_float(camera.get("exposure"), -1.0)
+                gain = finite_float(camera.get("gain"), -1.0)
+                detected = finite_int(camera.get("detected_markers"))
+                visible = finite_int(camera.get("visible_markers"))
                 detail += (
-                    f" · auto exp {exposure:.1f} gain {gain:.1f}"
+                    f" · auto exp {format_float_1(exposure)} "
+                    f"gain {format_float_1(gain)}"
                     f" · markers {detected}/{max(visible, detected)}"
-                    f" · brightness {formatting.finite_float(camera.get('brightness')) * 100:.0f}%"
+                    f" · brightness "
+                    f"{format_float_0(finite_float(camera.get('brightness')) * 100)}%"
                 )
-            self._set_status(
-                "camera",
-                detail,
-                "warn" if not camera.get("mode_ok", True) else "ok",
-            )
-        elif tracking.get("running"):
-            self._set_status("camera", "waiting for camera", "warn")
+            set_status("camera", detail, "warn" if not mode_ok else "ok")
+        elif tracking_get("running"):
+            set_status("camera", "waiting for camera", "warn")
         else:
-            self._set_status("camera", "tracking stopped", "muted")
+            set_status("camera", "tracking stopped", "muted")
 
-        marker_count = formatting.finite_int(getattr(status, "marker_count", 0))
-        marker_info = tracking.get("marker_status") or {}
+        marker_count = finite_int(getattr(status, "marker_count", 0))
+        marker_info = tracking_get("marker_status") or {}
         backend = _text(marker_info.get("backend"), "")
         hardware = ""
         if backend == "opencv-cpu":
@@ -303,38 +311,38 @@ class DiagnosticsPage(QWidget):
         elif backend:
             hardware = f" · {backend}"
         if marker_info.get("error"):
-            self._set_status("markers", str(marker_info["error"]), "bad")
+            set_status("markers", str(marker_info["error"]), "bad")
         elif marker_count:
             boards = list(marker_info.get("boards") or [])
             total_boards = len(boards) if boards else 3
             detail = f"{marker_count}/{total_boards} boards visible{hardware}"
             if marker_info.get("detection_ms"):
                 detail += (
-                    f" · {formatting.finite_float(marker_info['detection_ms']):.1f} ms"
+                    f" · {format_float_1(marker_info['detection_ms'])} ms"
                 )
-            states = [
-                f"{board.get('name', '?')}:{board.get('state', '?')}"
-                for board in boards
-            ]
+            states = []
+            degraded = False
+            for board in boards:
+                state = board.get("state", "?")
+                states.append(f"{board.get('name', '?')}:{state}")
+                if state != "TRACKING":
+                    degraded = True
             if states:
                 detail += " · " + ", ".join(states)
-            degraded = any(
-                board.get("state") != "TRACKING" for board in boards
-            )
-            self._set_status("markers", detail, "warn" if degraded else "ok")
-        elif not tracking.get("markers"):
-            self._set_status("markers", "disabled", "muted")
-        elif not tracking.get("running"):
-            self._set_status("markers", "tracking stopped", "muted")
+            set_status("markers", detail, "warn" if degraded else "ok")
+        elif not tracking_get("markers"):
+            set_status("markers", "disabled", "muted")
+        elif not tracking_get("running"):
+            set_status("markers", "tracking stopped", "muted")
         else:
             dictionary = marker_info.get("dictionary", "ArUco")
-            self._set_status(
+            set_status(
                 "markers",
                 f"none visible{hardware} · {dictionary}",
                 "muted",
             )
 
-        hands_info = tracking.get("hand_status") or {}
+        hands_info = tracking_get("hand_status") or {}
         hand_delegate = str(hands_info.get("delegate") or "")
         if status.hands_visible:
             detail = "visible"
@@ -342,20 +350,20 @@ class DiagnosticsPage(QWidget):
                 detail += f" · {hand_delegate.upper()}"
             if hands_info.get("inference_ms"):
                 detail += (
-                    f" · {formatting.finite_float(hands_info['inference_ms']):.1f} ms"
+                    f" · {format_float_1(hands_info['inference_ms'])} ms"
                 )
-            self._set_status("hands", detail, "ok")
-        elif not tracking.get("hands"):
-            self._set_status("hands", "disabled", "muted")
+            set_status("hands", detail, "ok")
+        elif not tracking_get("hands"):
+            set_status("hands", "disabled", "muted")
         elif hands_info.get("error"):
-            self._set_status("hands", str(hands_info["error"]), "bad")
+            set_status("hands", str(hands_info["error"]), "bad")
         else:
             detail = "not visible"
             if hand_delegate:
                 detail += f" · {hand_delegate.upper()}"
-            self._set_status("hands", detail, "muted")
+            set_status("hands", detail, "muted")
 
-        body_info = tracking.get("body_status") or {}
+        body_info = tracking_get("body_status") or {}
         body_delegate = str(body_info.get("delegate") or "")
         if status.body_visible:
             detail = "visible"
@@ -365,54 +373,53 @@ class DiagnosticsPage(QWidget):
                 detail += f" · {body_delegate.upper()}"
             if body_info.get("inference_ms"):
                 detail += (
-                    f" · {formatting.finite_float(body_info['inference_ms']):.1f} ms"
+                    f" · {format_float_1(body_info['inference_ms'])} ms"
                 )
-            self._set_status("body", detail, "ok")
-        elif not tracking.get("body"):
-            self._set_status("body", "disabled", "muted")
+            set_status("body", detail, "ok")
+        elif not tracking_get("body"):
+            set_status("body", "disabled", "muted")
         elif body_info.get("error"):
-            self._set_status("body", str(body_info["error"]), "bad")
+            set_status("body", str(body_info["error"]), "bad")
         else:
             detail = "not visible"
             if body_info.get("model"):
                 detail += f" · {body_info['model']}"
             if body_delegate:
                 detail += f" · {body_delegate.upper()}"
-            self._set_status("body", detail, "muted")
+            set_status("body", detail, "muted")
 
         if formatting.phone_is_connected(status, now=now):
             accurate = bool(getattr(status, "phone_accurate", True))
             accuracy = "accurate" if accurate else "low accuracy"
-            rate = formatting.finite_float(status.phone_rate_hz)
-            self._set_status(
+            rate = finite_float(status.phone_rate_hz)
+            set_status(
                 "phone",
-                f"{status.phone_address} · {rate:.1f} Hz · {accuracy}",
+                f"{status.phone_address} · {format_float_1(rate)} Hz · {accuracy}",
                 "ok" if rate > 5 and accurate else "warn",
             )
         elif status.phone_address:
-            last_seen = formatting.finite_float(
-                getattr(status, "phone_last_seen", 0.0)
-            )
+            last_seen = finite_float(getattr(status, "phone_last_seen", 0.0))
             age = (
-                f" · last seen {max(0.0, now - last_seen):.0f}s ago"
+                f" · last seen "
+                f"{format_float_0(max(0.0, now - last_seen))}s ago"
                 if last_seen > 0.0
                 else ""
             )
-            self._set_status(
+            set_status(
                 "phone", f"{status.phone_address} · not connected{age}", "warn"
             )
         else:
-            self._set_status("phone", "waiting for phone", "muted")
+            set_status("phone", "waiting for phone", "muted")
 
-        gamepad_info = tracking.get("gamepads") or {}
+        gamepad_info = tracking_get("gamepads") or {}
         gamepad_error = str(gamepad_info.get("error") or "")
         gamepads = list(status.gamepads or [])
         if gamepad_error:
             detail = " · ".join(gamepads)
             detail = f"{detail} · {gamepad_error}" if detail else gamepad_error
-            self._set_status("gamepads", detail, "bad")
+            set_status("gamepads", detail, "bad")
         else:
-            self._set_status(
+            set_status(
                 "gamepads",
                 " · ".join(gamepads) if gamepads else "none detected",
                 "ok" if gamepads else "warn",
@@ -424,59 +431,57 @@ class DiagnosticsPage(QWidget):
             and getattr(runtime.video, "running", False)
         )
         if status.video_last_error:
-            self._set_status("video", str(status.video_last_error), "bad")
+            set_status("video", str(status.video_last_error), "bad")
         elif status.video_clients:
-            self._set_status(
+            set_status(
                 "video",
-                f"{formatting.finite_int(status.video_clients)} client(s) · "
-                f"{formatting.finite_float(status.video_fps):.1f} fps · "
-                f"{formatting.finite_int(status.video_frames)} frames",
+                f"{finite_int(status.video_clients)} client(s) · "
+                f"{format_float_1(status.video_fps)} fps · "
+                f"{finite_int(status.video_frames)} frames",
                 "ok",
             )
         elif video_running:
-            self._set_status("video", "stream running, no phone", "warn")
+            set_status("video", "stream running, no phone", "warn")
         else:
-            self._set_status("video", "stopped", "muted")
+            set_status("video", "stopped", "muted")
 
         link_status = status.driver_status or {}
-        driver_info = tracking.get("driver") or {}
+        driver_info = tracking_get("driver") or {}
         prediction_detail = ""
         prediction_ms = driver_info.get("prediction_ms")
         if prediction_ms is not None:
             prediction_detail = (
-                f" · prediction {formatting.finite_float(prediction_ms):.1f} ms"
+                f" · prediction {format_float_1(prediction_ms)} ms"
             )
             strength = driver_info.get("prediction_strength")
             if strength is not None:
-                prediction_detail += f" ({formatting.finite_int(strength)}%)"
+                prediction_detail += f" ({finite_int(strength)}%)"
         if status.driver_connected and link_status:
-            self._set_status(
+            set_status(
                 "driver",
                 f"connected · {link_status.get('device_count', '?')} devices · "
                 f"{status.driver_packets} state packets{prediction_detail}",
                 "ok",
             )
         elif status.driver_connected:
-            self._set_status(
-                "driver", f"connected{prediction_detail}", "ok"
-            )
+            set_status("driver", f"connected{prediction_detail}", "ok")
         else:
-            self._set_status(
+            set_status(
                 "driver",
                 f"waiting · {status.driver_packets} packets sent{prediction_detail}",
                 "warn",
             )
 
-        self._update_phone_camera(tracking.get("phone_camera") or {})
+        self._update_phone_camera(tracking_get("phone_camera") or {})
         video_label = "Stop phone video" if video_running else "Start phone video"
-        if self.video_button.text() != video_label:
-            self.video_button.setText(video_label)
-        enabled = not self._busy
-        if self.video_button.isEnabled() != enabled:
-            self.video_button.setEnabled(enabled)
+        set_text_if_changed(self.video_button, video_label)
+        set_enabled_if_changed(self.video_button, not self._busy)
         self.set_notes(getattr(status, "notes", []))
 
     def _update_openxr(self, status, tracking: dict) -> None:
+        finite_int = formatting.finite_int
+        set_status = self._set_status
+        set_stat = self.openxr_stat.set_value
         info = status.openxr if isinstance(status.openxr, dict) else {}
         if not info:
             info = tracking.get("openxr") or {}
@@ -492,57 +497,52 @@ class DiagnosticsPage(QWidget):
         capture_error = str(capture.get("last_error") or "")
 
         if not enabled:
-            self.openxr_stat.set_value(
-                "Disabled", "Enable the bundled runtime in Settings", "muted"
-            )
-            self._set_status("openxr", "disabled", "muted")
+            set_stat("Disabled", "Enable the bundled runtime in Settings", "muted")
+            set_status("openxr", "disabled", "muted")
             return
 
-        if service_error:
-            self.openxr_stat.set_value("Service error", service_error, "bad")
-        elif service_running:
+        if service_running:
             mode = "managed" if service.get("managed") else (
                 "external" if service.get("external") else "running"
             )
-            pid = formatting.finite_int(service.get("pid"))
+            pid = finite_int(service.get("pid"))
+        else:
+            mode = ""
+            pid = 0
+        if service_error:
+            set_stat("Service error", service_error, "bad")
+        elif service_running:
             detail = f"service {mode}" + (f" · pid {pid}" if pid else "")
-            self.openxr_stat.set_value(
+            set_stat(
                 "Running",
                 detail,
                 "ok" if (remote_connected or capture_connected) else "warn",
             )
         else:
-            self.openxr_stat.set_value(
-                "Not running", "No OpenXR service detected", "muted"
-            )
+            set_stat("Not running", "No OpenXR service detected", "muted")
 
         parts = []
         if service_running:
-            mode = "managed" if service.get("managed") else (
-                "external" if service.get("external") else "running"
-            )
-            pid = formatting.finite_int(service.get("pid"))
             parts.append(f"service {mode}" + (f" pid {pid}" if pid else ""))
         else:
             parts.append("service stopped")
         if remote_connected:
             parts.append(
                 f"remote connected · "
-                f"{formatting.finite_int(remote.get('packets'))} packets"
+                f"{finite_int(remote.get('packets'))} packets"
             )
         elif remote.get("running"):
             parts.append("remote waiting for Monado")
         if capture_connected:
             parts.append(
                 f"capture connected · "
-                f"{formatting.finite_int(capture.get('frames'))} frames"
+                f"{finite_int(capture.get('frames'))} frames"
             )
         elif capture.get("running"):
             parts.append("capture waiting for app")
         errors = [error for error in (service_error, remote_error, capture_error) if error]
         if errors:
             parts.append("errors: " + "; ".join(errors))
-        if errors:
             tone = "bad"
         elif service_running and (remote_connected or capture_connected):
             tone = "ok"
@@ -550,42 +550,46 @@ class DiagnosticsPage(QWidget):
             tone = "warn"
         else:
             tone = "muted"
-        self._set_status("openxr", " · ".join(parts), tone)
+        set_status("openxr", " · ".join(parts), tone)
 
     def _update_phone_camera(self, info: dict) -> None:
+        finite_float = formatting.finite_float
+        finite_int = formatting.finite_int
+        format_float_1 = formatting.format_float_1
+        set_status = self._set_status
         if not info:
-            self._set_status("phone_camera", "unavailable", "muted")
+            set_status("phone_camera", "unavailable", "muted")
             return
         if not info.get("enabled", True):
-            self._set_status("phone_camera", "disabled", "muted")
+            set_status("phone_camera", "disabled", "muted")
             return
         if info.get("error"):
-            self._set_status("phone_camera", str(info["error"]), "bad")
+            set_status("phone_camera", str(info["error"]), "bad")
             return
         if not info.get("running", False):
-            self._set_status("phone_camera", "listener stopped", "warn")
+            set_status("phone_camera", "listener stopped", "warn")
             return
         if info.get("connected", False):
             name = _text(info.get("camera_name"), "Phone camera")
-            width = formatting.finite_int(info.get("width"))
-            height = formatting.finite_int(info.get("height"))
-            fps = formatting.finite_float(info.get("fps"))
+            width = finite_int(info.get("width"))
+            height = finite_int(info.get("height"))
+            fps = finite_float(info.get("fps"))
             bits = [name]
             if info.get("address"):
                 bits.append(str(info["address"]))
             if width and height:
                 bits.append(f"{width}×{height}")
             if fps:
-                bits.append(f"{fps:.1f} fps")
-            bits.append(f"{formatting.finite_int(info.get('frames'))} frames")
+                bits.append(f"{format_float_1(fps)} fps")
+            bits.append(f"{finite_int(info.get('frames'))} frames")
             decoder = str(info.get("decoder") or "")
             if decoder:
                 bits.append("CUDA" if info.get("cuda") else decoder)
-            self._set_status("phone_camera", " · ".join(bits), "ok")
+            set_status("phone_camera", " · ".join(bits), "ok")
         else:
             port = info.get("port")
             port_text = f" on port {port}" if port else ""
-            self._set_status(
+            set_status(
                 "phone_camera",
                 f"listening{port_text} · waiting for Camera mode",
                 "muted",

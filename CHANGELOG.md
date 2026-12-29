@@ -7,6 +7,31 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop UI status-refresh hot paths now avoid redundant Qt widget getters,
+  repeated float formatting and repeated smoothness/anchor math while keeping
+  every displayed string, tone, malformed/non-finite fallback, phone freshness
+  decision, hidden-page refresh and widget API unchanged. `CachedLabel` and
+  `CachedButton` track direct `setText`/`setEnabled`/`setDisabled` calls and
+  `StatusPill` keeps its `tone` property in sync without Qt property-getter
+  round trips; `set_text_if_changed`/`set_enabled_if_changed` still route real
+  writes through the widget so monkeypatched widget-write tests keep working.
+  Formatting adds bounded exact caches for `finite_float`/`finite_int`-based
+  zero/one-decimal output with signed-zero, overflow and malformed-value
+  parity; `SliderField` caches its integer value; tuning caches
+  `smoothness_params` inputs and normalized `smoothness_from_params` results;
+  and diagnostics/phone pages reuse the phone connection check and precomputed
+  summaries. Six alternating paired runs of the new deterministic
+  `scripts/benchmark_ui_status.py` on the same machine (`--iterations 1000
+  --repeats 7`, medians across the six runs) lowered the full three-page
+  refresh from 90.493 µs to 56.968 µs (-37.0%), changing-snapshot refresh from
+  106.773 µs to 74.901 µs (-29.8%), Phone page refresh from 13.177 µs to
+  5.324 µs (-59.6%), Diagnostics page refresh from 35.968 µs to 30.194 µs
+  (-16.1%), motion tuning from 3.210 µs to 0.851 µs (-73.5%),
+  `smoothness_from_params` from 2.702 µs to 0.628 µs (-76.8%) and
+  `smoothness_params` from 0.986 µs to 0.210 µs (-78.6%). New regression
+  tests cover exact formatted output and malformed values, cached widget and
+  `StatusPill` synchronization, `SliderField` updates, phone-summary reuse and
+  cached smoothness results against the reference formula.
 - Gamepad polling and input mapping hot paths now avoid per-poll closures,
   temporary binding tuples/dicts and redundant float conversions while keeping
   outputs bit-exact. `map_gamepad` reuses module-level button metadata,

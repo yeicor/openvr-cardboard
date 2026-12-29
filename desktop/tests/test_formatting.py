@@ -205,3 +205,83 @@ def test_finite_number_helpers_reject_malformed_values():
         assert finite_int(bad, 7) == 7
     assert finite_float("2.5") == 2.5
     assert finite_int("3") == 3
+
+
+def test_finite_int_matches_conversion_through_finite_float():
+    from openvrcardboard.ui.formatting import finite_float, finite_int
+
+    values = [
+        0,
+        1280,
+        -3,
+        2**53,
+        -(2**53),
+        2**53 + 1,
+        10**20,
+        10**400,
+        1.9,
+        -1.9,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        "3",
+        "3.9",
+        None,
+        "bad",
+    ]
+    for value in values:
+        assert finite_int(value, 7) == int(finite_float(value, 7))
+        assert finite_int(value, 4.5) == int(finite_float(value, 4.5))
+
+
+def test_float_format_helpers_match_reference_conversion():
+    from openvrcardboard.ui.formatting import (
+        finite_float,
+        format_float_0,
+        format_float_1,
+    )
+
+    values = [
+        0.0,
+        -0.0,
+        59.5,
+        -12.34,
+        72.0,
+        1e20,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        10**20,
+        "3.25",
+        None,
+        True,
+        [],
+    ]
+    for default in (0.0, -1.5):
+        for value in values:
+            expected = finite_float(value, default)
+            assert format_float_0(value, default) == f"{expected:.0f}"
+            assert format_float_1(value, default) == f"{expected:.1f}"
+        # Repeated formatting exercises the bounded fast caches.
+        for value in (59.5, -0.0, 72.0):
+            expected = finite_float(value, default)
+            assert format_float_0(value, default) == f"{expected:.0f}"
+            assert format_float_1(value, default) == f"{expected:.1f}"
+
+
+def test_phone_summary_reuses_precomputed_connection_state():
+    now = time.monotonic()
+    status = _status(
+        phone_address="192.168.1.9:5555",
+        phone_last_seen=now,
+        phone_rate_hz=72.0,
+        phone_accurate=True,
+    )
+    assert phone_summary(status, now=now, connected=True) == phone_summary(
+        status, now=now
+    )
+    disconnected = phone_summary(status, now=now, connected=False)
+    assert disconnected.value == "No phone"
+    assert disconnected.tone == "muted"

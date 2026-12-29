@@ -23,7 +23,13 @@ from ..tuning import (
     smoothness_label,
 )
 from . import formatting
-from .components import IssueRow, PreviewWidget, SliderField
+from .components import (
+    CachedButton,
+    IssueRow,
+    PreviewWidget,
+    SliderField,
+    set_enabled_if_changed,
+)
 
 
 def _keep_qimage_buffer(image: QImage, buffer: np.ndarray) -> QImage:
@@ -122,9 +128,7 @@ def _numpy_to_qimage(
 
 
 def _set_enabled(widget: QWidget, enabled: bool) -> None:
-    enabled = bool(enabled)
-    if widget.isEnabled() != enabled:
-        widget.setEnabled(enabled)
+    set_enabled_if_changed(widget, enabled)
 
 
 def _set_visible(widget: QWidget, visible: bool) -> None:
@@ -254,7 +258,7 @@ class HomePage(QWidget):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
         )
 
-        self.recenter_button = QPushButton("Recenter view")
+        self.recenter_button = CachedButton("Recenter view")
         self.recenter_button.setProperty("compact", "true")
         self.recenter_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.recenter_button.setToolTip("Re-zero the phone headset orientation")
@@ -456,13 +460,14 @@ class HomePage(QWidget):
 
     def sync_tuning(self, prediction_strength: int, smoothness: int) -> None:
         """Sync the preview sliders with runtime config without re-emitting."""
+        finite_int = formatting.finite_int
         for slider, value in (
             (self.prediction_slider, prediction_strength),
             (self.smoothness_slider, smoothness),
         ):
             target = max(
                 slider.minimum(),
-                min(slider.maximum(), formatting.finite_int(value)),
+                min(slider.maximum(), finite_int(value)),
             )
             if slider.value() == target:
                 continue
@@ -476,39 +481,40 @@ class HomePage(QWidget):
     # Live status
     # ------------------------------------------------------------------
     def update_status(self, status, tracking: dict, runtime=None) -> None:
+        preview_widget = self.preview_widget
         info = tracking.get("camera") or {}
         running = bool(tracking.get("running", False))
         if not running:
-            self.preview_widget.clear_frame()
-            self.preview_widget.set_placeholder(
+            preview_widget.clear_frame()
+            preview_widget.set_placeholder(
                 "Tracking paused",
                 "Press Start tracking in the top bar to open the camera and "
                 "start tracking.",
             )
-            self.preview_widget.set_badge("PAUSED", "muted")
-            self.preview_widget.set_info("")
+            preview_widget.set_badge("PAUSED", "muted")
+            preview_widget.set_info("")
         elif info.get("error"):
-            self.preview_widget.clear_frame()
-            self.preview_widget.set_placeholder("Camera unavailable", str(info["error"]))
-            self.preview_widget.set_badge("ERROR", "bad")
-            self.preview_widget.set_info("")
+            preview_widget.clear_frame()
+            preview_widget.set_placeholder("Camera unavailable", str(info["error"]))
+            preview_widget.set_badge("ERROR", "bad")
+            preview_widget.set_info("")
         elif not info.get("opened"):
-            self.preview_widget.clear_frame()
-            self.preview_widget.set_placeholder(
+            preview_widget.clear_frame()
+            preview_widget.set_placeholder(
                 "Opening camera", "Connecting to the capture device…"
             )
-            self.preview_widget.set_badge("STARTING", "warn")
-            self.preview_widget.set_info("")
+            preview_widget.set_badge("STARTING", "warn")
+            preview_widget.set_info("")
         else:
             width = formatting.finite_int(info.get("width"))
             height = formatting.finite_int(info.get("height"))
-            fps = formatting.finite_float(info.get("fps"))
-            self.preview_widget.set_badge("LIVE", "ok")
-            self.preview_widget.set_info(
-                f"{width}×{height} · {fps:.0f} fps" if width and height else f"{fps:.0f} fps"
+            fps = formatting.format_float_0(info.get("fps"))
+            preview_widget.set_badge("LIVE", "ok")
+            preview_widget.set_info(
+                f"{width}×{height} · {fps} fps" if width and height else f"{fps} fps"
             )
-            if not self.preview_widget.has_frame():
-                self.preview_widget.set_placeholder(
+            if not preview_widget.has_frame():
+                preview_widget.set_placeholder(
                     "Waiting for first frame",
                     "The live preview appears here as soon as the camera delivers a frame.",
                 )

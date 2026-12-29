@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,72 @@ def test_tuning_clamps_invalid_values_and_accepts_custom_params():
     assert smoothness_from_params(0.05, 0.05, 0.0) == 100
     assert smoothness_from_params(50.0, 200.0, 0.0) == 0
     assert smoothness_from_params(1.0, 2.0, 6.0) == 75
+
+
+def _reference_smoothness_from_params(process_noise, angular_noise, output_hz=0.0):
+    def finite(value, default):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return number if math.isfinite(number) else default
+
+    balanced = BOARD_PRESETS["Balanced"]
+    process = finite(process_noise, balanced[0])
+    angular = finite(angular_noise, balanced[1])
+    output = finite(output_hz, 0.0)
+    for anchor in sorted(SMOOTHNESS_PRESETS):
+        expected = smoothness_params(anchor)
+        if all(
+            abs(actual - target) <= 1e-3
+            for actual, target in zip(
+                (process, angular, output), expected, strict=True
+            )
+        ):
+            return anchor
+    ratios = []
+    responsive = BOARD_PRESETS["Responsive"]
+    if process > 0.0:
+        ratios.append(process / responsive[0])
+    if angular > 0.0:
+        ratios.append(angular / responsive[1])
+    if ratios:
+        ratio = math.prod(ratios) ** (1.0 / len(ratios))
+        estimate = -50.0 * math.log2(max(1e-9, ratio))
+    else:
+        estimate = 50.0
+    if output > 0.0:
+        estimate = 0.5 * (estimate + 50.0 + 50.0 * output / 6.0)
+    return clamp_smoothness(estimate)
+
+
+def test_smoothness_result_cache_matches_reference_and_malformed_values():
+    values = [
+        -1.0,
+        -0.0,
+        0.0,
+        1e-6,
+        0.5,
+        1.0,
+        2.0,
+        4.0,
+        6.0,
+        50.0,
+        200.0,
+        float("nan"),
+        float("inf"),
+        10**400,
+        "bad",
+        None,
+    ]
+    for process in values:
+        for angular in values:
+            for output in (0.0, 6.0, float("nan"), -0.0):
+                case = (process, angular, output)
+                expected = _reference_smoothness_from_params(*case)
+                assert smoothness_from_params(*case) == expected
+                # Second call exercises the result cache.
+                assert smoothness_from_params(*case) == expected
 
 
 def test_apply_smoothness_writes_board_fields_only():

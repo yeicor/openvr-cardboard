@@ -67,7 +67,67 @@ def configure_dialog_default(dialog: QWidget, primary: QPushButton) -> None:
     primary.setDefault(True)
 
 
-class StatusPill(QLabel):
+def set_text_if_changed(widget, text: str) -> None:
+    """Set *text* on a QLabel/QPushButton only when it differs."""
+    cache = getattr(widget, "_text_cache", None)
+    if cache is not None:
+        if cache != text:
+            widget.setText(text)
+    elif widget.text() != text:
+        widget.setText(text)
+
+
+def set_enabled_if_changed(widget, enabled: bool) -> None:
+    """Set a widget's explicit enabled flag only when it changes."""
+    enabled = bool(enabled)
+    cache = getattr(widget, "_enabled_cache", None)
+    if cache is not None:
+        if cache != enabled:
+            widget.setEnabled(enabled)
+    elif widget.isEnabled() != enabled:
+        widget.setEnabled(enabled)
+
+
+class CachedLabel(QLabel):
+    """Label that remembers the text applied through ``setText``.
+
+    Status refreshes check whether a label changed on every timer tick.  Qt
+    still owns the authoritative string; caching the last string written from
+    Python avoids a Qt getter round-trip on the common unchanged path while
+    direct ``setText`` callers keep the cache in sync.
+    """
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._text_cache = super().text()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setText(text)
+        self._text_cache = super().text()
+
+
+class CachedButton(QPushButton):
+    """Push button with cached text and explicit enabled state."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._text_cache = super().text()
+        self._enabled_cache = True
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setText(text)
+        self._text_cache = super().text()
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802 - Qt override
+        super().setEnabled(enabled)
+        self._enabled_cache = bool(enabled)
+
+    def setDisabled(self, disabled: bool) -> None:  # noqa: N802 - Qt override
+        super().setDisabled(disabled)
+        self._enabled_cache = not bool(disabled)
+
+
+class StatusPill(CachedLabel):
     """Small rounded status chip with semantic colouring."""
 
     def __init__(self, text: str = "", tone: str = "muted", parent: Optional[QWidget] = None):
@@ -76,16 +136,23 @@ class StatusPill(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._tone = "muted"
+        self._property_tone: Optional[str] = None
         self.set_status(text, tone)
 
+    def setProperty(self, name: str, value) -> bool:  # noqa: N802 - Qt override
+        result = super().setProperty(name, value)
+        if name == "tone":
+            self._property_tone = value
+        return result
+
     def set_status(self, text: str, tone: str = "muted") -> None:
-        if self.text() != text:
+        if text != self._text_cache:
             self.setText(text)
         self.set_tone(tone)
 
     def set_tone(self, tone: str) -> None:
         normalized = TONE_ALIASES.get(tone, "muted")
-        if normalized == self._tone and self.property("tone") == normalized:
+        if normalized == self._tone and self._property_tone == normalized:
             return
         self._tone = normalized
         self.setProperty("tone", normalized)
@@ -188,7 +255,7 @@ class SliderField(QWidget):
         self.label.setVisible(bool(label))
         header.addWidget(self.label)
         header.addStretch(1)
-        self.value_label = QLabel("")
+        self.value_label = CachedLabel("")
         self.value_label.setObjectName("tuningValue")
         self.value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -205,11 +272,12 @@ class SliderField(QWidget):
         if label:
             self.slider.setAccessibleName(str(label))
         layout.addWidget(self.slider)
+        self._value = int(self.slider.value())
         self.slider.valueChanged.connect(self._on_slider_changed)
         self.slider.sliderReleased.connect(self.sliderReleased.emit)
         if value is not None:
             self.slider.setValue(int(value))
-        self._update_value_label(self.slider.value())
+        self._update_value_label(self._value)
 
     # -- Numeric-input compatibility -------------------------------
     def minimum(self) -> int:
@@ -219,7 +287,7 @@ class SliderField(QWidget):
         return self._maximum
 
     def value(self) -> int:
-        return int(self.slider.value())
+        return self._value
 
     def setValue(self, value: int) -> None:  # noqa: N802 - Qt naming
         self.slider.setValue(int(value))
@@ -236,12 +304,12 @@ class SliderField(QWidget):
             text = self._formatter(int(value))
         else:
             text = f"{int(value)}{self._suffix}"
-        if self.value_label.text() != text:
-            self.value_label.setText(text)
+        set_text_if_changed(self.value_label, text)
 
     def _on_slider_changed(self, value: int) -> None:
-        self._update_value_label(int(value))
-        self.valueChanged.emit(int(value))
+        self._value = int(value)
+        self._update_value_label(self._value)
+        self.valueChanged.emit(self._value)
 
 
 class BrandMark(QWidget):
@@ -351,11 +419,11 @@ class StatCard(QFrame):
         top.addStretch(1)
         top.addWidget(self.dot)
         layout.addLayout(top)
-        self.value = QLabel("—")
+        self.value = CachedLabel("—")
         self.value.setObjectName("statValue")
         self.value.setWordWrap(False)
         layout.addWidget(self.value)
-        self.detail = QLabel("")
+        self.detail = CachedLabel("")
         self.detail.setObjectName("statDetail")
         self.detail.setWordWrap(True)
         self.detail.setMinimumHeight(28)
@@ -371,10 +439,8 @@ class StatCard(QFrame):
         if key == self._value_cache:
             return
         self._value_cache = key
-        if self.value.text() != value:
-            self.value.setText(value)
-        if self.detail.text() != detail:
-            self.detail.setText(detail)
+        set_text_if_changed(self.value, value)
+        set_text_if_changed(self.detail, detail)
         if color != self._tone_color:
             self._tone_color = color
             self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
@@ -930,6 +996,8 @@ class IssueRow(QFrame):
 __all__ = [
     "AlertBanner",
     "BrandMark",
+    "CachedButton",
+    "CachedLabel",
     "Card",
     "IssueRow",
     "PreviewWidget",
@@ -938,4 +1006,6 @@ __all__ = [
     "StatusPill",
     "ToggleSwitch",
     "repolish",
+    "set_enabled_if_changed",
+    "set_text_if_changed",
 ]

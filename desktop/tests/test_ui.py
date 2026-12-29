@@ -2517,6 +2517,254 @@ def test_stat_cards_and_telemetry_rows_skip_unchanged_tone_styles(
         window.close()
 
 
+def test_cached_widget_helpers_and_status_pill_preserve_sync(app, monkeypatch):
+    from openvrcardboard.ui import components
+    from openvrcardboard.ui.components import (
+        CachedButton,
+        CachedLabel,
+        StatusPill,
+        set_enabled_if_changed,
+        set_text_if_changed,
+    )
+
+    label = CachedLabel("Ready")
+    try:
+        text_writes: list[str] = []
+        original_text = label.setText
+
+        def record_text(text):
+            text_writes.append(text)
+            return original_text(text)
+
+        monkeypatch.setattr(label, "setText", record_text)
+        set_text_if_changed(label, "Ready")
+        assert text_writes == []
+        set_text_if_changed(label, "Busy")
+        assert text_writes == ["Busy"]
+        label.setText("Done")
+        assert text_writes == ["Busy", "Done"]
+        set_text_if_changed(label, "Done")
+        assert text_writes == ["Busy", "Done"]
+    finally:
+        label.close()
+
+    button = CachedButton("Start")
+    try:
+        button_text_writes: list[str] = []
+        original_button_text = button.setText
+
+        def record_button_text(text):
+            button_text_writes.append(text)
+            return original_button_text(text)
+
+        monkeypatch.setattr(button, "setText", record_button_text)
+        set_text_if_changed(button, "Start")
+        assert button_text_writes == []
+        set_text_if_changed(button, "Stop")
+        assert button_text_writes == ["Stop"]
+        button.setText("Start")
+        assert button_text_writes == ["Stop", "Start"]
+        set_text_if_changed(button, "Start")
+        assert button_text_writes == ["Stop", "Start"]
+
+        enabled_writes: list[bool] = []
+        original_enabled = button.setEnabled
+
+        def record_enabled(enabled):
+            enabled_writes.append(enabled)
+            return original_enabled(enabled)
+
+        monkeypatch.setattr(button, "setEnabled", record_enabled)
+        set_enabled_if_changed(button, True)
+        assert enabled_writes == []
+        set_enabled_if_changed(button, False)
+        assert enabled_writes == [False]
+        button.setDisabled(False)
+        enabled_writes.clear()
+        set_enabled_if_changed(button, True)
+        assert enabled_writes == []
+        button.setEnabled(False)
+        assert enabled_writes == [False]
+        enabled_writes.clear()
+        set_enabled_if_changed(button, False)
+        assert enabled_writes == []
+        button.setDisabled(True)
+        enabled_writes.clear()
+        set_enabled_if_changed(button, False)
+        assert enabled_writes == []
+    finally:
+        button.close()
+
+    pill = StatusPill("Ready", "ok")
+    try:
+        pill_text_writes: list[str] = []
+        original_pill_text = pill.setText
+
+        def record_pill_text(text):
+            pill_text_writes.append(text)
+            return original_pill_text(text)
+
+        monkeypatch.setattr(pill, "setText", record_pill_text)
+        repolish_calls: list[object] = []
+        original_repolish = components.repolish
+
+        def record_repolish(widget):
+            repolish_calls.append(widget)
+            return original_repolish(widget)
+
+        monkeypatch.setattr(components, "repolish", record_repolish)
+        pill.set_status("Ready", "ok")
+        assert pill_text_writes == []
+        assert repolish_calls == []
+        pill.set_status("Ready", "warn")
+        assert pill_text_writes == []
+        assert repolish_calls == [pill]
+        assert pill.tone() == "warn"
+        assert pill.property("tone") == "warn"
+        pill.set_status("Busy", "warn")
+        assert pill_text_writes == ["Busy"]
+        assert repolish_calls == [pill]
+        pill.setText("Idle")
+        assert pill_text_writes == ["Busy", "Idle"]
+        pill.set_status("Idle", "warn")
+        assert pill_text_writes == ["Busy", "Idle"]
+        assert repolish_calls == [pill]
+        # External property writes stay authoritative for the next tone sync.
+        pill.setProperty("tone", "bad")
+        repolish_calls.clear()
+        pill.set_tone("warn")
+        assert repolish_calls == [pill]
+        assert pill.property("tone") == "warn"
+    finally:
+        pill.close()
+
+
+def test_diagnostics_and_phone_format_exact_strings_and_changes(
+    app, make_window
+):
+    runtime, window = make_window()
+    try:
+        now = time.monotonic()
+        status = _status(
+            driver_connected=True,
+            driver_packets=7,
+            driver_status={"device_count": 2},
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=now,
+            phone_rate_hz=72.4,
+            phone_accurate=True,
+            marker_count=2,
+            hands_visible=True,
+            body_visible=False,
+            gamepads=["left: Pad"],
+            video_clients=2,
+            video_fps=59.96,
+            video_frames=120,
+        )
+        tracking = {
+            "running": True,
+            "camera": {
+                "opened": True,
+                "source": "webcam",
+                "width": 1280,
+                "height": "720",
+                "fps": float("nan"),
+                "frame_ms": float("inf"),
+                "auto_control": True,
+                "exposure": float("nan"),
+                "gain": float("inf"),
+                "brightness": 0.5,
+            },
+            "markers": True,
+            "marker_status": {
+                "backend": "cuda",
+                "detection_ms": float("inf"),
+                "boards": [
+                    {"name": "hmd", "state": "TRACKING"},
+                    {"name": "left"},
+                ],
+            },
+            "hands": True,
+            "hand_status": {"delegate": "cpu", "inference_ms": float("inf")},
+            "body": False,
+            "body_status": {},
+            "gamepads": {},
+            "phone_camera": {
+                "enabled": True,
+                "running": True,
+                "connected": False,
+            },
+            "openxr": {"enabled": False},
+            "driver": {"prediction_ms": 12.34, "prediction_strength": 100},
+        }
+        runtime.video = SimpleNamespace(running=False)
+        page = window.diagnostics_page
+        page.update_status(status, tracking, runtime)
+        assert page.camera_stat.value.text() == "0 fps"
+        assert page.camera_stat.detail.text() == "1280×720 · webcam"
+        assert page.rows["camera"].value_label.text() == (
+            "webcam · 0.0 fps · 1280×720 · 0.0 ms · auto exp -1.0 "
+            "gain -1.0 · markers 0/0 · brightness 50%"
+        )
+        assert page.rows["markers"].value_label.text() == (
+            "2/2 boards visible · cuda · 0.0 ms · hmd:TRACKING, left:?"
+        )
+        assert theme.color("warn") in page.rows["markers"].dot.styleSheet()
+        assert page.rows["hands"].value_label.text() == (
+            "visible · CPU · 0.0 ms"
+        )
+        assert page.rows["phone"].value_label.text() == (
+            "192.168.1.9:5555 · 72.4 Hz · accurate"
+        )
+        assert page.rows["video"].value_label.text() == (
+            "2 client(s) · 60.0 fps · 120 frames"
+        )
+        assert page.rows["driver"].value_label.text() == (
+            "connected · 2 devices · 7 state packets · prediction 12.3 ms (100%)"
+        )
+        assert page.rows["openxr"].value_label.text() == "disabled"
+        assert page.openxr_stat.value.text() == "Disabled"
+
+        phone = window.phone_page
+        phone.update_status(status, tracking, runtime)
+        assert phone.link_pill.text() == "Connected"
+        assert phone.link_pill.tone() == "ok"
+        assert phone.link_detail.text() == (
+            "192.168.1.9:5555 · 72 Hz · accurate"
+        )
+        assert phone.video_status_label.text() == (
+            "Phone video is stopped. Start it before using Headset mode."
+        )
+        assert phone.video_button.text() == "Start phone video"
+        assert "Choose Camera mode" in phone.camera_detail.text()
+        assert phone.paired_detail.text().startswith("No phones are paired yet.")
+
+        status.phone_rate_hz = 4.0
+        status.video_fps = 30.04
+        tracking["camera"]["fps"] = 59.5
+        tracking["driver"]["prediction_ms"] = 5.0
+        page.update_status(status, tracking, runtime)
+        assert page.rows["camera"].value_label.text().startswith(
+            "webcam · 59.5 fps · 1280×720 · 0.0 ms"
+        )
+        assert page.rows["phone"].value_label.text() == (
+            "192.168.1.9:5555 · 4.0 Hz · accurate"
+        )
+        assert page.rows["video"].value_label.text() == (
+            "2 client(s) · 30.0 fps · 120 frames"
+        )
+        assert page.rows["driver"].value_label.text() == (
+            "connected · 2 devices · 7 state packets · prediction 5.0 ms (100%)"
+        )
+        phone.update_status(status, tracking, runtime)
+        assert phone.link_pill.tone() == "warn"
+        assert phone.link_detail.text() == (
+            "192.168.1.9:5555 · 4 Hz · accurate"
+        )
+    finally:
+        window.close()
+
+
 def test_repeated_status_refreshes_skip_unchanged_widget_writes(
     app, make_window, monkeypatch
 ):

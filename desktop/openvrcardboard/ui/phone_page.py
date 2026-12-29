@@ -9,27 +9,23 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from . import formatting
-from .components import SectionCard, StatusPill
+from .components import (
+    CachedButton,
+    CachedLabel,
+    SectionCard,
+    StatusPill,
+    set_enabled_if_changed,
+    set_text_if_changed,
+)
 
-
-def _set_text(label: QLabel, text: str) -> None:
-    """Update a label only when its text actually changed."""
-    if label.text() != text:
-        label.setText(text)
-
-
-def _set_enabled(widget, enabled: bool) -> None:
-    """Update a widget's enabled state only when it changes."""
-    enabled = bool(enabled)
-    if widget.isEnabled() != enabled:
-        widget.setEnabled(enabled)
+_set_text = set_text_if_changed
+_set_enabled = set_enabled_if_changed
 
 
 class PhonePage(QWidget):
@@ -68,11 +64,11 @@ class PhonePage(QWidget):
         )
         self.link_pill = StatusPill("Not connected", "muted")
         connect.header_extra.addWidget(self.link_pill)
-        self.link_detail = QLabel("Waiting for the Android app to connect.")
+        self.link_detail = CachedLabel("Waiting for the Android app to connect.")
         self.link_detail.setObjectName("mutedLabel")
         self.link_detail.setWordWrap(True)
         connect.add_widget(self.link_detail)
-        self.video_status_label = QLabel("Phone video is stopped.")
+        self.video_status_label = CachedLabel("Phone video is stopped.")
         self.video_status_label.setObjectName("mutedLabel")
         self.video_status_label.setWordWrap(True)
         connect.add_widget(self.video_status_label)
@@ -87,15 +83,15 @@ class PhonePage(QWidget):
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 4, 0, 0)
         actions.setSpacing(8)
-        self.video_button = QPushButton("Start phone video")
+        self.video_button = CachedButton("Start phone video")
         self.video_button.setProperty("variant", "primary")
         self.video_button.clicked.connect(self.video_toggle_requested.emit)
-        self.recenter_button = QPushButton("Recenter view")
+        self.recenter_button = CachedButton("Recenter view")
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
-        self.guide_button = QPushButton("Pairing guide…")
+        self.guide_button = CachedButton("Pairing guide…")
         self.guide_button.setProperty("variant", "ghost")
         self.guide_button.clicked.connect(self.pairing_guide_requested.emit)
-        self.settings_button = QPushButton("Phone settings…")
+        self.settings_button = CachedButton("Phone settings…")
         self.settings_button.setProperty("variant", "ghost")
         self.settings_button.clicked.connect(self.settings_requested.emit)
         actions.addWidget(self.video_button)
@@ -112,7 +108,7 @@ class PhonePage(QWidget):
         )
         self.camera_pill = StatusPill("Waiting", "muted")
         camera_card.header_extra.addWidget(self.camera_pill)
-        self.camera_detail = QLabel(
+        self.camera_detail = CachedLabel(
             "Choose Camera mode on the phone and tap Start. Each lens keeps "
             "its own chessboard calibration."
         )
@@ -125,13 +121,13 @@ class PhonePage(QWidget):
             "Remembered phones",
             "Paired phones skip the confirmation code next time.",
         )
-        self.paired_detail = QLabel("No phones are paired with this desktop yet.")
+        self.paired_detail = CachedLabel("No phones are paired with this desktop yet.")
         self.paired_detail.setObjectName("mutedLabel")
         self.paired_detail.setWordWrap(True)
         paired_card.add_widget(self.paired_detail)
         paired_actions = QHBoxLayout()
         paired_actions.setContentsMargins(0, 4, 0, 0)
-        self.forget_button = QPushButton("Forget paired phones")
+        self.forget_button = CachedButton("Forget paired phones")
         self.forget_button.setProperty("variant", "danger")
         self.forget_button.clicked.connect(self.forget_phones_requested.emit)
         self.forget_button.setEnabled(False)
@@ -154,16 +150,23 @@ class PhonePage(QWidget):
         _set_enabled(self.forget_button, enabled and self._paired > 0)
 
     def update_status(self, status, tracking: dict, runtime) -> None:
+        finite_float = formatting.finite_float
+        finite_int = formatting.finite_int
+        format_float_0 = formatting.format_float_0
+        format_float_1 = formatting.format_float_1
         # -- Phone link ------------------------------------------------------
         if formatting.phone_is_connected(status):
             address = str(status.phone_address)
-            rate = formatting.finite_float(status.phone_rate_hz)
+            rate = finite_float(status.phone_rate_hz)
             accurate = bool(getattr(status, "phone_accurate", True))
             accuracy = "accurate" if accurate else "low accuracy"
             self.link_pill.set_status(
                 "Connected", "ok" if rate > 5.0 and accurate else "warn"
             )
-            _set_text(self.link_detail, f"{address} · {rate:.0f} Hz · {accuracy}")
+            _set_text(
+                self.link_detail,
+                f"{address} · {format_float_0(rate)} Hz · {accuracy}",
+            )
         else:
             self.link_pill.set_status("Not connected", "muted")
             _set_text(self.link_detail, "Waiting for the Android app to connect.")
@@ -172,14 +175,14 @@ class PhonePage(QWidget):
         video = getattr(runtime, "video", None)
         video_running = bool(video is not None and getattr(video, "running", False))
         video_error = str(getattr(status, "video_last_error", "") or "")
-        clients = formatting.finite_int(getattr(status, "video_clients", 0))
-        fps = formatting.finite_float(getattr(status, "video_fps", 0.0))
+        clients = finite_int(getattr(status, "video_clients", 0))
+        fps = finite_float(getattr(status, "video_fps", 0.0))
         if video_error:
             _set_text(self.video_status_label, video_error)
         elif video_running and clients:
             _set_text(
                 self.video_status_label,
-                f"Streaming to {clients} phone(s) at {fps:.1f} fps.",
+                f"Streaming to {clients} phone(s) at {format_float_1(fps)} fps.",
             )
         elif video_running:
             _set_text(
@@ -192,10 +195,10 @@ class PhonePage(QWidget):
                 "Phone video is stopped. Start it before using Headset mode.",
             )
         video_label = "Stop phone video" if video_running else "Start phone video"
-        if self.video_button.text() != video_label:
-            self.video_button.setText(video_label)
-        _set_enabled(self.video_button, not self._busy)
-        _set_enabled(self.recenter_button, not self._busy)
+        _set_text(self.video_button, video_label)
+        busy = self._busy
+        _set_enabled(self.video_button, not busy)
+        _set_enabled(self.recenter_button, not busy)
 
         # -- Phone camera ----------------------------------------------------
         receiver_info = tracking.get("phone_camera") or {}
@@ -224,9 +227,9 @@ class PhonePage(QWidget):
             )
         elif receiver_info.get("connected", False):
             name = str(receiver_info.get("camera_name") or "Phone camera")
-            width = formatting.finite_int(receiver_info.get("width"))
-            height = formatting.finite_int(receiver_info.get("height"))
-            cam_fps = formatting.finite_float(receiver_info.get("fps"))
+            width = finite_int(receiver_info.get("width"))
+            height = finite_int(receiver_info.get("height"))
+            cam_fps = finite_float(receiver_info.get("fps"))
             camera_key = str(receiver_info.get("camera_key") or "").strip()
             calibrated = False
             if camera_key:
@@ -243,7 +246,7 @@ class PhonePage(QWidget):
             if width and height:
                 detail_bits.append(f"{width}×{height}")
             if cam_fps:
-                detail_bits.append(f"{cam_fps:.0f} fps")
+                detail_bits.append(f"{format_float_0(cam_fps)} fps")
             detail_bits.append("calibrated" if calibrated else "default calibration")
             self.camera_pill.set_status(
                 "Calibrated" if calibrated else "Connected",
@@ -307,9 +310,8 @@ class PhonePage(QWidget):
                 if paired
                 else "Forget paired phones"
             )
-            if self.forget_button.text() != forget_label:
-                self.forget_button.setText(forget_label)
-        _set_enabled(self.forget_button, paired > 0 and not self._busy)
+            _set_text(self.forget_button, forget_label)
+        _set_enabled(self.forget_button, paired > 0 and not busy)
 
 
 __all__ = ["PhonePage"]

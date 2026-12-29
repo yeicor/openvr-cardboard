@@ -40,37 +40,70 @@ SMOOTHNESS_PRESETS = {
 }
 _SMOOTHNESS_OUTPUT_HZ_MAX = BOARD_PRESETS["Comfort"][2]
 _SMOOTHNESS_MATCH_EPS = 1e-3
+_ISFINITE = math.isfinite
+_SMOOTHNESS_PARAMS_CACHE: dict[tuple[int, tuple[float, float, float]], tuple[float, float, float]] = {}
+_SMOOTHNESS_ANCHOR_CACHE: dict[
+    tuple[tuple[float, float, float], tuple[int, ...]],
+    tuple[tuple[int, tuple[float, float, float]], ...],
+] = {}
+_SMOOTHNESS_RESULT_CACHE: dict[
+    tuple[
+        tuple[tuple[float, float, float], tuple[int, ...]],
+        tuple[float, float, float],
+    ],
+    int,
+] = {}
 
 
 def _finite(value: Any, default: float) -> float:
+    kind = type(value)
+    if kind is float:
+        return value if _ISFINITE(value) else default
+    if kind is int:
+        try:
+            return float(value)
+        except OverflowError:
+            return default
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    return number if math.isfinite(number) else default
+    return number if _ISFINITE(number) else default
 
 
 def clamp_smoothness(value: Any) -> int:
+    if type(value) is int and SMOOTHNESS_MIN <= value <= SMOOTHNESS_MAX:
+        return value
     number = _finite(value, SMOOTHNESS_DEFAULT)
-    return int(round(max(SMOOTHNESS_MIN, min(SMOOTHNESS_MAX, number))))
+    if number < SMOOTHNESS_MIN:
+        number = SMOOTHNESS_MIN
+    elif number > SMOOTHNESS_MAX:
+        number = SMOOTHNESS_MAX
+    return int(round(number))
 
 
 def clamp_prediction_strength(value: Any) -> int:
+    if (
+        type(value) is int
+        and PREDICTION_STRENGTH_MIN <= value <= PREDICTION_STRENGTH_MAX
+    ):
+        return value
     number = _finite(value, float(PREDICTION_STRENGTH_DEFAULT))
-    return int(
-        round(
-            max(
-                float(PREDICTION_STRENGTH_MIN),
-                min(float(PREDICTION_STRENGTH_MAX), number),
-            )
-        )
-    )
+    if number < PREDICTION_STRENGTH_MIN:
+        number = float(PREDICTION_STRENGTH_MIN)
+    elif number > PREDICTION_STRENGTH_MAX:
+        number = float(PREDICTION_STRENGTH_MAX)
+    return int(round(number))
 
 
 def smoothness_params(value: Any) -> tuple[float, float, float]:
     """Return ``(process_noise, angular_noise, output_smoothing_hz)``."""
-    smoothness = float(clamp_smoothness(value))
+    smoothness = clamp_smoothness(value)
     responsive = BOARD_PRESETS["Responsive"]
+    key = (smoothness, responsive)
+    cached = _SMOOTHNESS_PARAMS_CACHE.get(key)
+    if cached is not None:
+        return cached
     factor = 0.5 ** (smoothness / 50.0)
     process_noise = responsive[0] * factor
     angular_noise = responsive[1] * factor
@@ -79,15 +112,14 @@ def smoothness_params(value: Any) -> tuple[float, float, float]:
         if smoothness <= 50.0
         else _SMOOTHNESS_OUTPUT_HZ_MAX * (smoothness - 50.0) / 50.0
     )
-    return (
+    result = (
         round(process_noise, 4),
         round(angular_noise, 4),
         round(output_hz, 4),
     )
-
-
-def _matches(value: float, target: float) -> bool:
-    return abs(float(value) - float(target)) <= _SMOOTHNESS_MATCH_EPS
+    if len(_SMOOTHNESS_PARAMS_CACHE) < 256:
+        _SMOOTHNESS_PARAMS_CACHE[key] = result
+    return result
 
 
 def smoothness_from_params(
@@ -106,30 +138,51 @@ def smoothness_from_params(
     process = _finite(process_noise, balanced[0])
     angular = _finite(angular_noise, balanced[1])
     output = _finite(output_smoothing_hz, 0.0)
-    for anchor in sorted(SMOOTHNESS_PRESETS):
-        expected = smoothness_params(anchor)
+    anchors_key = (
+        BOARD_PRESETS["Responsive"],
+        tuple(sorted(SMOOTHNESS_PRESETS)),
+    )
+    cache_key = (anchors_key, (process, angular, output))
+    cached = _SMOOTHNESS_RESULT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    anchors = _SMOOTHNESS_ANCHOR_CACHE.get(anchors_key)
+    if anchors is None:
+        anchors = tuple(
+            (anchor, smoothness_params(anchor))
+            for anchor in anchors_key[1]
+        )
+        if len(_SMOOTHNESS_ANCHOR_CACHE) < 16:
+            _SMOOTHNESS_ANCHOR_CACHE[anchors_key] = anchors
+    result: int | None = None
+    for anchor, expected in anchors:
         if (
-            _matches(process, expected[0])
-            and _matches(angular, expected[1])
-            and _matches(output, expected[2])
+            abs(process - expected[0]) <= _SMOOTHNESS_MATCH_EPS
+            and abs(angular - expected[1]) <= _SMOOTHNESS_MATCH_EPS
+            and abs(output - expected[2]) <= _SMOOTHNESS_MATCH_EPS
         ):
-            return anchor
+            result = anchor
+            break
 
-    ratios = []
-    responsive = BOARD_PRESETS["Responsive"]
-    if process > 0.0:
-        ratios.append(process / responsive[0])
-    if angular > 0.0:
-        ratios.append(angular / responsive[1])
-    if ratios:
-        ratio = math.prod(ratios) ** (1.0 / len(ratios))
-        estimate = -50.0 * math.log2(max(1e-9, ratio))
-    else:
-        estimate = float(SMOOTHNESS_DEFAULT)
-    if output > 0.0:
-        output_estimate = 50.0 + 50.0 * output / _SMOOTHNESS_OUTPUT_HZ_MAX
-        estimate = 0.5 * (estimate + output_estimate)
-    return clamp_smoothness(estimate)
+    if result is None:
+        ratios = []
+        responsive = BOARD_PRESETS["Responsive"]
+        if process > 0.0:
+            ratios.append(process / responsive[0])
+        if angular > 0.0:
+            ratios.append(angular / responsive[1])
+        if ratios:
+            ratio = math.prod(ratios) ** (1.0 / len(ratios))
+            estimate = -50.0 * math.log2(max(1e-9, ratio))
+        else:
+            estimate = float(SMOOTHNESS_DEFAULT)
+        if output > 0.0:
+            output_estimate = 50.0 + 50.0 * output / _SMOOTHNESS_OUTPUT_HZ_MAX
+            estimate = 0.5 * (estimate + output_estimate)
+        result = clamp_smoothness(estimate)
+    if len(_SMOOTHNESS_RESULT_CACHE) < 1024:
+        _SMOOTHNESS_RESULT_CACHE[cache_key] = result
+    return result
 
 
 def motion_smoothness(tracking: Any) -> int:

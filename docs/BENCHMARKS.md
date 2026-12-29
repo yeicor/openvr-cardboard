@@ -1565,6 +1565,52 @@ error result) stayed byte-identical. New regression tests cover deadzone and
 button-map parity against the public helpers plus per-field `_read_pad`
 fallbacks.
 
+## Desktop status refresh and formatting
+
+`scripts/benchmark_ui_status.py` drives a real offscreen `MainWindow` with a
+deterministic rich telemetry snapshot so the 4 Hz status refresh, individual
+page update methods, changing-token ring and pure formatting/smoothness helpers
+can be compared on the same machine without a camera, sockets or scheduler
+jitter.
+
+```bash
+cd desktop
+QT_QPA_PLATFORM=offscreen python ../scripts/benchmark_ui_status.py \
+  --iterations 1000 --repeats 7
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Full three-page `_refresh()` | 90.493 µs | **56.968 µs** |
+| Changing-snapshot `_refresh()` | 106.773 µs | **74.901 µs** |
+| Home page update | 3.278 µs | **2.633 µs** |
+| Phone page update | 13.177 µs | **5.324 µs** |
+| Diagnostics page update | 35.968 µs | **30.194 µs** |
+| Diagnostics changing update | 49.535 µs | **46.151 µs** |
+| `motion_tuning` | 3.210 µs | **0.851 µs** |
+| `smoothness_from_params` | 2.702 µs | **0.628 µs** |
+| `smoothness_params` | 0.986 µs | **0.210 µs** |
+| `camera_summary` | 2.232 µs | **2.010 µs** |
+
+The paired median reductions were 33.525 µs (-37.0%) for the full refresh,
+31.872 µs (-29.8%) for changing snapshots, 7.853 µs (-59.6%) for the Phone
+page, 5.774 µs (-16.1%) for Diagnostics and 2.074 µs (-76.8%) for
+`smoothness_from_params`. `CachedLabel`/`CachedButton` keep text and explicit
+enabled state in Python while tracking direct `setText`/`setEnabled`/
+`setDisabled` calls; `StatusPill` caches its normalized tone property; exact
+bounded caches for `finite_float`/`finite_int` formatting, `SliderField`
+values, smoothness parameters/anchors/results and reused phone-summary
+connection checks remove repeated Qt getters and formatter/loop work. Every
+displayed string, tone, malformed/non-finite fallback, phone-freshness decision
+and hidden-page refresh rule stays unchanged. New regression tests cover exact
+format helper output (including signed zero, overflow and malformed types),
+cached widget and `StatusPill` synchronization, `SliderField` updates, phone
+summary reuse and cached smoothness results against the reference formula.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

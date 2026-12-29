@@ -36,7 +36,13 @@ from ..discovery import PairRequest
 from ..runtime import Runtime
 from ..setup_guide import SetupReport
 from . import formatting, theme
-from .components import BrandMark, StatusPill
+from .components import (
+    BrandMark,
+    CachedButton,
+    StatusPill,
+    set_enabled_if_changed,
+    set_text_if_changed,
+)
 from .diagnostics_page import DiagnosticsPage
 from .home_page import HomePage
 from .phone_page import PhonePage
@@ -345,7 +351,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.driver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.tracking_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.tracking_button = QPushButton("Start tracking")
+        self.tracking_button = CachedButton("Start tracking")
         self.tracking_button.setProperty("variant", "primary")
         self.tracking_button.setToolTip(
             f"Start or stop camera tracking ({TRACKING_SHORTCUT})"
@@ -736,8 +742,7 @@ class MainWindow(QMainWindow):
 
     def _set_top_buttons_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
-        if self.tracking_button.isEnabled() != enabled:
-            self.tracking_button.setEnabled(enabled)
+        set_enabled_if_changed(self.tracking_button, enabled)
         if not enabled:
             return
         try:
@@ -745,8 +750,7 @@ class MainWindow(QMainWindow):
         except Exception:
             tracking_running = False
         label = "Stop tracking" if tracking_running else "Start tracking"
-        if self.tracking_button.text() != label:
-            self.tracking_button.setText(label)
+        set_text_if_changed(self.tracking_button, label)
 
     def _report(self, problems: list[str], success: str) -> None:
         if problems:
@@ -1282,8 +1286,8 @@ class MainWindow(QMainWindow):
             if camera.get("error"):
                 self.tracking_pill.set_status("Camera error", "bad")
             elif camera.get("opened"):
-                fps = formatting.finite_float(camera.get("fps"))
-                self.tracking_pill.set_status(f"Tracking · {fps:.0f} fps", "ok")
+                fps = formatting.format_float_0(camera.get("fps"))
+                self.tracking_pill.set_status(f"Tracking · {fps} fps", "ok")
             else:
                 self.tracking_pill.set_status("Starting camera", "warn")
         else:

@@ -7,17 +7,77 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+_ISFINITE = math.isfinite
+_MAX_EXACT_FLOAT_INT = 1 << 53
+_FORMAT_CACHE_LIMIT = 1024
+_FLOAT0_CACHE: dict[float, str] = {}
+_FLOAT1_CACHE: dict[float, str] = {}
+
 
 def finite_float(value, default: float = 0.0) -> float:
+    kind = type(value)
+    if kind is float:
+        return value if _ISFINITE(value) else default
+    if kind is int:
+        try:
+            return float(value)
+        except OverflowError:
+            return default
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    return number if math.isfinite(number) else default
+    return number if _ISFINITE(number) else default
 
 
 def finite_int(value, default: int = 0) -> int:
+    kind = type(value)
+    if kind is int and -_MAX_EXACT_FLOAT_INT <= value <= _MAX_EXACT_FLOAT_INT:
+        return value
+    if kind is float:
+        return int(value) if _ISFINITE(value) else int(default)
     return int(finite_float(value, default))
+
+
+def format_float_0(value, default: float = 0.0) -> str:
+    """Format ``finite_float(value, default)`` with zero decimals.
+
+    Telemetry refreshes reuse the same rates and counts many times per second.
+    Caching the formatted finite floats avoids repeating Python's float
+    formatter while preserving its exact output for every value.  Signed zero
+    is handled separately because ``-0.0 == 0.0`` as a dict key but formats
+    differently.
+    """
+    if type(value) is float:
+        if value == 0.0:
+            return f"{value:.0f}"
+        if _ISFINITE(value):
+            cache = _FLOAT0_CACHE
+            text = cache.get(value)
+            if text is not None:
+                return text
+            text = f"{value:.0f}"
+            if len(cache) < _FORMAT_CACHE_LIMIT:
+                cache[value] = text
+            return text
+    return f"{finite_float(value, default):.0f}"
+
+
+def format_float_1(value, default: float = 0.0) -> str:
+    """Format ``finite_float(value, default)`` with one decimal."""
+    if type(value) is float:
+        if value == 0.0:
+            return f"{value:.1f}"
+        if _ISFINITE(value):
+            cache = _FLOAT1_CACHE
+            text = cache.get(value)
+            if text is not None:
+                return text
+            text = f"{value:.1f}"
+            if len(cache) < _FORMAT_CACHE_LIMIT:
+                cache[value] = text
+            return text
+    return f"{finite_float(value, default):.1f}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +88,9 @@ class Summary:
 
 
 def phone_is_connected(status, now: Optional[float] = None) -> bool:
-    address = str(getattr(status, "phone_address", "") or "")
+    address = getattr(status, "phone_address", "") or ""
+    if type(address) is not str:
+        address = str(address)
     last_seen = finite_float(getattr(status, "phone_last_seen", 0.0))
     current = time.monotonic() if now is None else finite_float(now)
     return (
@@ -49,7 +111,7 @@ def camera_summary(tracking: dict) -> Summary:
         fourcc = str(camera.get("fourcc") or "")
         width = finite_int(camera.get("width"))
         height = finite_int(camera.get("height"))
-        fps = finite_float(camera.get("fps"))
+        fps_text = format_float_0(camera.get("fps"))
         detail_parts = []
         if width and height:
             detail_parts.append(f"{width}×{height}")
@@ -63,7 +125,7 @@ def camera_summary(tracking: dict) -> Summary:
         if not mode_ok:
             detail_parts.append("fallback mode")
         return Summary(
-            f"{fps:.0f} fps",
+            f"{fps_text} fps",
             " · ".join(detail_parts),
             "ok" if mode_ok else "warn",
         )
@@ -117,15 +179,23 @@ def tracker_summary(status, tracking: dict) -> Summary:
 
 
 def phone_summary(
-    status, runtime=None, *, now: Optional[float] = None
+    status,
+    runtime=None,
+    *,
+    now: Optional[float] = None,
+    connected: Optional[bool] = None,
 ) -> Summary:
-    if phone_is_connected(status, now=now):
+    if connected is None:
+        connected = phone_is_connected(status, now=now)
+    if connected:
         address = str(status.phone_address)
         rate = finite_float(status.phone_rate_hz)
         accurate = bool(getattr(status, "phone_accurate", True))
         accuracy = "accurate" if accurate else "low accuracy"
         tone = "ok" if rate > 5.0 and accurate else "warn"
-        return Summary(f"{rate:.0f} Hz", f"{address} · {accuracy}", tone)
+        return Summary(
+            f"{format_float_0(rate)} Hz", f"{address} · {accuracy}", tone
+        )
     paired = 0
     store = getattr(runtime, "pairing_store", None)
     if store is not None:
@@ -168,6 +238,8 @@ __all__ = [
     "camera_summary",
     "finite_float",
     "finite_int",
+    "format_float_0",
+    "format_float_1",
     "link_summary",
     "phone_is_connected",
     "phone_summary",
