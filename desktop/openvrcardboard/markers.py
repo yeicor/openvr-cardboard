@@ -104,6 +104,15 @@ def _source_is_markers(source: str) -> bool:
     return str(source or "").startswith("markers")
 
 
+def _debug_projection_failure(axis_count: int, extra_count: int):
+    """Return the empty debug-projection result used on failed projections."""
+    return (
+        np.zeros((4, 2), dtype=np.float64),
+        [None] * axis_count,
+        [None] * extra_count,
+    )
+
+
 def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
     x = float(q[0])
     y = float(q[1])
@@ -306,6 +315,7 @@ class _LegendLayout:
     line_height: int
     text_height: int
     line_width: int
+    cache_key: tuple
 
 
 class BoardTracker:
@@ -346,6 +356,25 @@ class BoardTracker:
         self._q_camera = normalize(multiply(self.camera_rotation, OPTICAL_TO_VIEW))
         self._q_camera_inv = conjugate(self._q_camera)
         self._camera_inv_matrix = to_matrix(self._q_camera_inv)
+        # Scalar copies for the preview projection inner loops; converting the
+        # fixed camera position/matrix elements on every board and frame was a
+        # measurable part of overlay recording.
+        self._camera_position_scalar = (
+            float(self.camera_position[0]),
+            float(self.camera_position[1]),
+            float(self.camera_position[2]),
+        )
+        self._camera_inv_scalar = (
+            float(self._camera_inv_matrix[0, 0]),
+            float(self._camera_inv_matrix[0, 1]),
+            float(self._camera_inv_matrix[0, 2]),
+            float(self._camera_inv_matrix[1, 0]),
+            float(self._camera_inv_matrix[1, 1]),
+            float(self._camera_inv_matrix[1, 2]),
+            float(self._camera_inv_matrix[2, 0]),
+            float(self._camera_inv_matrix[2, 1]),
+            float(self._camera_inv_matrix[2, 2]),
+        )
         # Keep a contiguous transpose for the pinhole projection inner loop;
         # ``matrix.T`` is a strided view and a slower matmul operand.
         self._camera_inv_matrix_t = np.ascontiguousarray(self._camera_inv_matrix.T)
@@ -380,6 +409,15 @@ class BoardTracker:
         self._board_offsets = {
             name: tuple(float(value) for value in board.object_offset)
             for name, board in self.boards.items()
+        }
+        self._board_debug_geometry = {
+            name: (
+                self._board_outer_rows[name],
+                self._board_axis_rows[name],
+                self._board_quaternions[name],
+                self._board_offsets[name],
+            )
+            for name in self.boards
         }
         self.dictionary_name = str(dictionary).upper()
         self.detection_width = max(0, int(detection_width))
@@ -1127,9 +1165,6 @@ class BoardTracker:
         scalar Python removes duplicate transforms and the NumPy call overhead
         that dominated the per-frame overlay profile.
         """
-        outline = np.zeros((4, 2), dtype=np.float64)
-        triads: list[Optional[list[tuple[int, int]]]] = [None] * len(axis_poses)
-        extras: list[Optional[tuple[int, int]]] = [None] * len(extra_points)
         try:
             projection_model = self.model if model is None else model
             if not projection_model.has_distortion:
@@ -1140,6 +1175,16 @@ class BoardTracker:
                     extra_points,
                     projection_model,
                 )
+        except Exception:
+            return (
+                np.zeros((4, 2), dtype=np.float64),
+                [None] * len(axis_poses),
+                [None] * len(extra_points),
+            )
+        outline = np.zeros((4, 2), dtype=np.float64)
+        triads: list[Optional[list[tuple[int, int]]]] = [None] * len(axis_poses)
+        extras: list[Optional[tuple[int, int]]] = [None] * len(extra_points)
+        try:
             axis_rows = self._board_axis_rows[board.name]
             outer_rows = self._board_outer_rows[board.name]
             board_quaternion = self._board_quaternions[board.name]
@@ -1182,23 +1227,9 @@ class BoardTracker:
 
             projection_model = self.model if model is None else model
             distortion = projection_model.has_distortion
-            cam = self.camera_position
-            cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
-            matrix = self._camera_inv_matrix
-            m00, m01, m02 = (
-                float(matrix[0, 0]),
-                float(matrix[0, 1]),
-                float(matrix[0, 2]),
-            )
-            m10, m11, m12 = (
-                float(matrix[1, 0]),
-                float(matrix[1, 1]),
-                float(matrix[1, 2]),
-            )
-            m20, m21, m22 = (
-                float(matrix[2, 0]),
-                float(matrix[2, 1]),
-                float(matrix[2, 2]),
+            cam_x, cam_y, cam_z = self._camera_position_scalar
+            m00, m01, m02, m10, m11, m12, m20, m21, m22 = (
+                self._camera_inv_scalar
             )
             fx = float(projection_model.fx)
             fy = float(projection_model.fy)
@@ -1311,34 +1342,18 @@ class BoardTracker:
         projected output directly.
         """
         try:
-            axis_rows = self._board_axis_rows[board.name]
-            outer_rows = self._board_outer_rows[board.name]
-            board_quaternion = self._board_quaternions[board.name]
-            board_offset = self._board_offsets[board.name]
-            cam = self.camera_position
-            cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
-            matrix = self._camera_inv_matrix
-            m00 = float(matrix[0, 0])
-            m01 = float(matrix[0, 1])
-            m02 = float(matrix[0, 2])
-            m10 = float(matrix[1, 0])
-            m11 = float(matrix[1, 1])
-            m12 = float(matrix[1, 2])
-            m20 = float(matrix[2, 0])
-            m21 = float(matrix[2, 1])
-            m22 = float(matrix[2, 2])
+            outer_rows, axis_rows, board_quaternion, board_offset = (
+                self._board_debug_geometry[board.name]
+            )
+            cam_x, cam_y, cam_z = self._camera_position_scalar
+            m00, m01, m02, m10, m11, m12, m20, m21, m22 = (
+                self._camera_inv_scalar
+            )
             fx = float(projection_model.fx)
             fy = float(projection_model.fy)
             cx = float(projection_model.cx)
             cy = float(projection_model.cy)
             isfinite = math.isfinite
-
-            def failed():
-                return (
-                    np.zeros((4, 2), dtype=np.float64),
-                    [None] * len(axis_poses),
-                    [None] * len(extra_points),
-                )
 
             position, rotation = outline_pose
             rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
@@ -1369,12 +1384,16 @@ class BoardTracker:
                 oyp = vx * m10 + vy * m11 + vz * m12
                 ozp = vx * m20 + vy * m21 + vz * m22
                 if ozp <= 1e-4:
-                    return failed()
+                    return _debug_projection_failure(
+                        len(axis_poses), len(extra_points)
+                    )
                 inverse_depth = 1.0 / ozp
                 u = fx * oxp * inverse_depth + cx
                 v = fy * oyp * inverse_depth + cy
                 if not (isfinite(u) and isfinite(v)):
-                    return failed()
+                    return _debug_projection_failure(
+                        len(axis_poses), len(extra_points)
+                    )
                 outline[row, 0] = u
                 outline[row, 1] = v
 
@@ -1408,12 +1427,16 @@ class BoardTracker:
                     oyp = vx * m10 + vy * m11 + vz * m12
                     ozp = vx * m20 + vy * m21 + vz * m22
                     if ozp <= 1e-4:
-                        return failed()
+                        return _debug_projection_failure(
+                            len(axis_poses), len(extra_points)
+                        )
                     inverse_depth = 1.0 / ozp
                     u = fx * oxp * inverse_depth + cx
                     v = fy * oyp * inverse_depth + cy
                     if not (isfinite(u) and isfinite(v)):
-                        return failed()
+                        return _debug_projection_failure(
+                            len(axis_poses), len(extra_points)
+                        )
                     quad.append((int(round(u)), int(round(v))))
                 triads.append(quad)
 
@@ -1432,12 +1455,16 @@ class BoardTracker:
                 oyp = vx * m10 + vy * m11 + vz * m12
                 ozp = vx * m20 + vy * m21 + vz * m22
                 if ozp <= 1e-4:
-                    return failed()
+                    return _debug_projection_failure(
+                        len(axis_poses), len(extra_points)
+                    )
                 inverse_depth = 1.0 / ozp
                 u = fx * oxp * inverse_depth + cx
                 v = fy * oyp * inverse_depth + cy
                 if not (isfinite(u) and isfinite(v)):
-                    return failed()
+                    return _debug_projection_failure(
+                        len(axis_poses), len(extra_points)
+                    )
                 projected_extras.append((int(round(u)), int(round(v))))
             return outline, triads, projected_extras
         except Exception:
@@ -1612,23 +1639,18 @@ class BoardTracker:
             if detection.corners.size:
                 flat = np.asarray(detection.corners, dtype=np.int32).reshape(-1, 2)
                 marker_ids = tuple(detection.marker_ids)
-                quads: list[tuple[Optional[int], np.ndarray]]
                 if marker_ids and flat.shape[0] == 4 * len(marker_ids):
-                    quads = [
-                        (int(marker_id), flat[index * 4 : index * 4 + 4])
-                        for index, marker_id in enumerate(marker_ids)
-                    ]
+                    for index, marker_id in enumerate(marker_ids):
+                        shaped = flat[index * 4 : index * 4 + 4].reshape(4, 1, 2)
+                        if int(marker_id) in outlier_ids:
+                            corner_outliers.append(shaped)
+                        else:
+                            corner_inliers.append(shaped)
                 else:
-                    quads = [
-                        (None, flat[start : start + 4])
-                        for start in range(0, len(flat) - 3, 4)
-                    ]
-                for quad_id, quad in quads:
-                    shaped = quad.reshape(4, 1, 2)
-                    if quad_id is not None and quad_id in outlier_ids:
-                        corner_outliers.append(shaped)
-                    else:
-                        corner_inliers.append(shaped)
+                    for start in range(0, len(flat) - 3, 4):
+                        corner_inliers.append(
+                            flat[start : start + 4].reshape(4, 1, 2)
+                        )
         if corner_inliers:
             cv2.polylines(
                 frame_bgr, corner_inliers, True, CORNER_INLIER_COLOR, medium
@@ -2177,6 +2199,7 @@ class BoardTracker:
             line_height=line_height,
             text_height=text_height,
             line_width=max(2, style.px(2)),
+            cache_key=cache_key,
         )
         if len(self._legend_layout_cache) >= 8:
             self._legend_layout_cache.clear()
@@ -2275,7 +2298,11 @@ class BoardTracker:
                 # per resolution and prediction horizon.  Reuse the immutable
                 # recorded ops on later frames instead of re-measuring and
                 # re-creating seven ops at 30 Hz.
-                key = self._legend_cache_key(cv2, style, prediction_ms)
+                key = (
+                    legend.cache_key
+                    if legend is not None
+                    else self._legend_cache_key(cv2, style, prediction_ms)
+                )
                 recorded = self._legend_recording_cache.get(key)
                 if recorded is None:
                     legend_scene = OverlayScene(
@@ -2509,13 +2536,10 @@ class BoardTracker:
             if projection_model.has_distortion:
                 array = np.asarray(points, dtype=np.float64).reshape(-1, 3)
                 return self._project_play_points(array, projection_model)
-            cam = self.camera_position
-            cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
-            matrix = self._camera_inv_matrix
-            m0, m1, m2 = matrix[0], matrix[1], matrix[2]
-            m00, m01, m02 = float(m0[0]), float(m0[1]), float(m0[2])
-            m10, m11, m12 = float(m1[0]), float(m1[1]), float(m1[2])
-            m20, m21, m22 = float(m2[0]), float(m2[1]), float(m2[2])
+            cam_x, cam_y, cam_z = self._camera_position_scalar
+            m00, m01, m02, m10, m11, m12, m20, m21, m22 = (
+                self._camera_inv_scalar
+            )
             fx = float(projection_model.fx)
             fy = float(projection_model.fy)
             cx = float(projection_model.cx)
@@ -2551,13 +2575,10 @@ class BoardTracker:
                 # matmul/broadcast overhead on every board, which dominated the
                 # draw profile at 30 Hz.  Larger or distorted projections use
                 # the vectorised path below.
-                cam = self.camera_position
-                cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
-                matrix = self._camera_inv_matrix
-                m0, m1, m2 = matrix[0], matrix[1], matrix[2]
-                m00, m01, m02 = float(m0[0]), float(m0[1]), float(m0[2])
-                m10, m11, m12 = float(m1[0]), float(m1[1]), float(m1[2])
-                m20, m21, m22 = float(m2[0]), float(m2[1]), float(m2[2])
+                cam_x, cam_y, cam_z = self._camera_position_scalar
+                m00, m01, m02, m10, m11, m12, m20, m21, m22 = (
+                    self._camera_inv_scalar
+                )
                 fx = float(projection_model.fx)
                 fy = float(projection_model.fy)
                 cx = float(projection_model.cx)

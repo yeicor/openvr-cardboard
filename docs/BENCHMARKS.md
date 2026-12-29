@@ -1080,6 +1080,35 @@ against drawing each op individually in mirrored and unmirrored scenes. Other
 new tests cover legend cache reuse, the direct `TextOp` path, precomputed
 label metrics and pinhole debug projection parity.
 
+A further overlay hot-path pass removes per-frame allocations and repeated
+lookups without changing recorded primitives or rendered pixels. Marker drawing
+returns the pinhole debug projection directly before allocating zeroed fallback
+buffers, uses a shared failure helper instead of defining a closure per board,
+caches scalar camera and board geometry tuples, partitions corner quads in one
+pass and reuses the legend layout cache key for recorded legend ops. `SceneCv2`
+fast-paths NumPy polyline arrays, scalar point conversion and text recording,
+`LabelLayout.place_block` avoids generator-based extent calculations, and the
+native painter uses the pixel-identical `QLineF` single-line overload, a combined
+font/ascent cache and direct coordinate unpacking for four-point closed
+polylines. Six interleaved paired marker runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Placing five mixed label blocks per frame (median) | 108.5 µs | **101.6 µs** |
+| Marker annotation draw, three boards plus driver previews (median) | 347.5 µs | **316.0 µs** |
+| Full preview worker render including scaling and bake (median, context) | 2.270 ms | **2.208 ms** |
+
+Marker annotation drawing is about 9% faster, label placement about 6% faster
+and the full preview worker render about 3% faster. An eight-pair focused
+painter probe on the representative 57-op scene at 1120×630 lowered overlay
+repaint from 860.6 µs to 850.3 µs (~1% faster). Recorded vector primitives for a
+representative synthetic frame are byte-identical to the previous commit, and
+rendered pixels match for mirrored, unmirrored, scaled and fractional-origin
+scenes. New tests compare `QLineF` strokes against the previous `QPointF`
+overload pixel-for-pixel, cover mirrored closed thick polylines, and verify
+NumPy polyline recording, outlier corner grouping, legend cache-key reuse and
+failed debug projection.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

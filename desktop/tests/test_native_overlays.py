@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 
@@ -47,9 +48,12 @@ from openvrcardboard.types import Pose  # noqa: E402
 from openvrcardboard.ui.components import PreviewWidget  # noqa: E402
 from openvrcardboard.ui.home_page import HomePage, _numpy_to_qimage  # noqa: E402
 from openvrcardboard.ui.overlay_painter import (  # noqa: E402
+    ARROW_ANGLE_RAD,
     FONT_FAMILY,
     FONT_PIXELS_PER_SCALE,
+    _flat_pen,
     _font,
+    _pen,
     _qcolor,
     paint_overlay_scene,
 )
@@ -324,6 +328,146 @@ def test_native_thick_polyline_batching_matches_individual_shapes(app):
             )
         painter.end()
         assert np.array_equal(_image_pixels(rendered), _image_pixels(reference))
+
+
+def test_native_qlinef_strokes_match_qpointf_reference(app):
+    def reference_image(scene: OverlayScene, width: int, height: int, target: QRectF):
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(QColor(0, 0, 0))
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        left, top = float(target.left()), float(target.top())
+        sx = float(target.width()) / scene.width
+        sy = float(target.height()) / scene.height
+        scale = (sx + sy) * 0.5
+        flip = scene.width - 1.0 if scene.mirrored else 0.0
+        for op in scene.ops:
+            if isinstance(op, LineOp):
+                width_px = max(1.0, float(op.thickness) * scale)
+                painter.setPen(_pen(op.color, width_px))
+                if scene.mirrored:
+                    x1 = left + (flip - op.start[0]) * sx
+                    x2 = left + (flip - op.end[0]) * sx
+                else:
+                    x1 = left + op.start[0] * sx
+                    x2 = left + op.end[0] * sx
+                start = QPointF(x1, top + op.start[1] * sy)
+                end = QPointF(x2, top + op.end[1] * sy)
+                painter.drawLine(start, end)
+                if op.arrow:
+                    dx = end.x() - start.x()
+                    dy = end.y() - start.y()
+                    length = math.hypot(dx, dy)
+                    if length >= 0.5:
+                        tip = max(
+                            2.0,
+                            length * max(0.01, min(1.0, float(op.tip_length))),
+                        )
+                        angle = math.atan2(dy, dx)
+                        for offset in (ARROW_ANGLE_RAD, -ARROW_ANGLE_RAD):
+                            painter.drawLine(
+                                end,
+                                QPointF(
+                                    end.x() - tip * math.cos(angle + offset),
+                                    end.y() - tip * math.sin(angle + offset),
+                                ),
+                            )
+            elif isinstance(op, PolylineOp):
+                width_px = max(1.0, float(op.thickness) * scale)
+                painter.setPen(_flat_pen(op.color, width_px))
+                if scene.mirrored:
+                    points = [
+                        QPointF(left + (flip - x) * sx, top + y * sy)
+                        for x, y in op.points
+                    ]
+                else:
+                    points = [
+                        QPointF(left + x * sx, top + y * sy)
+                        for x, y in op.points
+                    ]
+                count = len(points)
+                if op.closed:
+                    for index in range(count - 1):
+                        painter.drawLine(points[index], points[index + 1])
+                    painter.drawLine(points[count - 1], points[0])
+                    join_points = points
+                else:
+                    for index in range(count - 1):
+                        painter.drawLine(points[index], points[index + 1])
+                    join_points = points[1:-1]
+                    for anchor, neighbor in (
+                        (points[0], points[1]),
+                        (points[-1], points[-2]),
+                    ):
+                        dx = anchor.x() - neighbor.x()
+                        dy = anchor.y() - neighbor.y()
+                        length = math.hypot(dx, dy)
+                        if length > 0.0:
+                            painter.drawLine(
+                                anchor,
+                                QPointF(
+                                    anchor.x()
+                                    + dx / length * width_px * 0.5,
+                                    anchor.y()
+                                    + dy / length * width_px * 0.5,
+                                ),
+                            )
+                if join_points:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(_qcolor(op.color))
+                    radius = width_px * 0.5
+                    for point in join_points:
+                        painter.drawEllipse(point, radius, radius)
+        painter.end()
+        return image
+
+    scenes = [
+        (OverlayScene(80, 60, False, [LineOp((10.25, 12.5), (63.75, 28.25), (255, 0, 0), 2)])),
+        (
+            OverlayScene(
+                80,
+                60,
+                True,
+                [LineOp((10.25, 12.5), (63.75, 28.25), (0, 255, 0), 3, True, 0.25)],
+            )
+        ),
+        (
+            OverlayScene(
+                80,
+                60,
+                False,
+                [PolylineOp(((10.5, 10.25), (60.25, 14.5), (55.75, 45.5), (8.25, 40.75)), (0, 0, 255), 3, True)],
+            )
+        ),
+        (
+            OverlayScene(
+                80,
+                60,
+                True,
+                [PolylineOp(((12.25, 15.5), (62.75, 19.25), (52.5, 48.75)), (255, 255, 0), 4, False)],
+            )
+        ),
+        (
+            OverlayScene(
+                80,
+                60,
+                True,
+                [PolylineOp(((14.75, 12.5), (66.25, 18.25), (58.5, 49.5), (10.25, 41.75)), (0, 255, 255), 3, True)],
+            )
+        ),
+    ]
+    target = QRectF(3.25, 2.75, 315.5, 235.25)
+    for scene in scenes:
+        rendered = QImage(321, 241, QImage.Format.Format_RGB32)
+        rendered.fill(QColor(0, 0, 0))
+        painter = QPainter(rendered)
+        paint_overlay_scene(painter, scene, target)
+        painter.end()
+        expected = reference_image(scene, 321, 241, target)
+        assert np.array_equal(_image_pixels(rendered), _image_pixels(expected))
 
 
 def test_native_text_stays_upright_when_preview_is_mirrored(app):

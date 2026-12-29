@@ -18,6 +18,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+import numpy as np
+
 BASE_SHORT_SIDE = 720.0
 MIN_OVERLAY_SCALE = 1.0
 MAX_OVERLAY_SCALE = 3.0
@@ -149,14 +151,13 @@ def put_text(
     """
     if style is None:
         style = OverlayStyle.for_frame(frame)
-    font = getattr(cv2, "FONT_HERSHEY_SIMPLEX", 0)
-    line_type = getattr(cv2, "LINE_AA", 16)
     x, y = float(origin[0]), float(origin[1])
     if size is None:
         width, height, baseline = text_size(cv2, text, font_scale, thickness)
     else:
         width, height, baseline = size
-    margin = max(1, style.px(1))
+    # OverlayStyle.px always enforces a minimum of one pixel.
+    margin = style.px(1)
     max_x = max(margin, style.width - width - margin)
     min_y = min(style.height - margin, height + margin)
     max_y = max(min_y, style.height - baseline - margin)
@@ -165,10 +166,13 @@ def put_text(
     ix, iy = int(round(x)), int(round(y))
     if isinstance(cv2, SceneCv2):
         # Recording only needs the already measured width; skip a second
-        # text_size lookup and the generic putText compatibility call.
+        # text_size lookup, the OpenCV font/line-type lookups and the generic
+        # putText compatibility call.
+        if type(text) is not str:
+            text = str(text)
         cv2.scene.ops.append(
             TextOp(
-                str(text),
+                text,
                 (float(ix), float(iy)),
                 float(font_scale),
                 _color(color),
@@ -177,6 +181,8 @@ def put_text(
             )
         )
         return ix, iy
+    font = getattr(cv2, "FONT_HERSHEY_SIMPLEX", 0)
+    line_type = getattr(cv2, "LINE_AA", 16)
     cv2.putText(
         frame,
         text,
@@ -335,13 +341,22 @@ class LabelLayout:
                 text_size(cv2, line.text, line.font_scale, line.thickness)
                 for line in lines
             ]
-        box_width = max(size[0] for size in sizes)
-        box_top = min(
-            line.dy - size[1] for line, size in zip(lines, sizes)
-        )
-        box_bottom = max(
-            line.dy + size[2] for line, size in zip(lines, sizes)
-        )
+        first_line = lines[0]
+        first_width, first_height, first_baseline = sizes[0]
+        box_width = first_width
+        box_top = first_line.dy - first_height
+        box_bottom = first_line.dy + first_baseline
+        for index in range(1, len(lines)):
+            line = lines[index]
+            width_value, height_value, baseline_value = sizes[index]
+            if width_value > box_width:
+                box_width = width_value
+            top_value = line.dy - height_value
+            if top_value < box_top:
+                box_top = top_value
+            bottom_value = line.dy + baseline_value
+            if bottom_value > box_bottom:
+                box_bottom = bottom_value
         box_height = max(1.0, float(box_bottom - box_top))
 
         state = self._states.get(key)
@@ -779,6 +794,14 @@ def _color(value) -> tuple[int, int, int]:
 
 
 def _polyline_points(group) -> tuple[tuple[float, float], ...]:
+    if isinstance(group, np.ndarray):
+        # Tracker overlays hand corner quads here as small NumPy arrays; the
+        # generic nested-sequence walk below spent a measurable share of the
+        # marker recording path on hasattr checks and list conversion.  A list
+        # comprehension plus unpaired tuple unpacking avoids the generator
+        # frame and indexed row lookups for each four-point corner quad.
+        rows = group.reshape(-1, 2).tolist()
+        return tuple([(float(x), float(y)) for x, y in rows])
     if hasattr(group, "reshape"):
         reshaped = group.reshape(-1, 2)
         if hasattr(reshaped, "tolist"):
@@ -863,8 +886,8 @@ class SceneCv2:
         del image, line_type, shift
         self.scene.ops.append(
             LineOp(
-                _point(pt1),
-                _point(pt2),
+                (float(pt1[0]), float(pt1[1])),
+                (float(pt2[0]), float(pt2[1])),
                 _color(color),
                 int(thickness),
             )
@@ -884,8 +907,8 @@ class SceneCv2:
         del image, line_type, shift
         self.scene.ops.append(
             LineOp(
-                _point(pt1),
-                _point(pt2),
+                (float(pt1[0]), float(pt1[1])),
+                (float(pt2[0]), float(pt2[1])),
                 _color(color),
                 int(thickness),
                 arrow=True,
@@ -906,7 +929,7 @@ class SceneCv2:
         del image, line_type, shift
         self.scene.ops.append(
             CircleOp(
-                _point(center),
+                (float(center[0]), float(center[1])),
                 float(radius),
                 _color(color),
                 int(thickness),
@@ -926,8 +949,8 @@ class SceneCv2:
         del image, line_type, shift
         self.scene.ops.append(
             RectOp(
-                _point(pt1),
-                _point(pt2),
+                (float(pt1[0]), float(pt1[1])),
+                (float(pt2[0]), float(pt2[1])),
                 _color(color),
                 int(thickness),
             )
@@ -947,17 +970,13 @@ class SceneCv2:
         if not isinstance(pts, (list, tuple)):
             pts = [pts]
         color_value = _color(color)
+        stroke = int(thickness)
+        closed = bool(isClosed)
+        ops = self.scene.ops
         for group in pts:
             points = _polyline_points(group)
             if len(points) >= 2:
-                self.scene.ops.append(
-                    PolylineOp(
-                        points,
-                        color_value,
-                        int(thickness),
-                        bool(isClosed),
-                    )
-                )
+                ops.append(PolylineOp(points, color_value, stroke, closed))
 
     def putText(  # noqa: N802 - OpenCV API name
         self,
@@ -972,15 +991,16 @@ class SceneCv2:
         bottom_left_origin: bool = False,
     ) -> None:
         del image, line_type, bottom_left_origin
+        text_value = str(text)
         scale = float(font_scale)
         stroke = int(thickness)
         width, _height, _baseline = text_size(
-            self, str(text), scale, stroke
+            self, text_value, scale, stroke
         )
         self.scene.ops.append(
             TextOp(
-                str(text),
-                _point(org),
+                text_value,
+                (float(org[0]), float(org[1])),
                 scale,
                 _color(color),
                 stroke,

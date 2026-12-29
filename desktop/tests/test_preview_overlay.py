@@ -20,6 +20,7 @@ from openvrcardboard.fusion import ComposedFrame, DriverPosePreview
 from openvrcardboard.markers import (
     BOARD_OUTLINE_COLOR,
     CORNER_INLIER_COLOR,
+    CORNER_OUTLIER_COLOR,
     DRIVER_AXIS_COLOR,
     DRIVER_LOST_COLOR,
     DRIVER_STALE_COLOR,
@@ -44,6 +45,7 @@ from openvrcardboard.overlay import (
     MirroredTextCv2,
     OverlayScene,
     OverlayStyle,
+    PolylineOp,
     SceneCv2,
     overlay_scale,
     put_text,
@@ -512,6 +514,94 @@ def test_scene_legend_recording_cache_reuses_ops_per_style_and_horizon():
         for op in other_scene.ops
         if hasattr(op, "text")
     )
+
+
+def test_scene_cv2_records_numpy_polyline_groups_as_float_pairs():
+    corners = np.array(
+        [[[1, 2]], [[3, 4]], [[5, 6]], [[7, 8]]], dtype=np.int32
+    )
+    floats = np.array(
+        [[[10.5, 20.25]], [[30.5, 40.25]], [[50.5, 60.25]], [[70.5, 80.25]]],
+        dtype=np.float64,
+    )
+    groups = [corners, floats]
+    scene = OverlayScene(100, 100)
+    SceneCv2(scene).polylines(None, groups, True, (1, 2, 3), 2)
+    reference_scene = OverlayScene(100, 100)
+    nested = [corners.tolist(), floats.tolist()]
+    SceneCv2(reference_scene).polylines(None, nested, True, (1, 2, 3), 2)
+    assert scene.ops == reference_scene.ops
+    assert scene.ops == [
+        PolylineOp(
+            ((1.0, 2.0), (3.0, 4.0), (5.0, 6.0), (7.0, 8.0)),
+            (1, 2, 3),
+            2,
+            True,
+        ),
+        PolylineOp(
+            ((10.5, 20.25), (30.5, 40.25), (50.5, 60.25), (70.5, 80.25)),
+            (1, 2, 3),
+            2,
+            True,
+        ),
+    ]
+
+
+def test_draw_legend_uses_layout_cache_key_when_supplied(monkeypatch):
+    _scene, tracker, _boards, _config, _marker_devices = _setup()
+    style = OverlayStyle(1.0, 1280, 720)
+    legend = tracker._legend_layout(cv2, style, 35.0)
+
+    def fail_recompute(*_args, **_kwargs):
+        raise AssertionError("legend cache key was recomputed")
+
+    monkeypatch.setattr(tracker, "_legend_cache_key", fail_recompute)
+    first = OverlayScene(1280, 720)
+    tracker._draw_legend(
+        SceneCv2(first, cv2), None, 35.0, style=style, legend=legend
+    )
+    second = OverlayScene(1280, 720)
+    tracker._draw_legend(
+        SceneCv2(second, cv2), None, 35.0, style=style, legend=legend
+    )
+    assert first.ops
+    assert first.ops == second.ops
+
+
+def test_scene_draw_groups_outlier_corner_quads_separately():
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    hmd = detections[int(DeviceId.HMD)]
+    outlier_id = hmd.marker_ids[1]
+    hmd.outlier_ids = (outlier_id,)
+    expected_outlier = tuple(
+        (float(x), float(y))
+        for x, y in hmd.corners.astype(np.int32).reshape(-1, 2)[4:8]
+    )
+    overlay = OverlayScene(1280, 720)
+    tracker.draw(
+        frame,
+        detections,
+        now=0.0,
+        marker_devices=marker_devices,
+        cv2_module=SceneCv2(overlay, cv2),
+    )
+    outlier_ops = [
+        op
+        for op in overlay.ops
+        if isinstance(op, PolylineOp) and op.color == CORNER_OUTLIER_COLOR
+    ]
+    assert len(outlier_ops) == 1
+    assert outlier_ops[0].closed is True
+    assert outlier_ops[0].points == expected_outlier
+    inlier_ops = [
+        op
+        for op in overlay.ops
+        if isinstance(op, PolylineOp) and op.color == CORNER_INLIER_COLOR
+    ]
+    assert inlier_ops
+    assert all(len(op.points) == 4 for op in inlier_ops)
 
 
 def test_put_text_scene_fast_path_matches_scene_cv2_put_text():
@@ -1295,6 +1385,31 @@ def test_project_board_debug_pinhole_matches_numpy_reference():
             int(round(float(expected_extra[0, 1]))),
         ),
     ]
+
+
+def test_project_board_debug_failure_returns_empty_arrays():
+    scene, tracker, _boards, _config, _marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = sorted(
+        tracker.detect(frame, timestamp=0.0).values(), key=lambda d: d.marker_id
+    )
+    board = tracker.boards[detections[0].board]
+    model = CameraModel(1280, 720, 900.0, 910.0, 640.0, 360.0)
+    behind = tracker.camera_position + tracker._camera_inv_matrix.T @ np.array(
+        [0.0, 0.0, -10.0]
+    )
+    rotation = normalize(np.asarray(detections[0].raw_rotation))
+    outline, triads, extras = tracker._project_board_debug(
+        board,
+        (behind, rotation),
+        [(behind, rotation), (behind, rotation)],
+        [None, np.asarray(behind, dtype=np.float64)],
+        model,
+    )
+    assert outline.shape == (4, 2)
+    assert not outline.any()
+    assert triads == [None, None]
+    assert extras == [None, None]
 
 
 def test_pose_axis_projection_matches_numpy_reference():

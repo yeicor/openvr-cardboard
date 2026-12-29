@@ -7,6 +7,23 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Overlay recording and painting now skip per-frame allocations and repeated
+  lookups while keeping recorded primitives and rendered pixels identical.
+  Marker drawing returns the pinhole debug projection before allocating fallback
+  buffers, uses a shared failure helper, caches scalar camera and board geometry
+  tuples, partitions corner quads directly and reuses the legend layout cache
+  key when recording legend ops. `SceneCv2` fast-paths NumPy polyline arrays,
+  scalar point conversion and text recording, and `LabelLayout.place_block`
+  avoids generator-based extent calculations. The native painter uses the
+  pixel-identical `QLineF` single-line overload, caches font ascent with the
+  font and unpacks four-point closed polylines directly. Six interleaved paired
+  marker runs lowered annotation drawing from 347.5 µs to 316.0 µs (~9% faster),
+  label placement from 108.5 µs to 101.6 µs (~6% faster), and the full preview
+  worker render from 2.270 ms to 2.208 ms (~3% faster); an eight-pair focused
+  painter probe lowered overlay repaint from 860.6 µs to 850.3 µs (~1% faster).
+  Recorded vector scenes remain byte-identical and new tests cover `QLineF`
+  pixel parity, mirrored closed thick polylines, NumPy polyline recording,
+  outlier corner grouping, legend cache-key reuse and failed debug projection.
 - Further overlay hot-path work keeps recorded geometry and rendered pixels
   intact while removing per-frame bookkeeping and Qt draw-call overhead. Marker
   drawing now inlines the common pinhole projection, uses scalar quaternion

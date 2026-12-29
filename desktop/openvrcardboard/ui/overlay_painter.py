@@ -90,8 +90,9 @@ def _font(pixel_size: int, family: str) -> QFont:
 
 
 @lru_cache(maxsize=64)
-def _font_ascent(pixel_size: int, family: str) -> float:
-    return float(QFontMetricsF(_font(pixel_size, family)).ascent())
+def _font_with_ascent(pixel_size: int, family: str) -> tuple[QFont, float]:
+    font = _font(pixel_size, family)
+    return font, float(QFontMetricsF(font).ascent())
 
 
 _TEXT_CACHE = threading.local()
@@ -390,24 +391,27 @@ def _paint_line(
     else:
         start_x = left + op.start[0] * sx
         end_x = left + op.end[0] * sx
-    start = QPointF(start_x, top + op.start[1] * sy)
-    end = QPointF(end_x, top + op.end[1] * sy)
-    painter.drawLine(start, end)
+    start_y = top + op.start[1] * sy
+    end_y = top + op.end[1] * sy
+    painter.drawLine(QLineF(start_x, start_y, end_x, end_y))
     if not op.arrow:
         return
-    dx = end.x() - start.x()
-    dy = end.y() - start.y()
+    dx = end_x - start_x
+    dy = end_y - start_y
     length = math.hypot(dx, dy)
     if length < 0.5:
         return
     tip = max(2.0, length * max(0.01, min(1.0, float(op.tip_length))))
     angle = math.atan2(dy, dx)
     for offset in (ARROW_ANGLE_RAD, -ARROW_ANGLE_RAD):
-        barb = QPointF(
-            end.x() - tip * math.cos(angle + offset),
-            end.y() - tip * math.sin(angle + offset),
+        painter.drawLine(
+            QLineF(
+                end_x,
+                end_y,
+                end_x - tip * math.cos(angle + offset),
+                end_y - tip * math.sin(angle + offset),
+            )
         )
-        painter.drawLine(end, barb)
 
 
 def _paint_thick_polylines(
@@ -439,32 +443,35 @@ def _paint_thick_polylines(
     half_width = width * 0.5
     for index in range(start, end):
         op = ops[index]
+        points_tuple = op.points
+        if op.closed and len(points_tuple) == 4:
+            (x0, y0), (x1, y1), (x2, y2), (x3, y3) = points_tuple
+            if mirrored:
+                p0 = QPointF(left + (flip - x0) * sx, top + y0 * sy)
+                p1 = QPointF(left + (flip - x1) * sx, top + y1 * sy)
+                p2 = QPointF(left + (flip - x2) * sx, top + y2 * sy)
+                p3 = QPointF(left + (flip - x3) * sx, top + y3 * sy)
+            else:
+                p0 = QPointF(left + x0 * sx, top + y0 * sy)
+                p1 = QPointF(left + x1 * sx, top + y1 * sy)
+                p2 = QPointF(left + x2 * sx, top + y2 * sy)
+                p3 = QPointF(left + x3 * sx, top + y3 * sy)
+            # Order matches the generic closed-polyline path: segment pairs
+            # first, then the four join discs.
+            line_points.extend((p0, p1, p1, p2, p2, p3, p3, p0))
+            join_points.extend((p0, p1, p2, p3))
+            continue
         if mirrored:
             points = [
-                QPointF(left + (flip - point[0]) * sx, top + point[1] * sy)
-                for point in op.points
+                QPointF(left + (flip - x) * sx, top + y * sy)
+                for x, y in points_tuple
             ]
         else:
             points = [
-                QPointF(left + point[0] * sx, top + point[1] * sy)
-                for point in op.points
+                QPointF(left + x * sx, top + y * sy)
+                for x, y in points_tuple
             ]
         count = len(points)
-        if op.closed and count == 4:
-            line_points.extend(
-                (
-                    points[0],
-                    points[1],
-                    points[1],
-                    points[2],
-                    points[2],
-                    points[3],
-                    points[3],
-                    points[0],
-                )
-            )
-            join_points.extend(points)
-            continue
         for point_index in range(count - 1):
             append_line(points[point_index])
             append_line(points[point_index + 1])
@@ -499,8 +506,9 @@ def _paint_thick_polylines(
         painter.setBrush(brush)
         state.brush = brush
     radius = width * 0.5
+    draw_ellipse = painter.drawEllipse
     for point in join_points:
-        painter.drawEllipse(point, radius, radius)
+        draw_ellipse(point, radius, radius)
 
 
 def _paint_polyline(
@@ -521,13 +529,13 @@ def _paint_polyline(
     if mirrored:
         flip = source_width - 1.0
         points = [
-            QPointF(left + (flip - point[0]) * sx, top + point[1] * sy)
-            for point in op.points
+            QPointF(left + (flip - x) * sx, top + y * sy)
+            for x, y in op.points
         ]
     else:
         points = [
-            QPointF(left + point[0] * sx, top + point[1] * sy)
-            for point in op.points
+            QPointF(left + x * sx, top + y * sy)
+            for x, y in op.points
         ]
     if width <= 1.0:
         # Up to one pixel wide, Qt's native polyline/polygon path already uses
@@ -559,14 +567,15 @@ def _paint_polyline(
         painter.setBrush(_NO_BRUSH)
         state.brush = _NO_BRUSH
     count = len(points)
+    draw_line = painter.drawLine
     if op.closed:
         for index in range(count - 1):
-            painter.drawLine(points[index], points[index + 1])
-        painter.drawLine(points[count - 1], points[0])
+            draw_line(QLineF(points[index], points[index + 1]))
+        draw_line(QLineF(points[count - 1], points[0]))
         join_points = points
     else:
         for index in range(count - 1):
-            painter.drawLine(points[index], points[index + 1])
+            draw_line(QLineF(points[index], points[index + 1]))
         join_points = points[1:-1]
         half_width = width * 0.5
         for anchor, neighbor in ((points[0], points[1]), (points[-1], points[-2])):
@@ -574,11 +583,14 @@ def _paint_polyline(
             dy = anchor.y() - neighbor.y()
             length = math.hypot(dx, dy)
             if length > 0.0:
-                extension = QPointF(
-                    anchor.x() + dx / length * half_width,
-                    anchor.y() + dy / length * half_width,
+                draw_line(
+                    QLineF(
+                        anchor.x(),
+                        anchor.y(),
+                        anchor.x() + dx / length * half_width,
+                        anchor.y() + dy / length * half_width,
+                    )
                 )
-                painter.drawLine(anchor, extension)
     if not join_points:
         return
     painter.setPen(_NO_PEN)
@@ -588,8 +600,9 @@ def _paint_polyline(
         painter.setBrush(brush)
         state.brush = brush
     radius = width * 0.5
+    draw_ellipse = painter.drawEllipse
     for point in join_points:
-        painter.drawEllipse(point, radius, radius)
+        draw_ellipse(point, radius, radius)
 
 
 def _paint_circle(
@@ -689,7 +702,7 @@ def _paint_text(
     font_family: str,
 ) -> None:
     pixel_size = max(1, int(round(float(op.font_scale) * FONT_PIXELS_PER_SCALE * sy)))
-    font = _font(pixel_size, font_family)
+    font, ascent = _font_with_ascent(pixel_size, font_family)
     if state.font is not font:
         painter.setFont(font)
         state.font = font
@@ -704,11 +717,7 @@ def _paint_text(
     x = left + source_x * sx
     # QPainter.drawText treats the given point as the baseline, while
     # QStaticText is positioned by its top-left corner.
-    y = (
-        top
-        + float(op.origin[1]) * sy
-        - _font_ascent(pixel_size, font_family)
-    )
+    y = top + float(op.origin[1]) * sy - ascent
     painter.drawStaticText(
         QPointF(x, y),
         _static_text(op.text, pixel_size, font_family),
