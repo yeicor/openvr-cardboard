@@ -7,6 +7,33 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Fusion composition and phone estimator hot paths now avoid scalar helper
+  dispatch, temporary allocations and redundant copies while preserving
+  bit-exact outputs and isolation. `_finite_quaternion_components` reads
+  float64 arrays with one `tolist()` while keeping the same NumPy dot
+  reduction; `_quat_slerp_components` and `_quat_yaw_only_components` inline
+  normalization; `align_to_marker_orientation` inlines scalar
+  multiply/normalize/yaw math and reuses writable, non-aliased internal state
+  buffers while returning fresh output arrays; `PhonePoseEstimator.update`
+  computes the body-angular-velocity norm with the same NumPy dot reduction
+  without the `np.linalg.norm` dispatcher; `_predict`/`_build_pose` inline
+  scalar normalization and construct poses positionally. `Pose.copy` and
+  `PhoneSample.copy` inline their dtype/layout-preserving `copy(order="K")`
+  paths with positional constructors and preserved field-validation order;
+  `SharedState._snapshot` builds snapshots and marker wrappers positionally with
+  a finite-float timestamp fast path; and `PoseComposer` skips unconfigured
+  offset helper calls. Six alternating paired runs of
+  `scripts/benchmark_fusion.py` on the same machine (`--iterations 1000
+  --repeats 5`, medians across runs) lowered the 250 Hz fusion worker step from
+  128.534 µs to 120.311 µs (-6.4%), `PhonePoseEstimator.update` from
+  15.159 µs to 13.075 µs (-13.7%), `PhonePoseEstimator.pose` from 5.072 µs to
+  4.764 µs (-6.1%), `PoseComposer.update` from 12.848 µs to 10.906 µs
+  (-15.1%), `_finite_quaternion_components` from 1.496 µs to 1.276 µs
+  (-14.7%) and `_quat_slerp_components` from 0.926 µs to 0.839 µs (-9.4%),
+  with 2.3% alignment and 1.5% snapshot reductions. A deterministic parity
+  harness across randomized, malformed, strided, extreme and estimator/composer
+  state scenarios stayed byte-identical, with new regression tests for
+  alias-safe buffer reuse and copy validation order.
 - Temporal filter and pose-smoothing hot paths now avoid redundant
   normalization, temporary quaternion arrays and NumPy indexing while keeping
   outputs bit-exact. `AdaptiveQuaternionFilter` normalizes each quaternion once

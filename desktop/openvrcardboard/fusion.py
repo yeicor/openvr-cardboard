@@ -64,6 +64,8 @@ SCREEN_ROTATIONS = {
 
 def _clock(value) -> float:
     """Return a finite clock value, replacing invalid input with monotonic time."""
+    if type(value) is float:
+        return value if math.isfinite(value) else time.monotonic()
     if value is None:
         return time.monotonic()
     try:
@@ -96,10 +98,7 @@ def _finite_quaternion_components(value):
         and value.shape[0] == 4
     ):
         raw = value
-        x = float(raw[0])
-        y = float(raw[1])
-        z = float(raw[2])
-        w = float(raw[3])
+        x, y, z, w = raw.tolist()
     else:
         try:
             raw = np.asarray(value, dtype=np.float64).reshape(-1)
@@ -108,10 +107,7 @@ def _finite_quaternion_components(value):
         if raw.size < 4:
             return None
         raw = raw[:4]
-        x = float(raw[0])
-        y = float(raw[1])
-        z = float(raw[2])
-        w = float(raw[3])
+        x, y, z, w = raw.tolist()
     if not (
         math.isfinite(x)
         and math.isfinite(y)
@@ -202,8 +198,28 @@ def _quat_slerp_components(
     b: tuple[float, float, float, float],
     t: float,
 ):
-    ax, ay, az, aw = _quat_normalize_components(*a)
-    bx, by, bz, bw = _quat_normalize_components(*b)
+    ax, ay, az, aw = a
+    length = math.sqrt(ax * ax + ay * ay + az * az + aw * aw)
+    if not math.isfinite(length) or length < 1e-12:
+        ax = ay = az = 0.0
+        aw = 1.0
+    else:
+        inv = 1.0 / length
+        ax = ax * inv
+        ay = ay * inv
+        az = az * inv
+        aw = aw * inv
+    bx, by, bz, bw = b
+    length = math.sqrt(bx * bx + by * by + bz * bz + bw * bw)
+    if not math.isfinite(length) or length < 1e-12:
+        bx = by = bz = 0.0
+        bw = 1.0
+    else:
+        inv = 1.0 / length
+        bx = bx * inv
+        by = by * inv
+        bz = bz * inv
+        bw = bw * inv
     t = max(0.0, min(1.0, float(t)))
     # The branch decision only needs the sign of the dot product and whether
     # it exceeds 0.9995.  A scalar preview avoids two temporary arrays and a
@@ -212,52 +228,60 @@ def _quat_slerp_components(
     # reduction order can never change the chosen branch.
     rough_dot = ax * bx + ay * by + az * bz + aw * bw
     if rough_dot > 0.999500001:
-        return _quat_normalize_components(
-            ax + t * (bx - ax),
-            ay + t * (by - ay),
-            az + t * (bz - az),
-            aw + t * (bw - aw),
+        ox = ax + t * (bx - ax)
+        oy = ay + t * (by - ay)
+        oz = az + t * (bz - az)
+        ow = aw + t * (bw - aw)
+    elif rough_dot < -0.999500001:
+        ox = ax + t * (-bx - ax)
+        oy = ay + t * (-by - ay)
+        oz = az + t * (-bz - az)
+        ow = aw + t * (-bw - aw)
+    else:
+        # Use NumPy's dot here to reproduce ``slerp`` bit for bit on every
+        # platform regardless of its reduction order or FMA contraction.
+        dot = float(
+            np.dot(
+                np.array((ax, ay, az, aw), dtype=np.float64),
+                np.array((bx, by, bz, bw), dtype=np.float64),
+            )
         )
-    if rough_dot < -0.999500001:
-        return _quat_normalize_components(
-            ax + t * (-bx - ax),
-            ay + t * (-by - ay),
-            az + t * (-bz - az),
-            aw + t * (-bw - aw),
-        )
-    # Use NumPy's dot here to reproduce ``slerp`` bit for bit on every
-    # platform regardless of its reduction order or FMA contraction.
-    dot = float(
-        np.dot(
-            np.array((ax, ay, az, aw), dtype=np.float64),
-            np.array((bx, by, bz, bw), dtype=np.float64),
-        )
-    )
-    if dot < 0.0:
-        bx, by, bz, bw = -bx, -by, -bz, -bw
-        dot = -dot
-    if dot > 0.9995:
-        return _quat_normalize_components(
-            ax + t * (bx - ax),
-            ay + t * (by - ay),
-            az + t * (bz - az),
-            aw + t * (bw - aw),
-        )
-    theta_0 = math.acos(max(-1.0, min(1.0, dot)))
-    sin_theta_0 = math.sin(theta_0)
-    theta = theta_0 * t
-    s0 = math.sin(theta_0 - theta) / sin_theta_0
-    s1 = math.sin(theta) / sin_theta_0
-    return _quat_normalize_components(
-        s0 * ax + s1 * bx,
-        s0 * ay + s1 * by,
-        s0 * az + s1 * bz,
-        s0 * aw + s1 * bw,
-    )
+        if dot < 0.0:
+            bx, by, bz, bw = -bx, -by, -bz, -bw
+            dot = -dot
+        if dot > 0.9995:
+            ox = ax + t * (bx - ax)
+            oy = ay + t * (by - ay)
+            oz = az + t * (bz - az)
+            ow = aw + t * (bw - aw)
+        else:
+            theta_0 = math.acos(max(-1.0, min(1.0, dot)))
+            sin_theta_0 = math.sin(theta_0)
+            theta = theta_0 * t
+            s0 = math.sin(theta_0 - theta) / sin_theta_0
+            s1 = math.sin(theta) / sin_theta_0
+            ox = s0 * ax + s1 * bx
+            oy = s0 * ay + s1 * by
+            oz = s0 * az + s1 * bz
+            ow = s0 * aw + s1 * bw
+    length = math.sqrt(ox * ox + oy * oy + oz * oz + ow * ow)
+    if not math.isfinite(length) or length < 1e-12:
+        return 0.0, 0.0, 0.0, 1.0
+    inv = 1.0 / length
+    return ox * inv, oy * inv, oz * inv, ow * inv
 
 
 def _quat_yaw_only_components(x: float, y: float, z: float, w: float):
-    x, y, z, w = _quat_normalize_components(x, y, z, w)
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < 1e-12:
+        x = y = z = 0.0
+        w = 1.0
+    else:
+        inv = 1.0 / length
+        x = x * inv
+        y = y * inv
+        z = z * inv
+        w = w * inv
     yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
     half = yaw * 0.5
     s = math.sin(half)
@@ -1113,14 +1137,14 @@ class PoseComposer:
                         self._smooth_board_output(
                             key,
                             Pose(
-                                position=reusable.position,
-                                rotation=reusable.rotation,
-                                velocity=reusable.velocity,
-                                angular_velocity=reusable.angular_velocity,
-                                timestamp=reusable.timestamp,
-                                valid=reusable.valid,
-                                orientation_only=reusable.orientation_only,
-                                source=reusable.source,
+                                reusable.position,
+                                reusable.rotation,
+                                reusable.velocity,
+                                reusable.angular_velocity,
+                                reusable.timestamp,
+                                reusable.valid,
+                                reusable.orientation_only,
+                                reusable.source,
                             ),
                         ),
                         True,
@@ -1129,15 +1153,14 @@ class PoseComposer:
                 self._smooth_board_output(
                     key,
                     Pose(
-                        position=np.array(tracked.position, copy=True),
-                        rotation=np.array(tracked.rotation, copy=True),
-                        velocity=np.array(tracked.velocity, copy=True),
-                        angular_velocity=np.array(
-                            tracked.angular_velocity, copy=True
-                        ),
-                        timestamp=float(tracked.timestamp),
-                        valid=True,
-                        source="markers",
+                        np.array(tracked.position, copy=True),
+                        np.array(tracked.rotation, copy=True),
+                        np.array(tracked.velocity, copy=True),
+                        np.array(tracked.angular_velocity, copy=True),
+                        float(tracked.timestamp),
+                        True,
+                        False,
+                        "markers",
                     ),
                 ),
                 True,
@@ -1224,8 +1247,13 @@ class PoseComposer:
         return self.tracking.marker_rotation_offsets.get(key)
 
     def _apply_marker_mount(self, pose: Pose, key: str) -> Pose:
-        pose = apply_local_offset(pose, self._marker_offset(key))
-        return apply_local_rotation(pose, self._marker_rotation_offset(key))
+        offset = self.tracking.marker_offsets.get(key)
+        if offset is not None:
+            pose = apply_local_offset(pose, offset)
+        rotation = self.tracking.marker_rotation_offsets.get(key)
+        if rotation is not None:
+            pose = apply_local_rotation(pose, rotation)
+        return pose
 
     def _hand_offset(self, key: str):
         return self.tracking.hand_offsets.get(key)
@@ -1330,7 +1358,9 @@ class PoseComposer:
         if pose is not None:
             if source != "phone+held" and not pose.orientation_only:
                 self._hmd_held_position = pose.position.copy()
-            pose = apply_local_offset(pose, self._pose_offset("hmd"))
+            offset = self.tracking.pose_offsets.get("hmd")
+            if offset is not None:
+                pose = apply_local_offset(pose, offset)
             self._ever_tracked_hmd = True
             self._last_hmd = pose.copy()
             frame.sources["hmd"] = source
@@ -1420,7 +1450,9 @@ class PoseComposer:
             source = "markers"
         elif hand is not None:
             pose = self._smooth(f"{side}:hands", hand, now)
-            pose = apply_local_offset(pose, self._hand_offset(side))
+            offset = self.tracking.hand_offsets.get(side)
+            if offset is not None:
+                pose = apply_local_offset(pose, offset)
             source = "hands"
         elif body is not None:
             pose = self._smooth(f"{side}:body", body, now)
@@ -1430,7 +1462,9 @@ class PoseComposer:
             source = "synthetic"
 
         if pose is not None:
-            pose = apply_local_offset(pose, self._pose_offset(side))
+            offset = self.tracking.pose_offsets.get(side)
+            if offset is not None:
+                pose = apply_local_offset(pose, offset)
             if source != "synthetic":
                 self._ever_tracked_controller[side] = True
                 self._last_controller[side] = pose.copy()
@@ -1486,8 +1520,13 @@ class PoseComposer:
 
             if pose is None:
                 continue
-            pose = apply_local_offset(pose, self._pose_offset(role))
-            pose = apply_local_offset(pose, self._pose_offset(str(device_id)))
+            pose_offsets = self.tracking.pose_offsets
+            offset = pose_offsets.get(role)
+            if offset is not None:
+                pose = apply_local_offset(pose, offset)
+            offset = pose_offsets.get(str(device_id))
+            if offset is not None:
+                pose = apply_local_offset(pose, offset)
             frame.trackers[device_id] = pose
             frame.sources[f"tracker:{device_id}"] = source
 
@@ -1694,19 +1733,59 @@ class PhonePoseEstimator:
         qsy = float(self._last_q_screen[1])
         qsz = float(self._last_q_screen[2])
         qsw = float(self._last_q_screen[3])
-        rx, ry, rz, rw = _quat_multiply_components(
-            -bx, -by, -bz, bw, qsx, qsy, qsz, qsw
+        # Inline the scalar quaternion helpers below.  Each arithmetic
+        # expression matches ``_quat_multiply_components``,
+        # ``_quat_normalize_components`` and ``_quat_yaw_only_components``
+        # operation for operation so the result stays bit-identical while
+        # avoiding tuple/function overhead on every 250 Hz alignment tick.
+        ax = -bx
+        ay = -by
+        az = -bz
+        aw = bw
+        rx = aw * qsx + ax * qsw + ay * qsz - az * qsy
+        ry = aw * qsy - ax * qsz + ay * qsw + az * qsx
+        rz = aw * qsz + ax * qsy - ay * qsx + az * qsw
+        rw = aw * qsw - ax * qsx - ay * qsy - az * qsz
+        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not math.isfinite(length) or length < 1e-12:
+            px = py = pz = 0.0
+            pw = 1.0
+        else:
+            inv = 1.0 / length
+            px = rx * inv
+            py = ry * inv
+            pz = rz * inv
+            pw = rw * inv
+
+        mkx, mky, mkz, mkw = marker
+        cpx = -px
+        cpy = -py
+        cpz = -pz
+        mx = mkw * cpx + mkx * pw + mky * cpz - mkz * cpy
+        my = mkw * cpy - mkx * cpz + mky * pw + mkz * cpx
+        mz = mkw * cpz + mkx * cpy - mky * cpx + mkz * pw
+        mw = mkw * pw - mkx * cpx - mky * cpy - mkz * cpz
+
+        length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
+        if not math.isfinite(length) or length < 1e-12:
+            nx = ny = nz = 0.0
+            nw = 1.0
+        else:
+            inv = 1.0 / length
+            nx = mx * inv
+            ny = my * inv
+            nz = mz * inv
+            nw = mw * inv
+        yaw = math.atan2(
+            2.0 * (nw * ny + nx * nz), 1.0 - 2.0 * (ny * ny + nx * nx)
         )
-        px, py, pz, pw = _quat_normalize_components(rx, ry, rz, rw)
-        mx, my, mz, mw = _quat_multiply_components(
-            marker[0], marker[1], marker[2], marker[3],
-            -px, -py, -pz, pw,
-        )
-        target = _quat_yaw_only_components(mx, my, mz, mw)
+        half = yaw * 0.5
+        s = math.sin(half)
+        zero = 0.0 * s
+        target = (zero, s, zero, math.cos(half))
 
         if self.marker_blend_tau_s <= 1e-6:
             correction = target
-            self._marker_correction = np.array(correction, dtype=np.float64)
             self._marker_initialized = True
             self._marker_update_time = stamp
         else:
@@ -1732,22 +1811,113 @@ class PhonePoseEstimator:
                 target,
                 max(0.0, min(1.0, alpha)),
             )
-            correction = _quat_yaw_only_components(*blended)
-            self._marker_correction = np.array(correction, dtype=np.float64)
+            qx, qy, qz, qw = blended
+            length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if not math.isfinite(length) or length < 1e-12:
+                nx = ny = nz = 0.0
+                nw = 1.0
+            else:
+                inv = 1.0 / length
+                nx = qx * inv
+                ny = qy * inv
+                nz = qz * inv
+                nw = qw * inv
+            yaw = math.atan2(
+                2.0 * (nw * ny + nx * nz), 1.0 - 2.0 * (ny * ny + nx * nx)
+            )
+            half = yaw * 0.5
+            s = math.sin(half)
+            zero = 0.0 * s
+            correction = (zero, s, zero, math.cos(half))
             if not self._marker_initialized or dt > 0.0:
                 self._marker_update_time = stamp
             self._marker_initialized = True
         cx, cy, cz, cw = correction
-        fx, fy, fz, fw = _quat_multiply_components(
-            bx, by, bz, bw, -cx, -cy, -cz, cw
-        )
-        fx, fy, fz, fw = _quat_normalize_components(fx, fy, fz, fw)
-        self._reference = np.array([fx, fy, fz, fw], dtype=np.float64)
-        rx, ry, rz, rw = _quat_multiply_components(
-            -fx, -fy, -fz, fw, qsx, qsy, qsz, qsw
-        )
-        rx, ry, rz, rw = _quat_normalize_components(rx, ry, rz, rw)
-        rotation = np.array([rx, ry, rz, rw], dtype=np.float64)
+        existing_correction = self._marker_correction
+        if (
+            type(existing_correction) is np.ndarray
+            and existing_correction.dtype == np.float64
+            and existing_correction.shape == (4,)
+            and existing_correction.flags.writeable
+            and existing_correction is not self._reference
+            and existing_correction is not self._reference_base
+            and existing_correction is not self._last_q_screen
+        ):
+            existing_correction[0] = cx
+            existing_correction[1] = cy
+            existing_correction[2] = cz
+            existing_correction[3] = cw
+        else:
+            self._marker_correction = np.array(correction, dtype=np.float64)
+        ncx = -cx
+        ncy = -cy
+        ncz = -cz
+        fx = bw * ncx + bx * cw + by * ncz - bz * ncy
+        fy = bw * ncy - bx * ncz + by * cw + bz * ncx
+        fz = bw * ncz + bx * ncy - by * ncx + bz * cw
+        fw = bw * cw - bx * ncx - by * ncy - bz * ncz
+        length = math.sqrt(fx * fx + fy * fy + fz * fz + fw * fw)
+        if not math.isfinite(length) or length < 1e-12:
+            fx = fy = fz = 0.0
+            fw = 1.0
+        else:
+            inv = 1.0 / length
+            fx = fx * inv
+            fy = fy * inv
+            fz = fz * inv
+            fw = fw * inv
+        existing_reference = self._reference
+        if (
+            type(existing_reference) is np.ndarray
+            and existing_reference.dtype == np.float64
+            and existing_reference.shape == (4,)
+            and existing_reference.flags.writeable
+            and existing_reference is not self._reference_base
+            and existing_reference is not self._last_q_screen
+            and existing_reference is not self._marker_correction
+        ):
+            existing_reference[0] = fx
+            existing_reference[1] = fy
+            existing_reference[2] = fz
+            existing_reference[3] = fw
+        else:
+            self._reference = np.array([fx, fy, fz, fw], dtype=np.float64)
+        ax = -fx
+        ay = -fy
+        az = -fz
+        aw = fw
+        rx = aw * qsx + ax * qsw + ay * qsz - az * qsy
+        ry = aw * qsy - ax * qsz + ay * qsw + az * qsx
+        rz = aw * qsz + ax * qsy - ay * qsx + az * qsw
+        rw = aw * qsw - ax * qsx - ay * qsy - az * qsz
+        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not math.isfinite(length) or length < 1e-12:
+            rx = ry = rz = 0.0
+            rw = 1.0
+        else:
+            inv = 1.0 / length
+            rx = rx * inv
+            ry = ry * inv
+            rz = rz * inv
+            rw = rw * inv
+        existing_base_rotation = self._base_rotation
+        if (
+            type(existing_base_rotation) is np.ndarray
+            and existing_base_rotation.dtype == np.float64
+            and existing_base_rotation.shape == (4,)
+            and existing_base_rotation.flags.writeable
+            and existing_base_rotation is not self._reference
+            and existing_base_rotation is not self._reference_base
+            and existing_base_rotation is not self._last_q_screen
+            and existing_base_rotation is not self._marker_correction
+        ):
+            existing_base_rotation[0] = rx
+            existing_base_rotation[1] = ry
+            existing_base_rotation[2] = rz
+            existing_base_rotation[3] = rw
+            rotation = existing_base_rotation
+        else:
+            rotation = np.array([rx, ry, rz, rw], dtype=np.float64)
         sample_stamp = (
             self._sample_timestamp
             if self._sample_timestamp > 0.0
@@ -1817,7 +1987,11 @@ class PhonePoseEstimator:
         # inverse screen rotation on the angular velocity.
         gyroscope = _finite_vector(sample.gyroscope, 3)
         body_omega = _screen_body_omega(screen_components, gyroscope)
-        if float(np.linalg.norm(body_omega)) < 1e-5 and self._base_rotation is not None:
+        # ``np.linalg.norm`` on a 1-D float64 array is sqrt(ravel(x).dot(...)),
+        # so keep the same NumPy dot reduction without the Python dispatcher
+        # on every 240 Hz IMU sample.
+        omega_dot = float(body_omega.dot(body_omega))
+        if math.sqrt(omega_dot) < 1e-5 and self._base_rotation is not None:
             dt = now - self._base_timestamp
             if 0.0 < dt < 0.5:
                 body_omega = to_rotvec(
@@ -1922,7 +2096,16 @@ class PhonePoseEstimator:
             my = rw * qy - rx * qz + ry * qw + rz * qx
             mz = rw * qz + rx * qy - ry * qx + rz * qw
             mw = rw * qw - rx * qx - ry * qy - rz * qz
-            nx, ny, nz, nw = _quat_normalize_components(mx, my, mz, mw)
+            length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
+            if not math.isfinite(length) or length < 1e-12:
+                nx = ny = nz = 0.0
+                nw = 1.0
+            else:
+                inv = 1.0 / length
+                nx = mx * inv
+                ny = my * inv
+                nz = mz * inv
+                nw = mw * inv
             return np.array([nx, ny, nz, nw], dtype=np.float64)
         if seconds <= 0.0 or float(np.linalg.norm(body_omega)) < 1e-8:
             return rotation.copy()
@@ -1939,12 +2122,20 @@ class PhonePoseEstimator:
             and self._body_angular_velocity.ndim == 1
             and self._body_angular_velocity.shape[0] == 3
         ):
-            qx, qy, qz, qw = _quat_normalize_components(
-                float(rotation[0]),
-                float(rotation[1]),
-                float(rotation[2]),
-                float(rotation[3]),
-            )
+            qx = float(rotation[0])
+            qy = float(rotation[1])
+            qz = float(rotation[2])
+            qw = float(rotation[3])
+            length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if not math.isfinite(length) or length < 1e-12:
+                qx = qy = qz = 0.0
+                qw = 1.0
+            else:
+                inv = 1.0 / length
+                qx = qx * inv
+                qy = qy * inv
+                qz = qz * inv
+                qw = qw * inv
             vx = float(self._body_angular_velocity[0])
             vy = float(self._body_angular_velocity[1])
             vz = float(self._body_angular_velocity[2])
@@ -1964,12 +2155,12 @@ class PhonePoseEstimator:
             angular_velocity = rotate(rotation, self._body_angular_velocity)
             normalized = normalize(rotation)
         return Pose(
-            position=self.neutral_position.copy(),
-            rotation=normalized,
-            velocity=np.zeros(3, dtype=np.float64),
-            angular_velocity=angular_velocity,
-            timestamp=float(timestamp),
-            valid=bool(valid),
-            orientation_only=True,
-            source="phone",
+            self.neutral_position.copy(),
+            normalized,
+            np.zeros(3, dtype=np.float64),
+            angular_velocity,
+            float(timestamp),
+            bool(valid),
+            True,
+            "phone",
         )

@@ -761,3 +761,27 @@ def test_pose_and_phone_sample_copies_preserve_values_and_dtypes():
     assert layout_copy.acceleration.tobytes() == layout.T.tobytes()
     layout_copy.acceleration[0, 0] = 99.0
     assert layout.T[0, 0] == 1.0
+
+def test_pose_and_phone_sample_copy_preserve_malformed_field_errors():
+    pose = Pose()
+    pose.velocity = "bad"  # type: ignore[assignment]
+    pose.timestamp = None  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        pose.copy()
+    pose.velocity = np.zeros(3, dtype=np.float64)
+    with pytest.raises(TypeError):
+        pose.copy()
+
+    sample = PhoneSample(
+        sequence=1,
+        timestamp=2.0,
+        quaternion=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        gyroscope=np.zeros(3, dtype=np.float64),
+        acceleration=np.zeros(3, dtype=np.float64),
+        accuracy=3,
+        received_at=2.5,
+    )
+    sample.timestamp = None  # type: ignore[assignment]
+    sample.quaternion = "bad"  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        sample.copy()

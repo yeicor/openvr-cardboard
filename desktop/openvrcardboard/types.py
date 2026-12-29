@@ -38,15 +38,40 @@ class Pose:
     source: str = ""
 
     def copy(self) -> "Pose":
+        position = self.position
+        position = (
+            position.copy(order="K")
+            if type(position) is np.ndarray and position.dtype == _FLOAT64_DTYPE
+            else np.array(position, dtype=np.float64, copy=True)
+        )
+        rotation = self.rotation
+        rotation = (
+            rotation.copy(order="K")
+            if type(rotation) is np.ndarray and rotation.dtype == _FLOAT64_DTYPE
+            else np.array(rotation, dtype=np.float64, copy=True)
+        )
+        velocity = self.velocity
+        velocity = (
+            velocity.copy(order="K")
+            if type(velocity) is np.ndarray and velocity.dtype == _FLOAT64_DTYPE
+            else np.array(velocity, dtype=np.float64, copy=True)
+        )
+        angular_velocity = self.angular_velocity
+        angular_velocity = (
+            angular_velocity.copy(order="K")
+            if type(angular_velocity) is np.ndarray
+            and angular_velocity.dtype == _FLOAT64_DTYPE
+            else np.array(angular_velocity, dtype=np.float64, copy=True)
+        )
         return Pose(
-            position=_copy_pose_array(self.position),
-            rotation=_copy_pose_array(self.rotation),
-            velocity=_copy_pose_array(self.velocity),
-            angular_velocity=_copy_pose_array(self.angular_velocity),
-            timestamp=float(self.timestamp),
-            valid=bool(self.valid),
-            orientation_only=bool(self.orientation_only),
-            source=self.source,
+            position,
+            rotation,
+            velocity,
+            angular_velocity,
+            float(self.timestamp),
+            bool(self.valid),
+            bool(self.orientation_only),
+            self.source,
         )
 
 
@@ -63,16 +88,40 @@ class PhoneSample:
     screen_rotation: int = 0
 
     def copy(self) -> "PhoneSample":
+        sequence = self.sequence
+        timestamp = float(self.timestamp)
+        quaternion = self.quaternion
+        quaternion = (
+            quaternion.copy(order="K")
+            if type(quaternion) is np.ndarray
+            else np.array(quaternion, copy=True)
+        )
+        gyroscope = self.gyroscope
+        gyroscope = (
+            gyroscope.copy(order="K")
+            if type(gyroscope) is np.ndarray
+            else np.array(gyroscope, copy=True)
+        )
+        acceleration = self.acceleration
+        acceleration = (
+            acceleration.copy(order="K")
+            if type(acceleration) is np.ndarray
+            else np.array(acceleration, copy=True)
+        )
+        accuracy = int(self.accuracy)
+        received_at = float(self.received_at)
+        source_address = self.source_address
+        screen_rotation = int(self.screen_rotation)
         return PhoneSample(
-            sequence=self.sequence,
-            timestamp=float(self.timestamp),
-            quaternion=_copy_sample_array(self.quaternion),
-            gyroscope=_copy_sample_array(self.gyroscope),
-            acceleration=_copy_sample_array(self.acceleration),
-            accuracy=int(self.accuracy),
-            received_at=float(self.received_at),
-            source_address=self.source_address,
-            screen_rotation=int(self.screen_rotation),
+            sequence,
+            timestamp,
+            quaternion,
+            gyroscope,
+            acceleration,
+            accuracy,
+            received_at,
+            source_address,
+            screen_rotation,
         )
 
 

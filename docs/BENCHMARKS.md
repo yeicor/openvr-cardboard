@@ -1464,6 +1464,61 @@ filter against a reference `angle_between`/`slerp` implementation, scalar
 relative-rotvec parity with `mathutil`, live nested landmark filter mutations
 and `PoseSmoother` malformed-pose validation.
 
+## Fusion composition and phone estimator refinement
+
+`scripts/benchmark_fusion.py` also drives the 250 Hz fusion worker tick plus
+isolated phone update/pose, marker alignment, composer snapshot and composition
+microbenchmarks. The same deterministic warmed synthetic board tracker, phone
+samples, fixed clock and iteration settings are used for both checkouts.
+
+```bash
+cd desktop
+python ../scripts/benchmark_fusion.py --iterations 1000 --repeats 5
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Fusion worker step (250 Hz) | 128.534 µs | **120.311 µs** |
+| `PhonePoseEstimator.update` | 15.159 µs | **13.075 µs** |
+| `PhonePoseEstimator.pose` | 5.072 µs | **4.764 µs** |
+| `align_to_marker_orientation` | 10.492 µs | **10.245 µs** |
+| `_snapshot_for_composer` | 19.018 µs | **18.724 µs** |
+| `PoseComposer.update` | 12.848 µs | **10.906 µs** |
+| `_finite_quaternion_components` | 1.496 µs | **1.276 µs** |
+| `_quat_slerp_components` | 0.926 µs | **0.839 µs** |
+
+The paired median reductions were 8.222 µs (-6.4%) for the worker step,
+2.083 µs (-13.7%) for the phone update, 0.308 µs (-6.1%) for phone pose,
+0.247 µs (-2.3%) for marker alignment, 0.294 µs (-1.5%) for the composer
+snapshot, 1.942 µs (-15.1%) for composer update, 0.220 µs (-14.7%) for finite
+quaternion normalization and 0.088 µs (-9.4%) for quaternion slerp.
+`_finite_quaternion_components` reads fast float64 arrays through a single
+`tolist()` while keeping the same NumPy dot reduction and scalar division;
+`_quat_slerp_components` and `_quat_yaw_only_components` inline normalization
+with identical operation order; `align_to_marker_orientation` inlines the
+scalar multiply/normalize/yaw sequence and reuses its writable, non-aliased
+internal state buffers while still returning a fresh rotation array.
+`PhonePoseEstimator.update` replaces the `np.linalg.norm` dispatcher on body
+angular velocity with the same `dot` reduction and square root, `_predict` and
+`_build_pose` inline scalar normalization and construct poses positionally, and
+`Pose.copy`/`PhoneSample.copy` inline their `copy(order="K")`/dtype conversion
+paths with positional constructors and preserved field-validation order.
+`SharedState._snapshot` constructs `TrackingSnapshot` and marker `Pose`
+wrappers positionally and uses a finite-float timestamp fast path, while the
+composer skips local-offset helper calls when no offset is configured.
+
+A deterministic parity harness compared baseline and optimized packages across
+randomized/malformed finite-quaternion, slerp, estimator alignment/update and
+composer frame scenarios (including shared marker IDs and reused tracker marker
+arrays), plus `Pose`/`PhoneSample` layout, isolation and malformed-field copy
+order. Every encoded float, array and estimator/composer state field stayed
+byte-identical. New regression tests cover alias-safe estimator buffer reuse,
+preserved output isolation and copy validation order.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

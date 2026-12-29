@@ -535,6 +535,38 @@ def test_phone_estimator_marker_alignment_ignores_duplicate_timestamp():
     )
 
 
+def test_phone_estimator_marker_alignment_reuses_buffers_without_aliasing_outputs():
+    estimator = PhonePoseEstimator(
+        recenter_on_start=True, max_prediction_ms=50, marker_blend_tau_s=0.0
+    )
+    estimator.update(
+        phone_sample(
+            world_yaw_phone_quaternion(10.0), gyroscope=(0.2, 0.1, 0.3)
+        ),
+        now=10.0,
+    )
+    marker = from_euler_zyx_deg(30.0, 5.0, -2.0)
+    first = estimator.align_to_marker_orientation(marker, now=10.01)
+    assert first is not None
+    assert estimator._reference_base is not None
+    reference_base = estimator._reference_base.copy()
+    assert not np.shares_memory(first, estimator._base_rotation)
+    assert not np.shares_memory(first, estimator._reference)
+    assert not np.shares_memory(first, estimator._marker_correction)
+    assert not np.shares_memory(estimator._reference, estimator._reference_base)
+    assert not np.shares_memory(estimator._reference, estimator._marker_correction)
+    assert not np.shares_memory(estimator._base_rotation, estimator._last_q_screen)
+
+    first_copy = first.copy()
+    second = estimator.align_to_marker_orientation(
+        from_euler_zyx_deg(-20.0, 0.0, 0.0), now=10.02
+    )
+    assert second is not None
+    assert first.tobytes() == first_copy.tobytes()
+    assert estimator._reference_base.tobytes() == reference_base.tobytes()
+    assert not np.shares_memory(second, estimator._base_rotation)
+
+
 def test_phone_estimator_marker_alignment_predicts_between_samples():
     estimator = PhonePoseEstimator(
         recenter_on_start=True, max_prediction_ms=50, marker_blend_tau_s=0.0

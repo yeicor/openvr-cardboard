@@ -67,6 +67,10 @@ def _finite_float(value, default: float) -> float:
 
 def _timestamp(value: Optional[float]) -> float:
     """Return a non-negative finite timestamp, falling back to monotonic time."""
+    if type(value) is float:
+        if math.isfinite(value) and value >= 0.0:
+            return value
+        return time.monotonic()
     if value is None:
         return time.monotonic()
     stamp = _finite_float(value, -1.0)
@@ -79,12 +83,14 @@ def _pose(
     position, rotation, timestamp: float, source: str, orientation_only: bool = False
 ) -> Pose:
     return Pose(
-        position=np.asarray(position, dtype=np.float64).reshape(3).copy(),
-        rotation=normalize(rotation),
-        timestamp=float(timestamp),
-        valid=True,
-        orientation_only=bool(orientation_only),
-        source=source,
+        np.asarray(position, dtype=np.float64).reshape(3).copy(),
+        normalize(rotation),
+        np.zeros(3, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        float(timestamp),
+        True,
+        bool(orientation_only),
+        source,
     )
 
 
@@ -575,23 +581,25 @@ class SharedState:
                     # The prediction arrays belong to this fresh tracker pose
                     # and the composer consumes them read-only synchronously.
                     markers[key] = Pose(
-                        position=pose.position,
-                        rotation=pose.rotation,
-                        velocity=pose.velocity,
-                        angular_velocity=pose.angular_velocity,
-                        timestamp=float(pose.timestamp),
-                        valid=True,
-                        source="markers",
+                        pose.position,
+                        pose.rotation,
+                        pose.velocity,
+                        pose.angular_velocity,
+                        float(pose.timestamp),
+                        True,
+                        False,
+                        "markers",
                     )
                 else:
                     markers[key] = Pose(
-                        position=np.array(pose.position, copy=True),
-                        rotation=np.array(pose.rotation, copy=True),
-                        velocity=np.array(pose.velocity, copy=True),
-                        angular_velocity=np.array(pose.angular_velocity, copy=True),
-                        timestamp=float(pose.timestamp),
-                        valid=True,
-                        source="markers",
+                        np.array(pose.position, copy=True),
+                        np.array(pose.rotation, copy=True),
+                        np.array(pose.velocity, copy=True),
+                        np.array(pose.angular_velocity, copy=True),
+                        float(pose.timestamp),
+                        True,
+                        False,
+                        "markers",
                     )
         else:
             assert detections is not None
@@ -630,16 +638,17 @@ class SharedState:
                 )
                 body[role] = _pose(position, rotation, body_time, "body")
         return TrackingSnapshot(
-            markers=markers,
-            tracked_objects=tracked_objects,
-            hands=hands,
-            hand_inputs=hand_inputs,
-            body=body,
-            phone=phone,
-            phone_pose=phone_pose,
-            gamepads=gamepads,
-            gamepad_names=gamepad_names,
-            _reuse_tracked_markers=for_composer,
+            markers,
+            tracked_objects,
+            hands,
+            hand_inputs,
+            body,
+            {},
+            phone,
+            phone_pose,
+            gamepads,
+            gamepad_names,
+            for_composer,
         )
 
     def _hand_input(
