@@ -43,9 +43,7 @@ from .mathutil import (
     multiply,
     normalize,
     rotate,
-    slerp,
     to_rotvec,
-    yaw_only,
 )
 from .protocol import ControllerInput, DeviceId
 from .types import PhoneSample, Pose, TrackingSnapshot
@@ -82,19 +80,116 @@ def _finite_quaternion(value) -> Optional[np.ndarray]:
     valid one instead of silently substituting identity for NaN/zero values.
     Tracking paths use it to hold the previous orientation on noisy frames.
     """
-    try:
-        raw = np.asarray(value, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError, OverflowError):
+    components = _finite_quaternion_components(value)
+    if components is None:
         return None
-    if raw.size < 4:
+    x, y, z, w = components
+    return np.array([x, y, z, w], dtype=np.float64)
+
+
+def _finite_quaternion_components(value):
+    """Return normalized ``(x, y, z, w)`` floats, or ``None`` if invalid."""
+    if (
+        isinstance(value, np.ndarray)
+        and value.dtype == np.float64
+        and value.ndim == 1
+        and value.shape[0] == 4
+    ):
+        x = float(value[0])
+        y = float(value[1])
+        z = float(value[2])
+        w = float(value[3])
+    else:
+        try:
+            raw = np.asarray(value, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if raw.size < 4:
+            return None
+        x = float(raw[0])
+        y = float(raw[1])
+        z = float(raw[2])
+        w = float(raw[3])
+    if not (
+        math.isfinite(x)
+        and math.isfinite(y)
+        and math.isfinite(z)
+        and math.isfinite(w)
+    ):
         return None
-    raw = raw[:4]
-    if not np.all(np.isfinite(raw)):
-        return None
-    length = float(np.linalg.norm(raw))
+    length = math.sqrt(x * x + y * y + z * z + w * w)
     if not math.isfinite(length) or length < 1e-12:
         return None
-    return raw / length
+    return (x / length, y / length, z / length, w / length)
+
+
+def _quat_normalize_components(x: float, y: float, z: float, w: float):
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < 1e-12:
+        return 0.0, 0.0, 0.0, 1.0
+    inv = 1.0 / length
+    return (x * inv, y * inv, z * inv, w * inv)
+
+
+def _quat_multiply_components(
+    ax: float,
+    ay: float,
+    az: float,
+    aw: float,
+    bx: float,
+    by: float,
+    bz: float,
+    bw: float,
+):
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _quat_slerp_components(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    t: float,
+):
+    ax, ay, az, aw = _quat_normalize_components(*a)
+    bx, by, bz, bw = _quat_normalize_components(*b)
+    t = max(0.0, min(1.0, float(t)))
+    dot = ax * bx + ay * by + az * bz + aw * bw
+    if dot < 0.0:
+        bx, by, bz, bw = -bx, -by, -bz, -bw
+        dot = -dot
+    if dot > 0.9995:
+        return _quat_normalize_components(
+            ax + t * (bx - ax),
+            ay + t * (by - ay),
+            az + t * (bz - az),
+            aw + t * (bw - aw),
+        )
+    theta_0 = math.acos(max(-1.0, min(1.0, dot)))
+    sin_theta_0 = math.sin(theta_0)
+    theta = theta_0 * t
+    s0 = math.sin(theta_0 - theta) / sin_theta_0
+    s1 = math.sin(theta) / sin_theta_0
+    return _quat_normalize_components(
+        s0 * ax + s1 * bx,
+        s0 * ay + s1 * by,
+        s0 * az + s1 * bz,
+        s0 * aw + s1 * bw,
+    )
+
+
+def _quat_yaw_only_components(x: float, y: float, z: float, w: float):
+    x, y, z, w = _quat_normalize_components(x, y, z, w)
+    yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
+    half = yaw * 0.5
+    s = math.sin(half)
+    # Match ``from_axis_angle((0, 1, 0), yaw)`` exactly, including the sign
+    # of zero in the x/z components when sine is negative.
+    zero = 0.0 * s
+    return zero, s, zero, math.cos(half)
 
 
 class PoseSmoother:
@@ -798,9 +893,34 @@ class PoseComposer:
         if tracked is not None:
             if not tracked.valid:
                 return None, True
+            key = int(marker_id)
+            if snapshot._reuse_tracked_markers:
+                reusable = snapshot.markers.get(key)
+                if reusable is not None:
+                    # The snapshot wrapper shares arrays with the tracker
+                    # pose, but each consumer still gets its own Pose object:
+                    # hybrid HMD composition mutates the wrapper fields in
+                    # place, and one marker ID may be configured for several
+                    # devices.
+                    return (
+                        self._smooth_board_output(
+                            key,
+                            Pose(
+                                position=reusable.position,
+                                rotation=reusable.rotation,
+                                velocity=reusable.velocity,
+                                angular_velocity=reusable.angular_velocity,
+                                timestamp=reusable.timestamp,
+                                valid=reusable.valid,
+                                orientation_only=reusable.orientation_only,
+                                source=reusable.source,
+                            ),
+                        ),
+                        True,
+                    )
             return (
                 self._smooth_board_output(
-                    int(marker_id),
+                    key,
                     Pose(
                         position=np.array(tracked.position, copy=True),
                         rotation=np.array(tracked.rotation, copy=True),
@@ -1348,7 +1468,7 @@ class PhonePoseEstimator:
         """
         if self._last_q_screen is None or self._reference is None:
             return None
-        marker = _finite_quaternion(marker_rotation)
+        marker = _finite_quaternion_components(marker_rotation)
         if marker is None:
             return None
         stamp = _clock(now)
@@ -1359,11 +1479,27 @@ class PhonePoseEstimator:
         # folded in: the phone's gravity-stable pitch and roll are more
         # trustworthy than the planar board's tilt.
         base = self._reference_base if self._reference_base is not None else self._reference
-        raw_phone = normalize(multiply(conjugate(base), self._last_q_screen))
-        target = yaw_only(multiply(marker, conjugate(raw_phone)))
+        bx = float(base[0])
+        by = float(base[1])
+        bz = float(base[2])
+        bw = float(base[3])
+        qsx = float(self._last_q_screen[0])
+        qsy = float(self._last_q_screen[1])
+        qsz = float(self._last_q_screen[2])
+        qsw = float(self._last_q_screen[3])
+        rx, ry, rz, rw = _quat_multiply_components(
+            -bx, -by, -bz, bw, qsx, qsy, qsz, qsw
+        )
+        px, py, pz, pw = _quat_normalize_components(rx, ry, rz, rw)
+        mx, my, mz, mw = _quat_multiply_components(
+            marker[0], marker[1], marker[2], marker[3],
+            -px, -py, -pz, pw,
+        )
+        target = _quat_yaw_only_components(mx, my, mz, mw)
 
         if self.marker_blend_tau_s <= 1e-6:
-            self._marker_correction = target
+            correction = target
+            self._marker_correction = np.array(correction, dtype=np.float64)
             self._marker_initialized = True
             self._marker_update_time = stamp
         else:
@@ -1378,16 +1514,33 @@ class PhonePoseEstimator:
                 alpha = 1.0
             else:
                 alpha = 1.0 - math.exp(-dt / self.marker_blend_tau_s)
-            self._marker_correction = yaw_only(
-                slerp(self._marker_correction, target, max(0.0, min(1.0, alpha)))
+            existing = self._marker_correction
+            blended = _quat_slerp_components(
+                (
+                    float(existing[0]),
+                    float(existing[1]),
+                    float(existing[2]),
+                    float(existing[3]),
+                ),
+                target,
+                max(0.0, min(1.0, alpha)),
             )
+            correction = _quat_yaw_only_components(*blended)
+            self._marker_correction = np.array(correction, dtype=np.float64)
             if not self._marker_initialized or dt > 0.0:
                 self._marker_update_time = stamp
             self._marker_initialized = True
-        self._reference = normalize(
-            multiply(base, conjugate(self._marker_correction))
+        cx, cy, cz, cw = correction
+        fx, fy, fz, fw = _quat_multiply_components(
+            bx, by, bz, bw, -cx, -cy, -cz, cw
         )
-        rotation = normalize(multiply(conjugate(self._reference), self._last_q_screen))
+        fx, fy, fz, fw = _quat_normalize_components(fx, fy, fz, fw)
+        self._reference = np.array([fx, fy, fz, fw], dtype=np.float64)
+        rx, ry, rz, rw = _quat_multiply_components(
+            -fx, -fy, -fz, fw, qsx, qsy, qsz, qsw
+        )
+        rx, ry, rz, rw = _quat_normalize_components(rx, ry, rz, rw)
+        rotation = np.array([rx, ry, rz, rw], dtype=np.float64)
         sample_stamp = (
             self._sample_timestamp
             if self._sample_timestamp > 0.0
@@ -1507,17 +1660,89 @@ class PhonePoseEstimator:
         return pose
 
     def _predict(self, rotation: np.ndarray, body_omega: np.ndarray, seconds: float) -> np.ndarray:
+        if (
+            isinstance(rotation, np.ndarray)
+            and rotation.dtype == np.float64
+            and rotation.ndim == 1
+            and rotation.shape[0] == 4
+            and isinstance(body_omega, np.ndarray)
+            and body_omega.dtype == np.float64
+            and body_omega.ndim == 1
+            and body_omega.shape[0] == 3
+        ):
+            wx = float(body_omega[0])
+            wy = float(body_omega[1])
+            wz = float(body_omega[2])
+            if seconds <= 0.0 or math.sqrt(wx * wx + wy * wy + wz * wz) < 1e-8:
+                return rotation.copy()
+            dx = wx * seconds
+            dy = wy * seconds
+            dz = wz * seconds
+            angle = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not math.isfinite(angle) or angle < 1e-12:
+                qx = qy = qz = 0.0
+                qw = 1.0
+            else:
+                half = 0.5 * angle
+                scale = math.sin(half) / angle
+                qx = dx * scale
+                qy = dy * scale
+                qz = dz * scale
+                qw = math.cos(half)
+            rx = float(rotation[0])
+            ry = float(rotation[1])
+            rz = float(rotation[2])
+            rw = float(rotation[3])
+            mx = rw * qx + rx * qw + ry * qz - rz * qy
+            my = rw * qy - rx * qz + ry * qw + rz * qx
+            mz = rw * qz + rx * qy - ry * qx + rz * qw
+            mw = rw * qw - rx * qx - ry * qy - rz * qz
+            nx, ny, nz, nw = _quat_normalize_components(mx, my, mz, mw)
+            return np.array([nx, ny, nz, nw], dtype=np.float64)
         if seconds <= 0.0 or float(np.linalg.norm(body_omega)) < 1e-8:
             return rotation.copy()
         return normalize(multiply(rotation, from_rotvec(body_omega * seconds)))
 
     def _build_pose(self, rotation: np.ndarray, timestamp: float, valid: bool) -> Pose:
-        world_omega = rotate(rotation, self._body_angular_velocity)
+        if (
+            isinstance(rotation, np.ndarray)
+            and rotation.dtype == np.float64
+            and rotation.ndim == 1
+            and rotation.shape[0] == 4
+            and isinstance(self._body_angular_velocity, np.ndarray)
+            and self._body_angular_velocity.dtype == np.float64
+            and self._body_angular_velocity.ndim == 1
+            and self._body_angular_velocity.shape[0] == 3
+        ):
+            qx, qy, qz, qw = _quat_normalize_components(
+                float(rotation[0]),
+                float(rotation[1]),
+                float(rotation[2]),
+                float(rotation[3]),
+            )
+            vx = float(self._body_angular_velocity[0])
+            vy = float(self._body_angular_velocity[1])
+            vz = float(self._body_angular_velocity[2])
+            tx = 2.0 * (qy * vz - qz * vy)
+            ty = 2.0 * (qz * vx - qx * vz)
+            tz = 2.0 * (qx * vy - qy * vx)
+            angular_velocity = np.array(
+                [
+                    vx + qw * tx + (qy * tz - qz * ty),
+                    vy + qw * ty + (qz * tx - qx * tz),
+                    vz + qw * tz + (qx * ty - qy * tx),
+                ],
+                dtype=np.float64,
+            )
+            normalized = np.array([qx, qy, qz, qw], dtype=np.float64)
+        else:
+            angular_velocity = rotate(rotation, self._body_angular_velocity)
+            normalized = normalize(rotation)
         return Pose(
             position=self.neutral_position.copy(),
-            rotation=normalize(rotation),
+            rotation=normalized,
             velocity=np.zeros(3, dtype=np.float64),
-            angular_velocity=world_omega,
+            angular_velocity=angular_velocity,
             timestamp=float(timestamp),
             valid=bool(valid),
             orientation_only=True,

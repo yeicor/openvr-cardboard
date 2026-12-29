@@ -77,6 +77,12 @@ class TrackingSnapshot:
     phone_pose: Optional[Pose] = None
     gamepads: dict[int, ControllerInput] = field(default_factory=dict)
     gamepad_names: dict[int, str] = field(default_factory=dict)
+    # Internal fast-path marker: ``markers`` was built directly from
+    # ``tracked_objects`` for an immediate ``PoseComposer.update`` call, so
+    # the composer may share those array buffers instead of copying them again.
+    _reuse_tracked_markers: bool = field(
+        default=False, repr=False, compare=False
+    )
 
     def copy(self) -> "TrackingSnapshot":
         return TrackingSnapshot(
@@ -92,6 +98,7 @@ class TrackingSnapshot:
             phone_pose=self.phone_pose.copy() if self.phone_pose else None,
             gamepads=dict(self.gamepads),
             gamepad_names=dict(self.gamepad_names),
+            _reuse_tracked_markers=self._reuse_tracked_markers,
         )
 
 

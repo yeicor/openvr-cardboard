@@ -1325,6 +1325,70 @@ def test_fusion_worker_sanitizes_invalid_clock_and_phone_timestamps():
         worker.stop()
 
 
+def test_fusion_worker_phone_fast_path_keeps_published_state_isolated():
+    config = AppConfig()
+    state = SharedState()
+    driver = _StubDriver(prediction_ms=0.0)
+    composer = PoseComposer(config.tracking)
+    estimator = PhonePoseEstimator(neutral_position=config.tracking.manual_hmd_position)
+    worker = FusionWorker(state, config, composer, estimator, driver, rate_hz=250)
+    try:
+        sample = PhoneSample(
+            sequence=1,
+            timestamp=10.0,
+            quaternion=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+            gyroscope=np.array([0.0, 0.0, 0.2], dtype=np.float64),
+            acceleration=np.array([0.0, 0.0, 9.8], dtype=np.float64),
+            accuracy=3,
+            received_at=10.0,
+        )
+        state.set_phone(sample)
+        worker.step(now=10.0)
+        public = state.snapshot(now=10.0)
+        assert public.phone is not None
+        assert public.phone.sequence == 1
+        assert public.phone_pose is not None
+        assert public.phone_pose.source == "phone"
+        assert public.phone_pose.timestamp == pytest.approx(10.0)
+        assert public._reuse_tracked_markers is False
+        assert state._snapshot_for_composer(10.0)._reuse_tracked_markers is True
+
+        # Mutating a public snapshot copy must not corrupt the live sample or
+        # the estimator/state pose shared by the internal composer snapshot.
+        first_rotation = public.phone_pose.rotation.copy()
+        public.phone_pose.position[0] = 50.0
+        public.phone.quaternion[0] = 50.0
+        next_public = state.snapshot(now=10.004)
+        assert next_public.phone_pose is not None
+        assert next_public.phone_pose.position[0] == pytest.approx(0.0)
+        assert next_public.phone is not None
+        assert next_public.phone.quaternion[0] == pytest.approx(0.0)
+
+        # Producer-side mutation after set_phone is also isolated.
+        sample.quaternion[0] = -5.0
+        worker.step(now=10.004)
+        assert state.phone(copy=False).quaternion[0] == pytest.approx(0.0)
+
+        # A new sequence is still processed through the fast path.
+        updated = sample.copy()
+        updated.sequence = 2
+        updated.received_at = 10.008
+        updated.timestamp = 10.008
+        updated.quaternion = np.array(
+            [0.0, math.sin(math.radians(15.0)), 0.0, math.cos(math.radians(15.0))],
+            dtype=np.float64,
+        )
+        state.set_phone(updated)
+        worker.step(now=10.008)
+        changed = state.snapshot(now=10.008)
+        assert changed.phone is not None and changed.phone.sequence == 2
+        assert changed.phone_pose is not None
+        assert changed.phone_pose.timestamp == pytest.approx(10.008)
+        assert changed.phone_pose.rotation.tobytes() != first_rotation.tobytes()
+    finally:
+        worker.stop()
+
+
 class _StubDriver:
     def __init__(self, prediction_ms=0.0):
         self.prediction_ms = prediction_ms

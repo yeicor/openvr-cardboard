@@ -1183,6 +1183,52 @@ byte-identical to the previous implementation. New regression tests cover
 bit-exact scalar parity against the vector helpers, shared reshaped views,
 non-finite default/fallback behaviour and foreign input conversion.
 
+A fusion hot-path pass targets the 250 Hz `FusionWorker` step that runs
+alongside tracking. `PhonePoseEstimator` prediction, pose construction and
+marker-yaw alignment use scalar float64 quaternion helpers instead of NumPy
+dispatch and temporary arrays. State publication adds internal ownership-aware
+`phone(copy=False)`, `set_phone_pose(copy=False)` and `_snapshot_for_composer()`
+paths: the composer skips the unused raw phone copy, shares the freshly
+published read-only phone pose and wraps live tracker marker arrays in fresh
+per-device `Pose` objects so hybrid HMD composition never mutates a shared
+wrapper or tracker pose. Public `phone()`, `set_phone_pose()` and `snapshot()`
+retain full-copy isolation, and the composer falls back to copying when the
+internal reuse flag is absent.
+
+Five interleaved paired runs of the realistic worker benchmark (paced 250 Hz
+fusion steps with detections at 120 Hz and phone samples at 100 Hz; timing
+excludes tracker detection and phone publication through a wrapper) on the
+same machine measured:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Full `FusionWorker` step (median) | 136.93 µs | **108.50 µs** |
+| Internal composer snapshot | 35.32 µs | **29.47 µs** |
+| `PoseComposer.update` | 34.60 µs | **32.20 µs** |
+| `PhonePoseEstimator.pose` | 20.53 µs | **13.03 µs** |
+| `SharedState.set_phone_pose` | 4.45 µs | **1.57 µs** |
+| `SharedState.phone` | 3.46 µs | **0.88 µs** |
+
+The full step is 20.8% faster, with the largest isolated changes in phone
+pose publication and prediction; unrelated worker bookkeeping stayed at
+parity within noisy-run bounds. The preview path was untouched, and fresh
+offscreen `scripts/benchmark_ui.py` runs were within run-to-run noise.
+
+A 240-step randomized end-to-end sweep across default/hybrid, markers-only
+with output smoothing and smoothed tracker scenarios (including phone
+dropouts, recenter, hands, body, gamepads, clear and lost states) plus six
+direct composer scenarios over 80 steps each (default, markers-only, smoothed,
+phone-only, body and one marker ID shared by HMD and controllers) produced
+bit-identical frames, timestamps, source labels and arrays compared with the
+previous commit. A separate four-configuration, 400-step randomized phone
+estimator sweep was byte-identical, as were non-finite/edge quaternion cases.
+Internal composer snapshot values matched public snapshot values apart from
+the intentionally omitted raw phone sample, and mutating public snapshots did
+not affect live state or tracker poses. New regression tests cover bit-exact
+scalar quaternion helpers and estimator math, copy/ownership accessors,
+internal composer snapshot sharing, duplicate-marker per-device wrapper
+isolation, the copy fallback and pipeline publication isolation.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

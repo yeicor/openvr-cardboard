@@ -8,7 +8,7 @@ from openvrcardboard.pose_tracking import BodyObservation, HandObservation
 from openvrcardboard.protocol import Buttons, ControllerInput, DeviceId
 from openvrcardboard.state import SharedState
 from openvrcardboard.tracking_state import ObjectPose, TrackingState
-from openvrcardboard.types import Pose
+from openvrcardboard.types import PhoneSample, Pose, TrackingSnapshot
 
 
 def detection(marker_id=1, position=(0.1, 1.2, -0.4)):
@@ -355,6 +355,221 @@ def test_snapshot_uses_live_tracker_poses_instead_of_raw_detections():
     assert snapshot.markers[1].position == pytest.approx([0.25, 1.0, -0.5])
     assert snapshot.markers[1].source == "markers"
     assert snapshot.tracked_objects[1] is tracked_pose
+
+
+def _tracked_pose(position=(0.25, 1.0, -0.5), timestamp=6.0):
+    return ObjectPose(
+        position=np.array(position, dtype=np.float64),
+        rotation=IDENTITY.copy(),
+        velocity=np.zeros(3, dtype=np.float64),
+        angular_velocity=np.zeros(3, dtype=np.float64),
+        linear_acceleration=np.zeros(3, dtype=np.float64),
+        angular_acceleration=np.zeros(3, dtype=np.float64),
+        position_sigma=0.003,
+        orientation_sigma=0.01,
+        confidence=0.9,
+        state=TrackingState.TRACKING,
+        timestamp=float(timestamp),
+        capture_time=float(timestamp),
+        last_detection_time=float(timestamp),
+        valid=True,
+    )
+
+
+def test_phone_accessors_preserve_copy_isolation_and_allow_shared_reads():
+    state = SharedState()
+    sample = PhoneSample(
+        sequence=7,
+        timestamp=2.0,
+        quaternion=np.array([0.1, 0.2, 0.3, 0.9], dtype=np.float64),
+        gyroscope=np.array([0.4, 0.5, 0.6], dtype=np.float64),
+        acceleration=np.array([0.7, 0.8, 0.9], dtype=np.float64),
+        accuracy=3,
+        received_at=2.0,
+    )
+    state.set_phone(sample)
+    sample.quaternion[0] = 99.0
+    assert state.phone(copy=False).quaternion[0] == pytest.approx(0.1)
+
+    public = state.phone()
+    shared = state.phone(copy=False)
+    assert public is not None and shared is not None
+    assert public is not shared
+    assert state.phone(copy=False) is shared
+    assert not np.shares_memory(public.quaternion, shared.quaternion)
+    assert not np.shares_memory(public.gyroscope, shared.gyroscope)
+    assert not np.shares_memory(public.acceleration, shared.acceleration)
+    public.quaternion[0] = -1.0
+    assert shared.quaternion[0] == pytest.approx(0.1)
+
+    replacement = PhoneSample(
+        sequence=8,
+        timestamp=3.0,
+        quaternion=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        gyroscope=np.zeros(3, dtype=np.float64),
+        acceleration=np.zeros(3, dtype=np.float64),
+        accuracy=1,
+        received_at=3.0,
+    )
+    state.set_phone(replacement)
+    assert shared.sequence == 7
+    assert shared.quaternion[0] == pytest.approx(0.1)
+    assert state.phone(copy=False) is not shared
+    assert state.phone(copy=False).sequence == 8
+
+    state.set_phone(None)
+    assert state.phone() is None
+    assert state.phone(copy=False) is None
+
+
+def test_phone_pose_accessors_preserve_copy_isolation_and_allow_shared_publish():
+    state = SharedState()
+    pose = Pose(
+        position=np.array([0.1, 1.2, -0.3], dtype=np.float64),
+        rotation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        velocity=np.array([0.2, 0.0, 0.0], dtype=np.float64),
+        angular_velocity=np.array([0.0, 0.3, 0.0], dtype=np.float64),
+        timestamp=5.0,
+        valid=True,
+        source="phone",
+    )
+    state.set_phone_pose(pose)
+    assert state._phone_pose is not pose
+    copied = state.snapshot(now=5.0).phone_pose
+    assert copied is not None and copied is not pose
+    assert not np.shares_memory(copied.position, pose.position)
+    copied.position[0] = 77.0
+    assert pose.position[0] == pytest.approx(0.1)
+    assert state.snapshot(now=5.0).phone_pose.position[0] == pytest.approx(0.1)
+
+    state.set_phone_pose(pose, copy=False)
+    assert state._phone_pose is pose
+    public = state.snapshot(now=5.0).phone_pose
+    assert public is not None and public is not pose
+    assert not np.shares_memory(public.position, pose.position)
+    assert not np.shares_memory(public.rotation, pose.rotation)
+    public.position[0] = 123.0
+    assert pose.position[0] == pytest.approx(0.1)
+
+    pose.position[0] = 4.0
+    assert state.snapshot(now=5.0).phone_pose.position[0] == pytest.approx(4.0)
+    assert public.position[0] == pytest.approx(123.0)
+
+    state.set_phone_pose(None)
+    assert state._phone_pose is None
+    assert state.snapshot(now=5.0).phone_pose is None
+
+
+def test_composer_snapshot_matches_public_snapshot_with_shared_arrays():
+    state = SharedState()
+    tracked_pose = _tracked_pose()
+
+    class TrackerObject:
+        def pose_at(self, now):
+            return tracked_pose
+
+    class Tracker:
+        def object_states(self):
+            return {1: TrackerObject()}
+
+    state.set_marker_tracker(Tracker())
+    state.set_hand_input_options(True, 0.35)
+    state.set_hands({"left": hand("left")}, timestamp=6.0)
+    state.set_body(
+        BodyObservation(
+            joints={"hips": np.array([0.0, 1.0, 0.0])},
+            rotations={"hips": IDENTITY.copy()},
+        ),
+        timestamp=6.0,
+    )
+    state.set_gamepads(
+        {int(DeviceId.LEFT): ControllerInput(DeviceId.LEFT, trigger=0.5)},
+        names={int(DeviceId.LEFT): "pad"},
+        timestamp=6.0,
+    )
+    state.set_phone(
+        PhoneSample(
+            sequence=4,
+            timestamp=6.0,
+            quaternion=np.array([0.0, 0.0, 0.0, 1.0]),
+            gyroscope=np.zeros(3),
+            acceleration=np.zeros(3),
+            accuracy=3,
+            received_at=6.0,
+        )
+    )
+    phone_pose = Pose(
+        position=np.array([0.0, 1.65, 0.0], dtype=np.float64),
+        rotation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        velocity=np.zeros(3, dtype=np.float64),
+        angular_velocity=np.zeros(3, dtype=np.float64),
+        timestamp=6.0,
+        valid=True,
+        orientation_only=True,
+        source="phone",
+    )
+    state.set_phone_pose(phone_pose, copy=False)
+
+    public = state.snapshot(now=6.0)
+    composer = state._snapshot_for_composer(now=6.0)
+    assert public._reuse_tracked_markers is False
+    assert composer._reuse_tracked_markers is True
+    assert public.phone is not None
+    assert composer.phone is None
+    assert composer.phone_pose is phone_pose
+    assert public.phone_pose is not phone_pose
+    assert not np.shares_memory(public.phone_pose.position, phone_pose.position)
+    assert public.phone_pose.position.tobytes() == composer.phone_pose.position.tobytes()
+    assert public.tracked_objects[1] is tracked_pose
+    assert composer.tracked_objects[1] is tracked_pose
+    assert composer.markers[1] is not tracked_pose
+    assert np.shares_memory(composer.markers[1].position, tracked_pose.position)
+    assert composer.markers[1].position.tobytes() == tracked_pose.position.tobytes()
+    assert not np.shares_memory(public.markers[1].position, tracked_pose.position)
+    assert public.markers[1].position.tobytes() == composer.markers[1].position.tobytes()
+    assert set(composer.markers) == set(public.markers) == {1}
+    assert public.markers[1].source == composer.markers[1].source == "markers"
+    assert public.markers[1].timestamp == pytest.approx(
+        composer.markers[1].timestamp
+    )
+    assert (
+        composer.hands[int(DeviceId.LEFT)].position.tobytes()
+        == public.hands[int(DeviceId.LEFT)].position.tobytes()
+    )
+    assert (
+        composer.body["hips"].position.tobytes()
+        == public.body["hips"].position.tobytes()
+    )
+    assert (
+        composer.hand_inputs[int(DeviceId.LEFT)].trigger
+        == pytest.approx(0.8)
+    )
+    assert composer.gamepads[int(DeviceId.LEFT)].trigger == pytest.approx(0.5)
+    assert composer.gamepad_names[int(DeviceId.LEFT)] == "pad"
+
+    # Mutating a public snapshot never leaks back into shared state/tracker.
+    public.markers[1].position[0] = 77.0
+    public.phone_pose.position[0] = 88.0
+    public.phone.quaternion[0] = 99.0
+    assert tracked_pose.position[0] == pytest.approx(0.25)
+    assert phone_pose.position[0] == pytest.approx(0.0)
+    assert state.phone(copy=False).quaternion[0] == pytest.approx(0.0)
+
+
+def test_tracking_snapshot_copy_preserves_reuse_marker_flag():
+    snapshot = TrackingSnapshot(
+        markers={1: Pose(position=np.array([0.1, 0.2, 0.3]))},
+        _reuse_tracked_markers=True,
+    )
+    copied = snapshot.copy()
+    assert copied._reuse_tracked_markers is True
+    assert copied.markers[1] is not snapshot.markers[1]
+    assert copied.markers[1].position.tobytes() == snapshot.markers[1].position.tobytes()
+    assert TrackingSnapshot(_reuse_tracked_markers=True) == TrackingSnapshot()
+    default = TrackingSnapshot()
+    assert default._reuse_tracked_markers is False
+    assert "_reuse_tracked_markers" not in repr(default)
+    assert default.copy()._reuse_tracked_markers is False
 
 
 def test_invalid_markers_are_not_snapshotted():

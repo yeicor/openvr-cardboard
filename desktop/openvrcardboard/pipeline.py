@@ -1686,7 +1686,7 @@ class FusionWorker:
             self.estimator.recenter(stamp)
             LOGGER.info("phone HMD recentered")
 
-        sample = self.state.phone()
+        sample = self.state.phone(copy=False)
         if sample is not None:
             try:
                 received_at = float(sample.received_at)
@@ -1714,11 +1714,11 @@ class FusionWorker:
                 self.estimator.update(sample, update_time)
                 self._last_phone_time = received_at
                 self._last_phone_sequence = sample.sequence
-            self.state.set_phone_pose(self.estimator.pose(stamp))
+            self.state.set_phone_pose(self.estimator.pose(stamp), copy=False)
         else:
-            self.state.set_phone_pose(self.estimator.pose(stamp))
+            self.state.set_phone_pose(self.estimator.pose(stamp), copy=False)
 
-        snapshot = self.state.snapshot(stamp)
+        snapshot = self.state._snapshot_for_composer(stamp)
         frame = self.composer.update(snapshot, stamp)
         self._last_frame = frame
         self._frames += 1

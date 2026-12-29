@@ -14,6 +14,12 @@ from openvrcardboard.fusion import (
     PhonePoseEstimator,
     PoseComposer,
     PoseSmoother,
+    _finite_quaternion,
+    _finite_quaternion_components,
+    _quat_multiply_components,
+    _quat_normalize_components,
+    _quat_slerp_components,
+    _quat_yaw_only_components,
     android_quaternion_to_play,
     apply_local_offset,
     apply_local_rotation,
@@ -31,8 +37,11 @@ from openvrcardboard.mathutil import (
     from_rotvec,
     multiply,
     normalize,
+    rotate,
+    slerp,
     to_euler_zyx_deg,
     to_rotvec,
+    yaw_only,
 )
 from openvrcardboard.protocol import Buttons, ControllerInput, DeviceId
 from openvrcardboard.tracking_state import ObjectPose, TrackingState
@@ -621,6 +630,234 @@ def test_phone_estimator_marker_alignment_stays_locked_across_ticks():
     assert yaw == pytest.approx(40.0, abs=0.1)
 
 
+def _reference_finite_quaternion(value):
+    try:
+        raw = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if raw.size < 4:
+        return None
+    raw = raw[:4]
+    if not np.all(np.isfinite(raw)):
+        return None
+    length = float(np.linalg.norm(raw))
+    if not math.isfinite(length) or length < 1e-12:
+        return None
+    return raw / length
+
+
+def test_finite_quaternion_helpers_match_reference_bit_for_bit():
+    rng = np.random.default_rng(20261229)
+    cases = [
+        None,
+        [],
+        np.zeros(4, dtype=np.float64),
+        np.array([np.nan, 0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([np.inf, 0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+        np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]),
+        (1.0, 2.0, 3.0, 4.0),
+        [0.0, 0.0, 0.0, 2.0, 99.0],
+        np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        "not-a-quaternion",
+        5,
+        [10**400, 0.0, 0.0, 1.0],
+    ]
+    for scale in (1e-15, 1e-6, 1.0, 1e6, 1e20):
+        for _ in range(20):
+            cases.append(rng.standard_normal(4) * scale)
+
+    for value in cases:
+        expected = _reference_finite_quaternion(value)
+        components = _finite_quaternion_components(value)
+        actual = _finite_quaternion(value)
+        if expected is None:
+            assert components is None
+            assert actual is None
+            continue
+        assert len(components) == 4
+        assert np.array(components, dtype=np.float64).tobytes() == expected.tobytes()
+        assert actual is not None
+        assert actual.dtype == np.float64
+        assert actual.tobytes() == expected.tobytes()
+        assert not np.shares_memory(actual, np.asarray(value))
+
+
+def test_quaternion_component_helpers_match_mathutil_bit_for_bit():
+    rng = np.random.default_rng(4321)
+    samples = [
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+        np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        IDENTITY,
+        from_euler_zyx_deg(25.0, -12.0, 7.0),
+    ]
+    for _ in range(60):
+        q = rng.standard_normal(4)
+        samples.append(q / np.linalg.norm(q))
+
+    for q in samples:
+        x, y, z, w = (float(value) for value in q)
+        expected_normalize = normalize(q)
+        assert (
+            np.array(_quat_normalize_components(x, y, z, w)).tobytes()
+            == expected_normalize.tobytes()
+        )
+        expected_yaw = yaw_only(q)
+        assert (
+            np.array(_quat_yaw_only_components(x, y, z, w)).tobytes()
+            == expected_yaw.tobytes()
+        )
+
+    for index in range(80):
+        qa = samples[index % len(samples)]
+        qb = samples[(index * 7 + 1) % len(samples)]
+        if index % 13 == 0:
+            qb = -qa
+        elif index % 17 == 0:
+            qb = qa
+        ax, ay, az, aw = (float(value) for value in qa)
+        bx, by, bz, bw = (float(value) for value in qb)
+        expected_multiply = multiply(qa, qb)
+        assert (
+            np.array(
+                _quat_multiply_components(ax, ay, az, aw, bx, by, bz, bw)
+            ).tobytes()
+            == expected_multiply.tobytes()
+        )
+        for t in (-0.25, 0.0, 0.37, 1.0, 1.25):
+            expected_slerp = slerp(qa, qb, t)
+            actual_slerp = np.array(
+                _quat_slerp_components((ax, ay, az, aw), (bx, by, bz, bw), t)
+            )
+            assert actual_slerp.tobytes() == expected_slerp.tobytes()
+
+
+def test_phone_estimator_predict_and_build_pose_match_mathutil_bit_for_bit():
+    estimator = PhonePoseEstimator(neutral_position=(0.2, 1.7, -0.3))
+    estimator._body_angular_velocity = np.array([0.7, -0.4, 0.9], dtype=np.float64)
+    rotations = [
+        np.array([0.36, -0.48, 0.6, 0.52], dtype=np.float64),
+        np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.36, -0.48, 0.6, 0.52], dtype=np.float32),
+        [0.25, 0.5, -0.25, 0.75],
+    ]
+    omegas = [
+        np.array([0.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.3, -0.2, 0.5], dtype=np.float64),
+        np.array([0.3, -0.2, 0.5], dtype=np.float32),
+        np.array([1e-10, 0.0, 0.0], dtype=np.float64),
+    ]
+    for rotation in rotations:
+        for omega in omegas:
+            for seconds in (-0.05, 0.0, 0.0875, 0.25):
+                expected = rotation.copy()
+                if (
+                    seconds > 0.0
+                    and float(np.linalg.norm(omega)) >= 1e-8
+                ):
+                    expected = normalize(
+                        multiply(rotation, from_rotvec(omega * seconds))
+                    )
+                result = estimator._predict(rotation, omega, seconds)
+                if isinstance(expected, np.ndarray):
+                    assert isinstance(result, np.ndarray)
+                    assert result.dtype == expected.dtype
+                    assert result.tobytes() == expected.tobytes()
+                else:
+                    assert result == expected
+
+        expected_rotation = normalize(rotation)
+        expected_angular_velocity = rotate(rotation, estimator._body_angular_velocity)
+        pose = estimator._build_pose(rotation, 12.5, True)
+        assert pose.rotation.tobytes() == expected_rotation.tobytes()
+        assert (
+            pose.angular_velocity.tobytes() == expected_angular_velocity.tobytes()
+        )
+        assert pose.position.tobytes() == estimator.neutral_position.tobytes()
+        assert pose.velocity.tobytes() == np.zeros(3, dtype=np.float64).tobytes()
+        assert pose.timestamp == pytest.approx(12.5)
+        assert pose.valid is True
+        assert pose.orientation_only is True
+        assert pose.source == "phone"
+
+
+@pytest.mark.parametrize("blend_tau", (0.0, 0.35))
+def test_phone_estimator_marker_alignment_matches_mathutil_reference(blend_tau):
+    estimator = PhonePoseEstimator(
+        recenter_on_start=True, marker_blend_tau_s=blend_tau, max_prediction_ms=50
+    )
+    estimator.update(
+        phone_sample(
+            world_yaw_phone_quaternion(25.0), gyroscope=(0.1, 0.2, 0.3)
+        ),
+        now=10.0,
+    )
+    reference = estimator._reference.copy()
+    reference_base = (
+        estimator._reference_base.copy()
+        if estimator._reference_base is not None
+        else None
+    )
+    correction = estimator._marker_correction.copy()
+    update_time = estimator._marker_update_time
+    initialized = estimator._marker_initialized
+    last_q = estimator._last_q_screen.copy()
+    body_omega = estimator._body_angular_velocity.copy()
+    sample_stamp = (
+        estimator._sample_timestamp
+        if estimator._sample_timestamp > 0.0
+        else estimator._base_timestamp
+    )
+    markers = (
+        from_euler_zyx_deg(40.0, 8.0, -4.0),
+        np.array([0.3, -0.2, 0.1, 0.9], dtype=np.float64),
+        from_euler_zyx_deg(-55.0, 0.0, 0.0),
+    )
+    schedule = (10.02, 10.02, 10.06, 10.11)
+    for index, now in enumerate(schedule):
+        marker_rotation = markers[index % len(markers)]
+        marker = _finite_quaternion(marker_rotation)
+        base = reference_base if reference_base is not None else reference
+        raw_phone = normalize(multiply(conjugate(base), last_q))
+        target = yaw_only(multiply(marker, conjugate(raw_phone)))
+        if blend_tau <= 1e-6:
+            correction = target
+            initialized = True
+            update_time = now
+        else:
+            dt = now - update_time
+            if not initialized:
+                alpha = 1.0
+            elif dt <= 0.0:
+                alpha = 0.0
+            elif dt > 1.0:
+                alpha = 1.0
+            else:
+                alpha = 1.0 - math.exp(-dt / blend_tau)
+            correction = yaw_only(slerp(correction, target, max(0.0, min(1.0, alpha))))
+            if not initialized or dt > 0.0:
+                update_time = now
+            initialized = True
+        reference = normalize(multiply(base, conjugate(correction)))
+        rotation = normalize(multiply(conjugate(reference), last_q))
+        horizon = min(max(0.0, now - sample_stamp), estimator.max_prediction_s)
+        if horizon > 0.0 and float(np.linalg.norm(body_omega)) >= 1e-8:
+            expected_rotation = normalize(
+                multiply(rotation, from_rotvec(body_omega * horizon))
+            )
+        else:
+            expected_rotation = rotation.copy()
+
+        aligned = estimator.align_to_marker_orientation(marker_rotation, now=now)
+        assert aligned is not None
+        assert aligned.tobytes() == expected_rotation.tobytes()
+        assert estimator._reference.tobytes() == reference.tobytes()
+        assert estimator._marker_correction.tobytes() == correction.tobytes()
+        assert estimator._marker_update_time == pytest.approx(update_time)
+        assert estimator._marker_initialized is initialized
+
+
 
 # ---------------------------------------------------------------------------
 # Composition
@@ -778,6 +1015,88 @@ def test_composer_uses_board_filter_output_without_extra_smoothing():
     assert frame.sources["hmd"] == "markers"
     assert frame.hmd is not None
     assert frame.hmd.position == pytest.approx([0.1, 1.6, -0.4])
+
+
+def test_composer_reused_marker_arrays_keep_per_device_wrappers_isolated():
+    config = TrackingConfig(markers_enabled=True, body_enabled=False)
+    config.hmd_source = "auto"
+    config.left_source = "auto"
+    config.right_source = "auto"
+    config.hmd_marker_id = 0
+    config.left_marker_id = 0
+    config.right_marker_id = 0
+    composer = PoseComposer(config)
+    tracked = make_tracked_object((0.1, 1.6, -0.4), 10.0)
+    tracked.rotation = from_euler_zyx_deg(15.0, 5.0, -3.0)
+    snapshot = TrackingSnapshot()
+    snapshot.tracked_objects[0] = tracked
+    snapshot.markers[0] = Pose(
+        position=tracked.position,
+        rotation=tracked.rotation,
+        velocity=tracked.velocity,
+        angular_velocity=tracked.angular_velocity,
+        timestamp=tracked.timestamp,
+        valid=True,
+        source="markers",
+    )
+    snapshot._reuse_tracked_markers = True
+    phone_angular = np.array([0.3, -0.4, 0.5], dtype=np.float64)
+    snapshot.phone_pose = make_pose(
+        position=(0.0, 1.65, 0.0),
+        rotation=from_euler_zyx_deg(70.0, 0.0, 0.0),
+        timestamp=10.0,
+        orientation_only=True,
+        source="phone",
+    )
+    snapshot.phone_pose.angular_velocity = phone_angular.copy()
+
+    frame = composer.update(snapshot, now=10.01)
+    assert frame.sources["hmd"] == "markers+phone"
+    assert frame.sources["left"] == "markers"
+    assert frame.sources["right"] == "markers"
+    assert frame.hmd is not None
+    assert frame.left_controller is not None
+    assert frame.right_controller is not None
+    assert frame.hmd is not frame.left_controller
+    assert frame.left_controller is not frame.right_controller
+    # Hybrid HMD uses the phone rotation while both controllers keep the
+    # marker rotation from the shared tracker arrays.
+    assert angle_between(frame.hmd.rotation, tracked.rotation) > 0.1
+    assert frame.left_controller.rotation.tobytes() == tracked.rotation.tobytes()
+    assert frame.right_controller.rotation.tobytes() == tracked.rotation.tobytes()
+    assert frame.hmd.angular_velocity.tobytes() == phone_angular.tobytes()
+    assert frame.left_controller.angular_velocity.tobytes() == np.zeros(
+        3, dtype=np.float64
+    ).tobytes()
+    assert frame.right_controller.angular_velocity.tobytes() == np.zeros(
+        3, dtype=np.float64
+    ).tobytes()
+    # The shared snapshot wrapper and tracker-owned pose stay untouched.
+    assert snapshot.markers[0].rotation.tobytes() == tracked.rotation.tobytes()
+    assert snapshot.markers[0].angular_velocity.tobytes() == np.zeros(
+        3, dtype=np.float64
+    ).tobytes()
+    assert snapshot.markers[0].orientation_only is False
+
+
+def test_composer_marker_pose_falls_back_to_copies_without_reuse_flag():
+    config = TrackingConfig(markers_enabled=True, body_enabled=False)
+    config.hmd_source = "markers"
+    composer = PoseComposer(config)
+    tracked = make_tracked_object((0.1, 1.6, -0.4), 10.0)
+    snapshot = TrackingSnapshot()
+    snapshot.tracked_objects[0] = tracked
+    snapshot._reuse_tracked_markers = True
+    # Missing marker wrapper forces the full-copy fallback path.
+    frame = composer.update(snapshot, now=10.01)
+    assert frame.hmd is not None
+    assert frame.hmd.position.tobytes() == tracked.position.tobytes()
+    assert not np.shares_memory(frame.hmd.position, tracked.position)
+    assert not np.shares_memory(frame.hmd.rotation, tracked.rotation)
+    assert not np.shares_memory(frame.hmd.velocity, tracked.velocity)
+    assert not np.shares_memory(
+        frame.hmd.angular_velocity, tracked.angular_velocity
+    )
 
 
 def test_composer_phone_hmd_mode_does_not_advance_board_smoothers():

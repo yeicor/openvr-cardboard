@@ -7,6 +7,26 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Fusion hot-path math and publication now avoid NumPy dispatch, redundant
+  array copies and temporary quaternion arrays while preserving bit-exact
+  composed frames and public snapshot isolation. `PhonePoseEstimator`
+  prediction, pose construction and marker-yaw alignment use scalar float64
+  quaternion helpers with bit-identical results to
+  `normalize`/`multiply`/`slerp`/`yaw_only`; `SharedState` adds internal
+  ownership-aware `phone(copy=False)`, `set_phone_pose(copy=False)` and
+  `_snapshot_for_composer()` paths (the composer skips the unused raw phone
+  copy, shares the freshly published read-only phone pose and wraps tracker
+  marker arrays in fresh per-call `Pose` objects), while public `phone()`,
+  `snapshot()` and `copy()` keep full isolation. Five interleaved paired runs
+  lowered the realistic `FusionWorker` step from 136.93 µs to 108.50 µs
+  (~21% faster), with snapshot 35.32 → 29.47 µs, composer update 34.60 →
+  32.20 µs, phone pose 20.53 → 13.03 µs, `set_phone_pose` 4.45 → 1.57 µs and
+  `phone()` 3.46 → 0.88 µs. A randomized end-to-end parity sweep across three
+  tracker scenarios plus six direct composer scenarios (including a marker ID
+  shared by HMD and controllers) produced bit-identical frames and snapshots,
+  and new regression tests cover bit-exact quaternion helpers, scalar
+  estimator math, copy/ownership APIs, composer wrapper isolation and pipeline
+  publication isolation.
 - Driver-preview pose extrapolation now avoids NumPy dispatch and temporary
   quaternion arrays on the hot path. `_finite_vector` fast-paths finite 1-D
   float64 vectors with scalar checks while preserving reshaped views,

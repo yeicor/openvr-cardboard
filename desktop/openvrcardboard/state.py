@@ -221,9 +221,12 @@ class SharedState:
         with self._lock:
             self._phone = sample.copy() if sample is not None else None
 
-    def set_phone_pose(self, pose: Optional[Pose]) -> None:
+    def set_phone_pose(self, pose: Optional[Pose], *, copy: bool = True) -> None:
         with self._lock:
-            self._phone_pose = pose.copy() if pose is not None else None
+            if pose is None:
+                self._phone_pose = None
+            else:
+                self._phone_pose = pose.copy() if copy else pose
 
     def set_gamepads(
         self,
@@ -482,9 +485,11 @@ class SharedState:
                 overlays_baked=self._preview_overlays_baked,
             )
 
-    def phone(self) -> Optional[PhoneSample]:
+    def phone(self, *, copy: bool = True) -> Optional[PhoneSample]:
         with self._lock:
-            return self._phone.copy() if self._phone is not None else None
+            if self._phone is None:
+                return None
+            return self._phone.copy() if copy else self._phone
 
     def game_inputs(self):
         """Return the phone quaternion and left-pad steering for the demo game."""
@@ -503,6 +508,27 @@ class SharedState:
             )
 
     def snapshot(self, now: Optional[float] = None) -> TrackingSnapshot:
+        return self._snapshot(now, for_composer=False)
+
+    def _snapshot_for_composer(
+        self, now: Optional[float] = None
+    ) -> TrackingSnapshot:
+        """Lightweight snapshot for ``PoseComposer.update`` in the fusion loop.
+
+        The composer treats pose arrays as read-only and only needs
+        ``phone_pose`` (never the raw phone sample).  Sharing the freshly
+        published phone pose and wrapping live tracker poses without redundant
+        array copies removes several small allocations per 250 Hz tick while
+        keeping the public :meth:`snapshot` isolation guarantees unchanged.
+        Each per-device Pose wrapper is still allocated by the composer so
+        hybrid HMD composition cannot mutate a shared snapshot or tracker
+        pose.
+        """
+        return self._snapshot(now, for_composer=True)
+
+    def _snapshot(
+        self, now: Optional[float], *, for_composer: bool
+    ) -> TrackingSnapshot:
         stamp = _timestamp(now)
         with self._lock:
             detections = dict(self._markers)
@@ -514,10 +540,14 @@ class SharedState:
             hand_trigger_pinch = self._hand_trigger_pinch
             body_observation = self._body
             body_time = self._body_time
-            phone = self._phone.copy() if self._phone is not None else None
-            phone_pose = (
-                self._phone_pose.copy() if self._phone_pose is not None else None
-            )
+            if for_composer:
+                phone = None
+                phone_pose = self._phone_pose
+            else:
+                phone = self._phone.copy() if self._phone is not None else None
+                phone_pose = (
+                    self._phone_pose.copy() if self._phone_pose is not None else None
+                )
             gamepads = dict(self._gamepads)
             gamepad_names = dict(self._gamepad_names)
 
@@ -533,18 +563,32 @@ class SharedState:
                 pose = tracker_object.pose_at(stamp)
                 if pose is None:
                     continue
-                tracked_objects[int(marker_id)] = pose
+                key = int(marker_id)
+                tracked_objects[key] = pose
                 if not pose.valid:
                     continue
-                markers[int(marker_id)] = Pose(
-                    position=np.array(pose.position, copy=True),
-                    rotation=np.array(pose.rotation, copy=True),
-                    velocity=np.array(pose.velocity, copy=True),
-                    angular_velocity=np.array(pose.angular_velocity, copy=True),
-                    timestamp=float(pose.timestamp),
-                    valid=True,
-                    source="markers",
-                )
+                if for_composer:
+                    # The prediction arrays belong to this fresh tracker pose
+                    # and the composer consumes them read-only synchronously.
+                    markers[key] = Pose(
+                        position=pose.position,
+                        rotation=pose.rotation,
+                        velocity=pose.velocity,
+                        angular_velocity=pose.angular_velocity,
+                        timestamp=float(pose.timestamp),
+                        valid=True,
+                        source="markers",
+                    )
+                else:
+                    markers[key] = Pose(
+                        position=np.array(pose.position, copy=True),
+                        rotation=np.array(pose.rotation, copy=True),
+                        velocity=np.array(pose.velocity, copy=True),
+                        angular_velocity=np.array(pose.angular_velocity, copy=True),
+                        timestamp=float(pose.timestamp),
+                        valid=True,
+                        source="markers",
+                    )
         else:
             markers = {
                 marker_id: _pose(
@@ -590,6 +634,7 @@ class SharedState:
             phone_pose=phone_pose,
             gamepads=gamepads,
             gamepad_names=gamepad_names,
+            _reuse_tracked_markers=for_composer,
         )
 
     def _hand_input(
