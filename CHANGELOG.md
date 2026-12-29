@@ -7,6 +7,29 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop built-in stereo game rendering now avoids repeated text
+  rasterisation and per-primitive Pillow wrapper overhead while preserving
+  every rendered pixel. The HUD caches rasterised FreeType glyph masks in a
+  bounded `OrderedDict` (128 entries) and reuses them across frames and both
+  eyes through `draw_bitmap` with identical ink blending; unsupported
+  fonts/modes and multiline text fall back to `draw.text`. When the static
+  banner labels fit inside the opaque HUD bar, the rectangle and two static
+  labels are pre-rendered once and pasted, with narrow frames falling back to
+  the live primitives so clipping stays identical. Star and ring rows are
+  stored as Python floats (the same float64 values) and ellipses, lines and
+  rectangles call `ImagingDraw` with packed inks directly. Six alternating
+  paired runs of the new deterministic `scripts/benchmark_game_render.py` on
+  the same machine (`--iterations 3 --repeats 3`, medians across the six runs)
+  lowered SBS 640x360 rendering from 2.599 ms to 0.800 ms (-69.2%), SBS
+  1280x720 from 5.523 ms to 2.950 ms (-46.6%), SBS 1200x1080 from 7.564 ms to
+  5.126 ms (-32.2%), top-bottom 1200x1080 from 7.436 ms to 5.035 ms (-32.3%),
+  mono 1200x1080 from 2.362 ms to 1.079 ms (-54.3%) and encoded SBS 1200x1080
+  from 26.186 ms to 23.812 ms (-9.1%). A deterministic frame-hash parity
+  harness across layouts, sizes, steering/orientation inputs and frames
+  matched the previous renderer exactly, and new regression tests cover
+  cached-text pixel parity (including fractional positions, cache hits and
+  fallbacks), cache eviction, static HUD panel parity and stereo layout/eye
+  separation.
 - Desktop phone-video streaming hot paths now avoid full-frame channel
   reorders and Pillow round trips for common webcam and screen captures while
   keeping JPEG bytes identical. `encode_jpeg` converts RGB to BGR with OpenCV

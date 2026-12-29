@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -81,6 +82,66 @@ def _font(size: int, bold: bool = False):
     return ImageFont.load_default()
 
 
+def _draw_cached_text(
+    draw: ImageDraw.ImageDraw,
+    xy,
+    text: str,
+    font,
+    fill,
+    anchor: Optional[str],
+    cache: OrderedDict,
+) -> None:
+    """Draw single-line text through a mask cache with exact Pillow blending.
+
+    The HUD redraws the same static labels every frame and the same score and
+    speed strings for both eyes; caching the rasterised glyph masks avoids
+    re-running FreeType while ``draw_bitmap`` applies the identical ink blend.
+    Unsupported font/text combinations fall back to ``draw.text`` unchanged.
+    """
+    if (
+        not isinstance(font, ImageFont.FreeTypeFont)
+        or draw.fontmode != "L"
+        or not isinstance(text, str)
+        or "\n" in text
+    ):
+        draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+        return
+    try:
+        ink, fill_ink = draw._getink(fill)
+    except Exception:
+        draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+        return
+    if ink is None:
+        draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+        return
+    start = (math.modf(xy[0])[0], math.modf(xy[1])[0])
+    key = (text, id(font), anchor, ink, start)
+    entry = cache.get(key)
+    if entry is None:
+        mask, offset = font.getmask2(
+            text,
+            draw.fontmode,
+            None,
+            None,
+            None,
+            0,
+            anchor or "la",
+            ink,
+            start,
+            stroke_filled=True,
+        )
+        entry = (mask, offset)
+        cache[key] = entry
+        if len(cache) > 128:
+            cache.popitem(last=False)
+    else:
+        cache.move_to_end(key)
+    mask, offset = entry
+    x = int(xy[0]) + offset[0]
+    y = int(xy[1]) + offset[1]
+    draw.draw.draw_bitmap((x, y), mask, ink)
+
+
 def _project(
     x: float,
     y: float,
@@ -143,6 +204,10 @@ class StereoGameSource(VideoSource):
         self._background = self._make_background()
         self._stars = self._make_stars()
         self._rings = self._make_rings()
+        # Iterating Python floats avoids per-element NumPy scalar creation
+        # while keeping the original float64 values and rotation math.
+        self._star_rows = tuple(tuple(row) for row in self._stars.tolist())
+        self._ring_rows = tuple(tuple(row) for row in self._rings.tolist())
         self._reference: Optional[np.ndarray] = None
         self._yaw = 0.0
         self._pitch = 0.0
@@ -151,6 +216,8 @@ class StereoGameSource(VideoSource):
         self._started = time.monotonic()
         self._last_read = self._started
         self._frames = 0
+        self._text_masks: OrderedDict = OrderedDict()
+        self._hud_panel = self._make_hud_panel()
 
     # ------------------------------------------------------------------
     # Setup
@@ -181,6 +248,36 @@ class StereoGameSource(VideoSource):
             y = horizon + int(height * (0.04 + band * 0.035))
             draw.line([(0, y), (width, y)], fill=(45, 38, 70), width=max(1, height // 240))
         return image
+
+    def _make_hud_panel(self) -> Optional[Image.Image]:
+        """Pre-render the static HUD banner when its labels fit inside.
+
+        The banner background and two static labels never change, so pasting
+        one opaque strip replaces a rectangle fill and two glyph blends per
+        eye. Narrow frames that let a label spill outside the banner fall back
+        to drawing the primitives live so clipping stays pixel-identical.
+        """
+        width, height = self.width, self.height
+        margin = max(6, width // 64)
+        panel_width = width - margin * 2 + 1
+        panel_height = max(20, height // 10) + 1
+        if panel_width <= 2 or panel_height <= 2:
+            return None
+        panel = Image.new("RGB", (panel_width, panel_height), (5, 8, 18))
+        pdraw = ImageDraw.Draw(panel)
+        labels = (
+            ((margin, margin // 2), "OPENVR CARDBOARD  //  SKYWAY", self._hud, (120, 230, 255)),
+            ((margin, height // 22), "DEMO FLIGHT", self._small, (190, 205, 230)),
+        )
+        for xy, text, font, fill in labels:
+            try:
+                x0, y0, x1, y1 = pdraw.textbbox(xy, text, font=font)
+            except Exception:
+                return None
+            if x0 < 1 or y0 < 1 or x1 > panel_width - 1 or y1 > panel_height - 1:
+                return None
+            pdraw.text(xy, text, font=font, fill=fill)
+        return panel
 
     def _make_stars(self) -> np.ndarray:
         count = self.STAR_COUNT
@@ -278,6 +375,11 @@ class StereoGameSource(VideoSource):
         width, height = self.width, self.height
         image = self._background.copy()
         draw = ImageDraw.Draw(image)
+        # Use the underlying ImagingDraw methods with packed inks: the same
+        # rasteriser and output as ImageDraw.ellipse/line/rectangle without
+        # per-primitive Python wrapper overhead.
+        ldraw = draw.draw
+        pack_ink = ldraw.draw_ink
         yaw, pitch = self._yaw, self._pitch
         cy, sy = math.cos(yaw), math.sin(yaw)
         cp, sp = math.cos(pitch), math.sin(pitch)
@@ -285,7 +387,7 @@ class StereoGameSource(VideoSource):
         speed = 5.0 + self._trigger * 7.0
 
         # Stars stream toward the camera; the modulo wraps each star.
-        for x, y, z0, weight in self._stars:
+        for x, y, z0, weight in self._star_rows:
             z = (z0 - elapsed * speed) % 46.0
             z = max(1.2, z)
             point = _project(
@@ -298,14 +400,15 @@ class StereoGameSource(VideoSource):
                 continue
             size = max(1, int(weight * 3.0 * min(1.0, 8.0 / depth)))
             shade = int(150 + 105 * min(1.0, 4.0 / depth))
-            draw.ellipse(
+            ldraw.draw_ellipse(
                 [px - size, py - size, px + size, py + size],
-                fill=(shade, shade, min(255, shade + 30)),
+                pack_ink((shade, shade, min(255, shade + 30))),
+                1,
             )
 
         # Rings approach the player and wrap around.
         ring_total = 42.0
-        for x, y, z0, weight in self._rings:
+        for x, y, z0, weight in self._ring_rows:
             z = ring_total - ((elapsed * speed + z0) % ring_total)
             if z < 1.0:
                 continue
@@ -319,70 +422,114 @@ class StereoGameSource(VideoSource):
             if px + radius < 0 or px - radius > width or py + radius < 0 or py - radius > height:
                 continue
             near = max(0.0, 1.0 - depth / 8.0)
-            color = (
-                int(70 + 185 * near),
-                int(200 + 55 * near),
-                int(255 - 120 * near),
+            ink = pack_ink(
+                (
+                    int(70 + 185 * near),
+                    int(200 + 55 * near),
+                    int(255 - 120 * near),
+                )
             )
             line_width = max(2, int(2 + 8 * near))
-            draw.ellipse(
+            ldraw.draw_ellipse(
                 [px - radius, py - radius, px + radius, py + radius],
-                outline=color,
-                width=line_width,
+                ink,
+                0,
+                line_width,
             )
             # Cross ticks make the ring orientation readable.
             tick = max(2.0, radius * 0.18)
-            draw.line([(px, py - radius - tick), (px, py - radius + tick)], fill=color, width=line_width)
-            draw.line([(px, py + radius - tick), (px, py + radius + tick)], fill=color, width=line_width)
+            ldraw.draw_lines(
+                [(px, py - radius - tick), (px, py - radius + tick)],
+                ink,
+                line_width,
+            )
+            ldraw.draw_lines(
+                [(px, py + radius - tick), (px, py + radius + tick)],
+                ink,
+                line_width,
+            )
 
-        self._draw_hud(draw, elapsed)
+        self._draw_hud(draw, elapsed, image)
         return image
 
-    def _draw_hud(self, draw: ImageDraw.ImageDraw, elapsed: float) -> None:
+    def _draw_hud(
+        self,
+        draw: ImageDraw.ImageDraw,
+        elapsed: float,
+        image: Optional[Image.Image] = None,
+    ) -> None:
         width, height = self.width, self.height
         margin = max(6, width // 64)
-        draw.rectangle(
-            [margin, margin, width - margin, margin + max(20, height // 10)],
-            fill=(5, 8, 18),
-        )
-        draw.text(
-            (margin * 2, margin + margin // 2),
-            "OPENVR CARDBOARD  //  SKYWAY",
-            font=self._hud,
-            fill=(120, 230, 255),
-        )
-        draw.text(
-            (margin * 2, margin + height // 22),
-            "DEMO FLIGHT",
-            font=self._small,
-            fill=(190, 205, 230),
-        )
+        ldraw = draw.draw
+        pack_ink = ldraw.draw_ink
+        cache = self._text_masks
+        if self._hud_panel is not None and image is not None:
+            image.paste(self._hud_panel, (margin, margin))
+        else:
+            ldraw.draw_rectangle(
+                [margin, margin, width - margin, margin + max(20, height // 10)],
+                pack_ink((5, 8, 18)),
+                1,
+            )
+            _draw_cached_text(
+                draw,
+                (margin * 2, margin + margin // 2),
+                "OPENVR CARDBOARD  //  SKYWAY",
+                self._hud,
+                (120, 230, 255),
+                None,
+                cache,
+            )
+            _draw_cached_text(
+                draw,
+                (margin * 2, margin + height // 22),
+                "DEMO FLIGHT",
+                self._small,
+                (190, 205, 230),
+                None,
+                cache,
+            )
 
         score = int(elapsed * 120.0)
         boost = int(self._trigger * 100)
-        draw.text(
+        _draw_cached_text(
+            draw,
             (margin * 2, height - margin - height // 14),
             f"SCORE {score:05d}",
-            font=self._font,
-            fill=(255, 220, 90),
+            self._font,
+            (255, 220, 90),
+            None,
+            cache,
         )
-        draw.text(
+        _draw_cached_text(
+            draw,
             (width // 2, height - margin - height // 15),
             f"SPEED {int(60 + self._trigger * 45)}  BOOST {boost:03d}",
-            font=self._small,
-            fill=(150, 220, 255),
-            anchor="ma",
+            self._small,
+            (150, 220, 255),
+            "ma",
+            cache,
         )
 
         # Center reticle.
         cx, cy = width // 2, height // 2
         arm = max(8, width // 40)
-        draw.line([(cx - arm, cy), (cx + arm, cy)], fill=(255, 255, 255), width=2)
-        draw.line([(cx, cy - arm), (cx, cy + arm)], fill=(255, 255, 255), width=2)
-        draw.ellipse([cx - arm * 2, cy - arm * 2, cx + arm * 2, cy + arm * 2], outline=(90, 180, 220), width=1)
+        white = pack_ink((255, 255, 255))
+        ldraw.draw_lines([(cx - arm, cy), (cx + arm, cy)], white, 2)
+        ldraw.draw_lines([(cx, cy - arm), (cx, cy + arm)], white, 2)
+        ldraw.draw_ellipse(
+            [cx - arm * 2, cy - arm * 2, cx + arm * 2, cy + arm * 2],
+            pack_ink((90, 180, 220)),
+            0,
+            1,
+        )
 
         # Subtle scanlines keep the image lively and make motion obvious.
         step = max(6, height // 36)
         for y in range(0, height, step):
             shade = 18 + int(10 * math.sin(elapsed * 2.0 + y))
-            draw.line([(0, y), (width, y)], fill=(shade, shade, min(255, shade + 16)))
+            ldraw.draw_lines(
+                [(0, y), (width, y)],
+                pack_ink((shade, shade, min(255, shade + 16))),
+                1,
+            )

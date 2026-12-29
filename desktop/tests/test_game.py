@@ -9,7 +9,12 @@ import numpy as np
 import pytest
 
 from openvrcardboard.config import PhoneConfig
-from openvrcardboard.game import GameInput, StereoGameSource
+from openvrcardboard.game import (
+    GameInput,
+    StereoGameSource,
+    _draw_cached_text,
+    _font,
+)
 from openvrcardboard.video import create_source
 
 
@@ -218,3 +223,172 @@ def test_project_uses_exact_rotation_math():
         z2,
     )
     assert _project(x, y, z, cy, sy, cp, sp, eye_offset, width, height) == expected
+
+
+def _cached_text_image(
+    size,
+    xy,
+    text,
+    font,
+    fill,
+    anchor=None,
+    *,
+    cache=None,
+    fontmode=None,
+):
+    from collections import OrderedDict
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", size, (12, 18, 30))
+    draw = ImageDraw.Draw(image)
+    if fontmode is not None:
+        draw.fontmode = fontmode
+    if cache is None:
+        cache = OrderedDict()
+    _draw_cached_text(draw, xy, text, font, fill, anchor, cache)
+    return image, cache
+
+
+def _reference_text_image(
+    size, xy, text, font, fill, anchor=None, *, fontmode=None
+):
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", size, (12, 18, 30))
+    draw = ImageDraw.Draw(image)
+    if fontmode is not None:
+        draw.fontmode = fontmode
+    draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+    return image
+
+
+def test_cached_text_matches_pillow_blending():
+    from collections import OrderedDict
+
+    from PIL import ImageFont
+
+    font = _font(18, bold=True)
+    small = _font(13)
+    cache = OrderedDict()
+    cases = (
+        ((4, 3), "SCORE 00042", font, (255, 220, 90), None),
+        ((10.4, 7.6), "SPEED 60  BOOST 007", small, (150, 220, 255), "ma"),
+        ((60.25, 24.75), "DEMO FLIGHT", small, (190, 205, 230), "mm"),
+    )
+    for xy, text, face, fill, anchor in cases:
+        expected = _reference_text_image(
+            (180, 60), xy, text, face, fill, anchor
+        )
+        for _ in range(2):  # miss, then cache hit
+            actual, cache = _cached_text_image(
+                (180, 60), xy, text, face, fill, anchor, cache=cache
+            )
+            assert np.array_equal(np.asarray(expected), np.asarray(actual))
+
+    # Fallback paths still match Pillow exactly.
+    fallback_cases = (
+        ("two\nlines", font, (255, 255, 255), None, None),
+        ("TINY", small, (200, 210, 220), None, "1"),
+        (
+            "bitmap",
+            ImageFont.load_default_imagefont(),
+            (120, 230, 255),
+            None,
+            None,
+        ),
+    )
+    for text, face, fill, anchor, fontmode in fallback_cases:
+        expected = _reference_text_image(
+            (180, 60), (5, 4), text, face, fill, anchor, fontmode=fontmode
+        )
+        actual, _ = _cached_text_image(
+            (180, 60),
+            (5, 4),
+            text,
+            face,
+            fill,
+            anchor,
+            cache=OrderedDict(),
+            fontmode=fontmode,
+        )
+        assert np.array_equal(np.asarray(expected), np.asarray(actual))
+
+
+def test_cached_text_evicts_old_masks():
+    from collections import OrderedDict
+
+    cache = OrderedDict()
+    font = _font(10)
+    for index in range(140):
+        _, cache = _cached_text_image(
+            (70, 24),
+            (2, 2),
+            f"{index:03d}",
+            font,
+            (255, 255, 255),
+            cache=cache,
+        )
+    assert len(cache) == 128
+
+
+def test_hud_panel_matches_live_drawing():
+    from PIL import Image, ImageDraw
+
+    for width, height in ((160, 180), (320, 180), (640, 360)):
+        source = StereoGameSource("mono", width, height)
+        background = Image.new("RGB", (width, height), (30, 40, 60))
+        panel_image = background.copy()
+        source._draw_hud(ImageDraw.Draw(panel_image), 3.25, panel_image)
+
+        live_image = background.copy()
+        panel = source._hud_panel
+        try:
+            source._hud_panel = None
+            source._draw_hud(ImageDraw.Draw(live_image), 3.25, live_image)
+        finally:
+            source._hud_panel = panel
+        assert np.array_equal(
+            np.asarray(panel_image), np.asarray(live_image)
+        )
+        if (width, height) == (160, 180):
+            assert source._hud_panel is None
+        elif (width, height) == (640, 360):
+            assert source._hud_panel is not None
+
+
+@pytest.mark.parametrize("layout", ("sbs", "top_bottom"))
+def test_stereo_layout_matches_individual_eye_rendering(layout, monkeypatch):
+    clock = {"now": 50.0}
+    orientation = np.array([0.0, 0.15, 0.0, 0.99])
+    source = StereoGameSource(
+        layout,
+        160,
+        120,
+        view_provider=lambda: GameInput(
+            orientation=orientation, steer_x=0.4, steer_y=-0.2, trigger=0.5
+        ),
+    )
+    monkeypatch.setattr(
+        "openvrcardboard.game.time.monotonic", lambda: clock["now"]
+    )
+    source.open()
+    clock["now"] = 50.1
+    frame = source.read()
+    elapsed = 0.1
+    assert frame.size == ((320, 120) if layout == "sbs" else (160, 240))
+    mono = StereoGameSource("mono", 160, 120)
+    mono._yaw = source._yaw
+    mono._pitch = source._pitch
+    mono._steer[:] = source._steer
+    mono._trigger = source._trigger
+    mono._reference = source._reference
+    left = np.asarray(mono._render_eye(-1.0, elapsed))
+    right = np.asarray(mono._render_eye(1.0, elapsed))
+    pixels = np.asarray(frame)
+    if layout == "sbs":
+        assert np.array_equal(pixels[:, :160], left)
+        assert np.array_equal(pixels[:, 160:], right)
+    else:
+        assert np.array_equal(pixels[:120, :], left)
+        assert np.array_equal(pixels[120:, :], right)

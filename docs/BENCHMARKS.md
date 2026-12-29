@@ -1713,6 +1713,48 @@ Pillow fallback without OpenCV for both fast paths, exact encoded parity with
 the Pillow composition/encoding reference for camera and screen sources across
 layouts/annotations/resizes, and RGB `_fit` pixel parity with `ImageOps.pad`.
 
+## Built-in stereo game rendering
+
+`scripts/benchmark_game_render.py` drives deterministic 60 FPS frames through
+`StereoGameSource` across mono, side-by-side and top-bottom layouts at 720p,
+640x360 and the default 1200x1080 per-eye size, including the full
+`read_encoded` JPEG path. It measures rendering only, with a synthetic tick
+clock and no sockets or display output.
+
+```bash
+cd desktop
+python ../scripts/benchmark_game_render.py --iterations 3 --repeats 3
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per frame) | Before | After |
+| --- | ---: | ---: |
+| `read()` SBS 640x360 | 2.599 ms | **0.800 ms** |
+| `read()` SBS 1280x720 | 5.523 ms | **2.950 ms** |
+| `read()` SBS 1200x1080 | 7.564 ms | **5.126 ms** |
+| `read()` top-bottom 1200x1080 | 7.436 ms | **5.035 ms** |
+| `read()` mono 1200x1080 | 2.362 ms | **1.079 ms** |
+| `read_encoded()` SBS 1200x1080 | 26.186 ms | **23.812 ms** |
+
+The paired median reductions were 1.799 ms (-69.2%) at 640x360, 2.573 ms
+(-46.6%) at 1280x720, 2.438 ms (-32.2%) for SBS 1200x1080, 2.401 ms (-32.3%)
+for top-bottom 1200x1080, 1.283 ms (-54.3%) for mono 1200x1080 and 2.374 ms
+(-9.1%) for encoded SBS 1200x1080. The game HUD reuses cached FreeType glyph
+masks through Pillow's `draw_bitmap` blending instead of rerunning text
+rasterisation for static labels and both eyes on every frame, pre-renders the
+opaque static banner when its labels fit inside it (falling back to live
+drawing on narrow frames), stores star/ring rows as Python floats (same
+float64 values) and calls `ImagingDraw` primitives with packed inks directly.
+A deterministic frame-hash parity harness across layouts, sizes,
+steering/orientation inputs and frames matched the previous renderer exactly,
+including the HUD fallback path; new regression tests verify cached-text
+pixel parity for fractional positions, cache hits and unsupported fallback
+cases, cache eviction, static HUD panel parity and stereo layout/eye
+separation.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling
