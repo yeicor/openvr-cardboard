@@ -388,6 +388,7 @@ class _PreviewCanvas(QLabel):
         self._pixmap: Optional[QPixmap] = None
         self._target = QRectF()
         self._scene: Optional[OverlayScene] = None
+        self._overlay_baked = False
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
     def set_surface(
@@ -395,16 +396,20 @@ class _PreviewCanvas(QLabel):
         pixmap: QPixmap,
         target: QRectF,
         scene: Optional[OverlayScene],
+        *,
+        overlay_baked: bool = False,
     ) -> None:
         self._pixmap = pixmap
         self._target = QRectF(target)
         self._scene = scene
+        self._overlay_baked = bool(overlay_baked)
         self.update()
 
     def clear_surface(self) -> None:
         self._pixmap = None
         self._target = QRectF()
         self._scene = None
+        self._overlay_baked = False
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -436,7 +441,8 @@ class _PreviewCanvas(QLabel):
         else:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
-        paint_overlay_scene(painter, self._scene, target)
+        if not self._overlay_baked:
+            paint_overlay_scene(painter, self._scene, target)
         painter.end()
 
 
@@ -492,6 +498,7 @@ class PreviewWidget(QFrame):
         self._source_size: tuple[int, int] = (0, 0)
         self._surface_size: tuple[int, int] = (0, 0)
         self._scene: Optional[OverlayScene] = None
+        self._overlay_baked = False
         self._badge_key: Optional[tuple[str, str]] = None
         self._info_key: Optional[str] = None
         self._placeholder_key: Optional[tuple[str, str]] = None
@@ -514,7 +521,11 @@ class PreviewWidget(QFrame):
         self._layout_overlays()
 
     def set_frame(
-        self, image: QImage, scene: Optional[OverlayScene] = None
+        self,
+        image: QImage,
+        scene: Optional[OverlayScene] = None,
+        *,
+        overlay_baked: bool = False,
     ) -> None:
         if (
             image is None
@@ -533,6 +544,7 @@ class PreviewWidget(QFrame):
         # retain the Python QImage (and its NumPy owner) while it is painted.
         self._source_qimage = image
         self._scene = scene
+        self._overlay_baked = bool(overlay_baked)
         if scene is not None and scene.width > 0 and scene.height > 0:
             self._source_size = (int(scene.width), int(scene.height))
         else:
@@ -553,6 +565,7 @@ class PreviewWidget(QFrame):
         self._source_pixmap = None
         self._source_qimage = None
         self._scene = None
+        self._overlay_baked = False
         self._source_size = (0, 0)
         self._placeholder_key = None
         self._image.clear_surface()
@@ -629,7 +642,12 @@ class PreviewWidget(QFrame):
         )
         if target.isEmpty():
             return
-        self._image.set_surface(pixmap, target, self._scene)
+        self._image.set_surface(
+            pixmap,
+            target,
+            self._scene,
+            overlay_baked=self._overlay_baked,
+        )
         surface_size = (int(target.width()), int(target.height()))
         if surface_size != self._surface_size:
             self._surface_size = surface_size

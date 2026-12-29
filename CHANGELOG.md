@@ -50,6 +50,15 @@ follows semantic versioning for the desktop package and the release tags.
   GUI preview upload + paint fell from 995 µs to 421 µs (~58% faster; painted
   pixels remain identical), while off-thread preview rendering adds about
   0.15–0.25 ms per 30 Hz frame.
+- The tracking preview worker now rasterises the native vector overlay scene
+  directly into the BGRA display surface when it matches the Preview widget's
+  exact paint rectangle, and the GUI blits that pre-composited frame without
+  repainting the vectors. A paired seven-run median of GUI preview upload +
+  paint with the representative 57-op scene fell from 2.462 ms to 0.429 ms
+  (~83% faster, 5.7×), shifting the ~1.98 ms vector bake to the preview worker
+  at 30 Hz. Rendered pixels remain byte-identical to GUI vector painting; the
+  GUI path is preserved as the fallback when Qt, the scene, or the target
+  rectangle does not match.
 
 ## [1.2.3] - 2026-12-28
 

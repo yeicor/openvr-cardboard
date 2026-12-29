@@ -199,6 +199,39 @@ def test_preview_bundle_returns_matching_frame_parts_atomically():
     assert state.preview_bundle() == (None, None, None, pytest.approx(4.0), 2)
 
 
+def test_preview_bundle_records_overlay_bake_metadata():
+    state = SharedState()
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    display = np.zeros((2, 2, 4), dtype=np.uint8)
+    scene = object()
+    state.set_preview(
+        image,
+        timestamp=1.0,
+        scene=scene,
+        display_image=display,
+        overlays_baked=True,
+    )
+    bundle = state.preview_bundle()
+    assert bundle.overlays_baked is True
+    assert bundle == (image, display, scene, 1.0, 1)
+
+    # Plain tuples keep their historical behaviour and default to unbaked.
+    state.set_preview(image, timestamp=2.0, scene=scene, display_image=display)
+    assert state.preview_bundle().overlays_baked is False
+
+    # Clearing the frame also clears the bake flag.
+    state.set_preview(
+        None,
+        timestamp=3.0,
+        scene=scene,
+        display_image=display,
+        overlays_baked=True,
+    )
+    bundle = state.preview_bundle()
+    assert bundle.overlays_baked is False
+    assert bundle == (None, None, None, 3.0, 3)
+
+
 def test_preview_bundle_never_mixes_parts_from_two_publications():
     import threading
 

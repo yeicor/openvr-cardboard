@@ -50,7 +50,7 @@ from openvrcardboard.config import (  # noqa: E402
     validate_config,
 )
 from openvrcardboard.discovery import PairRequest  # noqa: E402
-from openvrcardboard.overlay import OverlayScene  # noqa: E402
+from openvrcardboard.overlay import LineOp, OverlayScene  # noqa: E402
 from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupItem, SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
@@ -1313,6 +1313,40 @@ def test_preview_canvas_paints_theme_background_and_bgra_surface(app):
     preview.close()
 
 
+def test_preview_widget_skips_vector_overlay_when_baked(app):
+    preview = PreviewWidget()
+    preview.resize(240, 160)
+    preview.show()
+    app.processEvents()
+    surface = np.zeros((90, 160, 4), dtype=np.uint8)
+    surface[..., 0] = 200
+    surface[..., 3] = 255
+    image = _numpy_to_qimage(surface, copy=False)
+    assert image is not None
+    scene = OverlayScene(
+        width=160,
+        height=90,
+        ops=[LineOp((0.0, 45.0), (160.0, 45.0), (0, 0, 255), 10)],
+    )
+
+    preview.set_frame(image, scene)
+    app.processEvents()
+    target = preview._image._target
+    center_x = int(target.center().x())
+    center_y = int(target.center().y())
+    painted = preview._image.grab().toImage().pixelColor(center_x, center_y)
+    assert painted.red() > 180
+
+    # When the pipeline has already baked the same overlay into the surface,
+    # the canvas keeps the scene for source geometry but does not double-paint.
+    preview.set_frame(image, scene, overlay_baked=True)
+    app.processEvents()
+    assert preview._image._scene is scene
+    baked = preview._image.grab().toImage().pixelColor(center_x, center_y)
+    assert (baked.red(), baked.green(), baked.blue()) == (0, 0, 200)
+    preview.close()
+
+
 def test_preview_widget_reports_fitted_surface_size_once(app):
     preview = PreviewWidget()
     preview.resize(640, 360)
@@ -1445,6 +1479,47 @@ def test_main_window_preview_timer_follows_preview_config(
         window.close()
 
 
+def test_main_window_forwards_baked_overlay_metadata(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        full = np.zeros((120, 160, 3), dtype=np.uint8)
+        display = np.zeros((60, 80, 4), dtype=np.uint8)
+        scene = OverlayScene(
+            width=160,
+            height=120,
+            ops=[LineOp((0.0, 0.0), (160.0, 120.0), (0, 255, 0), 2)],
+        )
+        runtime.state.set_preview(
+            full,
+            1.0,
+            scene=scene,
+            display_image=display,
+            overlays_baked=True,
+        )
+        calls: list[dict] = []
+        original = window.home_page.update_preview
+
+        def record_update(image_arg, sequence, **kwargs):
+            calls.append(kwargs)
+            return original(image_arg, sequence, **kwargs)
+
+        monkeypatch.setattr(window.home_page, "update_preview", record_update)
+        window.select_page("preview")
+        # The paused runtime status clears the placeholder frame during page
+        # refresh; force the published sequence to repaint once it is live.
+        window.home_page._last_preview_sequence = -1
+        calls.clear()
+        window._refresh_preview()
+        assert len(calls) == 1
+        assert calls[0]["overlay_baked"] is True
+        assert calls[0]["scene"] is scene
+        assert window.home_page.preview_widget._overlay_baked is True
+    finally:
+        window.close()
+
+
 def test_main_window_preview_uses_prescaled_display_image(
     app, make_window, monkeypatch
 ):
@@ -1461,7 +1536,13 @@ def test_main_window_preview_uses_prescaled_display_image(
 
         def record_update(image_arg, sequence, **kwargs):
             calls.append(
-                (image_arg, sequence, kwargs.get("max_width"), kwargs.get("scene"))
+                (
+                    image_arg,
+                    sequence,
+                    kwargs.get("max_width"),
+                    kwargs.get("scene"),
+                    kwargs.get("overlay_baked"),
+                )
             )
             return original(image_arg, sequence, **kwargs)
 
@@ -1470,11 +1551,12 @@ def test_main_window_preview_uses_prescaled_display_image(
         calls.clear()
         window._refresh_preview()
         assert len(calls) == 1
-        image_arg, sequence, max_width, scene_arg = calls[-1]
+        image_arg, sequence, max_width, scene_arg, overlay_baked = calls[-1]
         assert image_arg is display
         assert sequence == runtime.state.preview()[2]
         assert max_width == 240
         assert scene_arg is scene
+        assert overlay_baked is False
         assert (
             runtime.state.preview_target()
             == window.home_page.preview_widget._surface_size

@@ -42,6 +42,7 @@ from openvrcardboard.overlay import (  # noqa: E402
 )
 from openvrcardboard.pipeline import (  # noqa: E402
     TrackingWorker,
+    _bake_preview_overlays,
     _PreviewJob,
 )
 from openvrcardboard.runtime import Runtime  # noqa: E402
@@ -174,7 +175,14 @@ def _measure_preview_paint_us(widget, iterations: int) -> float:
     return (time.perf_counter() - started) / max(1, iterations) * 1e6
 
 
-def _measure_preview_gui_us(widget, display, iterations: int) -> float:
+def _measure_preview_gui_us(
+    widget,
+    display,
+    iterations: int,
+    *,
+    scene: OverlayScene | None = None,
+    overlay_baked: bool = False,
+) -> float:
     """Time converting, uploading and painting one published preview frame."""
     canvas = QImage(
         widget._image.size(),
@@ -185,7 +193,11 @@ def _measure_preview_gui_us(widget, display, iterations: int) -> float:
         qimage = _numpy_to_qimage(display, copy=False)
         if qimage is None:
             return
-        widget.set_frame(qimage, None)
+        widget.set_frame(
+            qimage,
+            scene,
+            overlay_baked=overlay_baked,
+        )
         widget._image.render(canvas)
 
     for _ in range(5):
@@ -193,6 +205,25 @@ def _measure_preview_gui_us(widget, display, iterations: int) -> float:
     started = time.perf_counter()
     for _ in range(max(1, iterations)):
         refresh()
+    return (time.perf_counter() - started) / max(1, iterations) * 1e6
+
+
+def _measure_preview_bake_us(
+    display,
+    scene: OverlayScene,
+    iterations: int,
+) -> float:
+    """Time painting the representative vector scene into a BGRA surface."""
+    height, width = int(display.shape[0]), int(display.shape[1])
+
+    def bake() -> bool:
+        return _bake_preview_overlays(display, scene, width, height)
+
+    for _ in range(5):
+        bake()
+    started = time.perf_counter()
+    for _ in range(max(1, iterations)):
+        bake()
     return (time.perf_counter() - started) / max(1, iterations) * 1e6
 
 
@@ -277,6 +308,32 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 display if display is not None else surface,
                 min(max(1, iterations), 200),
             )
+            preview_gui_vector_us = None
+            preview_gui_baked_us = None
+            preview_bake_us = None
+            if display is not None:
+                scene = _representative_scene()
+                baked_display = display.copy()
+                bake_iterations = min(max(1, iterations), 200)
+                preview_bake_us = _measure_preview_bake_us(
+                    baked_display,
+                    scene,
+                    bake_iterations,
+                )
+                preview_gui_vector_us = _measure_preview_gui_us(
+                    preview_widget,
+                    display,
+                    bake_iterations,
+                    scene=scene,
+                    overlay_baked=False,
+                )
+                preview_gui_baked_us = _measure_preview_gui_us(
+                    preview_widget,
+                    baked_display,
+                    bake_iterations,
+                    scene=scene,
+                    overlay_baked=True,
+                )
             display_channels = (
                 int(display.shape[2])
                 if display is not None and display.ndim == 3
@@ -425,6 +482,21 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 "preview_display_matches_surface": display_matches_surface,
                 "preview_paint_us": round(preview_paint_us, 2),
                 "preview_gui_us": round(preview_gui_us, 2),
+                "preview_gui_vector_us": (
+                    round(preview_gui_vector_us, 2)
+                    if preview_gui_vector_us is not None
+                    else None
+                ),
+                "preview_gui_baked_us": (
+                    round(preview_gui_baked_us, 2)
+                    if preview_gui_baked_us is not None
+                    else None
+                ),
+                "preview_bake_us": (
+                    round(preview_bake_us, 2)
+                    if preview_bake_us is not None
+                    else None
+                ),
             }
         finally:
             window.close()

@@ -1372,9 +1372,8 @@ class MainWindow(QMainWindow):
         # backgrounded app does not burn CPU scaling 30 preview frames/s.
         if not self.isVisible() or self.isMinimized():
             return
-        image, display_image, scene, _, sequence = (
-            self.runtime.state.preview_bundle()
-        )
+        bundle = self.runtime.state.preview_bundle()
+        image, display_image, scene, _, sequence = bundle
         ui_config = getattr(getattr(self.runtime, "config", None), "ui", None)
         try:
             max_width = int(getattr(ui_config, "preview_width", 1280) or 0)
@@ -1383,11 +1382,17 @@ class MainWindow(QMainWindow):
         # States published by external callers may omit the pre-scaled display
         # copy; fall back to the full frame instead of blanking the preview.
         surface = display_image if display_image is not None else image
+        overlay_baked = bool(
+            image is not None
+            and display_image is not None
+            and getattr(bundle, "overlays_baked", False)
+        )
         self.home_page.update_preview(
             surface,
             sequence,
             max_width=max_width or None,
             scene=scene if image is not None else None,
+            overlay_baked=overlay_baked,
         )
 
     def _sync_background_timers(self) -> None:

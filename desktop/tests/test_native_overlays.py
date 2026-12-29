@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 import numpy as np
 import pytest
@@ -12,10 +13,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QRectF  # noqa: E402
-from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from openvrcardboard.boards import boards_from_config  # noqa: E402
+from openvrcardboard.calibration import CameraModel  # noqa: E402
 from openvrcardboard.config import AppConfig  # noqa: E402
 from openvrcardboard.fusion import DriverPosePreview  # noqa: E402
 from openvrcardboard.markers import (  # noqa: E402
@@ -28,15 +30,22 @@ from openvrcardboard.overlay import (  # noqa: E402
     CircleOp,
     LineOp,
     OverlayScene,
+    PolylineOp,
     RectOp,
     SceneCv2,
     TextOp,
 )
+from openvrcardboard.pipeline import (  # noqa: E402
+    TrackingWorker,
+    _bake_preview_overlays,
+    _PreviewJob,
+)
 from openvrcardboard.protocol import DeviceId  # noqa: E402
+from openvrcardboard.state import SharedState  # noqa: E402
 from openvrcardboard.synthetic import SyntheticScene  # noqa: E402
 from openvrcardboard.types import Pose  # noqa: E402
 from openvrcardboard.ui.components import PreviewWidget  # noqa: E402
-from openvrcardboard.ui.home_page import HomePage  # noqa: E402
+from openvrcardboard.ui.home_page import HomePage, _numpy_to_qimage  # noqa: E402
 from openvrcardboard.ui.overlay_painter import paint_overlay_scene  # noqa: E402
 
 cv2 = pytest.importorskip("cv2")
@@ -249,3 +258,207 @@ def test_home_page_passes_scene_to_preview_widget(app):
     assert home.preview_widget.has_frame()
     assert home.preview_widget._scene is scene
     home.close()
+
+
+def _image_pixels(image: QImage) -> np.ndarray:
+    converted = image.convertToFormat(QImage.Format.Format_ARGB32)
+    return np.frombuffer(
+        converted.constBits(),
+        dtype=np.uint8,
+    ).reshape(converted.height(), converted.width(), 4).copy()
+
+
+def test_off_thread_baked_preview_matches_gui_vector_paint(app):
+    width, height = 320, 180
+    rng = np.random.default_rng(11)
+    surface = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+    surface[..., 3] = 255
+    scene = OverlayScene(
+        width=width,
+        height=height,
+        mirrored=True,
+        ops=[
+            LineOp((20.0, 30.0), (280.0, 150.0), (40, 220, 40), 3, True, 0.12),
+            PolylineOp(
+                ((30.0, 40.0), (140.0, 25.0), (260.0, 90.0), (90.0, 160.0)),
+                (0, 200, 255),
+                4,
+                True,
+            ),
+            CircleOp((180.0, 90.0), 16.0, (0, 0, 255), 3),
+            RectOp((10.0, 10.0), (80.0, 50.0), (60, 60, 60), -1),
+            TextOp("DRIVER HMD +35ms", (40.0, 130.0), 0.6, (255, 255, 255), 1, 180),
+        ],
+    )
+    offset_x, offset_y = 13, 7
+    canvas_w, canvas_h = width + 40, height + 30
+    base_qimage = _numpy_to_qimage(surface, copy=False)
+    assert base_qimage is not None
+    base_pixmap = QPixmap.fromImage(base_qimage)
+
+    direct = QImage(canvas_w, canvas_h, QImage.Format.Format_ARGB32_Premultiplied)
+    direct.fill(0)
+    painter = QPainter(direct)
+    painter.drawPixmap(offset_x, offset_y, base_pixmap)
+    paint_overlay_scene(
+        painter,
+        scene,
+        QRectF(offset_x, offset_y, width, height),
+    )
+    painter.end()
+
+    baked_surface = surface.copy()
+    assert _bake_preview_overlays(baked_surface, scene, width, height)
+    assert np.all(baked_surface[..., 3] == 255)
+    baked_qimage = _numpy_to_qimage(baked_surface, copy=False)
+    assert baked_qimage is not None
+    baked_pixmap = QPixmap.fromImage(baked_qimage)
+    composited = QImage(
+        canvas_w,
+        canvas_h,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    composited.fill(0)
+    painter = QPainter(composited)
+    painter.drawPixmap(offset_x, offset_y, baked_pixmap)
+    painter.end()
+    assert np.array_equal(_image_pixels(direct), _image_pixels(composited))
+    assert not _bake_preview_overlays(
+        baked_surface,
+        OverlayScene(width=width, height=height),
+        width,
+        height,
+    )
+
+
+def test_off_thread_overlay_bake_in_worker_thread_matches_gui(app):
+    width, height = 321, 181
+    rng = np.random.default_rng(23)
+    surface = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+    surface[..., 3] = 255
+    scene = OverlayScene(
+        width=width,
+        height=height,
+        ops=[
+            PolylineOp(
+                ((20.0, 30.0), (150.0, 15.0), (290.0, 90.0), (70.0, 160.0)),
+                (10, 200, 255),
+                3,
+                True,
+            ),
+            TextOp("Background thread +35 ms", (30.0, 120.0), 0.55, (255, 255, 255), 1, 190),
+        ],
+    )
+    worker_surface = surface.copy()
+    outcome: list[bool] = []
+    errors: list[BaseException] = []
+
+    def bake_in_worker() -> None:
+        try:
+            outcome.append(
+                _bake_preview_overlays(worker_surface, scene, width, height)
+            )
+        except BaseException as exc:  # pragma: no cover - diagnostic capture
+            errors.append(exc)
+
+    thread = threading.Thread(target=bake_in_worker)
+    thread.start()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert not errors
+    assert outcome == [True]
+
+    expected = surface.copy()
+    assert _bake_preview_overlays(expected, scene, width, height)
+    assert np.array_equal(worker_surface, expected)
+    assert np.all(worker_surface[..., 3] == 255)
+
+
+def test_tracking_preview_publishes_baked_overlays_for_matching_surface(app):
+    config = AppConfig()
+    config.ui.preview_width = 1280
+    state = SharedState()
+    state.set_preview_target(80, 45)
+    model = CameraModel.estimate(160, 90, 60.0)
+    worker = TrackingWorker(
+        state,
+        config,
+        model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=object(),
+    )
+
+    class _FakeMarkers:
+        def draw(self, image, detections, **kwargs):
+            cv2_module = kwargs["cv2_module"]
+            cv2_module.line(image, (10, 10), (150, 80), (0, 255, 0), 4)
+
+    worker.markers = _FakeMarkers()  # type: ignore[assignment]
+    job = _PreviewJob(
+        image=np.zeros((90, 160, 3), dtype=np.uint8),
+        timestamp=1.0,
+        model=model,
+        detections={1: object()},
+        hands={},
+        body=None,
+    )
+    worker._render_preview(job)
+    bundle = state.preview_bundle()
+    preview, display, scene, _, sequence = bundle
+    assert sequence == 1
+    assert preview is not None and preview.shape == (90, 160, 3)
+    assert scene is not None and scene.ops
+    assert display is not None and display.shape == (45, 80, 4)
+    assert bundle.overlays_baked is True
+    assert int(display[..., 1].max()) > 0
+    assert np.all(display[..., 3] == 255)
+
+
+def test_tracking_preview_falls_back_to_gui_overlay_on_bake_failure(
+    app, monkeypatch
+):
+    config = AppConfig()
+    config.ui.preview_width = 1280
+    state = SharedState()
+    state.set_preview_target(80, 45)
+    model = CameraModel.estimate(160, 90, 60.0)
+    worker = TrackingWorker(
+        state,
+        config,
+        model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=object(),
+    )
+
+    class _FakeMarkers:
+        def draw(self, image, detections, **kwargs):
+            cv2_module = kwargs["cv2_module"]
+            cv2_module.line(image, (10, 10), (150, 80), (0, 255, 0), 4)
+
+    worker.markers = _FakeMarkers()  # type: ignore[assignment]
+    job = _PreviewJob(
+        image=np.zeros((90, 160, 3), dtype=np.uint8),
+        timestamp=1.0,
+        model=model,
+        detections={1: object()},
+        hands={},
+        body=None,
+    )
+
+    def fail_bake(*args, **kwargs):
+        raise RuntimeError("bake failed")
+
+    monkeypatch.setattr(
+        "openvrcardboard.pipeline._bake_preview_overlays",
+        fail_bake,
+    )
+    worker._render_preview(job)
+    bundle = state.preview_bundle()
+    preview, display, scene, _, sequence = bundle
+    assert sequence == 1
+    assert bundle.overlays_baked is False
+    assert display is preview
+    assert preview is not None and preview.shape == (90, 160, 3)
+    assert scene is not None and scene.ops

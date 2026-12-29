@@ -27,6 +27,35 @@ if TYPE_CHECKING:
 GRIP_CLICK_THRESHOLD = 0.6
 
 
+class PreviewBundle(tuple):
+    """Atomic preview snapshot with display-bake metadata.
+
+    Behaves like the historical ``(image, display_image, scene, timestamp,
+    sequence)`` tuple so existing unpacking and equality checks keep working;
+    ``overlays_baked`` records whether ``display_image`` already contains the
+    native vector overlays and must be blitted without repainting the scene.
+    """
+
+    overlays_baked: bool
+
+    def __new__(
+        cls,
+        image,
+        display_image,
+        scene,
+        timestamp: float,
+        sequence: int,
+        *,
+        overlays_baked: bool = False,
+    ) -> "PreviewBundle":
+        bundle = super().__new__(
+            cls,
+            (image, display_image, scene, timestamp, sequence),
+        )
+        bundle.overlays_baked = bool(overlays_baked)
+        return bundle
+
+
 def _finite_float(value, default: float) -> float:
     """Return *value* as a finite float, or *default* when malformed."""
     try:
@@ -80,6 +109,7 @@ class SharedState:
         self._gamepad_time = 0.0
         self._preview: Optional[np.ndarray] = None
         self._preview_display: Optional[np.ndarray] = None
+        self._preview_overlays_baked = False
         self._preview_scene = None
         self._preview_target: Optional[tuple[int, int]] = None
         self._preview_time = 0.0
@@ -221,11 +251,15 @@ class SharedState:
         *,
         scene=None,
         display_image: Optional[np.ndarray] = None,
+        overlays_baked: bool = False,
     ) -> None:
         stamp = _timestamp(timestamp)
         with self._lock:
             self._preview = image
             self._preview_display = display_image if image is not None else None
+            self._preview_overlays_baked = bool(
+                image is not None and display_image is not None and overlays_baked
+            )
             self._preview_scene = scene if image is not None else None
             self._preview_time = stamp
             self._preview_sequence += 1
@@ -430,20 +464,22 @@ class SharedState:
     def preview_bundle(self):
         """Return everything needed to draw one preview frame atomically.
 
-        The tuple is ``(image, display_image, scene, timestamp, sequence)``.
-        Reading the full-resolution image, the pre-downscaled display copy and
-        the overlay scene under one lock guarantees that a concurrent
-        publication can never mix an image from one frame with the scene or
-        downscaled copy from another.  It also replaces three separate lock
-        acquisitions on every UI preview tick with one.
+        The tuple is ``(image, display_image, scene, timestamp, sequence)``;
+        the returned :class:`PreviewBundle` also carries ``overlays_baked``.
+        Reading the full-resolution image, the pre-downscaled display copy,
+        overlay bake state and overlay scene under one lock guarantees that a
+        concurrent publication can never mix an image from one frame with the
+        scene or downscaled copy from another.  It also replaces three
+        separate lock acquisitions on every UI preview tick with one.
         """
         with self._lock:
-            return (
+            return PreviewBundle(
                 self._preview,
                 self._preview_display,
                 self._preview_scene,
                 self._preview_time,
                 self._preview_sequence,
+                overlays_baked=self._preview_overlays_baked,
             )
 
     def phone(self) -> Optional[PhoneSample]:

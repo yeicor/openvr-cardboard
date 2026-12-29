@@ -868,6 +868,34 @@ thread for input and window painting. `scripts/benchmark_ui.py` reports
 `preview_display_channels` and `preview_gui_us` alongside the existing metrics;
 the deterministic hidden-page, timer, lock and exact-blit checks are unchanged.
 
+The last GUI-thread overlay cost is now moved to the preview worker. When the
+display surface matches the Preview widget's exact paint rectangle, the worker
+paints the native vector scene directly into that BGRA surface before
+publishing it (the preview bundle records `overlays_baked`), and the canvas
+blits the pre-composited frame without replaying the vector scene. The GUI
+vector path remains the fallback whenever the surface or target does not match,
+the scene is empty, Qt is unavailable, or the bake fails. Pixel-parity tests
+cover mirrored and offset scenes, text, and painting from the background worker
+thread, and confirm the opaque alpha channel is preserved.
+
+`scripts/benchmark_ui.py` now measures the representative 57-op scene in both
+modes on the default 1113×626 preview surface. Seven paired runs on the same
+machine gave:
+
+| Metric | GUI vector paint (before) | Pre-baked blit (after) |
+| --- | ---: | ---: |
+| GUI preview convert/upload + paint with representative overlay scene (median) | 2.462 ms | **0.429 ms** |
+| Preview worker vector bake into the BGRA surface (median) | — | 1.982 ms |
+| GUI preview convert/upload + paint without overlays (median, context) | 0.432 ms | 0.429 ms |
+
+The GUI preview update with overlays fell by 83% (about 5.7× faster), freeing
+roughly 2.0 ms of GUI time per 30 Hz frame. Total per-frame rasterisation work
+is essentially unchanged (2.46 ms before versus 2.41 ms split between worker
+and GUI after), but the expensive vector pass no longer runs on the GUI
+thread. The new metrics are `preview_gui_vector_us`, `preview_gui_baked_us` and
+`preview_bake_us`; `preview_gui_us` remains the no-overlay baseline, and the
+deterministic hidden-page, timer, lock and exact-blit checks are unchanged.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

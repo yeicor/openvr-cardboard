@@ -522,6 +522,7 @@ class HomePage(QWidget):
         *,
         max_width: Optional[int] = None,
         scene=None,
+        overlay_baked: bool = False,
     ) -> None:
         if image is None:
             if sequence != self._last_preview_sequence:
@@ -537,7 +538,11 @@ class HomePage(QWidget):
         if qimage is None:
             self.preview_widget.clear_frame()
             return
-        self.preview_widget.set_frame(qimage, scene)
+        self.preview_widget.set_frame(
+            qimage,
+            scene,
+            overlay_baked=overlay_baked,
+        )
 
 
 __all__ = ["HomePage"]

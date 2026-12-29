@@ -126,6 +126,66 @@ def _preview_surface_bgra(cv2, image):
     return cv2.cvtColor(array, cv2.COLOR_BGR2BGRA)
 
 
+def _bake_preview_overlays(
+    display_image: np.ndarray,
+    scene,
+    width: int,
+    height: int,
+) -> bool:
+    """Render ``scene`` directly into a BGRA display surface off the GUI thread.
+
+    Painting the native vector overlays onto the already-scaled surface avoids
+    re-rasterising every polygon and text glyph on the GUI thread at 30 Hz.
+    The result is pixel-identical because the surface matches the exact paint
+    rectangle, so the GUI only has to upload and blit one image.  This requires
+    a running ``QGuiApplication`` and the optional Qt UI dependency; callers
+    otherwise keep painting the scene on the GUI thread.
+    """
+    if scene is None or not getattr(scene, "ops", None):
+        return False
+    array = np.asarray(display_image)
+    if (
+        array.ndim != 3
+        or array.shape[2] != 4
+        or array.dtype != np.uint8
+        or not array.flags.c_contiguous
+        or int(array.shape[1]) != int(width)
+        or int(array.shape[0]) != int(height)
+    ):
+        return False
+    try:
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QGuiApplication, QImage, QPainter
+
+        from .ui.overlay_painter import paint_overlay_scene
+    except Exception:
+        return False
+    if QGuiApplication.instance() is None:
+        return False
+    image = QImage(
+        array.data,
+        int(width),
+        int(height),
+        int(array.strides[0]),
+        QImage.Format.Format_RGB32,
+    )
+    if image.isNull():
+        return False
+    painter = QPainter(image)
+    if not painter.isActive():
+        painter.end()
+        return False
+    try:
+        paint_overlay_scene(
+            painter,
+            scene,
+            QRectF(0.0, 0.0, float(width), float(height)),
+        )
+    finally:
+        painter.end()
+    return True
+
+
 def _preview_display_size(
     image_width: int,
     image_height: int,
@@ -1163,11 +1223,32 @@ class TrackingWorker:
                 display_image = None
         if display_image is None:
             display_image = preview_image
+        overlays_baked = False
+        if scene.ops and display_image is not preview_image and target is not None:
+            try:
+                display_height, display_width = display_image.shape[:2]
+                if (
+                    int(target[0]) == int(display_width)
+                    and int(target[1]) == int(display_height)
+                ):
+                    overlays_baked = _bake_preview_overlays(
+                        display_image,
+                        scene,
+                        int(display_width),
+                        int(display_height),
+                    )
+            except Exception:
+                # A failed off-thread bake must not publish a half-painted
+                # surface; fall back to the full frame and let the GUI paint
+                # the vector scene.
+                display_image = preview_image
+                overlays_baked = False
         self.state.set_preview(
             preview_image,
             job.timestamp,
             scene=scene if scene.ops else None,
             display_image=display_image,
+            overlays_baked=overlays_baked,
         )
         elapsed_ms = (time.perf_counter() - preview_started) * 1000.0
         with self._preview_timing_lock:
