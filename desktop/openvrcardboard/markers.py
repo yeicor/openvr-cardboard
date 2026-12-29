@@ -28,7 +28,6 @@ import time
 import types
 from collections import deque
 from dataclasses import dataclass, field
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -98,19 +97,6 @@ def _source_is_markers(source: str) -> bool:
     return str(source or "").startswith("markers")
 
 
-@lru_cache(maxsize=8)
-def _device_axis_points(length_m: float) -> np.ndarray:
-    return np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [length_m, 0.0, 0.0],
-            [0.0, length_m, 0.0],
-            [0.0, 0.0, length_m],
-        ],
-        dtype=np.float64,
-    )
-
-
 def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
     x = float(q[0])
     y = float(q[1])
@@ -123,11 +109,14 @@ def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
     return (x * inverse, y * inverse, z * inverse, w * inverse)
 
 
-def _scalar_rotation_matrix(
-    rotation, board_quaternion
+def _rotation_matrix_from_quaternion(
+    rx: float,
+    ry: float,
+    rz: float,
+    rw: float,
+    board_quaternion,
 ) -> tuple[float, float, float, float, float, float, float, float, float]:
-    """Return the 3x3 rotation matrix of ``rotation * board_quaternion``."""
-    rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+    """Return the 3x3 matrix of normalized ``quaternion * board_quaternion``."""
     bx, by, bz, bw = board_quaternion
     qx = rw * bx + rx * bw + ry * bz - rz * by
     qy = rw * by - rx * bz + ry * bw + rz * bx
@@ -157,6 +146,14 @@ def _scalar_rotation_matrix(
         2.0 * (yz + wx),
         1.0 - 2.0 * (xx + yy),
     )
+
+
+def _scalar_rotation_matrix(
+    rotation, board_quaternion
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    """Return the 3x3 rotation matrix of ``rotation * board_quaternion``."""
+    rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+    return _rotation_matrix_from_quaternion(rx, ry, rz, rw, board_quaternion)
 
 
 def _scalar_rotate_quaternion(quaternion, vector) -> tuple[float, float, float]:
@@ -1109,7 +1106,7 @@ class BoardTracker:
         extras: list[Optional[tuple[int, int]]] = [None] * len(extra_points)
         try:
             projection_model = self.model if model is None else model
-            if not np.any(projection_model.distortion):
+            if not projection_model.has_distortion:
                 return self._project_board_debug_pinhole(
                     board,
                     outline_pose,
@@ -1158,7 +1155,7 @@ class BoardTracker:
                 return outline, triads, extras
 
             projection_model = self.model if model is None else model
-            distortion = np.any(projection_model.distortion)
+            distortion = projection_model.has_distortion
             cam = self.camera_position
             cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
             matrix = self._camera_inv_matrix
@@ -1310,9 +1307,12 @@ class BoardTracker:
             cy = float(projection_model.cy)
 
             def transform(position, rotation):
-                quaternion = _normalized_quaternion_tuple(rotation)
+                rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+                quaternion = (rx, ry, rz, rw)
                 r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
-                    _scalar_rotation_matrix(rotation, board_quaternion)
+                    _rotation_matrix_from_quaternion(
+                        rx, ry, rz, rw, board_quaternion
+                    )
                 )
                 offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
                     quaternion, board_offset
@@ -1631,8 +1631,15 @@ class BoardTracker:
             raw_position = np.asarray(detection.raw_position, dtype=np.float64).reshape(3)
             raw_rotation_raw = np.asarray(detection.raw_rotation, dtype=np.float64).reshape(4)
             if (
-                not np.isfinite(raw_position).all()
-                or not np.isfinite(raw_rotation_raw).all()
+                not (
+                    math.isfinite(float(raw_position[0]))
+                    and math.isfinite(float(raw_position[1]))
+                    and math.isfinite(float(raw_position[2]))
+                    and math.isfinite(float(raw_rotation_raw[0]))
+                    and math.isfinite(float(raw_rotation_raw[1]))
+                    and math.isfinite(float(raw_rotation_raw[2]))
+                    and math.isfinite(float(raw_rotation_raw[3]))
+                )
                 or math.hypot(
                     float(raw_rotation_raw[0]),
                     float(raw_rotation_raw[1]),
@@ -2029,11 +2036,33 @@ class BoardTracker:
         try:
             if style is None:
                 style = OverlayStyle.for_frame(frame)
-            origin = np.asarray(pose.position, dtype=np.float64).reshape(3)
-            rotation_matrix = to_matrix(normalize(pose.rotation))
-            local = _device_axis_points(length_m)
-            play_points = local @ rotation_matrix.T + origin
-            projected = self._project_play_points(play_points, model)
+            origin = pose.position
+            ox = float(origin[0])
+            oy = float(origin[1])
+            oz = float(origin[2])
+            qx, qy, qz, qw = _normalized_quaternion_tuple(pose.rotation)
+            xx, yy, zz = qx * qx, qy * qy, qz * qz
+            xy, xz, yz = qx * qy, qx * qz, qy * qz
+            wx, wy, wz = qw * qx, qw * qy, qw * qz
+            r00 = 1.0 - 2.0 * (yy + zz)
+            r01 = 2.0 * (xy - wz)
+            r02 = 2.0 * (xz + wy)
+            r10 = 2.0 * (xy + wz)
+            r11 = 1.0 - 2.0 * (xx + zz)
+            r12 = 2.0 * (yz - wx)
+            r20 = 2.0 * (xz - wy)
+            r21 = 2.0 * (yz + wx)
+            r22 = 1.0 - 2.0 * (xx + yy)
+            length = float(length_m)
+            projected = self._project_play_sequence(
+                (
+                    (ox, oy, oz),
+                    (ox + length * r00, oy + length * r10, oz + length * r20),
+                    (ox + length * r01, oy + length * r11, oz + length * r21),
+                    (ox + length * r02, oy + length * r12, oz + length * r22),
+                ),
+                model,
+            )
             if projected is None:
                 return None
             points = [
@@ -2392,11 +2421,50 @@ class BoardTracker:
         except Exception:
             return None
 
+    def _project_play_sequence(self, points, model: Optional[CameraModel] = None):
+        """Project a small sequence of play-space tuples without NumPy setup."""
+        try:
+            projection_model = self.model if model is None else model
+            if projection_model.has_distortion:
+                array = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+                return self._project_play_points(array, projection_model)
+            cam = self.camera_position
+            cam_x, cam_y, cam_z = float(cam[0]), float(cam[1]), float(cam[2])
+            matrix = self._camera_inv_matrix
+            m0, m1, m2 = matrix[0], matrix[1], matrix[2]
+            m00, m01, m02 = float(m0[0]), float(m0[1]), float(m0[2])
+            m10, m11, m12 = float(m1[0]), float(m1[1]), float(m1[2])
+            m20, m21, m22 = float(m2[0]), float(m2[1]), float(m2[2])
+            fx = float(projection_model.fx)
+            fy = float(projection_model.fy)
+            cx = float(projection_model.cx)
+            cy = float(projection_model.cy)
+            result: list[tuple[float, float]] = []
+            append = result.append
+            for row in points:
+                vx = float(row[0]) - cam_x
+                vy = float(row[1]) - cam_y
+                vz = float(row[2]) - cam_z
+                ox = vx * m00 + vy * m01 + vz * m02
+                oy = vx * m10 + vy * m11 + vz * m12
+                oz = vx * m20 + vy * m21 + vz * m22
+                if oz <= 1e-4:
+                    return None
+                inverse_depth = 1.0 / oz
+                u = fx * ox * inverse_depth + cx
+                v = fy * oy * inverse_depth + cy
+                if not (math.isfinite(u) and math.isfinite(v)):
+                    return None
+                append((u, v))
+            return result
+        except Exception:
+            return None
+
     def _project_play_points(self, positions, model: Optional[CameraModel] = None):
         try:
             projection_model = self.model if model is None else model
             points = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
-            if not np.any(projection_model.distortion) and len(points) <= 24:
+            if not projection_model.has_distortion and len(points) <= 24:
                 # Preview geometry is tiny (typically 4-12 points).  Scalar
                 # arithmetic on a contiguous output avoids the fixed NumPy
                 # matmul/broadcast overhead on every board, which dominated the
@@ -2436,7 +2504,7 @@ class BoardTracker:
             depth = optical[:, 2]
             if np.any(depth <= 1e-4):
                 return None
-            if not np.any(projection_model.distortion):
+            if not projection_model.has_distortion:
                 # Common uncalibrated path: pinhole projection in NumPy avoids
                 # calling cv2.projectPoints once per outline, axis triad and
                 # label anchor, which was a measurable share of preview time.

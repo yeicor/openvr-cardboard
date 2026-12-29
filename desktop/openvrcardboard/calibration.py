@@ -314,6 +314,11 @@ class CameraModel:
     def matrix(self) -> np.ndarray:
         return self._matrix
 
+    @property
+    def has_distortion(self) -> bool:
+        """Whether the lens model has any non-zero distortion coefficient."""
+        return self._has_distortion
+
     def scaled(self, width: int, height: int) -> "CameraModel":
         width = max(1, int(width))
         height = max(1, int(height))

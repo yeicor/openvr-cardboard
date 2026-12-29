@@ -8,11 +8,13 @@ distinct colours and with a strong-difference warning.
 from __future__ import annotations
 
 import math
+import random
 
 import numpy as np
 import pytest
 
 from openvrcardboard.boards import boards_from_config
+from openvrcardboard.calibration import CameraModel
 from openvrcardboard.config import AppConfig
 from openvrcardboard.fusion import ComposedFrame, DriverPosePreview
 from openvrcardboard.markers import (
@@ -28,9 +30,10 @@ from openvrcardboard.markers import (
     STRONG_DIFF_POSITION_M,
     BoardTracker,
 )
-from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize
+from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize, to_matrix
 from openvrcardboard.overlay import (
     LabelLayout,
+    LabelLine,
     MirroredTextCv2,
     OverlayStyle,
     overlay_scale,
@@ -908,3 +911,304 @@ def test_label_layout_ignores_malformed_timestamps():
             font_scale=1.0, thickness=2, now=bad,
         )
         assert all(math.isfinite(value) for value in origin)
+
+
+def _reference_place_block(
+    layout,
+    key,
+    anchor,
+    lines,
+    cv2,
+    style,
+    *,
+    now=None,
+    gap=None,
+):
+    """Unpruned copy of the placement scoring loop used as a parity oracle."""
+    if not lines:
+        return []
+    if now is None:
+        stamp = layout._now
+    else:
+        try:
+            stamp = float(now)
+        except (TypeError, ValueError, OverflowError):
+            stamp = float("nan")
+        if not math.isfinite(stamp):
+            stamp = layout._now
+    width = layout._width or int(style.width)
+    height = layout._height or int(style.height)
+    margin = max(1.0, float(style.px(1)))
+    pad = max(1.0, float(style.px(2)))
+    spacing = max(pad, float(style.px(4))) if gap is None else max(0.0, float(gap))
+    sizes = [text_size(cv2, line.text, line.font_scale, line.thickness) for line in lines]
+    box_width = max(size[0] for size in sizes)
+    box_top = min(line.dy - size[1] for line, size in zip(lines, sizes))
+    box_bottom = max(line.dy + size[2] for line, size in zip(lines, sizes))
+    box_height = max(1.0, float(box_bottom - box_top))
+    state = layout._states.get(key)
+    raw_x = float(anchor[0])
+    raw_y = float(anchor[1])
+    if not math.isfinite(raw_x):
+        raw_x = float(state.anchor[0]) if state is not None else margin
+    if not math.isfinite(raw_y):
+        raw_y = float(state.anchor[1]) if state is not None else margin
+    if state is None:
+        smooth_x, smooth_y = raw_x, raw_y
+        previous_offset = (0.0, 0.0)
+    else:
+        dt = stamp - state.timestamp
+        if not math.isfinite(dt) or dt <= 0.0:
+            smooth_x, smooth_y = state.anchor
+        else:
+            dt_eff = min(dt, 0.25)
+            alpha = 1.0 - math.exp(-dt_eff / layout.SMOOTHING_S)
+            target_x = state.anchor[0] + (raw_x - state.anchor[0]) * alpha
+            target_y = state.anchor[1] + (raw_y - state.anchor[1]) * alpha
+            step_x = target_x - state.anchor[0]
+            step_y = target_y - state.anchor[1]
+            step_length = math.hypot(step_x, step_y)
+            max_step = layout.MAX_SPEED_PX * max(0.25, float(style.scale)) * dt_eff
+            if step_length > max_step > 0.0:
+                factor = max_step / step_length
+                step_x *= factor
+                step_y *= factor
+            smooth_x = state.anchor[0] + step_x
+            smooth_y = state.anchor[1] + step_y
+        previous_offset = state.offset
+    max_left = max(margin, width - box_width - margin)
+    max_top = max(margin, height - box_height - margin)
+    base_left = min(max(margin, smooth_x), max_left)
+    base_top = min(max(margin, smooth_y + box_top), max_top)
+    horizontal = max(1.0, box_width + spacing)
+    vertical = max(1.0, box_height + spacing)
+    small_step = max(spacing * 2.0, box_height * 0.5)
+    candidates = [previous_offset, (0.0, 0.0)]
+    for step_i, step_j in OVERLAY_RING_OFFSETS:
+        candidates.append((step_i * horizontal, step_j * vertical))
+    candidates.extend(
+        (
+            (0.0, small_step),
+            (0.0, -small_step),
+            (0.0, 2.0 * small_step),
+            (0.0, -2.0 * small_step),
+        )
+    )
+    offsets = []
+    seen = set()
+    for ox, oy in candidates:
+        marker_key = (int(round(ox * 4.0)), int(round(oy * 4.0)))
+        if marker_key not in seen:
+            seen.add(marker_key)
+            offsets.append((ox, oy))
+    switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
+        float(box_width), 260.0 * max(0.25, float(style.scale))
+    )
+    best_score = float("inf")
+    best_left = base_left
+    best_top = base_top
+    previous_x, previous_y = previous_offset
+    for ox, oy in offsets:
+        left = min(max(margin, base_left + ox), max_left)
+        top = min(max(margin, base_top + oy), max_top)
+        right = left + box_width
+        bottom = top + box_height
+        overlap = 0.0
+        for occ_left, occ_top, occ_right, occ_bottom in layout._occupied:
+            occ_left_edge = occ_left - pad
+            occ_right_edge = occ_right + pad
+            if right <= occ_left_edge or left >= occ_right_edge:
+                continue
+            occ_top_edge = occ_top - pad
+            occ_bottom_edge = occ_bottom + pad
+            if bottom <= occ_top_edge or top >= occ_bottom_edge:
+                continue
+            ix = min(right, occ_right_edge) - max(left, occ_left_edge)
+            iy = min(bottom, occ_bottom_edge) - max(top, occ_top_edge)
+            overlap += ix * iy
+        distance = math.hypot(left - base_left, top - base_top)
+        switched = (
+            ox - previous_x > 0.25
+            or previous_x - ox > 0.25
+            or oy - previous_y > 0.25
+            or previous_y - oy > 0.25
+        )
+        score = overlap * 1_000_000.0 + distance + (switch_penalty if switched else 0.0)
+        if score < best_score - 1e-6:
+            best_score = score
+            best_left = left
+            best_top = top
+    return [
+        (int(round(best_left)), int(round(best_top - box_top + line.dy)))
+        for line in lines
+    ]
+
+
+OVERLAY_RING_OFFSETS = tuple(
+    (i, j)
+    for ring in range(1, 3)
+    for i in range(-ring, ring + 1)
+    for j in range(-ring, ring + 1)
+    if max(abs(i), abs(j)) == ring
+)
+
+
+def test_label_layout_matches_unpruned_reference_placements():
+    metrics = _TextMetrics()
+    rng = random.Random(20261229)
+    for trial in range(18):
+        width = rng.choice((240, 640, 800, 1280))
+        height = rng.choice((160, 360, 600, 720))
+        scale = rng.choice((0.75, 1.0, 1.5))
+        style = OverlayStyle(scale, width, height)
+        layout = LabelLayout()
+        layout.begin_frame(0.0, width, height)
+        for frame in range(5):
+            stamp = 0.25 + frame * rng.choice((0.0, 1.0 / 30.0, 1.0 / 60.0))
+            layout.begin_frame(stamp, width, height)
+            for _ in range(rng.randrange(0, 3)):
+                x = rng.uniform(-40.0, width + 40.0)
+                y = rng.uniform(-40.0, height + 40.0)
+                layout.reserve(
+                    x,
+                    y,
+                    x + rng.uniform(5.0, width / 2.0),
+                    y + rng.uniform(5.0, height / 2.0),
+                )
+            for block in range(rng.randrange(1, 5)):
+                key = ("random", trial, block)
+                lines = [
+                    LabelLine(
+                        "x" * rng.randrange(1, 28),
+                        rng.choice((0.5, 0.75, 1.0)),
+                        rng.choice((1, 2)),
+                        (255, 255, 255),
+                        row * rng.choice((12.0, 16.0)),
+                    )
+                    for row in range(rng.randrange(1, 4))
+                ]
+                anchor = (
+                    rng.choice(
+                        (
+                            -15.0,
+                            0.0,
+                            width * 0.5,
+                            float(width + 20),
+                            rng.uniform(0.0, width),
+                            float("nan"),
+                        )
+                    ),
+                    rng.choice(
+                        (
+                            -15.0,
+                            0.0,
+                            height * 0.5,
+                            float(height + 20),
+                            rng.uniform(0.0, height),
+                            float("inf"),
+                        )
+                    ),
+                )
+                gap = rng.choice((None, 0.0, 3.0))
+                now = stamp if rng.random() < 0.8 else stamp + 0.05
+                expected = _reference_place_block(
+                    layout,
+                    key,
+                    anchor,
+                    lines,
+                    metrics,
+                    style,
+                    now=now,
+                    gap=gap,
+                )
+                actual = layout.place_block(
+                    key,
+                    anchor,
+                    lines,
+                    metrics,
+                    style,
+                    now=now,
+                    gap=gap,
+                )
+                assert actual == expected
+
+
+def test_pose_axis_projection_matches_numpy_reference():
+    scene, tracker, _boards, _config, _marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = sorted(tracker.detect(frame, timestamp=0.0).values(), key=lambda d: d.marker_id)
+    models = (
+        None,
+        CameraModel(1280, 720, 900.0, 910.0, 640.0, 360.0),
+        CameraModel(
+            1280,
+            720,
+            900.0,
+            910.0,
+            640.0,
+            360.0,
+            [0.08, -0.05, 0.0, 0.0, 0.01],
+        ),
+    )
+    cv2_module = tracker._load_cv2()
+    style = OverlayStyle(1.0, 1280, 720)
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    length = 0.06
+    for model_index, model in enumerate(models):
+        for index, detection in enumerate(detections):
+            position = np.asarray(detection.raw_position, dtype=np.float64) + np.array(
+                [0.03 * index, -0.02 * index, 0.15 + 0.05 * model_index]
+            )
+            rotation = normalize(
+                np.asarray(detection.raw_rotation)
+                + np.array([0.05 * (index + 1), 0.0, 0.0, 0.0])
+            )
+            pose = Pose(
+                position=position,
+                rotation=rotation,
+                timestamp=0.0,
+                valid=True,
+                source="markers",
+            )
+            matrix = to_matrix(rotation)
+            local = np.array(
+                [
+                    [0.0, 0.0, 0.0],
+                    [length, 0.0, 0.0],
+                    [0.0, length, 0.0],
+                    [0.0, 0.0, length],
+                ]
+            )
+            expected = tracker._project_play_points(local @ matrix.T + position, model)
+            assert expected is not None
+            sequence = (
+                (float(position[0]), float(position[1]), float(position[2])),
+                tuple(float(value) for value in position + length * matrix[:, 0]),
+                tuple(float(value) for value in position + length * matrix[:, 1]),
+                tuple(float(value) for value in position + length * matrix[:, 2]),
+            )
+            projected = tracker._project_play_sequence(sequence, model)
+            assert projected is not None
+            assert np.allclose(projected, expected, rtol=0.0, atol=1e-9)
+            drawn_origin = tracker._draw_pose_axes(
+                cv2_module,
+                blank.copy(),
+                pose,
+                (0, 0, 255),
+                2,
+                model=model,
+                length_m=length,
+                style=style,
+            )
+            expected_origin = (
+                int(round(float(expected[0, 0]))),
+                int(round(float(expected[0, 1]))),
+            )
+            assert drawn_origin == expected_origin
+
+    behind = tracker.camera_position + tracker._camera_inv_matrix.T @ np.array(
+        [0.0, 0.0, -10.0]
+    )
+    assert tracker._project_play_sequence(
+        ((float(behind[0]), float(behind[1]), float(behind[2])),), None
+    ) is None

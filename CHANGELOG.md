@@ -7,6 +7,17 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Further overlay hot-path optimizations preserve exact placement and recording
+  output: label placement prunes provably non-improving candidates and overlap
+  loops, early-exits on a free slot, scene recording fast-paths NumPy polyline
+  points and exact RGB tuples, text measurement avoids per-hit key allocations,
+  and marker drawing uses cached distortion flags with scalar raw-pose and
+  device-axis projection math. Eight paired runs lowered placing five mixed
+  label blocks from 193 µs to 121 µs (~37% faster), marker annotation drawing
+  with three boards and driver previews from 588 µs to 477 µs (~19% faster),
+  and the full preview worker render from 2.688 ms to 2.607 ms (~3% faster).
+  Recorded vector scenes remained byte-identical, and randomized label parity
+  plus pinhole/distorted projection regression tests were added.
 - Overlay label placement now scans a precomputed ring-candidate table and
   uses allocation-free clamping, overlap rejection and switch checks while
   preserving identical slot decisions. A paired seven-run median of placing five

@@ -548,3 +548,37 @@ def test_tracking_preview_falls_back_to_gui_overlay_on_bake_failure(
     assert display is preview
     assert preview is not None and preview.shape == (90, 160, 3)
     assert scene is not None and scene.ops
+
+
+def test_scene_cv2_normalizes_numpy_polylines_and_colors():
+    scene = OverlayScene(100, 100)
+    recorder = SceneCv2(scene, cv2)
+    recorder.polylines(
+        None,
+        [
+            np.array([[1, 2], [3, 4]], dtype=np.float32),
+            [[5, 6], [7, 8]],
+            [[[9, 10], [11, 12]]],
+        ],
+        False,
+        (10, 20, 30),
+        2,
+        cv2.LINE_AA,
+    )
+    assert len(scene.ops) == 3
+    assert [op.points for op in scene.ops] == [
+        ((1.0, 2.0), (3.0, 4.0)),
+        ((5.0, 6.0), (7.0, 8.0)),
+        ((9.0, 10.0), (11.0, 12.0)),
+    ]
+    assert all(
+        type(coordinate) is float
+        for op in scene.ops
+        for point in op.points
+        for coordinate in point
+    )
+    assert all(op.color == (10, 20, 30) for op in scene.ops)
+    recorder.line(None, (0, 0), (1, 1), 9, 1)
+    assert scene.ops[-1].color == (9, 9, 9)
+    recorder.circle(None, (2, 2), 3, [4, 5, 6, 7], 1)
+    assert scene.ops[-1].color == (4, 5, 6)

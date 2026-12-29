@@ -1000,6 +1000,32 @@ noise because scaling and rasterisation dominate it. A regression test covers
 labels anchored at opposite frame corners to verify clamped candidates stay
 inside the frame and do not overlap.
 
+A follow-up overlay hot-path pass keeps the same placement and recording
+semantics while removing more Python and NumPy overhead. `LabelLayout.place_block`
+now rejects candidates whose distance plus switch penalty cannot beat the
+current score, stops accumulating rectangle overlap once the overlap term alone
+exceeds the best score, and stops after finding a zero-overlap, zero-distance
+slot. `SceneCv2` converts NumPy polylines through one `tolist()` call and
+fast-paths exact three-channel integer tuples; text measurement no longer
+allocates backend key tuples on every cache hit. Marker annotation drawing uses
+the cached `CameraModel.has_distortion` flag instead of calling
+`np.any(distortion)` per projection, checks finite raw pose scalars without
+NumPy reductions, and projects device-axis triads with scalar arithmetic.
+Eight paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Placing five mixed label blocks per frame (median) | 193 µs | **121 µs** |
+| Marker annotation draw, three boards plus driver previews (median) | 588 µs | **477 µs** |
+| Full preview worker render including scaling and bake (median, context) | 2.688 ms | **2.607 ms** |
+
+Label placement is about 37% faster, marker annotation drawing about 19% faster
+and the full worker render about 3% faster. Recorded vector scenes for
+representative synthetic frames are byte-identical to the previous
+implementation, and new randomized parity tests compare label origins against
+the unpruned scoring loop across frames, clipping, reserved areas and switch
+penalties; projection tests cover both pinhole and distorted camera models.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

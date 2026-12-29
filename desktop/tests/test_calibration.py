@@ -690,3 +690,16 @@ def test_calibration_rejects_overflowing_numeric_values(tmp_path):
     )
     store = CameraCalibrationStore(path)
     assert store.get("phone:x:0", 640, 480) is None
+
+
+def test_camera_model_has_distortion_tracks_coefficients():
+    zeros = CameraModel(640, 480, 600.0, 610.0, 320.0, 240.0)
+    assert zeros.has_distortion is False
+    assert CameraModel(
+        640, 480, 600.0, 610.0, 320.0, 240.0, [0.0] * 5
+    ).has_distortion is False
+    distorted = CameraModel(
+        640, 480, 600.0, 610.0, 320.0, 240.0, [0.0, 0.02, 0.0, 0.0, 0.0]
+    )
+    assert distorted.has_distortion is True
+    assert distorted.scaled(320, 240).has_distortion is True

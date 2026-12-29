@@ -94,10 +94,12 @@ def text_size(
         version = ""
     # A recording proxy forwards cv2.__version__, so it shares measurements
     # with the real module; test doubles get their own short-lived backend key.
-    backend = ("cv2", version) if version else ("duck", id(cv2))
+    backend = version if version else -id(cv2)
+    if type(text) is not str:
+        text = str(text)
     key = (
         backend,
-        str(text),
+        text,
         font,
         int(round(float(font_scale) * 10000.0)),
         int(thickness),
@@ -391,7 +393,7 @@ class LabelLayout:
         seen: set[tuple[int, int]] = set()
         for ox, oy in candidates:
             # Quantise only for duplicate removal; positions stay float.
-            marker_key = (int(round(ox * 4.0)), int(round(oy * 4.0)))
+            marker_key = (round(ox * 4.0), round(oy * 4.0))
             if marker_key not in seen:
                 seen.add(marker_key)
                 offsets.append((ox, oy))
@@ -406,6 +408,10 @@ class LabelLayout:
         best_rect = None
         previous_x, previous_y = previous_offset
         occupied = self._occupied
+        padded_occupied = [
+            (occ_left - pad, occ_top - pad, occ_right + pad, occ_bottom + pad)
+            for occ_left, occ_top, occ_right, occ_bottom in occupied
+        ]
         for ox, oy in offsets:
             left = base_left + ox
             if left < margin:
@@ -417,16 +423,35 @@ class LabelLayout:
                 top = margin
             elif top > max_top:
                 top = max_top
+            dx = left - base_left
+            dy = top - base_top
+            switched = (
+                ox - previous_x > 0.25
+                or previous_x - ox > 0.25
+                or oy - previous_y > 0.25
+                or previous_y - oy > 0.25
+            )
+            # The best score can only be improved by a candidate whose
+            # distance plus any switch penalty is already below the current
+            # best.  Most candidates fail this lower-bound check, so skip the
+            # (more expensive) occupied-rectangle loop and hypot entirely.
+            if best_rect is not None:
+                margin_score = best_score - 1e-6
+                if switched:
+                    margin_score -= switch_penalty
+                if margin_score <= 0.0:
+                    continue
+                # Keep a tiny slack so float rounding in the squared
+                # comparison can never reject a borderline improving slot.
+                limit = margin_score * (1.0 + 1e-12) + 1e-12
+                if dx * dx + dy * dy > limit * limit:
+                    continue
             right = left + box_width
             bottom = top + box_height
             overlap = 0.0
-            for occ_left, occ_top, occ_right, occ_bottom in occupied:
-                occ_left_edge = occ_left - pad
-                occ_right_edge = occ_right + pad
+            for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in padded_occupied:
                 if right <= occ_left_edge or left >= occ_right_edge:
                     continue
-                occ_top_edge = occ_top - pad
-                occ_bottom_edge = occ_bottom + pad
                 if bottom <= occ_top_edge or top >= occ_bottom_edge:
                     continue
                 ix = (
@@ -436,13 +461,17 @@ class LabelLayout:
                     bottom if bottom < occ_bottom_edge else occ_bottom_edge
                 ) - (top if top > occ_top_edge else occ_top_edge)
                 overlap += ix * iy
-            distance = math.hypot(left - base_left, top - base_top)
-            switched = (
-                ox - previous_x > 0.25
-                or previous_x - ox > 0.25
-                or oy - previous_y > 0.25
-                or previous_y - oy > 0.25
-            )
+                # Any overlap already worth more than the current best score
+                # cannot improve it; stop scanning the remaining rectangles.
+                if (
+                    best_rect is not None
+                    and overlap * 1_000_000.0 > best_score - 1e-6
+                ):
+                    overlap = -1.0
+                    break
+            if overlap < 0.0:
+                continue
+            distance = math.hypot(dx, dy)
             score = (
                 overlap * 1_000_000.0
                 + distance
@@ -454,6 +483,10 @@ class LabelLayout:
                 best_left = left
                 best_top = top
                 best_rect = (left, top, right, bottom)
+                # Every score is non-negative, so no later candidate can
+                # improve on an essentially free placement.
+                if best_score <= 1e-6:
+                    break
 
         assert best_rect is not None
         self._occupied.append(best_rect)
@@ -666,6 +699,19 @@ def _point(value) -> tuple[float, float]:
 
 
 def _color(value) -> tuple[int, int, int]:
+    if type(value) is tuple:
+        if len(value) == 3:
+            first, second, third = value
+            if (
+                type(first) is int
+                and type(second) is int
+                and type(third) is int
+            ):
+                return value
+            return (int(first), int(second), int(third))
+        if len(value) == 1:
+            channel = int(value[0])
+            return (channel, channel, channel)
     if isinstance(value, (int, float)):
         channel = int(value)
         return (channel, channel, channel)
@@ -678,18 +724,27 @@ def _color(value) -> tuple[int, int, int]:
 
 def _polyline_points(group) -> tuple[tuple[float, float], ...]:
     if hasattr(group, "reshape"):
-        group = group.reshape(-1, 2)
+        reshaped = group.reshape(-1, 2)
+        if hasattr(reshaped, "tolist"):
+            rows = reshaped.tolist()
+            return tuple([(float(row[0]), float(row[1])) for row in rows])
+        group = reshaped
     if hasattr(group, "tolist"):
         group = group.tolist()
-    points = []
+    points: list[tuple[float, float]] = []
+    append = points.append
     for item in group:
         if hasattr(item, "tolist"):
             item = item.tolist()
-        if isinstance(item, (list, tuple)) and item and isinstance(item[0], (list, tuple)):
+        if (
+            isinstance(item, (list, tuple))
+            and item
+            and isinstance(item[0], (list, tuple))
+        ):
             for nested in item:
-                points.append(_point(nested))
+                append((float(nested[0]), float(nested[1])))
         else:
-            points.append(_point(item))
+            append((float(item[0]), float(item[1])))
     return tuple(points)
 
 
