@@ -11,10 +11,19 @@ the camera runs at 720p, 1080p or 4K.
 from __future__ import annotations
 
 import math
+import threading
 from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QStaticText,
+)
 
 from ..overlay import (
     CircleOp,
@@ -78,6 +87,40 @@ def _font(pixel_size: int, family: str) -> QFont:
     font.setWeight(QFont.Weight.DemiBold)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     return font
+
+
+@lru_cache(maxsize=64)
+def _font_ascent(pixel_size: int, family: str) -> float:
+    return float(QFontMetricsF(_font(pixel_size, family)).ascent())
+
+
+_TEXT_CACHE = threading.local()
+
+
+def _static_text(text: str, pixel_size: int, family: str) -> QStaticText:
+    """Cache shaped text layouts for repeated overlay labels.
+
+    ``QStaticText`` avoids re-laying out glyphs on every 30 Hz repaint; using
+    plain-text mode keeps rendering identical to ``QPainter.drawText`` even if
+    a label happens to start with markup-like characters.  Qt only guarantees
+    reentrancy (not concurrent shared-instance access) for ``QStaticText``,
+    and the preview worker can bake overlays while the GUI paints another
+    frame, so the cache is kept per thread.
+    """
+    lookup = getattr(_TEXT_CACHE, "lookup", None)
+    if lookup is None:
+
+        @lru_cache(maxsize=512)
+        def _cached_static_text(
+            text: str, pixel_size: int, family: str
+        ) -> QStaticText:
+            static = QStaticText(text)
+            static.setTextFormat(Qt.TextFormat.PlainText)
+            return static
+
+        _TEXT_CACHE.lookup = _cached_static_text
+        lookup = _cached_static_text
+    return lookup(text, pixel_size, family)
 
 
 def paint_overlay_scene(
@@ -444,8 +487,17 @@ def _paint_text(
     else:
         source_x = float(op.origin[0])
     x = left + source_x * sx
-    y = top + float(op.origin[1]) * sy
-    painter.drawText(QPointF(x, y), op.text)
+    # QPainter.drawText treats the given point as the baseline, while
+    # QStaticText is positioned by its top-left corner.
+    y = (
+        top
+        + float(op.origin[1]) * sy
+        - _font_ascent(pixel_size, font_family)
+    )
+    painter.drawStaticText(
+        QPointF(x, y),
+        _static_text(op.text, pixel_size, font_family),
+    )
 
 
 __all__ = ["FONT_FAMILY", "FONT_PIXELS_PER_SCALE", "paint_overlay_scene"]

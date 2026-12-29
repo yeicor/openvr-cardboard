@@ -7,6 +7,19 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Preview overlay text now reuses per-thread cached `QStaticText` layouts
+  positioned from cached font ascents, avoiding repeated glyph shaping on
+  30 Hz repaints while preserving baseline `drawText` pixels for plain,
+  mirrored, scaled and fractional-origin labels. `LabelLayout.place_block`
+  evaluates the retained slot first and returns immediately when it is
+  overlap-free, skipping ring-candidate generation and dedup for the common
+  case. Seven paired runs lowered placing five mixed label blocks from 111 µs
+  to 100 µs (~10% faster), marker annotation drawing with three boards and
+  driver previews from 461 µs to 421 µs (~9% faster), and the full preview
+  worker render from 2.532 ms to 2.355 ms (~7% faster). Randomized placement
+  parity against the unpruned reference remained exact, and new tests compare
+  cached text rendering against a baseline `drawText` reference and exercise
+  concurrent worker-thread bakes.
 - Further overlay hot-path optimizations preserve exact placement and recording
   output: label placement prunes provably non-improving candidates and overlap
   loops, early-exits on a free slot, scene recording fast-paths NumPy polyline

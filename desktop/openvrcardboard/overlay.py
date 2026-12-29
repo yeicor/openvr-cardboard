@@ -367,75 +367,107 @@ class LabelLayout:
         base_left = min(max(margin, smooth_x), max_left)
         base_top = min(max(margin, smooth_y + box_top), max_top)
 
-        horizontal = max(1.0, box_width + spacing)
-        vertical = max(1.0, box_height + spacing)
-        # Search a small neighbourhood around the smoothed anchor.  Candidate
-        # offsets are expressed in whole label boxes so the chosen slot is
-        # stable from frame to frame instead of drifting continuously.
-        small_step = max(spacing * 2.0, box_height * 0.5)
-        candidates = [
-            (previous_offset[0], previous_offset[1]),
-            (0.0, 0.0),
-        ]
-        for step_i, step_j in _LABEL_RING_OFFSETS:
-            candidates.append((step_i * horizontal, step_j * vertical))
-        # Extra half-height nudges help when two blocks of different heights
-        # overlap vertically without being a whole box apart.
-        candidates.extend(
-            (
-                (0.0, small_step),
-                (0.0, -small_step),
-                (0.0, 2.0 * small_step),
-                (0.0, -2.0 * small_step),
-            )
-        )
-        offsets: list[tuple[float, float]] = []
-        seen: set[tuple[int, int]] = set()
-        for ox, oy in candidates:
-            # Quantise only for duplicate removal; positions stay float.
-            marker_key = (round(ox * 4.0), round(oy * 4.0))
-            if marker_key not in seen:
-                seen.add(marker_key)
-                offsets.append((ox, oy))
-
         switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
             float(box_width), 260.0 * max(0.25, float(style.scale))
         )
-        best_score = float("inf")
-        best_offset = previous_offset
-        best_left = base_left
-        best_top = base_top
-        best_rect = None
         previous_x, previous_y = previous_offset
         occupied = self._occupied
         padded_occupied = [
             (occ_left - pad, occ_top - pad, occ_right + pad, occ_bottom + pad)
             for occ_left, occ_top, occ_right, occ_bottom in occupied
         ]
-        for ox, oy in offsets:
-            left = base_left + ox
-            if left < margin:
-                left = margin
-            elif left > max_left:
-                left = max_left
-            top = base_top + oy
-            if top < margin:
-                top = margin
-            elif top > max_top:
-                top = max_top
-            dx = left - base_left
-            dy = top - base_top
-            switched = (
-                ox - previous_x > 0.25
-                or previous_x - ox > 0.25
-                or oy - previous_y > 0.25
-                or previous_y - oy > 0.25
+        # Evaluate the retained slot first.  Most labels keep offset (0, 0)
+        # without overlapping anything; accepting that slot immediately avoids
+        # building the full ring-candidate list and running the search loop.
+        left = base_left + previous_x
+        if left < margin:
+            left = margin
+        elif left > max_left:
+            left = max_left
+        top = base_top + previous_y
+        if top < margin:
+            top = margin
+        elif top > max_top:
+            top = max_top
+        right = left + box_width
+        bottom = top + box_height
+        overlap = 0.0
+        for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in padded_occupied:
+            if right <= occ_left_edge or left >= occ_right_edge:
+                continue
+            if bottom <= occ_top_edge or top >= occ_bottom_edge:
+                continue
+            ix = (
+                right if right < occ_right_edge else occ_right_edge
+            ) - (left if left > occ_left_edge else occ_left_edge)
+            iy = (
+                bottom if bottom < occ_bottom_edge else occ_bottom_edge
+            ) - (top if top > occ_top_edge else occ_top_edge)
+            overlap += ix * iy
+        best_score = (
+            overlap * 1_000_000.0
+            + math.hypot(left - base_left, top - base_top)
+        )
+        best_offset = previous_offset
+        best_left = left
+        best_top = top
+        best_rect = (left, top, right, bottom)
+
+        if best_score > 1e-6:
+            horizontal = max(1.0, box_width + spacing)
+            vertical = max(1.0, box_height + spacing)
+            # Search a small neighbourhood around the smoothed anchor.
+            # Candidate offsets are expressed in whole label boxes so the
+            # chosen slot is stable from frame to frame instead of drifting
+            # continuously.
+            small_step = max(spacing * 2.0, box_height * 0.5)
+            candidates = [(0.0, 0.0)]
+            for step_i, step_j in _LABEL_RING_OFFSETS:
+                candidates.append((step_i * horizontal, step_j * vertical))
+            # Extra half-height nudges help when two blocks of different
+            # heights overlap vertically without being a whole box apart.
+            candidates.extend(
+                (
+                    (0.0, small_step),
+                    (0.0, -small_step),
+                    (0.0, 2.0 * small_step),
+                    (0.0, -2.0 * small_step),
+                )
             )
-            # The best score can only be improved by a candidate whose
-            # distance plus any switch penalty is already below the current
-            # best.  Most candidates fail this lower-bound check, so skip the
-            # (more expensive) occupied-rectangle loop and hypot entirely.
-            if best_rect is not None:
+            offsets: list[tuple[float, float]] = []
+            seen: set[tuple[int, int]] = {
+                (round(previous_x * 4.0), round(previous_y * 4.0))
+            }
+            for ox, oy in candidates:
+                # Quantise only for duplicate removal; positions stay float.
+                marker_key = (round(ox * 4.0), round(oy * 4.0))
+                if marker_key not in seen:
+                    seen.add(marker_key)
+                    offsets.append((ox, oy))
+
+            for ox, oy in offsets:
+                left = base_left + ox
+                if left < margin:
+                    left = margin
+                elif left > max_left:
+                    left = max_left
+                top = base_top + oy
+                if top < margin:
+                    top = margin
+                elif top > max_top:
+                    top = max_top
+                dx = left - base_left
+                dy = top - base_top
+                switched = (
+                    ox - previous_x > 0.25
+                    or previous_x - ox > 0.25
+                    or oy - previous_y > 0.25
+                    or previous_y - oy > 0.25
+                )
+                # The best score can only be improved by a candidate whose
+                # distance plus any switch penalty is already below the
+                # current best.  Most candidates fail this lower-bound check,
+                # so skip the occupied-rectangle loop and hypot entirely.
                 margin_score = best_score - 1e-6
                 if switched:
                     margin_score -= switch_penalty
@@ -446,47 +478,45 @@ class LabelLayout:
                 limit = margin_score * (1.0 + 1e-12) + 1e-12
                 if dx * dx + dy * dy > limit * limit:
                     continue
-            right = left + box_width
-            bottom = top + box_height
-            overlap = 0.0
-            for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in padded_occupied:
-                if right <= occ_left_edge or left >= occ_right_edge:
+                right = left + box_width
+                bottom = top + box_height
+                overlap = 0.0
+                for occ_left_edge, occ_top_edge, occ_right_edge, occ_bottom_edge in padded_occupied:
+                    if right <= occ_left_edge or left >= occ_right_edge:
+                        continue
+                    if bottom <= occ_top_edge or top >= occ_bottom_edge:
+                        continue
+                    ix = (
+                        right if right < occ_right_edge else occ_right_edge
+                    ) - (left if left > occ_left_edge else occ_left_edge)
+                    iy = (
+                        bottom if bottom < occ_bottom_edge else occ_bottom_edge
+                    ) - (top if top > occ_top_edge else occ_top_edge)
+                    overlap += ix * iy
+                    # Any overlap already worth more than the current best
+                    # score cannot improve it; stop scanning the remaining
+                    # rectangles.
+                    if overlap * 1_000_000.0 > best_score - 1e-6:
+                        overlap = -1.0
+                        break
+                if overlap < 0.0:
                     continue
-                if bottom <= occ_top_edge or top >= occ_bottom_edge:
-                    continue
-                ix = (
-                    right if right < occ_right_edge else occ_right_edge
-                ) - (left if left > occ_left_edge else occ_left_edge)
-                iy = (
-                    bottom if bottom < occ_bottom_edge else occ_bottom_edge
-                ) - (top if top > occ_top_edge else occ_top_edge)
-                overlap += ix * iy
-                # Any overlap already worth more than the current best score
-                # cannot improve it; stop scanning the remaining rectangles.
-                if (
-                    best_rect is not None
-                    and overlap * 1_000_000.0 > best_score - 1e-6
-                ):
-                    overlap = -1.0
-                    break
-            if overlap < 0.0:
-                continue
-            distance = math.hypot(dx, dy)
-            score = (
-                overlap * 1_000_000.0
-                + distance
-                + (switch_penalty if switched else 0.0)
-            )
-            if score < best_score - 1e-6:
-                best_score = score
-                best_offset = (ox, oy)
-                best_left = left
-                best_top = top
-                best_rect = (left, top, right, bottom)
-                # Every score is non-negative, so no later candidate can
-                # improve on an essentially free placement.
-                if best_score <= 1e-6:
-                    break
+                distance = math.hypot(dx, dy)
+                score = (
+                    overlap * 1_000_000.0
+                    + distance
+                    + (switch_penalty if switched else 0.0)
+                )
+                if score < best_score - 1e-6:
+                    best_score = score
+                    best_offset = (ox, oy)
+                    best_left = left
+                    best_top = top
+                    best_rect = (left, top, right, bottom)
+                    # Every score is non-negative, so no later candidate can
+                    # improve on an essentially free placement.
+                    if best_score <= 1e-6:
+                        break
 
         assert best_rect is not None
         self._occupied.append(best_rect)

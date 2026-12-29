@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QRectF  # noqa: E402
+from PySide6.QtCore import QPointF, QRectF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -46,7 +46,13 @@ from openvrcardboard.synthetic import SyntheticScene  # noqa: E402
 from openvrcardboard.types import Pose  # noqa: E402
 from openvrcardboard.ui.components import PreviewWidget  # noqa: E402
 from openvrcardboard.ui.home_page import HomePage, _numpy_to_qimage  # noqa: E402
-from openvrcardboard.ui.overlay_painter import paint_overlay_scene  # noqa: E402
+from openvrcardboard.ui.overlay_painter import (  # noqa: E402
+    FONT_FAMILY,
+    FONT_PIXELS_PER_SCALE,
+    _font,
+    _qcolor,
+    paint_overlay_scene,
+)
 
 cv2 = pytest.importorskip("cv2")
 if not hasattr(cv2, "aruco"):
@@ -303,6 +309,93 @@ def test_native_text_stays_upright_when_preview_is_mirrored(app):
         for y in range(0, 240, 7)
     )
     assert plain_image == mirrored_image
+
+
+def test_native_text_cache_matches_baseline_draw_text(app):
+    width, height = 420, 260
+    target = QRectF(7.5, 4.0, 373.0, 210.5)
+    text = "DRIVER <HMD> & +35ms"
+    scene = OverlayScene(
+        width=360,
+        height=180,
+        mirrored=True,
+        ops=[
+            TextOp(text, (42.0, 96.0), 0.72, (255, 220, 0), 2, 190),
+        ],
+    )
+    rendered = QImage(width, height, QImage.Format.Format_RGB32)
+    rendered.fill(0)
+    painter = QPainter(rendered)
+    paint_overlay_scene(painter, scene, target)
+    painter.end()
+
+    # Repeating the paint exercises the cached QStaticText path while the
+    # reference below draws directly with QPainter.drawText at the baseline.
+    repeated = QImage(width, height, QImage.Format.Format_RGB32)
+    repeated.fill(0)
+    painter = QPainter(repeated)
+    paint_overlay_scene(painter, scene, target)
+    painter.end()
+    assert np.array_equal(_image_pixels(rendered), _image_pixels(repeated))
+
+    reference = QImage(width, height, QImage.Format.Format_RGB32)
+    reference.fill(0)
+    painter = QPainter(reference)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+    sx = target.width() / scene.width
+    sy = target.height() / scene.height
+    pixel_size = max(1, int(round(0.72 * FONT_PIXELS_PER_SCALE * sy)))
+    painter.setFont(_font(pixel_size, FONT_FAMILY))
+    painter.setPen(_qcolor((255, 220, 0)))
+    source_x = scene.width - 1.0 - 42.0 - 190.0
+    painter.drawText(
+        QPointF(
+            target.left() + source_x * sx,
+            target.top() + 96.0 * sy,
+        ),
+        text,
+    )
+    painter.restore()
+    painter.end()
+    assert np.array_equal(_image_pixels(rendered), _image_pixels(reference))
+
+
+def test_concurrent_overlay_bakes_use_independent_text_caches(app):
+    width, height = 321, 181
+    surface = np.zeros((height, width, 4), dtype=np.uint8)
+    surface[..., 3] = 255
+    scene = OverlayScene(
+        width=width,
+        height=height,
+        ops=[
+            LineOp((10.0, 20.0), (290.0, 150.0), (40, 220, 40), 3),
+            TextOp("DRIVER HMD +35ms", (30.0, 120.0), 0.6, (255, 255, 255), 1, 180),
+        ],
+    )
+    expected = surface.copy()
+    assert _bake_preview_overlays(expected, scene, width, height)
+
+    results = [surface.copy(), surface.copy()]
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            assert _bake_preview_overlays(results[index], scene, width, height)
+        except BaseException as exc:  # pragma: no cover - diagnostic capture
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert np.array_equal(results[0], expected)
+    assert np.array_equal(results[1], expected)
 
 
 def test_preview_widget_paints_scene_at_widget_resolution(app):

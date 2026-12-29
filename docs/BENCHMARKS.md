@@ -1026,6 +1026,29 @@ implementation, and new randomized parity tests compare label origins against
 the unpruned scoring loop across frames, clipping, reserved areas and switch
 penalties; projection tests cover both pinhole and distorted camera models.
 
+A further overlay pass targets text shaping and label placement. The native
+painter now caches shaped `QStaticText` layouts per thread and positions them
+with cached font ascents, keeping repeated 30 Hz repaints from re-shaping the
+same legend and label strings while staying safe when the preview worker bakes
+overlays concurrently with the GUI. `LabelLayout.place_block` also evaluates
+the retained slot before building the ring-candidate list and returns
+immediately when that slot is overlap-free, which is the common case. Seven
+interleaved paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Placing five mixed label blocks per frame (median) | 111 µs | **100 µs** |
+| Marker annotation draw, three boards plus driver previews (median) | 461 µs | **421 µs** |
+| Full preview worker render including scaling and bake (median, context) | 2.532 ms | **2.355 ms** |
+
+Label placement is about 10% faster, marker annotation drawing about 9% faster
+and the full preview worker render about 7% faster. Randomized coverage against
+the unpruned placement reference still produces identical origins, and new
+regression tests compare cached text rendering against a baseline `drawText`
+reference (including mirrored, scaled and fractional-origin text with
+markup-like characters) and verify concurrent overlay bakes match the
+single-threaded result.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling
