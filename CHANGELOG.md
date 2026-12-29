@@ -7,6 +7,26 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Hand/body landmark pose geometry now uses scalar float64 vector and
+  quaternion math and caches per-frame camera transforms and visibility
+  decisions while preserving exact poses, controller inputs and malformed-input
+  behavior. `mathutil` adds scalar helpers behind `from_axis_angle`,
+  `from_matrix`, `normalize_axis`, `from_two_vectors`, `yaw_only`,
+  `camera_optical_to_play` and a reusable camera-to-play transform;
+  `pose_geometry` uses scalar palm/body geometry, precomputed camera transform
+  reuse, cached visibility checks and scalar `hand_model_points`. Four
+  interleaved paired runs of the new deterministic
+  `scripts/benchmark_pose_tracking.py` on the same machine lowered one-body
+  plus two-hands frame geometry from 1190.9 µs to 312.1 µs (3.82×, −73.8%),
+  hand pose 217.0 → 52.0 µs (4.17×), body pose with estimated depth
+  728.8 → 191.5 µs (3.81×), body depth 37.3 → 16.6 µs, `hand_inputs`
+  15.6 → 5.0 µs, `hand_model_points` 62.5 → 18.4 µs and yaw
+  50.8 → 5.3 µs. A deterministic parity harness comparing baseline and current
+  math, pose geometry, hand model points, normalized/malformed/overflow
+  landmarks and yaw edges stayed byte-identical for every encoded float and
+  array field, with new regression tests for scalar matrix/vector/camera
+  helpers, extra-column landmarks, non-finite visibility/joints and malformed
+  yaw/visibility inputs.
 - Marker/board tracking hot paths now avoid redundant per-frame copies,
   keyword dataclass dictionaries, repeated dict lookups and per-marker NumPy
   dispatch while preserving exact poses, filter state and decisions. Corner

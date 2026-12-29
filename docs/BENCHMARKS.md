@@ -1274,6 +1274,43 @@ cache normalization for reordered/duplicate/iterable marker IDs, non-finite
 corner rejection, malformed/unknown corner fallbacks and non-finite GPU
 marker rejection.
 
+A pose-geometry hot-path pass targets the MediaPipe hand and body landmark
+conversion that runs on the tracking thread for every processed frame.
+`mathutil` now exposes scalar float64 quaternion and vector helpers behind
+`from_axis_angle`, `from_matrix`, `normalize_axis`, `from_two_vectors`,
+`yaw_only` and `camera_optical_to_play`, plus a cached camera-to-play transform;
+`pose_geometry` uses scalar palm/body geometry, precomputed camera transform
+reuse, cached visibility decisions and scalar `hand_model_points`. This keeps
+the 120/240 Hz tracking path lighter while avoiding temporary NumPy arrays.
+
+`scripts/benchmark_pose_tracking.py` isolates the geometry stage from MediaPipe
+inference with deterministic synthetic hand/body landmarks. Four interleaved
+paired runs (alternating baseline and optimized checkouts on the same machine,
+`--iterations 4000 --repeats 7`, median across runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Frame geometry (two hands + body depth + body pose) | 1190.9 µs | **312.1 µs** |
+| Hand pose from landmarks | 217.0 µs | **52.0 µs** |
+| Hand inputs (`pinch`, `grip`) | 15.6 µs | **5.0 µs** |
+| `hand_model_points` | 62.5 µs | **18.4 µs** |
+| Body depth estimate | 37.3 µs | **16.6 µs** |
+| Body pose with estimated depth | 728.8 µs | **191.5 µs** |
+| Body pose with given depth | 672.9 µs | **161.1 µs** |
+| Yaw from direction | 50.8 µs | **5.3 µs** |
+
+The combined frame geometry path is 3.82× faster (−73.8%), removing about
+0.88 ms of Python geometry work per processed frame. One paired run had a
+higher absolute median from background CPU load; using the median across all
+four alternating rounds keeps the comparison paired and robust to that noise.
+A deterministic parity harness compared the baseline and optimized packages on
+randomized math/pose fixtures, 80 `hand_model_points` cases, normalized
+landmarks, yaw edges and NaN/Inf/overflow/extra-column inputs. Every encoded
+float and array field (poses, positions, rotations, inputs, joints,
+orientations and landmarks) was byte-identical. New regression tests cover the
+scalar matrix/vector/camera helpers, extra-column landmark handling, non-finite
+visibility and visible-joint dropping, and malformed yaw/visibility semantics.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

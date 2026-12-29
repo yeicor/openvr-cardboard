@@ -5,6 +5,10 @@ import pytest
 
 from openvrcardboard.mathutil import (
     IDENTITY,
+    OPTICAL_TO_VIEW,
+    _camera_play_transform,
+    _optical_point_to_play_transformed,
+    _quaternion_from_matrix_components,
     angle_between,
     apply_deadzone,
     clamp,
@@ -127,3 +131,42 @@ def test_from_two_vectors_and_deadzone():
 def test_deadzone_handles_overflowing_values():
     assert apply_deadzone(10**400, 0.1) == 0.0
     assert apply_deadzone(0.5, 10**400) == 0.0
+
+
+def test_matrix_components_helper_matches_public_from_matrix():
+    matrices = [
+        to_matrix(from_euler_zyx_deg(35.0, -20.0, 12.0)),
+        np.eye(3),
+        np.diag([-1.0, -1.0, 1.0]),
+        np.full((3, 3), float("nan")),
+    ]
+    for matrix in matrices:
+        rows = matrix.reshape(-1)
+        result = _quaternion_from_matrix_components(*rows)
+        assert np.array_equal(result, from_matrix(matrix))
+
+
+def test_vector_helpers_accept_sequence_and_array_inputs_identically():
+    a = [0.3, -0.4, 0.5]
+    b = (0.2, 0.7, -0.1)
+    expected = from_two_vectors(np.asarray(a), np.asarray(b))
+    assert np.array_equal(from_two_vectors(a, b), expected)
+    assert np.array_equal(from_two_vectors(tuple(a), list(b)), expected)
+    assert np.array_equal(normalize_axis(a), normalize_axis(np.asarray(a)))
+
+
+def test_camera_play_transform_matches_public_rotation_helpers():
+    position = np.array([0.2, 1.3, -2.1])
+    rotation = normalize([0.1, -0.2, 0.3, 0.9])
+    transform = _camera_play_transform(position, rotation)
+    for optical in (
+        [0.0, 0.0, 0.0],
+        [1.2, -0.4, 3.1],
+        (0.2, 0.7, -1.5),
+    ):
+        expected = position + rotate(
+            rotation, rotate(OPTICAL_TO_VIEW, optical)
+        )
+        assert np.array_equal(
+            _optical_point_to_play_transformed(transform, optical), expected
+        )

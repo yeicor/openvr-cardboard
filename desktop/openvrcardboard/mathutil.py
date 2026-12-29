@@ -147,11 +147,74 @@ def rotate(q, v) -> np.ndarray:
     )
 
 
-def from_axis_angle(axis, angle_rad: float) -> np.ndarray:
-    raw = np.asarray(axis, dtype=np.float64)
-    ax = float(raw.flat[0])
-    ay = float(raw.flat[1])
-    az = float(raw.flat[2])
+def _rotation_components(q) -> tuple[float, float, float, float]:
+    """Return normalized quaternion components exactly as :func:`rotate`."""
+    if isinstance(q, np.ndarray) and q.ndim == 1 and q.shape[0] == 4:
+        rx = float(q[0])
+        ry = float(q[1])
+        rz = float(q[2])
+        rw = float(q[3])
+    else:
+        raw = np.asarray(q, dtype=np.float64).reshape(4)
+        rx = float(raw[0])
+        ry = float(raw[1])
+        rz = float(raw[2])
+        rw = float(raw[3])
+    length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+    if not math.isfinite(length) or length < _EPS:
+        return (0.0, 0.0, 0.0, 1.0)
+    inv = 1.0 / length
+    return (rx * inv, ry * inv, rz * inv, rw * inv)
+
+
+def _rotate_normalized(
+    qx: float,
+    qy: float,
+    qz: float,
+    qw: float,
+    vx: float,
+    vy: float,
+    vz: float,
+) -> tuple[float, float, float]:
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+def _multiply_components(
+    ax: float,
+    ay: float,
+    az: float,
+    aw: float,
+    bx: float,
+    by: float,
+    bz: float,
+    bw: float,
+) -> tuple[float, float, float, float]:
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _quaternion_components(q) -> tuple[float, float, float, float]:
+    """Extract components with :func:`multiply`'s accepted input shapes."""
+    if isinstance(q, np.ndarray) and q.ndim == 1 and q.shape[0] == 4:
+        return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+    raw = np.asarray(q, dtype=np.float64).reshape(4)
+    return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+
+
+def _axis_angle_quaternion(
+    ax: float, ay: float, az: float, angle_rad: float
+) -> np.ndarray:
     length = math.sqrt(ax * ax + ay * ay + az * az)
     if (
         not math.isfinite(length)
@@ -165,6 +228,14 @@ def from_axis_angle(axis, angle_rad: float) -> np.ndarray:
         [ax * s, ay * s, az * s, math.cos(half)],
         dtype=np.float64,
     )
+
+
+def from_axis_angle(axis, angle_rad: float) -> np.ndarray:
+    raw = np.asarray(axis, dtype=np.float64)
+    ax = float(raw.flat[0])
+    ay = float(raw.flat[1])
+    az = float(raw.flat[2])
+    return _axis_angle_quaternion(ax, ay, az, angle_rad)
 
 
 def from_rotvec(rotvec) -> np.ndarray:
@@ -263,48 +334,87 @@ def to_euler_zyx_deg(q) -> tuple[float, float, float]:
     return math.degrees(yaw), math.degrees(pitch), math.degrees(roll)
 
 
-def from_matrix(matrix) -> np.ndarray:
-    """Convert a 3x3 rotation matrix to a quaternion."""
-    m = np.asarray(matrix, dtype=np.float64)
-    if m.shape != (3, 3):
-        raise ValueError("expected a 3x3 matrix")
-    if not np.all(np.isfinite(m)):
+def _quaternion_from_matrix_components(
+    m00: float,
+    m01: float,
+    m02: float,
+    m10: float,
+    m11: float,
+    m12: float,
+    m20: float,
+    m21: float,
+    m22: float,
+) -> np.ndarray:
+    if not (
+        math.isfinite(m00)
+        and math.isfinite(m01)
+        and math.isfinite(m02)
+        and math.isfinite(m10)
+        and math.isfinite(m11)
+        and math.isfinite(m12)
+        and math.isfinite(m20)
+        and math.isfinite(m21)
+        and math.isfinite(m22)
+    ):
         return IDENTITY.copy()
-    trace = float(np.trace(m))
+    trace = m00 + m11 + m22
     if trace > 0.0:
         s = math.sqrt(trace + 1.0) * 2.0
         if not math.isfinite(s) or s <= 0.0:
             return IDENTITY.copy()
         w = 0.25 * s
-        x = (m[2, 1] - m[1, 2]) / s
-        y = (m[0, 2] - m[2, 0]) / s
-        z = (m[1, 0] - m[0, 1]) / s
-    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-        s = math.sqrt(max(0.0, 1.0 + m[0, 0] - m[1, 1] - m[2, 2])) * 2.0
+        x = (m21 - m12) / s
+        y = (m02 - m20) / s
+        z = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(max(0.0, 1.0 + m00 - m11 - m22)) * 2.0
         if not math.isfinite(s) or s <= 0.0:
             return IDENTITY.copy()
-        w = (m[2, 1] - m[1, 2]) / s
+        w = (m21 - m12) / s
         x = 0.25 * s
-        y = (m[0, 1] + m[1, 0]) / s
-        z = (m[0, 2] + m[2, 0]) / s
-    elif m[1, 1] > m[2, 2]:
-        s = math.sqrt(max(0.0, 1.0 + m[1, 1] - m[0, 0] - m[2, 2])) * 2.0
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    elif m11 > m22:
+        s = math.sqrt(max(0.0, 1.0 + m11 - m00 - m22)) * 2.0
         if not math.isfinite(s) or s <= 0.0:
             return IDENTITY.copy()
-        w = (m[0, 2] - m[2, 0]) / s
-        x = (m[0, 1] + m[1, 0]) / s
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
         y = 0.25 * s
-        z = (m[1, 2] + m[2, 1]) / s
+        z = (m12 + m21) / s
     else:
-        s = math.sqrt(max(0.0, 1.0 + m[2, 2] - m[0, 0] - m[1, 1])) * 2.0
+        s = math.sqrt(max(0.0, 1.0 + m22 - m00 - m11)) * 2.0
         if not math.isfinite(s) or s <= 0.0:
             return IDENTITY.copy()
-        w = (m[1, 0] - m[0, 1]) / s
-        x = (m[0, 2] + m[2, 0]) / s
-        y = (m[1, 2] + m[2, 1]) / s
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
         z = 0.25 * s
-    q = np.array([x, y, z, w], dtype=np.float64)
-    return normalize(q)
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < _EPS:
+        return IDENTITY.copy()
+    inv = 1.0 / length
+    return np.array(
+        [x * inv, y * inv, z * inv, w * inv], dtype=np.float64
+    )
+
+
+def from_matrix(matrix) -> np.ndarray:
+    """Convert a 3x3 rotation matrix to a quaternion."""
+    m = np.asarray(matrix, dtype=np.float64)
+    if m.shape != (3, 3):
+        raise ValueError("expected a 3x3 matrix")
+    return _quaternion_from_matrix_components(
+        float(m[0, 0]),
+        float(m[0, 1]),
+        float(m[0, 2]),
+        float(m[1, 0]),
+        float(m[1, 1]),
+        float(m[1, 2]),
+        float(m[2, 0]),
+        float(m[2, 1]),
+        float(m[2, 2]),
+    )
 
 
 def to_matrix(q) -> np.ndarray:
@@ -347,9 +457,9 @@ def angle_between(a, b) -> float:
 
 
 def yaw_only(q) -> np.ndarray:
-    x, y, z, w = normalize(q)
+    x, y, z, w = _rotation_components(q)
     yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
-    return from_axis_angle((0.0, 1.0, 0.0), yaw)
+    return _axis_angle_quaternion(0.0, 1.0, 0.0, yaw)
 
 
 def project_on_plane(q, normal=(0.0, 1.0, 0.0)) -> np.ndarray:
@@ -363,28 +473,64 @@ def project_on_plane(q, normal=(0.0, 1.0, 0.0)) -> np.ndarray:
     return tilt
 
 
-def normalize_axis(v) -> np.ndarray:
-    v = np.asarray(v, dtype=np.float64).reshape(3)
-    length = float(np.linalg.norm(v))
+def _normalized_axis_components(v) -> tuple[float, float, float]:
+    if (
+        isinstance(v, np.ndarray)
+        and v.ndim == 1
+        and v.shape[0] == 3
+        and v.dtype.kind in "fiu"
+    ):
+        vx = float(v[0])
+        vy = float(v[1])
+        vz = float(v[2])
+    elif isinstance(v, (tuple, list)) and len(v) == 3:
+        vx = float(v[0])
+        vy = float(v[1])
+        vz = float(v[2])
+    else:
+        raw = np.asarray(v, dtype=np.float64).reshape(3)
+        vx = float(raw[0])
+        vy = float(raw[1])
+        vz = float(raw[2])
+    length = math.sqrt(vx * vx + vy * vy + vz * vz)
     if not math.isfinite(length) or length <= _EPS:
-        return np.array([0.0, 0.0, 1.0])
-    return v / length
+        return (0.0, 0.0, 1.0)
+    return (vx / length, vy / length, vz / length)
+
+
+def normalize_axis(v) -> np.ndarray:
+    x, y, z = _normalized_axis_components(v)
+    return np.array([x, y, z], dtype=np.float64)
+
+
+def _cross_components(
+    ax: float, ay: float, az: float, bx: float, by: float, bz: float
+) -> tuple[float, float, float]:
+    return (
+        ay * bz - az * by,
+        az * bx - ax * bz,
+        ax * by - ay * bx,
+    )
 
 
 def from_two_vectors(a, b) -> np.ndarray:
-    a = normalize_axis(a)
-    b = normalize_axis(b)
-    dot = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    ax, ay, az = _normalized_axis_components(a)
+    bx, by, bz = _normalized_axis_components(b)
+    dot = ax * bx + ay * by + az * bz
+    if dot < -1.0:
+        dot = -1.0
+    elif dot > 1.0:
+        dot = 1.0
     if dot > 0.999999:
         return IDENTITY.copy()
     if dot < -0.999999:
-        axis = np.cross(a, np.array([1.0, 0.0, 0.0]))
-        if float(np.linalg.norm(axis)) < 1e-6:
-            axis = np.cross(a, np.array([0.0, 1.0, 0.0]))
-        return from_axis_angle(axis, math.pi)
-    axis = np.cross(a, b)
+        cx, cy, cz = _cross_components(ax, ay, az, 1.0, 0.0, 0.0)
+        if math.sqrt(cx * cx + cy * cy + cz * cz) < 1e-6:
+            cx, cy, cz = _cross_components(ax, ay, az, 0.0, 1.0, 0.0)
+        return _axis_angle_quaternion(cx, cy, cz, math.pi)
+    cx, cy, cz = _cross_components(ax, ay, az, bx, by, bz)
     angle = math.acos(dot)
-    return from_axis_angle(axis, angle)
+    return _axis_angle_quaternion(cx, cy, cz, angle)
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -414,6 +560,44 @@ def apply_deadzone(value: float, deadzone: float) -> float:
 # Camera optical frame (x right, y down, z forward) -> view frame
 # (x right, y up, z backward, i.e. OpenVR/HMD convention).
 OPTICAL_TO_VIEW = from_axis_angle((1.0, 0.0, 0.0), math.pi)
+_OPTICAL_TO_VIEW_ROTATION = _rotation_components(OPTICAL_TO_VIEW)
+
+
+def _camera_play_transform(camera_position, camera_rotation):
+    """Precompute scalar camera-to-play rotation terms for many points."""
+    position = np.asarray(camera_position, dtype=np.float64).reshape(3)
+    camera_q = normalize(camera_rotation)
+    qx, qy, qz, qw = _rotation_components(camera_q)
+    return (
+        float(position[0]),
+        float(position[1]),
+        float(position[2]),
+        qx,
+        qy,
+        qz,
+        qw,
+        *_OPTICAL_TO_VIEW_ROTATION,
+    )
+
+
+def _optical_point_to_play_transformed(transform, optical_point) -> np.ndarray:
+    if (
+        isinstance(optical_point, np.ndarray)
+        and optical_point.ndim == 1
+        and optical_point.shape[0] == 3
+    ):
+        vx = float(optical_point[0])
+        vy = float(optical_point[1])
+        vz = float(optical_point[2])
+    else:
+        raw = np.asarray(optical_point, dtype=np.float64).reshape(3)
+        vx = float(raw[0])
+        vy = float(raw[1])
+        vz = float(raw[2])
+    px, py, pz, qx, qy, qz, qw, ox, oy, oz, ow = transform
+    vx, vy, vz = _rotate_normalized(ox, oy, oz, ow, vx, vy, vz)
+    vx, vy, vz = _rotate_normalized(qx, qy, qz, qw, vx, vy, vz)
+    return np.array([px + vx, py + vy, pz + vz], dtype=np.float64)
 
 
 def camera_optical_to_play(camera_position, camera_rotation, optical_position, optical_rotation):
@@ -423,12 +607,33 @@ def camera_optical_to_play(camera_position, camera_rotation, optical_position, o
     looking down -Z with +Y up. Pass the optical frame rotation (from solvePnP)
     and this function applies the one-time optical-to-view axis conversion.
     """
-    camera_position = np.asarray(camera_position, dtype=np.float64).reshape(3)
-    camera_rotation = normalize(camera_rotation)
-    optical_position = np.asarray(optical_position, dtype=np.float64).reshape(3)
-    pose_rotation = multiply_many(camera_rotation, OPTICAL_TO_VIEW, optical_rotation)
-    pose_position = camera_position + rotate(camera_rotation, rotate(OPTICAL_TO_VIEW, optical_position))
-    return pose_position, normalize(pose_rotation)
+    position = np.asarray(camera_position, dtype=np.float64).reshape(3)
+    camera_q = normalize(camera_rotation)
+    optical = np.asarray(optical_position, dtype=np.float64).reshape(3)
+    qx, qy, qz, qw = _rotation_components(camera_q)
+    vx, vy, vz = _rotate_normalized(*_OPTICAL_TO_VIEW_ROTATION, float(optical[0]), float(optical[1]), float(optical[2]))
+    vx, vy, vz = _rotate_normalized(qx, qy, qz, qw, vx, vy, vz)
+    pose_position = np.array(
+        [float(position[0]) + vx, float(position[1]) + vy, float(position[2]) + vz],
+        dtype=np.float64,
+    )
+    # multiply_many(camera_q, OPTICAL_TO_VIEW, optical_rotation)
+    qcx, qcy, qcz, qcw = _quaternion_components(camera_q)
+    ox, oy, oz, ow = _quaternion_components(OPTICAL_TO_VIEW)
+    rx, ry, rz, rw = _quaternion_components(optical_rotation)
+    sx, sy, sz, sw = _multiply_components(
+        qcx, qcy, qcz, qcw, ox, oy, oz, ow
+    )
+    tx, ty, tz, tw = _multiply_components(sx, sy, sz, sw, rx, ry, rz, rw)
+    length = math.sqrt(tx * tx + ty * ty + tz * tz + tw * tw)
+    if not math.isfinite(length) or length < _EPS:
+        pose_rotation = IDENTITY.copy()
+    else:
+        inv = 1.0 / length
+        pose_rotation = np.array(
+            [tx * inv, ty * inv, tz * inv, tw * inv], dtype=np.float64
+        )
+    return pose_position, pose_rotation
 
 
 def euler_deg_to_quaternion(yaw_deg: float, pitch_deg: float = 0.0, roll_deg: float = 0.0) -> np.ndarray:

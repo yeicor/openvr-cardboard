@@ -10,6 +10,9 @@ from openvrcardboard.config import CameraConfig
 from openvrcardboard.filters import LandmarkSmoother
 from openvrcardboard.mathutil import rotate
 from openvrcardboard.pose_geometry import (
+    _body_depth,
+    _visibility_ok,
+    _visibility_score,
     _yaw_from_direction,
     normalize_vector,
     sanitize_body_scale,
@@ -1078,3 +1081,90 @@ def test_tracker_draw_ignores_malformed_label_timestamp(camera, monkeypatch):
         result = tracker.draw(frame, {"right": observation}, now=bad)
         assert result is frame
     assert drawing.texts
+
+
+def test_yaw_from_direction_vertical_and_near_vertical_fall_back_to_identity():
+    for direction in (
+        (0.0, 1.0, 0.0),
+        (1e-9, 2.0, -1e-9),
+        (-1e-9, -2.0, 1e-9),
+    ):
+        assert np.array_equal(
+            _yaw_from_direction(direction),
+            np.array([0.0, 0.0, 0.0, 1.0]),
+        )
+
+
+def test_yaw_from_direction_malformed_matches_existing_fallback():
+    expected = np.array([0.0, -1.0, 0.0, 0.0])
+    for direction in (
+        (float("nan"), 1.0, 0.0),
+        (float("inf"), 0.0, 1.0),
+        (float("-inf"), 0.0, -1.0),
+    ):
+        result = _yaw_from_direction(direction)
+        assert np.allclose(result, expected, atol=1e-12)
+        assert np.isclose(np.linalg.norm(result), 1.0)
+
+
+def test_visibility_helpers_preserve_malformed_input_semantics():
+    values = np.array([1.0, 0.2, np.nan, np.inf, -np.inf])
+    assert _visibility_ok(None, (0,), 0.5)
+    assert not _visibility_ok(values, (0, 1), 0.5)
+    assert not _visibility_ok(values, (0, 3), 0.5)
+    assert not _visibility_ok(values, (0, 2), 0.5)
+    assert not _visibility_ok(values, (0, 4), 0.5)
+    assert _visibility_ok(values, (99,), 0.5)
+    assert _visibility_ok([0.1, "bad"], (0, 1), 0.5)
+    assert _visibility_score(values, 0) == 1.0
+    assert _visibility_score(values, 1) == 0.2
+    assert _visibility_score(values, 2) == 0.0
+    assert _visibility_score(values, 3) == 0.0
+    assert _visibility_score(values, 99) == 1.0
+    assert _visibility_score([1.0], 5) == 1.0
+    assert _visibility_score([1.0], "x") == 1.0
+
+
+def test_body_pose_drops_nonfinite_visible_joint(camera):
+    model, position, rotation = camera
+    visibility = np.ones(33, dtype=np.float64)
+    visibility[27] = np.nan
+    observation = body_pose_from_landmarks(
+        make_body(),
+        model,
+        position,
+        rotation,
+        roles=["waist", "left_foot"],
+        visibility=visibility,
+        min_visibility=0.45,
+    )
+    assert observation is not None
+    assert set(observation.joints) == {"hips"}
+
+
+def test_body_depth_extra_columns_use_full_row_width(camera):
+    model, _, _ = camera
+    pixels = make_body()
+    plain = _body_depth(pixels, model, 0.40, 0.32)
+    assert plain is not None
+    constant = np.column_stack((pixels, np.full(33, 100.0)))
+    assert _body_depth(constant, model, 0.40, 0.32) == plain
+    varying = np.column_stack((pixels, np.arange(33, dtype=np.float64)))
+    with_depth = _body_depth(varying, model, 0.40, 0.32)
+    assert with_depth is not None
+    assert with_depth != plain
+
+
+def test_hand_inputs_and_pose_ignore_extra_landmark_columns(camera):
+    model, position, rotation = camera
+    pixels = make_hand()
+    widened = np.column_stack((pixels, np.full(21, np.nan)))
+    assert hand_inputs_from_landmarks(widened) == hand_inputs_from_landmarks(
+        pixels
+    )
+    plain = hand_pose_from_landmarks(pixels, model, position, rotation)
+    extra = hand_pose_from_landmarks(widened, model, position, rotation)
+    assert plain is not None and extra is not None
+    assert np.array_equal(plain.position, extra.position)
+    assert np.array_equal(plain.rotation, extra.rotation)
+    assert np.array_equal(plain.landmarks, extra.landmarks)
