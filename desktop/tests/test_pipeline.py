@@ -23,6 +23,7 @@ from openvrcardboard.pipeline import (
     TrackingWorker,
     _InferenceWorker,
     _preview_display_size,
+    _preview_surface_bgra,
     _PreviewJob,
     _resize_for_inference,
     gpu_artifact_rates,
@@ -477,8 +478,8 @@ def test_tracking_worker_stop_defers_tracker_close_when_inference_lingers():
 
 def test_tracking_preview_publishes_downscaled_mirrored_display_image():
     image = np.zeros((4, 6, 3), dtype=np.uint8)
-    image[:, :3] = 20
-    image[:, 3:] = 200
+    image[:, :3] = (10, 20, 30)
+    image[:, 3:] = (200, 150, 100)
     frame = CameraFrame(
         image=image,
         timestamp=time.monotonic(),
@@ -521,10 +522,13 @@ def test_tracking_preview_publishes_downscaled_mirrored_display_image():
         assert preview is not None
         assert display is not None
         assert np.array_equal(preview, image[:, ::-1])
-        assert display.shape == (2, 3, 3)
-        # Mirrored and downscaled: the bright original right side is now left.
-        assert display[0, 0, 0] > 150
-        assert display[0, 2, 0] < 70
+        assert display.shape == (2, 3, 4)
+        assert np.all(display[:, :, 3] == 255)
+        # Mirrored, downscaled and laid out as BGRA for QImage.Format_RGB32:
+        # the bright original right side is now left and the channel order is
+        # preserved (B=200, G=150, R=100).
+        assert display[0, 0].tolist() == [200, 150, 100, 255]
+        assert display[0, 2].tolist() == [10, 20, 30, 255]
     finally:
         worker.stop()
 
@@ -590,14 +594,34 @@ def test_tracking_preview_scales_to_reported_widget_surface():
     preview, display, _, _, sequence = state.preview_bundle()
     assert sequence == 1
     assert preview is not None and preview.shape == image.shape
-    assert display is not None and display.shape == (45, 80, 3)
+    assert display is not None and display.shape == (45, 80, 4)
 
     # The surface hint still obeys the configured preview width cap.
     state.set_preview_target(120, 68)
     worker._render_preview(job)
     _, display, _, _, sequence = state.preview_bundle()
     assert sequence == 2
-    assert display is not None and display.shape == (54, 96, 3)
+    assert display is not None and display.shape == (54, 96, 4)
+
+
+def test_preview_surface_bgra_converts_masks_and_preserves_existing_surfaces():
+    cv2 = pytest.importorskip("cv2")
+    bgr = np.array([[[1, 2, 3]]], dtype=np.uint8)
+    bgra = _preview_surface_bgra(cv2, bgr)
+    assert bgra.shape == (1, 1, 4)
+    assert bgra[0, 0].tolist() == [1, 2, 3, 255]
+
+    gray = np.array([[7]], dtype=np.uint8)
+    gray_bgra = _preview_surface_bgra(cv2, gray)
+    assert gray_bgra.shape == (1, 1, 4)
+    assert gray_bgra[0, 0].tolist() == [7, 7, 7, 255]
+
+    existing = np.zeros((2, 2, 4), dtype=np.uint8)
+    assert _preview_surface_bgra(cv2, existing) is existing
+    view = np.zeros((2, 4, 4), dtype=np.uint8)[:, ::2]
+    contiguous = _preview_surface_bgra(cv2, view)
+    assert contiguous.flags.c_contiguous
+    assert contiguous.shape == (2, 2, 4)
 
 
 def test_tracking_preview_skips_rendering_while_hidden():

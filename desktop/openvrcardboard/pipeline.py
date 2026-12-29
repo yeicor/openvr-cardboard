@@ -105,6 +105,27 @@ def _downscale_preview(cv2, image, target_width: int, target_height: int):
     )
 
 
+def _preview_surface_bgra(cv2, image):
+    """Return a 32-bit BGRA preview surface for QImage's native format.
+
+    Qt's raster backend can wrap a ``Format_RGB32`` image into a ``QPixmap``
+    without converting pixels, but a 3-channel ``Format_BGR888`` image forces
+    a full-frame format conversion on the GUI thread on every preview update.
+    Doing the conversion here keeps that work on the tracking preview worker.
+    """
+    array = np.asarray(image)
+    if array.ndim == 2:
+        return cv2.cvtColor(array, cv2.COLOR_GRAY2BGRA)
+    if array.ndim != 3:
+        return None
+    channels = int(array.shape[2])
+    if channels == 4:
+        return array if array.flags.c_contiguous else np.ascontiguousarray(array)
+    if channels != 3:
+        return None
+    return cv2.cvtColor(array, cv2.COLOR_BGR2BGRA)
+
+
 def _preview_display_size(
     image_width: int,
     image_height: int,
@@ -1124,18 +1145,24 @@ class TrackingWorker:
             preview_width,
             target,
         )
-        display_image = preview_image if target_width == 0 else None
-        if target_width > 0 and target_height > 0 and real_cv2 is not None:
+        display_image = None
+        if real_cv2 is not None:
             try:
-                # ``preview_image`` already has the requested mirroring.
-                display_image = _downscale_preview(
-                    real_cv2,
-                    preview_image,
-                    target_width,
-                    target_height,
-                )
+                if target_width > 0 and target_height > 0:
+                    # ``preview_image`` already has the requested mirroring.
+                    scaled = _downscale_preview(
+                        real_cv2,
+                        preview_image,
+                        target_width,
+                        target_height,
+                    )
+                    display_image = _preview_surface_bgra(real_cv2, scaled)
+                else:
+                    display_image = _preview_surface_bgra(real_cv2, preview_image)
             except Exception:
                 display_image = None
+        if display_image is None:
+            display_image = preview_image
         self.state.set_preview(
             preview_image,
             job.timestamp,

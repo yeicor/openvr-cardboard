@@ -49,6 +49,7 @@ from openvrcardboard.setup_guide import SetupReport  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
 from openvrcardboard.ui import theme  # noqa: E402
 from openvrcardboard.ui.components import _fit_rect  # noqa: E402
+from openvrcardboard.ui.home_page import _numpy_to_qimage  # noqa: E402
 from openvrcardboard.ui.main_window import MainWindow  # noqa: E402
 from openvrcardboard.ui.overlay_painter import paint_overlay_scene  # noqa: E402
 
@@ -173,6 +174,28 @@ def _measure_preview_paint_us(widget, iterations: int) -> float:
     return (time.perf_counter() - started) / max(1, iterations) * 1e6
 
 
+def _measure_preview_gui_us(widget, display, iterations: int) -> float:
+    """Time converting, uploading and painting one published preview frame."""
+    canvas = QImage(
+        widget._image.size(),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+
+    def refresh() -> None:
+        qimage = _numpy_to_qimage(display, copy=False)
+        if qimage is None:
+            return
+        widget.set_frame(qimage, None)
+        widget._image.render(canvas)
+
+    for _ in range(5):
+        refresh()
+    started = time.perf_counter()
+    for _ in range(max(1, iterations)):
+        refresh()
+    return (time.perf_counter() - started) / max(1, iterations) * 1e6
+
+
 def measure(iterations: int, timer_seconds: float) -> dict:
     app = QApplication.instance() or QApplication([])
     theme.apply_theme(app, True)
@@ -248,6 +271,16 @@ def measure(iterations: int, timer_seconds: float) -> dict:
             preview_paint_us = _measure_preview_paint_us(
                 preview_widget,
                 min(max(1, iterations), 300),
+            )
+            preview_gui_us = _measure_preview_gui_us(
+                preview_widget,
+                display if display is not None else surface,
+                min(max(1, iterations), 200),
+            )
+            display_channels = (
+                int(display.shape[2])
+                if display is not None and display.ndim == 3
+                else (1 if display is not None else 0)
             )
 
             real_lock = runtime.state._lock
@@ -388,8 +421,10 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 "preview_surface_height": surface_height,
                 "preview_display_height": display_shape[0],
                 "preview_display_width": display_shape[1],
+                "preview_display_channels": display_channels,
                 "preview_display_matches_surface": display_matches_surface,
                 "preview_paint_us": round(preview_paint_us, 2),
+                "preview_gui_us": round(preview_gui_us, 2),
             }
         finally:
             window.close()

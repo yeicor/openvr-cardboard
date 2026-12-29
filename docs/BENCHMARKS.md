@@ -843,6 +843,31 @@ deterministic `preview_display_matches_surface`,
 behaviour; `preview_paint_us` is informational timing and varies with CPU
 scheduling like the other wall-clock values.
 
+A follow-up pass moves the remaining per-frame format conversion off the GUI
+thread and skips QLabel's stylesheet background path. The tracking preview
+worker now converts the surface to BGRA, matching Qt's native little-endian
+`Format_RGB32` layout, and binds the NumPy owner to the QImage so
+`QPixmap.fromImage()` shares the buffer instead of converting 3-channel BGR on
+the GUI thread. The preview canvas paints the solid preview background with a
+direct fill and uses a pixel-aligned 1:1 `drawPixmap` blit when the published
+surface already matches the fitted rectangle, falling back to Qt's smooth scale
+for small source frames. Paired seven-run medians against `14d48c5` on the same
+machine:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Published preview surface | 3-channel BGR | **4-channel BGRA** |
+| GUI convert/upload + paint per frame (7-run median) | 995 µs | **421 µs** |
+| Preview widget paint only (7-run median) | 581 µs | **439 µs** |
+| Rendered pixels vs. previous BGR conversion (1113×626 random frame) | — | **0 bytes differ** |
+
+The combined GUI preview update fell by 58% (about 2.4× faster) and paint-only
+by 25%. The additional BGRA conversion runs on the preview worker and adds
+roughly 0.15–0.25 ms to its off-thread render at 30 Hz, while freeing the GUI
+thread for input and window painting. `scripts/benchmark_ui.py` reports
+`preview_display_channels` and `preview_gui_us` alongside the existing metrics;
+the deterministic hidden-page, timer, lock and exact-blit checks are unchanged.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

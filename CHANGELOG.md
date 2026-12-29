@@ -42,6 +42,14 @@ follows semantic versioning for the desktop package and the release tags.
   and the five-run median preview paint time fell from 1.865 ms to 0.573 ms
   (~69% faster). Small source frames are still smooth-scaled by Qt rather than
   upscaled off-thread.
+- Preview surfaces are published as BGRA (Qt's native `Format_RGB32` layout)
+  with the NumPy buffer lifetime tied to the QImage, so uploading a frame no
+  longer triggers a full BGR conversion on the GUI thread. The preview canvas
+  paints its background directly and uses a pixel-aligned 1:1 blit when the
+  surface matches the fitted rectangle. A paired seven-run median of combined
+  GUI preview upload + paint fell from 995 µs to 421 µs (~58% faster; painted
+  pixels remain identical), while off-thread preview rendering adds about
+  0.15–0.25 ms per 30 Hz frame.
 
 ## [1.2.3] - 2026-12-28
 

@@ -15,6 +15,7 @@ import shutil
 import socket
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1248,6 +1249,30 @@ def test_numpy_to_qimage_rejects_empty_frames(app):
     assert _numpy_to_qimage(np.zeros((6, 0, 3), dtype=np.uint8)) is None
     assert _numpy_to_qimage(np.zeros((0, 6), dtype=np.uint8)) is None
     assert _numpy_to_qimage(np.zeros((6, 0), dtype=np.uint8)) is None
+    assert _numpy_to_qimage(np.zeros((0, 6, 4), dtype=np.uint8)) is None
+    assert _numpy_to_qimage(np.zeros((6, 0, 4), dtype=np.uint8)) is None
+
+
+def test_numpy_to_qimage_wraps_native_bgra_and_keeps_buffer_alive(app):
+    buffer = np.zeros((4, 6, 4), dtype=np.uint8)
+    buffer[..., 0] = 11
+    buffer[..., 1] = 22
+    buffer[..., 2] = 33
+    buffer[..., 3] = 255
+    owner = weakref.ref(buffer)
+    image = _numpy_to_qimage(buffer, copy=False)
+    assert image is not None
+    assert image.format() == QImage.Format.Format_RGB32
+    del buffer
+    import gc
+
+    gc.collect()
+    assert owner() is not None
+    color = image.pixelColor(2, 1)
+    assert (color.red(), color.green(), color.blue()) == (33, 22, 11)
+    scaled = _numpy_to_qimage(owner(), max_width=3)
+    assert scaled is not None
+    assert (scaled.width(), scaled.height()) == (3, 2)
 
 
 def test_preview_widget_treats_empty_frames_as_cleared(app):
@@ -1258,6 +1283,34 @@ def test_preview_widget_treats_empty_frames_as_cleared(app):
     assert preview.has_frame()
     preview.set_frame(QImage())
     assert not preview.has_frame()
+
+
+def test_preview_canvas_paints_theme_background_and_bgra_surface(app):
+    theme.apply_theme(app, True)
+    preview = PreviewWidget()
+    preview.resize(240, 160)
+    preview.show()
+    app.processEvents()
+    background = theme.color("preview_bg").lower()
+    corner = preview._image.grab().toImage().pixelColor(0, 0)
+    assert corner.name().lower() == background
+
+    surface = np.zeros((90, 160, 4), dtype=np.uint8)
+    surface[..., 0] = 10
+    surface[..., 1] = 20
+    surface[..., 2] = 30
+    surface[..., 3] = 255
+    image = _numpy_to_qimage(surface, copy=False)
+    assert image is not None
+    preview.set_frame(image)
+    app.processEvents()
+    rendered = preview._image.grab().toImage()
+    target = preview._image._target
+    center = rendered.pixelColor(int(target.center().x()), int(target.center().y()))
+    assert (center.red(), center.green(), center.blue()) == (30, 20, 10)
+    corner = rendered.pixelColor(0, 0)
+    assert corner.name().lower() == background
+    preview.close()
 
 
 def test_preview_widget_reports_fitted_surface_size_once(app):
@@ -1302,7 +1355,7 @@ def test_home_page_clears_stale_preview_on_empty_frame(app, make_window):
         window.close()
 
 
-@pytest.mark.parametrize("channels", [3, 1])
+@pytest.mark.parametrize("channels", [3, 4, 1])
 def test_numpy_to_qimage_copy_false_detaches_converted_buffers(
     app, monkeypatch, channels
 ):
@@ -1313,6 +1366,14 @@ def test_numpy_to_qimage_copy_false_detaches_converted_buffers(
         source[..., 0] = 11
         source[..., 1] = 22
         source[..., 2] = 33
+        view = source[:, ::2, :]
+        expected = (3, 8)
+    elif channels == 4:
+        source = np.empty((8, 6, 4), dtype=np.uint8)
+        source[..., 0] = 11
+        source[..., 1] = 22
+        source[..., 2] = 33
+        source[..., 3] = 255
         view = source[:, ::2, :]
         expected = (3, 8)
     else:
@@ -1335,7 +1396,7 @@ def test_numpy_to_qimage_copy_false_detaches_converted_buffers(
     assert image is not None
     assert (image.width(), image.height()) == expected
     color = image.pixelColor(0, 0)
-    if channels == 3:
+    if channels in (3, 4):
         assert (color.red(), color.green(), color.blue()) == (33, 22, 11)
     else:
         assert (color.red(), color.green(), color.blue()) == (17, 17, 17)
@@ -1344,7 +1405,7 @@ def test_numpy_to_qimage_copy_false_detaches_converted_buffers(
     for buffer in converted:
         buffer.fill(255)
     color = image.pixelColor(0, 0)
-    if channels == 3:
+    if channels in (3, 4):
         assert (color.red(), color.green(), color.blue()) == (33, 22, 11)
     else:
         assert (color.red(), color.green(), color.blue()) == (17, 17, 17)

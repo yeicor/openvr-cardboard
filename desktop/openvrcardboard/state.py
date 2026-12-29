@@ -366,8 +366,8 @@ class SharedState:
 
         The published ``preview`` image remains the full-resolution frame for
         recordings and API callers. ``display_image`` is an optional
-        pre-downscaled copy produced off the GUI thread so the preview widget
-        does not have to scale a 1080p frame on every update.
+        pre-downscaled BGRA copy produced off the GUI thread so the preview
+        widget can blit it without a GUI-thread scale or format conversion.
         """
         with self._lock:
             return self._preview_display, self._preview_sequence

@@ -381,13 +381,14 @@ class StatCard(QFrame):
 
 
 class _PreviewCanvas(QLabel):
-    """QLabel-backed canvas that paints the base image and native overlays."""
+    """Canvas that paints the preview background, frame and native overlays."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._pixmap: Optional[QPixmap] = None
         self._target = QRectF()
         self._scene: Optional[OverlayScene] = None
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
     def set_surface(
         self,
@@ -407,17 +408,35 @@ class _PreviewCanvas(QLabel):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
-        # Let QLabel paint the styled preview background first.
-        super().paintEvent(event)
-        pixmap = self._pixmap
-        if pixmap is None or pixmap.isNull() or self._target.isEmpty():
-            return
+        del event
+        # Paint the solid preview background directly instead of routing
+        # through QLabel's stylesheet machinery on every 30 Hz frame.  The
+        # stylesheet only fills this label with preview_bg (its radius is not
+        # visible in Qt's QLabel background fill), so the pixels are identical.
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        # Scale during the paint transform instead of allocating a scaled
-        # pixmap copy on the GUI thread for every incoming frame.
-        painter.drawPixmap(self._target, pixmap, QRectF(pixmap.rect()))
-        paint_overlay_scene(painter, self._scene, self._target)
+        painter.fillRect(self.rect(), QColor(theme.color("preview_bg")))
+        pixmap = self._pixmap
+        target = self._target
+        if pixmap is None or pixmap.isNull() or target.isEmpty():
+            painter.end()
+            return
+        if (
+            pixmap.width() == int(round(target.width()))
+            and pixmap.height() == int(round(target.height()))
+            and target.left() == round(target.left())
+            and target.top() == round(target.top())
+        ):
+            # The pipeline already scaled the frame to this exact surface, so
+            # a pixel-aligned blit avoids the smooth-transform path.
+            painter.drawPixmap(
+                int(round(target.left())),
+                int(round(target.top())),
+                pixmap,
+            )
+        else:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+        paint_overlay_scene(painter, self._scene, target)
         painter.end()
 
 
@@ -469,6 +488,7 @@ class PreviewWidget(QFrame):
         self._placeholder_subtitle.setWordWrap(True)
         self._placeholder_subtitle.setObjectName("previewSubtitle")
         self._source_pixmap: Optional[QPixmap] = None
+        self._source_qimage: Optional[QImage] = None
         self._source_size: tuple[int, int] = (0, 0)
         self._surface_size: tuple[int, int] = (0, 0)
         self._scene: Optional[OverlayScene] = None
@@ -509,6 +529,9 @@ class PreviewWidget(QFrame):
             self.clear_frame()
             return
         self._source_pixmap = pixmap
+        # QPixmap can share a native-format QImage buffer without copying, so
+        # retain the Python QImage (and its NumPy owner) while it is painted.
+        self._source_qimage = image
         self._scene = scene
         if scene is not None and scene.width > 0 and scene.height > 0:
             self._source_size = (int(scene.width), int(scene.height))
@@ -522,11 +545,13 @@ class PreviewWidget(QFrame):
     def clear_frame(self) -> None:
         if (
             self._source_pixmap is None
+            and self._source_qimage is None
             and self._scene is None
             and self._source_size == (0, 0)
         ):
             return
         self._source_pixmap = None
+        self._source_qimage = None
         self._scene = None
         self._source_size = (0, 0)
         self._placeholder_key = None
