@@ -25,6 +25,7 @@ IMU = struct.Struct("<d4f3f3fB3x")
 TIME_PING = struct.Struct("<d")
 TIME_PONG = struct.Struct("<dd")
 VIDEO_FRAME = struct.Struct("<BBHHHId")
+STATE_PREFIX = struct.Struct("<4sBBHIdB3xf")
 
 # Phone IMU and TIME_PING packets carry this many trailing bytes when a
 # pairing token is configured: the first 16 bytes of SHA-256(token).  It is a
@@ -38,6 +39,8 @@ assert HAPTIC.size == 16
 assert STATUS.size == 20
 assert IMU.size == 52
 assert VIDEO_FRAME.size == 20
+assert STATE_PREFIX.size == HEADER.size + 16
+IMU_PLAIN_SIZE = HEADER.size + IMU.size
 
 
 class ProtocolError(ValueError):
@@ -208,21 +211,64 @@ def pack_state(
     horizon_ms = min(1000.0, max(0.0, horizon_ms))
 
     parts = [
-        _header(PacketType.STATE, sequence),
-        struct.pack("<dB3xf", float(timestamp), len(device_list), horizon_ms),
+        STATE_PREFIX.pack(
+            MAGIC,
+            VERSION,
+            int(PacketType.STATE),
+            0,
+            sequence & 0xFFFFFFFF,
+            float(timestamp),
+            len(device_list),
+            horizon_ms,
+        )
     ]
     for pose in device_list:
-        parts.append(
-            DEVICE_POSE.pack(
-                int(pose.device_id) & 0xFF,
-                int(pose.flags) & 0xFF,
-                0,
-                *map(float, pose.position),
-                *map(float, pose.rotation),
-                *map(float, pose.velocity),
-                *map(float, pose.angular_velocity),
+        position = pose.position
+        rotation = pose.rotation
+        velocity = pose.velocity
+        angular_velocity = pose.angular_velocity
+        if (
+            type(position) is tuple
+            and len(position) == 3
+            and type(rotation) is tuple
+            and len(rotation) == 4
+            and type(velocity) is tuple
+            and len(velocity) == 3
+            and type(angular_velocity) is tuple
+            and len(angular_velocity) == 3
+        ):
+            parts.append(
+                DEVICE_POSE.pack(
+                    int(pose.device_id) & 0xFF,
+                    int(pose.flags) & 0xFF,
+                    0,
+                    float(position[0]),
+                    float(position[1]),
+                    float(position[2]),
+                    float(rotation[0]),
+                    float(rotation[1]),
+                    float(rotation[2]),
+                    float(rotation[3]),
+                    float(velocity[0]),
+                    float(velocity[1]),
+                    float(velocity[2]),
+                    float(angular_velocity[0]),
+                    float(angular_velocity[1]),
+                    float(angular_velocity[2]),
+                )
             )
-        )
+        else:
+            parts.append(
+                DEVICE_POSE.pack(
+                    int(pose.device_id) & 0xFF,
+                    int(pose.flags) & 0xFF,
+                    0,
+                    *map(float, position),
+                    *map(float, rotation),
+                    *map(float, velocity),
+                    *map(float, angular_velocity),
+                )
+            )
     parts.append(struct.pack("<B3x", len(input_list)))
     for item in input_list:
         parts.append(
@@ -408,25 +454,28 @@ def pack_imu(
     return packet + auth_tag(token)
 
 
-def unpack_imu(data: bytes) -> PhoneImuPacket:
-    plain_size = HEADER.size + IMU.size
-    if len(data) < plain_size:
-        raise ProtocolError("truncated IMU packet")
-    if len(data) not in (plain_size, plain_size + AUTH_SIZE):
-        raise ProtocolError("invalid IMU packet size")
-    magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
-    if magic != MAGIC or version != VERSION or packet_type != PacketType.IMU:
-        raise ProtocolError("not an IMU packet")
+def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
     values = IMU.unpack_from(data, HEADER.size)
     (timestamp, qx, qy, qz, qw, gx, gy, gz, ax, ay, az, tail) = values
     if not math.isfinite(timestamp):
         raise ProtocolError("non-finite IMU timestamp")
-    if not all(
-        math.isfinite(value)
-        for value in (qx, qy, qz, qw, gx, gy, gz, ax, ay, az)
+    if not (
+        math.isfinite(qx)
+        and math.isfinite(qy)
+        and math.isfinite(qz)
+        and math.isfinite(qw)
+        and math.isfinite(gx)
+        and math.isfinite(gy)
+        and math.isfinite(gz)
+        and math.isfinite(ax)
+        and math.isfinite(ay)
+        and math.isfinite(az)
     ):
         raise ProtocolError("non-finite IMU vector")
-    auth_offset = plain_size
+    if len(data) > IMU_PLAIN_SIZE:
+        auth = bytes(data[IMU_PLAIN_SIZE : IMU_PLAIN_SIZE + AUTH_SIZE])
+    else:
+        auth = b""
     return PhoneImuPacket(
         sequence=sequence,
         timestamp=timestamp,
@@ -435,8 +484,19 @@ def unpack_imu(data: bytes) -> PhoneImuPacket:
         acceleration=(ax, ay, az),
         accuracy=tail & 0x03,
         screen_rotation=(tail >> 2) & 0x03,
-        auth=bytes(data[auth_offset : auth_offset + AUTH_SIZE]),
+        auth=auth,
     )
+
+
+def unpack_imu(data: bytes) -> PhoneImuPacket:
+    if len(data) < IMU_PLAIN_SIZE:
+        raise ProtocolError("truncated IMU packet")
+    if len(data) not in (IMU_PLAIN_SIZE, IMU_PLAIN_SIZE + AUTH_SIZE):
+        raise ProtocolError("invalid IMU packet size")
+    magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
+    if magic != MAGIC or version != VERSION or packet_type != PacketType.IMU:
+        raise ProtocolError("not an IMU packet")
+    return _unpack_imu_payload(data, sequence)
 
 
 def pack_time_ping(sequence: int, client_time: float, token: str = "") -> bytes:
@@ -505,7 +565,11 @@ def parse_packet(data: bytes):
     if kind == PacketType.STATUS:
         return kind, unpack_status(data)
     if kind == PacketType.IMU:
-        return kind, unpack_imu(data)
+        if len(data) < IMU_PLAIN_SIZE:
+            raise ProtocolError("truncated IMU packet")
+        if len(data) not in (IMU_PLAIN_SIZE, IMU_PLAIN_SIZE + AUTH_SIZE):
+            raise ProtocolError("invalid IMU packet size")
+        return kind, _unpack_imu_payload(data, _sequence)
     if kind == PacketType.TIME_PING:
         return kind, unpack_time_ping(data)
     if kind == PacketType.TIME_PONG:

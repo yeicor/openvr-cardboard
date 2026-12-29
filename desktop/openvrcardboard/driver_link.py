@@ -35,6 +35,9 @@ from .protocol import (
 
 LOGGER = logging.getLogger(__name__)
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+_IDENTITY_ROTATION = (0.0, 0.0, 0.0, 1.0)
+
 HapticCallback = Callable[[HapticEvent], None]
 StatusCallback = Callable[[DriverStatus], None]
 
@@ -403,16 +406,84 @@ class DriverLink:
         return result
 
 
+def _finite3_tuple(value) -> tuple[float, float, float]:
+    """Scalar fast path for the float64 pose vectors on the send hot path."""
+    if (
+        type(value) is np.ndarray
+        and value.dtype == _FLOAT64_DTYPE
+        and value.ndim == 1
+        and value.shape[0] == 3
+    ):
+        x = float(value[0])
+        y = float(value[1])
+        z = float(value[2])
+        finite_x = math.isfinite(x)
+        finite_y = math.isfinite(y)
+        finite_z = math.isfinite(z)
+        if finite_x and finite_y and finite_z:
+            return x, y, z
+        return (
+            x if finite_x else 0.0,
+            y if finite_y else 0.0,
+            z if finite_z else 0.0,
+        )
+    result = _finite3(value)
+    return float(result[0]), float(result[1]), float(result[2])
+
+
+def _finite4_rotation(value) -> tuple[float, float, float, float]:
+    """Return a normalized finite quaternion with bit-exact fallback maths."""
+    if (
+        type(value) is np.ndarray
+        and value.dtype == _FLOAT64_DTYPE
+        and value.ndim == 1
+        and value.shape[0] == 4
+    ):
+        x = float(value[0])
+        y = float(value[1])
+        z = float(value[2])
+        w = float(value[3])
+        if (
+            math.isfinite(x)
+            and math.isfinite(y)
+            and math.isfinite(z)
+            and math.isfinite(w)
+        ):
+            length = math.sqrt(x * x + y * y + z * z + w * w)
+            # Near-zero quaternions use the original NumPy norm gate so
+            # boundary values stay bit-identical.
+            if length >= 1e-7:
+                if not math.isfinite(length):
+                    return _IDENTITY_ROTATION
+                inv = 1.0 / length
+                return x * inv, y * inv, z * inv, w * inv
+            rotation = normalize(_finite4(value, _IDENTITY_ROTATION))
+            return (
+                float(rotation[0]),
+                float(rotation[1]),
+                float(rotation[2]),
+                float(rotation[3]),
+            )
+        return _IDENTITY_ROTATION
+    rotation = normalize(_finite4(value, _IDENTITY_ROTATION))
+    return (
+        float(rotation[0]),
+        float(rotation[1]),
+        float(rotation[2]),
+        float(rotation[3]),
+    )
+
+
 def build_state_packet(
     frame: ComposedFrame, sequence: int, timestamp: float, prediction_ms: float = 0.0
 ) -> bytes:
     """Convert a composed frame to a STATE datagram."""
     devices: list[DevicePose] = []
     for device_id, pose in frame.devices():
-        position = _finite3(pose.position)
-        rotation = normalize(_finite4(pose.rotation, (0.0, 0.0, 0.0, 1.0)))
-        velocity = _finite3(pose.velocity)
-        angular_velocity = _finite3(pose.angular_velocity)
+        position = _finite3_tuple(pose.position)
+        rotation = _finite4_rotation(pose.rotation)
+        velocity = _finite3_tuple(pose.velocity)
+        angular_velocity = _finite3_tuple(pose.angular_velocity)
         flags = DeviceFlags.CONNECTED
         if pose.valid:
             flags |= DeviceFlags.POSE_VALID
@@ -421,19 +492,10 @@ def build_state_packet(
         devices.append(
             DevicePose(
                 device_id=int(device_id),
-                position=(float(position[0]), float(position[1]), float(position[2])),
-                rotation=(
-                    float(rotation[0]),
-                    float(rotation[1]),
-                    float(rotation[2]),
-                    float(rotation[3]),
-                ),
-                velocity=(float(velocity[0]), float(velocity[1]), float(velocity[2])),
-                angular_velocity=(
-                    float(angular_velocity[0]),
-                    float(angular_velocity[1]),
-                    float(angular_velocity[2]),
-                ),
+                position=position,
+                rotation=rotation,
+                velocity=velocity,
+                angular_velocity=angular_velocity,
                 flags=flags,
             )
         )

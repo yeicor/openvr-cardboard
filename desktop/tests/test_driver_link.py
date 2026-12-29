@@ -4,14 +4,20 @@ import threading
 import numpy as np
 import pytest
 
-from openvrcardboard.driver_link import DriverLink, build_state_packet
+from openvrcardboard.driver_link import (
+    DriverLink,
+    _finite4,
+    _finite4_rotation,
+    build_state_packet,
+)
 from openvrcardboard.fusion import ComposedFrame
-from openvrcardboard.mathutil import IDENTITY, from_axis_angle
+from openvrcardboard.mathutil import IDENTITY, from_axis_angle, normalize
 from openvrcardboard.protocol import (
     Buttons,
     ControllerInput,
     DeviceFlags,
     DeviceId,
+    DevicePose,
     ProtocolError,
     pack_haptic,
     pack_state,
@@ -367,3 +373,110 @@ def test_driver_link_cleans_up_when_a_worker_thread_fails_to_start(monkeypatch):
         assert link._threads == []
     finally:
         link.stop()
+
+def test_build_state_packet_fast_path_matches_generic_inputs_and_edges():
+    position = np.array([0.1, -1.2, 3.4], dtype=np.float64)
+    rotation = np.array([0.9, 0.1, 0.2, 0.3], dtype=np.float64)
+    velocity = np.array([0.4, 0.5, 0.6], dtype=np.float64)
+    angular = np.array([-0.1, 0.2, -0.3], dtype=np.float64)
+    fast_frame = ComposedFrame(
+        hmd=Pose(
+            position=position,
+            rotation=rotation,
+            velocity=velocity,
+            angular_velocity=angular,
+            valid=True,
+            orientation_only=True,
+        )
+    )
+    generic_frame = ComposedFrame(
+        hmd=Pose(
+            position=position.tolist(),
+            rotation=rotation.tolist(),
+            velocity=velocity.tolist(),
+            angular_velocity=angular.tolist(),
+            valid=True,
+            orientation_only=True,
+        )
+    )
+    assert build_state_packet(fast_frame, 3, 1.5, 42.0) == build_state_packet(
+        generic_frame, 3, 1.5, 42.0
+    )
+
+    # Foreign dtypes, wrapped shapes, non-contiguous views and malformed
+    # vectors keep the generic conversion semantics.
+    wrapped = ComposedFrame(
+        hmd=Pose(
+            position=np.array([[0.1, -1.2, 3.4]], dtype=np.float64),
+            rotation=np.array([0.9, 0.1, 0.2, 0.3], dtype=np.float32),
+            velocity=position[::-1],
+            angular_velocity=np.array([1.0, 2.0], dtype=np.float64),
+        )
+    )
+    wrapped_state = unpack_state(build_state_packet(wrapped, 4, 1.5, 0.0))
+    assert wrapped_state.devices[0].position == pytest.approx((0.1, -1.2, 3.4))
+    assert wrapped_state.devices[0].velocity == pytest.approx((3.4, -1.2, 0.1))
+    assert wrapped_state.devices[0].angular_velocity == pytest.approx((0.0, 0.0, 0.0))
+    assert wrapped_state.devices[0].rotation == pytest.approx(
+        tuple(float(v) for v in normalize(np.asarray(rotation, dtype=np.float32)))
+    )
+
+    # Non-finite device fields sanitize to zeros/identity, matching the old
+    # NumPy path, while degenerate quaternions use the original norm gate.
+    bad_frame = ComposedFrame(
+        hmd=Pose(
+            position=np.array([float("nan"), 2.0, float("inf")], dtype=np.float64),
+            rotation=np.array([float("nan"), 0.0, 0.0, 1.0], dtype=np.float64),
+            velocity=np.array([float("inf"), float("nan"), -float("inf")]),
+            angular_velocity=np.array([float("nan"), 0.0, 0.0]),
+        )
+    )
+    bad_state = unpack_state(build_state_packet(bad_frame, 5, 1.5, 0.0))
+    assert bad_state.devices[0].position == pytest.approx((0.0, 2.0, 0.0))
+    assert bad_state.devices[0].velocity == pytest.approx((0.0, 0.0, 0.0))
+    assert bad_state.devices[0].angular_velocity == pytest.approx((0.0, 0.0, 0.0))
+    assert bad_state.devices[0].rotation == pytest.approx((0.0, 0.0, 0.0, 1.0))
+
+    for tiny in (
+        np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        np.array([8e-9, 0.0, 0.0, 0.0], dtype=np.float64),
+    ):
+        expected = tuple(float(v) for v in normalize(_finite4(tiny, (0.0, 0.0, 0.0, 1.0))))
+        assert _finite4_rotation(tiny) == expected
+        assert build_state_packet(
+            ComposedFrame(hmd=Pose(rotation=tiny)), 6, 1.0, 0.0
+        ) == build_state_packet(
+            ComposedFrame(hmd=Pose(rotation=tiny.tolist())), 6, 1.0, 0.0
+        )
+    assert _finite4_rotation(np.array([2e-8, 0.0, 0.0, 0.0])) == (1.0, 0.0, 0.0, 0.0)
+    huge = np.array([1e308, 1e308, 0.0, 0.0], dtype=np.float64)
+    assert _finite4_rotation(huge) == (0.0, 0.0, 0.0, 1.0)
+
+
+def test_pack_state_tuple_fast_path_matches_generic_sequences():
+    tuple_pose = DevicePose(
+        device_id=DeviceId.HMD,
+        position=(0.1, 1.2, -1.5),
+        rotation=(0.9, 0.1, 0.2, 0.3),
+        velocity=(0.1, 0.2, 0.3),
+        angular_velocity=(0.4, 0.5, 0.6),
+        flags=DeviceFlags.POSE_VALID | DeviceFlags.CONNECTED,
+    )
+    list_pose = DevicePose(
+        device_id=DeviceId.HMD,
+        position=[0.1, 1.2, -1.5],
+        rotation=[0.9, 0.1, 0.2, 0.3],
+        velocity=[0.1, 0.2, 0.3],
+        angular_velocity=[0.4, 0.5, 0.6],
+        flags=DeviceFlags.POSE_VALID | DeviceFlags.CONNECTED,
+    )
+    inputs = [ControllerInput(DeviceId.LEFT, trigger=0.75)]
+    assert pack_state(9, 12.5, [tuple_pose], inputs, 35.0) == pack_state(
+        9, 12.5, [list_pose], inputs, 35.0
+    )
+    assert pack_state(10, 12.5, (p for p in [list_pose]), inputs, 35.0) == pack_state(
+        10, 12.5, [tuple_pose], inputs, 35.0
+    )
+    malformed = DevicePose(device_id=DeviceId.HMD, position=(1.0, 2.0))
+    with pytest.raises(Exception):
+        pack_state(11, 12.5, [malformed], inputs, 0.0)

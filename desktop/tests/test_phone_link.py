@@ -2,10 +2,12 @@ import socket
 import threading
 import time
 
+import numpy as np
 import pytest
 
 from openvrcardboard.phone_link import PhoneImuReceiver
 from openvrcardboard.protocol import (
+    PhoneImuPacket,
     pack_imu,
     pack_time_ping,
     unpack_time_pong,
@@ -556,5 +558,97 @@ def test_prospective_clock_offset_matches_bounded_deque_without_copy():
         assert candidates[0] == pytest.approx(0.0)
         candidates.pop()
         assert receiver._prospective_clock_offset(0.5) == pytest.approx(0.0)
+    finally:
+        receiver.stop()
+
+def test_imu_validation_scalar_fast_path_and_fallback_edges():
+    receiver = PhoneImuReceiver(port=0)
+    address = ("10.0.0.2", 1000)
+    try:
+        base = PhoneImuPacket(
+            sequence=7,
+            timestamp=10.0,
+            quaternion=(0.1, 0.2, 0.3, 0.9),
+            gyroscope=(0.1, -0.2, 0.3),
+            acceleration=(0.0, 0.1, 9.8),
+            accuracy=5,
+            screen_rotation=3,
+        )
+        scalar = receiver._validate_imu_payload(base, address)
+        generic = receiver._validate_imu_payload(
+            PhoneImuPacket(
+                sequence=7,
+                timestamp=10.0,
+                quaternion=[0.1, 0.2, 0.3, 0.9],
+                gyroscope=np.array([0.1, -0.2, 0.3], dtype=np.float64),
+                acceleration=[0.0, 0.1, 9.8],
+                accuracy=5,
+                screen_rotation=3,
+            ),
+            address,
+        )
+        assert scalar is not None and generic is not None
+        assert scalar.accuracy == 1 and scalar.screen_rotation == 3
+        assert scalar.quaternion.tobytes() == generic.quaternion.tobytes()
+        assert scalar.gyroscope.tobytes() == generic.gyroscope.tobytes()
+        assert scalar.acceleration.tobytes() == generic.acceleration.tobytes()
+        # Integer sequences and malformed shapes/values still use validation.
+        integer = receiver._validate_imu_payload(
+            PhoneImuPacket(1, 1.0, (0, 0, 0, 1), (0, 0, 0), (0, 0, 0), 0),
+            address,
+        )
+        assert integer is not None
+        assert integer.quaternion.tolist() == [0.0, 0.0, 0.0, 1.0]
+        for bad in (
+            PhoneImuPacket(1, 1.0, (0, 0, float("nan"), 1), (0, 0, 0), (0, 0, 0), 0),
+            PhoneImuPacket(1, 1.0, (0, 0, 0, 1), (0, float("inf"), 0), (0, 0, 0), 0),
+            PhoneImuPacket(1, 1.0, (0, 0, 0, 1), (0, 0, 0), (0, 0, float("-inf")), 0),
+            PhoneImuPacket(1, float("nan"), (0, 0, 0, 1), (0, 0, 0), (0, 0, 0), 0),
+            PhoneImuPacket(1, 1.0, (0, 0, 0, 0), (0, 0, 0), (0, 0, 0), 0),
+            PhoneImuPacket(1, 1.0, (0, 0, 0), (0, 0, 0), (0, 0, 0), 0),
+        ):
+            before = receiver._parse_errors
+            assert receiver._validate_imu_payload(bad, address) is None
+            assert receiver._parse_errors == before + 1
+
+        # The near-threshold norm gate remains identical to NumPy's.
+        for magnitude in (0.0, 5e-9, 9.999999e-9, 1e-8, 1.000001e-8, 2e-8):
+            payload = PhoneImuPacket(
+                1,
+                1.0,
+                (magnitude, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                0,
+            )
+            expected = bool(np.linalg.norm(np.asarray(payload.quaternion)) >= 1e-8)
+            before = receiver._parse_errors
+            validated = receiver._validate_imu_payload(payload, address)
+            assert (validated is not None) is expected
+            assert receiver._parse_errors == before + (0 if expected else 1)
+            if validated is not None:
+                expected_q = np.asarray(payload.quaternion) / np.linalg.norm(
+                    np.asarray(payload.quaternion)
+                )
+                assert validated.quaternion.tobytes() == expected_q.tobytes()
+    finally:
+        receiver.stop()
+
+
+def test_receiver_reorder_buffer_keeps_stable_order_for_equal_timestamps():
+    receiver = PhoneImuReceiver(port=0)
+    address = ("10.0.0.2", 1000)
+    try:
+        receiver._reorder_samples = 4
+        assert receiver.handle_datagram(
+            valid_imu(3, timestamp=10.06), address, now=1.06
+        )
+        assert receiver.handle_datagram(
+            valid_imu(2, timestamp=10.05), address, now=1.05
+        )
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=10.05), address, now=1.05
+        )
+        assert [sample.sequence for sample in receiver._pending] == [2, 1, 3]
     finally:
         receiver.stop()

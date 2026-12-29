@@ -11,6 +11,20 @@ import numpy as np
 from .protocol import ControllerInput
 from .tracking_state import ObjectPose
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+
+
+def _copy_pose_array(value) -> np.ndarray:
+    if type(value) is np.ndarray and value.dtype == _FLOAT64_DTYPE:
+        return value.copy(order="K")
+    return np.array(value, dtype=np.float64, copy=True)
+
+
+def _copy_sample_array(value) -> np.ndarray:
+    if type(value) is np.ndarray:
+        return value.copy(order="K")
+    return np.array(value, copy=True)
+
 
 @dataclass(slots=True)
 class Pose:
@@ -25,10 +39,10 @@ class Pose:
 
     def copy(self) -> "Pose":
         return Pose(
-            position=np.array(self.position, dtype=np.float64, copy=True),
-            rotation=np.array(self.rotation, dtype=np.float64, copy=True),
-            velocity=np.array(self.velocity, dtype=np.float64, copy=True),
-            angular_velocity=np.array(self.angular_velocity, dtype=np.float64, copy=True),
+            position=_copy_pose_array(self.position),
+            rotation=_copy_pose_array(self.rotation),
+            velocity=_copy_pose_array(self.velocity),
+            angular_velocity=_copy_pose_array(self.angular_velocity),
             timestamp=float(self.timestamp),
             valid=bool(self.valid),
             orientation_only=bool(self.orientation_only),
@@ -52,9 +66,9 @@ class PhoneSample:
         return PhoneSample(
             sequence=self.sequence,
             timestamp=float(self.timestamp),
-            quaternion=np.array(self.quaternion, copy=True),
-            gyroscope=np.array(self.gyroscope, copy=True),
-            acceleration=np.array(self.acceleration, copy=True),
+            quaternion=_copy_sample_array(self.quaternion),
+            gyroscope=_copy_sample_array(self.gyroscope),
+            acceleration=_copy_sample_array(self.acceleration),
             accuracy=int(self.accuracy),
             received_at=float(self.received_at),
             source_address=self.source_address,

@@ -7,6 +7,24 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Driver STATE and phone IMU packet hot paths now avoid per-field NumPy
+  dispatch, temporary generators and redundant array copies while preserving
+  exact wire bytes, validation, ordering and copy semantics. `build_state_packet`
+  uses scalar float64 vector/quaternion helpers and emits tuples consumed by a
+  `pack_state` fast path with a fused STATE prefix; `unpack_imu`/`parse_packet`
+  share a payload decoder; `PhoneImuReceiver` validates scalar IMU tuples
+  directly and uses stable backward insertion for reordered samples; and
+  `Pose`/`PhoneSample` copies preserve exact ndarray dtype, shape, strides and
+  isolation. Five alternating paired runs of the new deterministic
+  `scripts/benchmark_io_links.py` lowered driver STATE construction from
+  57.844 µs to 15.185 µs (3.81×, −73.7%), `pack_state` 4.635 → 3.458 µs,
+  IMU `parse_packet` 2.524 → 1.668 µs, `unpack_imu` 1.823 → 1.296 µs and
+  `handle_datagram` 25.544 → 12.996 µs (1.97×); frame/pose copies stayed within
+  run-to-run noise. A deterministic parity harness covering packet bytes,
+  auth/bytes-like inputs, malformed and non-finite fields, equal-timestamp
+  reordering, clock candidates and Fortran-order/non-contiguous copies stayed
+  byte-identical, with new regression tests for the scalar fast paths,
+  near-threshold quaternions, malformed vectors and stable reorder behavior.
 - Hand/body landmark pose geometry now uses scalar float64 vector and
   quaternion math and caches per-frame camera transforms and visibility
   decisions while preserving exact poses, controller inputs and malformed-input

@@ -575,10 +575,13 @@ class PhoneImuReceiver:
             self._last_accuracy = sample.accuracy
             self._screen_rotation = sample.screen_rotation
 
-            self._pending.append(sample)
-            self._pending.sort(key=lambda item: item.timestamp)
-            while len(self._pending) > self._reorder_samples:
-                self._emit_locked(self._pending.pop(0), emitted)
+            pending = self._pending
+            index = len(pending)
+            while index and pending[index - 1].timestamp > sample.timestamp:
+                index -= 1
+            pending.insert(index, sample)
+            while len(pending) > self._reorder_samples:
+                self._emit_locked(pending.pop(0), emitted)
 
         self._dispatch(emitted)
         return True
@@ -663,9 +666,84 @@ class PhoneImuReceiver:
     def _validate_imu_payload(
         self, payload: PhoneImuPacket, address
     ) -> Optional[_ValidatedImu]:
-        quaternion = np.asarray(payload.quaternion, dtype=np.float64)
-        gyroscope = np.asarray(payload.gyroscope, dtype=np.float64)
-        acceleration = np.asarray(payload.acceleration, dtype=np.float64)
+        q = payload.quaternion
+        g = payload.gyroscope
+        a = payload.acceleration
+        q_type = type(q)
+        g_type = type(g)
+        a_type = type(a)
+        # ``unpack_imu`` produces tuples of floats on the 240 Hz hot path.
+        # Validate them with scalar checks and build the normalized arrays
+        # directly; unusual or near-degenerate inputs use the generic path.
+        if (
+            (q_type is tuple or q_type is list)
+            and len(q) == 4
+            and (g_type is tuple or g_type is list)
+            and len(g) == 3
+            and (a_type is tuple or a_type is list)
+            and len(a) == 3
+        ):
+            qx, qy, qz, qw = q
+            gx, gy, gz = g
+            ax, ay, az = a
+            if (
+                type(qx) is float
+                and type(qy) is float
+                and type(qz) is float
+                and type(qw) is float
+                and type(gx) is float
+                and type(gy) is float
+                and type(gz) is float
+                and type(ax) is float
+                and type(ay) is float
+                and type(az) is float
+                and type(payload.timestamp) is float
+            ):
+                if not (
+                    math.isfinite(qx)
+                    and math.isfinite(qy)
+                    and math.isfinite(qz)
+                    and math.isfinite(qw)
+                    and math.isfinite(gx)
+                    and math.isfinite(gy)
+                    and math.isfinite(gz)
+                    and math.isfinite(ax)
+                    and math.isfinite(ay)
+                    and math.isfinite(az)
+                    and math.isfinite(payload.timestamp)
+                ):
+                    with self._lock:
+                        self._parse_errors += 1
+                    LOGGER.debug(
+                        "ignoring IMU packet with non-finite values from %s",
+                        address,
+                    )
+                    return None
+                length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+                if length >= 1e-7:
+                    if math.isfinite(length):
+                        inv = 1.0 / length
+                        quaternion = np.array(
+                            [qx * inv, qy * inv, qz * inv, qw * inv],
+                            dtype=np.float64,
+                        )
+                    else:
+                        quaternion = np.array(
+                            [0.0, 0.0, 0.0, 1.0], dtype=np.float64
+                        )
+                    return _ValidatedImu(
+                        sequence=int(payload.sequence),
+                        timestamp=float(payload.timestamp),
+                        quaternion=quaternion,
+                        gyroscope=np.array([gx, gy, gz], dtype=np.float64),
+                        acceleration=np.array([ax, ay, az], dtype=np.float64),
+                        accuracy=int(payload.accuracy) & 0x03,
+                        screen_rotation=int(payload.screen_rotation) & 0x03,
+                    )
+
+        quaternion = np.asarray(q, dtype=np.float64)
+        gyroscope = np.asarray(g, dtype=np.float64)
+        acceleration = np.asarray(a, dtype=np.float64)
         if (
             quaternion.shape != (4,)
             or gyroscope.shape != (3,)

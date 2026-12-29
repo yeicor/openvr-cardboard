@@ -683,3 +683,81 @@ def test_hand_inputs_sanitize_malformed_pinch_and_grip():
         assert left.trigger == pytest.approx(0.0)
         assert left.grip == pytest.approx(0.0)
         assert left.buttons == Buttons(0)
+
+def test_pose_and_phone_sample_copies_preserve_values_and_dtypes():
+    readonly = np.array([0.1, 1.2, -3.4], dtype=np.float64)
+    readonly.flags.writeable = False
+    noncontiguous = np.arange(6, dtype=np.float64)[::2]
+    for source in (
+        np.array([0.1, 1.2, -3.4], dtype=np.float64),
+        readonly,
+        noncontiguous,
+        np.asfortranarray(np.array([[0.1, 1.2, -3.4]], dtype=np.float64)),
+        np.array([0.1, 1.2, -3.4], dtype=np.float32),
+        [0.1, 1.2, -3.4],
+    ):
+        pose = Pose(
+            position=source,
+            rotation=IDENTITY,
+            velocity=source,
+            angular_velocity=source,
+        )
+        copied = pose.copy()
+        expected = np.array(source, dtype=np.float64)
+        for original, field in (
+            (pose.position, copied.position),
+            (pose.velocity, copied.velocity),
+            (pose.angular_velocity, copied.angular_velocity),
+        ):
+            assert field.dtype == np.float64
+            assert field.shape == expected.shape
+            assert field.strides == expected.strides
+            assert field.tobytes() == expected.tobytes()
+            assert field is not original
+            if isinstance(original, np.ndarray):
+                assert not np.shares_memory(field, original)
+        assert copied.rotation.tobytes() == IDENTITY.tobytes()
+        assert copied.rotation is not pose.rotation
+        copied.position[0] = 77.0
+        if isinstance(pose.position, np.ndarray):
+            assert pose.position.reshape(-1)[0] != 77.0
+
+    sample = PhoneSample(
+        sequence=1,
+        timestamp=2.0,
+        quaternion=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
+        gyroscope=np.array([0.1, 0.2, 0.3], dtype=np.float32),
+        acceleration=[0.0, 0.1, 9.8],
+        accuracy=3,
+        received_at=2.5,
+    )
+    sample_copy = sample.copy()
+    assert sample_copy.quaternion.dtype == np.float64
+    assert sample_copy.quaternion is not sample.quaternion
+    assert sample_copy.gyroscope.dtype == np.float32
+    assert sample_copy.gyroscope.tobytes() == sample.gyroscope.tobytes()
+    assert np.asarray(sample_copy.acceleration).tolist() == pytest.approx(
+        [0.0, 0.1, 9.8]
+    )
+    assert not np.shares_memory(sample_copy.acceleration, sample.acceleration)
+    sample_copy.quaternion[0] = 1.0
+    assert sample.quaternion[0] == 0.0
+
+    layout = np.asfortranarray(np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+    layout_sample = PhoneSample(
+        sequence=2,
+        timestamp=3.0,
+        quaternion=layout,
+        gyroscope=layout[:, 0],
+        acceleration=layout.T,
+        accuracy=1,
+        received_at=3.5,
+    )
+    layout_copy = layout_sample.copy()
+    assert layout_copy.quaternion.strides == layout.strides
+    assert layout_copy.gyroscope.strides == layout_sample.gyroscope.strides
+    assert layout_copy.acceleration.strides == layout_sample.acceleration.strides
+    assert layout_copy.quaternion.tobytes() == layout.tobytes()
+    assert layout_copy.acceleration.tobytes() == layout.T.tobytes()
+    layout_copy.acceleration[0, 0] = 99.0
+    assert layout.T[0, 0] == 1.0

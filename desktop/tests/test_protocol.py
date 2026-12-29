@@ -9,6 +9,7 @@ from openvrcardboard.protocol import (
     ControllerInput,
     DeviceId,
     DevicePose,
+    PacketType,
     ProtocolError,
     VideoLayout,
     pack_haptic,
@@ -277,3 +278,44 @@ def test_unpack_video_frame_rejects_invalid_layout_and_dimensions():
         unpack_video_frame_details(_mutate(packet, 2, "<H", 0))
     with pytest.raises(ProtocolError, match="invalid video dimensions"):
         unpack_video_frame_details(_mutate(packet, 4, "<H", 0))
+
+def test_parse_packet_imu_accepts_bytes_like_inputs_with_auth():
+    packet = pack_imu(
+        0x01020304,
+        12.5,
+        (0.1, 0.2, 0.3, 0.9),
+        (0.1, -0.2, 0.3),
+        (0.0, 0.1, 9.8),
+        3,
+        screen_rotation=2,
+        token="secret",
+    )
+    for data in (packet, bytearray(packet), memoryview(packet)):
+        direct = unpack_imu(data)
+        kind, parsed = parse_packet(data)
+        assert kind == PacketType.IMU
+        assert parsed.sequence == direct.sequence == 0x01020304
+        assert parsed.quaternion == direct.quaternion
+        assert parsed.auth == direct.auth == packet[-16:]
+        assert isinstance(parsed.auth, bytes)
+
+
+def test_pack_state_fast_path_preserves_counts_and_sequence_handling():
+    pose = DevicePose(
+        DeviceId.HMD,
+        (0.1, 1.2, -1.5),
+        (0.9, 0.1, 0.2, 0.3),
+        (0.1, 0.2, 0.3),
+        (0.4, 0.5, 0.6),
+    )
+    input_item = ControllerInput(DeviceId.LEFT, trigger=0.5)
+    with pytest.raises(ValueError, match="device count out of range"):
+        pack_state(1, 1.0, [pose] * 17)
+    with pytest.raises(ValueError, match="input count out of range"):
+        pack_state(1, 1.0, [pose], [input_item] * 9)
+    wrapped = pack_state(-1, 1.0, [pose], [input_item], float("inf"))
+    state = unpack_state(wrapped)
+    assert state.sequence == 0xFFFFFFFF
+    assert state.prediction_ms == 0.0
+    assert [device.device_id for device in state.devices] == [int(DeviceId.HMD)]
+    assert len(state.inputs) == 1

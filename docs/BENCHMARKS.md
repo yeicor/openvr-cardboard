@@ -1311,6 +1311,54 @@ orientations and landmarks) was byte-identical. New regression tests cover the
 scalar matrix/vector/camera helpers, extra-column landmark handling, non-finite
 visibility and visible-joint dropping, and malformed yaw/visibility semantics.
 
+## Driver STATE and phone IMU packet paths
+
+`scripts/benchmark_io_links.py` isolates the Python serialization and parsing
+on the two highest-rate links: the 250 Hz driver STATE datagram built from a
+composed frame and the 240 Hz phone IMU packets validated, normalized and
+reordered by `PhoneImuReceiver`. It uses deterministic synthetic poses and
+packets so the comparison does not depend on sockets, hardware or wall-clock
+capture timestamps.
+
+```bash
+cd desktop
+python ../scripts/benchmark_io_links.py --iterations 3000 --repeats 7
+```
+
+Five alternating paired runs against the previous commit on the same machine
+(median per-call time across runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Driver `build_state_packet` (3 devices) | 57.844 µs | **15.185 µs** |
+| `pack_state` (3 devices, 2 inputs) | 4.635 µs | **3.458 µs** |
+| `parse_packet` for an IMU datagram | 2.524 µs | **1.668 µs** |
+| `unpack_imu` | 1.823 µs | **1.296 µs** |
+| `PhoneImuReceiver.handle_datagram` per queued sample | 25.544 µs | **12.996 µs** |
+| `ComposedFrame.copy` | 6.567 µs | 6.543 µs |
+| `Pose.copy` | 1.900 µs | 1.869 µs |
+
+The driver STATE builder is 3.81× faster (−73.7%), `pack_state` is 25.4%
+faster, and IMU parsing/unpacking plus receiver datagram handling are 1.4–2.0×
+faster. The builder sanitizes pose vectors and normalizes quaternions with
+scalar float64 helpers and fuses the fixed STATE prefix into one struct;
+`pack_state` uses a tuple fast path for the tuples the builder emits;
+`unpack_imu` and `parse_packet` share a payload decoder that avoids temporary
+generators on the common IMU datagram; and `PhoneImuReceiver` validates scalar
+float tuples from `unpack_imu` without NumPy dispatch and inserts reordered
+samples with stable backward insertion so equal timestamps keep arrival order.
+Pose and frame copies stayed within run-to-run noise; their helpers preserve
+exact ndarray dtype, shape, strides, values and isolation from the source.
+
+A deterministic parity harness compared baseline and optimized packages across
+state packet construction/packing, protocol parse/unpack/auth and bytes-like
+inputs, malformed/non-finite/out-of-range fields, equal-timestamp reordering,
+receiver clock candidates and copy layouts. Every wire byte, scalar field,
+error counter and encoded array (including strides and writeability) was
+identical. New regression tests cover the scalar fast paths, near-threshold
+quaternions, malformed vectors, bytes-like/auth packets, stable equal-timestamp
+reordering and Fortran-order/non-contiguous copies.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling
