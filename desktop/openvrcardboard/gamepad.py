@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .config import GamepadConfig
-from .mathutil import apply_deadzone, clamp
+from .mathutil import clamp
 from .protocol import Buttons, ControllerInput, DeviceId
 from .state import SharedState
 
@@ -217,6 +217,69 @@ def _finite(value: float, fallback: float = 0.0) -> float:
     return value if math.isfinite(value) else fallback
 
 
+_BUTTON_MAP = {
+    "a": Buttons.A,
+    "b": Buttons.B,
+    "x": Buttons.X,
+    "y": Buttons.Y,
+    "left_shoulder": Buttons.GRIP_CLICK,
+    "right_shoulder": Buttons.GRIP_CLICK,
+    "left_stick": Buttons.JOYSTICK_CLICK,
+    "right_stick": Buttons.TRACKPAD_CLICK,
+    "dpad_up": Buttons.DPAD_UP,
+    "dpad_down": Buttons.DPAD_DOWN,
+    "dpad_left": Buttons.DPAD_LEFT,
+    "dpad_right": Buttons.DPAD_RIGHT,
+    "start": Buttons.START,
+    "back": Buttons.SELECT,
+    "guide": Buttons.SYSTEM,
+    "menu": Buttons.APPLICATION_MENU,
+}
+
+_BUTTON_BINDINGS = (
+    ("CONTROLLER_BUTTON_A", 0, "a"),
+    ("CONTROLLER_BUTTON_B", 1, "b"),
+    ("CONTROLLER_BUTTON_X", 2, "x"),
+    ("CONTROLLER_BUTTON_Y", 3, "y"),
+    ("CONTROLLER_BUTTON_BACK", 4, "back"),
+    ("CONTROLLER_BUTTON_GUIDE", 5, "guide"),
+    ("CONTROLLER_BUTTON_START", 6, "start"),
+    ("CONTROLLER_BUTTON_LEFTSTICK", 7, "left_stick"),
+    ("CONTROLLER_BUTTON_RIGHTSTICK", 8, "right_stick"),
+    ("CONTROLLER_BUTTON_LEFTSHOULDER", 9, "left_shoulder"),
+    ("CONTROLLER_BUTTON_RIGHTSHOULDER", 10, "right_shoulder"),
+    ("CONTROLLER_BUTTON_DPAD_UP", 11, "dpad_up"),
+    ("CONTROLLER_BUTTON_DPAD_DOWN", 12, "dpad_down"),
+    ("CONTROLLER_BUTTON_DPAD_LEFT", 13, "dpad_left"),
+    ("CONTROLLER_BUTTON_DPAD_RIGHT", 14, "dpad_right"),
+)
+
+_AXIS_BINDINGS = (
+    ("CONTROLLER_AXIS_LEFTX", 0),
+    ("CONTROLLER_AXIS_LEFTY", 1),
+    ("CONTROLLER_AXIS_RIGHTX", 2),
+    ("CONTROLLER_AXIS_RIGHTY", 3),
+)
+
+
+def _read_axis(joystick: Any, index: Any) -> float:
+    try:
+        return float(joystick.get_axis(index))
+    except Exception:
+        return 0.0
+
+
+def _apply_deadzone_finite(value: float, deadzone: float) -> float:
+    """``apply_deadzone`` for values already converted to finite floats."""
+    if deadzone <= 0.0:
+        return -1.0 if value < -1.0 else 1.0 if value > 1.0 else value
+    magnitude = abs(value)
+    if magnitude <= deadzone:
+        return 0.0
+    scaled = (magnitude - deadzone) / (1.0 - deadzone)
+    return math.copysign(1.0 if scaled > 1.0 else scaled, value)
+
+
 def map_gamepad(
     device_id: int,
     config: GamepadConfig,
@@ -227,20 +290,38 @@ def map_gamepad(
     pressed: set[str],
 ) -> ControllerInput:
     """Convert semantic gamepad values to a driver controller input."""
-    deadzone = clamp(_finite(config.deadzone, 0.0), 0.0, 0.6)
-    threshold = clamp(_finite(config.trigger_threshold, 0.5), 0.0, 1.0)
+    deadzone_value = _finite(config.deadzone, 0.0)
+    deadzone = (
+        0.0
+        if deadzone_value < 0.0
+        else 0.6 if deadzone_value > 0.6 else deadzone_value
+    )
+    threshold_value = _finite(config.trigger_threshold, 0.5)
+    threshold = (
+        0.0
+        if threshold_value < 0.0
+        else 1.0 if threshold_value > 1.0 else threshold_value
+    )
     invert_y = config.invert_left_y if device_id == DeviceId.LEFT else config.invert_right_y
-    stick_x = apply_deadzone(_finite(left_stick[0]), deadzone)
-    stick_y = apply_deadzone(_finite(left_stick[1]), deadzone)
+    stick_x = _apply_deadzone_finite(_finite(left_stick[0]), deadzone)
+    stick_y = _apply_deadzone_finite(_finite(left_stick[1]), deadzone)
     if invert_y:
         stick_y = -stick_y
-    pad_x = apply_deadzone(_finite(right_stick[0]), deadzone)
-    pad_y = apply_deadzone(_finite(right_stick[1]), deadzone)
+    pad_x = _apply_deadzone_finite(_finite(right_stick[0]), deadzone)
+    pad_y = _apply_deadzone_finite(_finite(right_stick[1]), deadzone)
     if invert_y:
         pad_y = -pad_y
 
-    trigger_value = clamp(_finite(trigger, 0.0), 0.0, 1.0)
-    grip_value = clamp(_finite(grip, 0.0), 0.0, 1.0)
+    trigger_value = _finite(trigger, 0.0)
+    if trigger_value < 0.0:
+        trigger_value = 0.0
+    elif trigger_value > 1.0:
+        trigger_value = 1.0
+    grip_value = _finite(grip, 0.0)
+    if grip_value < 0.0:
+        grip_value = 0.0
+    elif grip_value > 1.0:
+        grip_value = 1.0
     buttons = Buttons(0)
     if trigger_value >= threshold:
         buttons |= Buttons.TRIGGER_CLICK
@@ -251,36 +332,20 @@ def map_gamepad(
     if grip_value > 0.0:
         buttons |= Buttons.GRIP_TOUCH
 
-    button_map = {
-        "a": Buttons.A,
-        "b": Buttons.B,
-        "x": Buttons.X,
-        "y": Buttons.Y,
-        "left_shoulder": Buttons.GRIP_CLICK,
-        "right_shoulder": Buttons.GRIP_CLICK,
-        "left_stick": Buttons.JOYSTICK_CLICK,
-        "right_stick": Buttons.TRACKPAD_CLICK,
-        "dpad_up": Buttons.DPAD_UP,
-        "dpad_down": Buttons.DPAD_DOWN,
-        "dpad_left": Buttons.DPAD_LEFT,
-        "dpad_right": Buttons.DPAD_RIGHT,
-        "start": Buttons.START,
-        "back": Buttons.SELECT,
-        "guide": Buttons.SYSTEM,
-        "menu": Buttons.APPLICATION_MENU,
-    }
     for name in pressed:
-        buttons |= button_map.get(name.lower(), Buttons(0))
+        flag = _BUTTON_MAP.get(name.lower())
+        if flag is not None:
+            buttons |= flag
 
     return ControllerInput(
-        device_id=device_id,
-        buttons=buttons,
-        trigger=trigger_value,
-        grip=grip_value,
-        joystick_x=stick_x,
-        joystick_y=stick_y,
-        trackpad_x=pad_x,
-        trackpad_y=pad_y,
+        device_id,
+        buttons,
+        trigger_value,
+        grip_value,
+        stick_x,
+        stick_y,
+        pad_x,
+        pad_y,
     )
 
 
@@ -662,60 +727,41 @@ class GamepadManager:
         pygame = self._pygame
         joystick = pad.joystick
 
-        def axis(name: str, fallback: int) -> float:
-            value = getattr(pygame, f"CONTROLLER_AXIS_{name}", None)
-            index = fallback if value is None else value
-            try:
-                return float(joystick.get_axis(index))
-            except Exception:
-                return 0.0
-
-        left_stick = (axis("LEFTX", 0), axis("LEFTY", 1))
-        right_stick = (axis("RIGHTX", 2), axis("RIGHTY", 3))
-        trigger = normalize_trigger(
-            axis(
-                "TRIGGERLEFT" if pad.side == "left" else "TRIGGERRIGHT",
-                4 if pad.side == "left" else 5,
-            )
-        )
+        axes: list[float] = []
+        for attr_name, fallback in _AXIS_BINDINGS:
+            index = getattr(pygame, attr_name, None)
+            if index is None:
+                index = fallback
+            axes.append(_read_axis(joystick, index))
+        if pad.side == "left":
+            trigger_attr = "CONTROLLER_AXIS_TRIGGERLEFT"
+            trigger_fallback = 4
+        else:
+            trigger_attr = "CONTROLLER_AXIS_TRIGGERRIGHT"
+            trigger_fallback = 5
+        trigger_index = getattr(pygame, trigger_attr, None)
+        if trigger_index is None:
+            trigger_index = trigger_fallback
+        trigger = normalize_trigger(_read_axis(joystick, trigger_index))
 
         pressed: set[str] = set()
-
-        def pressed_button(name: str, fallback: int) -> bool:
-            value = getattr(pygame, f"CONTROLLER_BUTTON_{name}", None)
-            index = fallback if value is None else value
+        for attr_name, fallback, binding in _BUTTON_BINDINGS:
+            index = getattr(pygame, attr_name, None)
+            if index is None:
+                index = fallback
             try:
-                return bool(joystick.get_button(index))
+                selected = bool(joystick.get_button(index))
             except Exception:
-                return False
-
-        bindings = (
-            ("A", 0, "a"),
-            ("B", 1, "b"),
-            ("X", 2, "x"),
-            ("Y", 3, "y"),
-            ("BACK", 4, "back"),
-            ("GUIDE", 5, "guide"),
-            ("START", 6, "start"),
-            ("LEFTSTICK", 7, "left_stick"),
-            ("RIGHTSTICK", 8, "right_stick"),
-            ("LEFTSHOULDER", 9, "left_shoulder"),
-            ("RIGHTSHOULDER", 10, "right_shoulder"),
-            ("DPAD_UP", 11, "dpad_up"),
-            ("DPAD_DOWN", 12, "dpad_down"),
-            ("DPAD_LEFT", 13, "dpad_left"),
-            ("DPAD_RIGHT", 14, "dpad_right"),
-        )
-        for name, fallback, binding in bindings:
-            if pressed_button(name, fallback):
+                selected = False
+            if selected:
                 pressed.add(binding)
 
         grip = 1.0 if f"{pad.side}_shoulder" in pressed else 0.0
         return map_gamepad(
             device_id,
             self.config,
-            left_stick,
-            right_stick,
+            (axes[0], axes[1]),
+            (axes[2], axes[3]),
             trigger,
             grip,
             pressed,

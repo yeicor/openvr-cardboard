@@ -530,3 +530,205 @@ def test_overflowing_gamepad_inputs_are_sanitised():
     assert item.trackpad_y == 0.0
     assert item.trigger == 0.0
     assert item.grip == 0.0
+
+
+def test_map_gamepad_matches_reference_deadzone_and_button_mapping():
+    import math
+    import struct
+
+    from openvrcardboard.gamepad import _finite, map_gamepad
+    from openvrcardboard.mathutil import apply_deadzone, clamp
+
+    button_map = {
+        "a": Buttons.A,
+        "b": Buttons.B,
+        "x": Buttons.X,
+        "y": Buttons.Y,
+        "left_shoulder": Buttons.GRIP_CLICK,
+        "right_shoulder": Buttons.GRIP_CLICK,
+        "left_stick": Buttons.JOYSTICK_CLICK,
+        "right_stick": Buttons.TRACKPAD_CLICK,
+        "dpad_up": Buttons.DPAD_UP,
+        "dpad_down": Buttons.DPAD_DOWN,
+        "dpad_left": Buttons.DPAD_LEFT,
+        "dpad_right": Buttons.DPAD_RIGHT,
+        "start": Buttons.START,
+        "back": Buttons.SELECT,
+        "guide": Buttons.SYSTEM,
+        "menu": Buttons.APPLICATION_MENU,
+    }
+
+    def reference(device_id, config, left, right, trigger, grip, pressed):
+        deadzone = clamp(_finite(config.deadzone, 0.0), 0.0, 0.6)
+        threshold = clamp(_finite(config.trigger_threshold, 0.5), 0.0, 1.0)
+        invert_y = (
+            config.invert_left_y
+            if device_id == DeviceId.LEFT
+            else config.invert_right_y
+        )
+        stick_x = apply_deadzone(_finite(left[0]), deadzone)
+        stick_y = apply_deadzone(_finite(left[1]), deadzone)
+        if invert_y:
+            stick_y = -stick_y
+        pad_x = apply_deadzone(_finite(right[0]), deadzone)
+        pad_y = apply_deadzone(_finite(right[1]), deadzone)
+        if invert_y:
+            pad_y = -pad_y
+        trigger_value = clamp(_finite(trigger, 0.0), 0.0, 1.0)
+        grip_value = clamp(_finite(grip, 0.0), 0.0, 1.0)
+        buttons = Buttons(0)
+        if trigger_value >= threshold:
+            buttons |= Buttons.TRIGGER_CLICK
+        if grip_value >= threshold:
+            buttons |= Buttons.GRIP_CLICK
+        if trigger_value > 0.0:
+            buttons |= Buttons.TRIGGER_TOUCH
+        if grip_value > 0.0:
+            buttons |= Buttons.GRIP_TOUCH
+        for name in pressed:
+            buttons |= button_map.get(name.lower(), Buttons(0))
+        return (
+            device_id,
+            buttons,
+            trigger_value,
+            grip_value,
+            stick_x,
+            stick_y,
+            pad_x,
+            pad_y,
+        )
+
+    def encoded(item):
+        return (
+            item.device_id,
+            item.buttons,
+            struct.pack(">d", item.trigger),
+            struct.pack(">d", item.grip),
+            struct.pack(">d", item.joystick_x),
+            struct.pack(">d", item.joystick_y),
+            struct.pack(">d", item.trackpad_x),
+            struct.pack(">d", item.trackpad_y),
+        )
+
+    bad = [math.nan, math.inf, -math.inf, 10**400, "0.25", None]
+    values = [-0.0, 0.0, 0.05, 0.1, 0.5, -0.8, 1.0, -1.0, 1.5, -1.5, *bad]
+    deadzones = [0.0, -0.0, -0.2, 0.1, 0.6, 0.9, *bad]
+    thresholds = [0.0, 0.5, 1.0, -1.0, 2.0, *bad]
+    pressed_sets = [
+        set(),
+        {"a", "back"},
+        {"A", "DPAD_UP", "menu", "unknown"},
+        set(button_map),
+    ]
+    for index in range(64):
+        left = (values[index % len(values)], values[(index * 3 + 1) % len(values)])
+        right = (
+            values[(index * 5 + 2) % len(values)],
+            values[(index * 7 + 3) % len(values)],
+        )
+        trigger = values[(index * 11 + 4) % len(values)]
+        grip = values[(index * 13 + 5) % len(values)]
+        pressed = pressed_sets[index % len(pressed_sets)]
+        config = GamepadConfig(
+            deadzone=deadzones[index % len(deadzones)],
+            trigger_threshold=thresholds[(index * 3) % len(thresholds)],
+            invert_left_y=bool(index % 2),
+            invert_right_y=bool(index % 3),
+        )
+        device_id = int(DeviceId.LEFT if index % 2 == 0 else DeviceId.RIGHT)
+        expected = reference(
+            device_id, config, left, right, trigger, grip, pressed
+        )
+        actual = map_gamepad(
+            device_id, config, left, right, trigger, grip, pressed
+        )
+        assert encoded(actual) == encoded(
+            type(actual)(
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            )
+        )
+
+
+def test_gamepad_read_pad_falls_back_per_field_and_tracks_dynamic_constants():
+    from types import SimpleNamespace
+
+    from openvrcardboard.gamepad import GamepadManager
+    from openvrcardboard.state import SharedState
+
+    class FaultyJoystick:
+        def get_axis(self, index):
+            if index == 1:
+                raise RuntimeError("bad axis")
+            if index == 2:
+                return "not-a-number"
+            return {0: 0.5, 3: 0.25, 4: 1.0, 5: 0.4}.get(index, 0.0)
+
+        def get_button(self, index):
+            if index == 4:
+                raise RuntimeError("bad button")
+            return index in {0, 9, 10}
+
+    pygame = SimpleNamespace(
+        CONTROLLER_AXIS_LEFTX=0,
+        CONTROLLER_AXIS_LEFTY=1,
+        CONTROLLER_AXIS_RIGHTX=2,
+        CONTROLLER_AXIS_RIGHTY=3,
+        CONTROLLER_AXIS_TRIGGERLEFT=4,
+        CONTROLLER_AXIS_TRIGGERRIGHT=5,
+        CONTROLLER_BUTTON_A=0,
+        CONTROLLER_BUTTON_BACK=4,
+        CONTROLLER_BUTTON_LEFTSHOULDER=9,
+        CONTROLLER_BUTTON_RIGHTSHOULDER=10,
+    )
+    manager = GamepadManager(
+        SharedState(),
+        GamepadConfig(deadzone=0.0, trigger_threshold=0.5),
+    )
+    manager._pygame = pygame
+    pad = SimpleNamespace(
+        side="left",
+        name="Faulty Pad",
+        joystick=FaultyJoystick(),
+    )
+    item = manager._read_pad(pad, int(DeviceId.LEFT))
+    assert item.joystick_x == pytest.approx(0.5)
+    assert item.joystick_y == 0.0
+    assert item.trackpad_x == 0.0
+    assert item.trackpad_y == pytest.approx(-0.25)
+    assert item.trigger == pytest.approx(1.0)
+    assert item.grip == pytest.approx(1.0)
+    assert int(item.buttons) & int(Buttons.A)
+    assert int(item.buttons) & int(Buttons.GRIP_CLICK)
+    assert int(item.buttons) & int(Buttons.GRIP_TOUCH)
+    assert not int(item.buttons) & int(Buttons.SELECT)
+
+    # Constants are resolved on every poll, so a dynamic pygame-like module
+    # (or a missing/None entry) keeps its fallback semantics.
+    pygame.CONTROLLER_AXIS_LEFTX = 3
+    pygame.CONTROLLER_AXIS_LEFTY = None
+    pygame.CONTROLLER_BUTTON_A = 4
+    item = manager._read_pad(pad, int(DeviceId.LEFT))
+    assert item.joystick_x == pytest.approx(0.25)
+    assert item.joystick_y == 0.0
+    assert not int(item.buttons) & int(Buttons.A)
+    del pygame.CONTROLLER_BUTTON_A
+    item = manager._read_pad(pad, int(DeviceId.LEFT))
+    assert int(item.buttons) & int(Buttons.A)
+
+    class EmptyJoystick:
+        pass
+
+    empty = SimpleNamespace(side="right", name="Empty", joystick=EmptyJoystick())
+    item = manager._read_pad(empty, int(DeviceId.RIGHT))
+    assert item.trigger == 0.0
+    assert item.grip == 0.0
+    assert int(item.buttons) == 0
+    assert item.joystick_x == 0.0
+    assert item.trackpad_y == 0.0

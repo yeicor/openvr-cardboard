@@ -1519,6 +1519,52 @@ order. Every encoded float, array and estimator/composer state field stayed
 byte-identical. New regression tests cover alias-safe estimator buffer reuse,
 preserved output isolation and copy validation order.
 
+## Gamepad polling and input mapping
+
+`scripts/benchmark_gamepad.py` measures the 250 Hz gamepad poll loop with a
+deterministic fake pygame joystick pair, isolating controller reads, semantic
+mapping and state publication from real hardware, SDL and scheduler wake-up
+jitter.
+
+```bash
+cd desktop
+python ../scripts/benchmark_gamepad.py --iterations 5000 --repeats 7
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Left-pad read (`_read_pad`) | 19.188 µs | **12.137 µs** |
+| Right-pad read (`_read_pad`) | 16.995 µs | **10.754 µs** |
+| Both pads read | 35.689 µs | **23.175 µs** |
+| `map_gamepad` | 7.892 µs | **5.462 µs** |
+| Two-pad poll and publish cycle | 38.841 µs | **26.352 µs** |
+| `SharedState.set_gamepads` | 1.452 µs | 1.457 µs |
+
+The paired median reductions were 7.051 µs (-36.7%) for the left-pad read,
+6.241 µs (-36.7%) for the right-pad read, 12.514 µs (-35.1%) for both pads,
+2.430 µs (-30.8%) for `map_gamepad` and 12.490 µs (-32.2%) for the complete
+poll-and-publish cycle; publication timing stayed within noise. At 250 Hz the
+measured two-pad read-and-publish cycle accounts for about 6.6 ms of Python
+work per second of runtime. `map_gamepad` reuses module-level button metadata,
+applies the
+deadzone to finite pre-validated floats with the same arithmetic order and
+constructs controller inputs positionally. `_read_pad` resolves
+`CONTROLLER_AXIS_*`/`CONTROLLER_BUTTON_*` dynamically from the active pygame
+namespace on every poll using shared binding tables instead of creating
+closures and binding tuples each call.
+
+A deterministic parity harness compared baseline and optimized packages across
+dynamic, missing and `None` pygame constants, failing joystick calls, malformed
+and non-finite/overflow values, negative zero, all button bindings and invalid
+controller cases. Every encoded `ControllerInput` field and button mask (and
+error result) stayed byte-identical. New regression tests cover deadzone and
+button-map parity against the public helpers plus per-field `_read_pad`
+fallbacks.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

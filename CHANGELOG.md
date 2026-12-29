@@ -7,6 +7,25 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Gamepad polling and input mapping hot paths now avoid per-poll closures,
+  temporary binding tuples/dicts and redundant float conversions while keeping
+  outputs bit-exact. `map_gamepad` reuses module-level button metadata,
+  applies the already-validated deadzone formula directly and constructs
+  controller inputs positionally; `GamepadManager._read_pad` resolves pygame
+  controller constants dynamically against shared binding tables and safely
+  falls back per axis/button on missing constants or failing joystick calls.
+  Six alternating paired runs of the new deterministic
+  `scripts/benchmark_gamepad.py` on the same machine (`--iterations 5000
+  --repeats 7`, medians across runs) lowered both-pad reads from 35.689 µs to
+  23.175 µs (-35.1%), left-pad reads from 19.188 µs to 12.137 µs (-36.7%),
+  right-pad reads from 16.995 µs to 10.754 µs (-36.7%), `map_gamepad` from
+  7.892 µs to 5.462 µs (-30.8%) and the complete two-pad poll-and-publish
+  cycle from 38.841 µs to 26.352 µs (-32.2%); state publication timing stayed
+  at parity. A deterministic parity harness across dynamic/missing pygame
+  constants, failing joystick calls, non-finite/overflow/malformed values,
+  negative zero and all button bindings stayed byte-identical, with new
+  regression tests for deadzone/button mapping parity and per-field read
+  fallbacks.
 - Fusion composition and phone estimator hot paths now avoid scalar helper
   dispatch, temporary allocations and redundant copies while preserving
   bit-exact outputs and isolation. `_finite_quaternion_components` reads
