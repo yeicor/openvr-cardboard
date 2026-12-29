@@ -980,6 +980,26 @@ covers the new bars and verify that landscape, portrait and square aspect
 changes both clear the stale pixels outside the target and paint the target
 exactly, while an alpha-containing frame still composites over `preview_bg`.
 
+Stable overlay label placement also reduced its Python overhead. The candidate
+ring offsets around an anchor are now precomputed once, duplicate offsets are
+filtered without a closure, clamping avoids nested `min`/`max` calls, and
+non-overlapping occupied rectangles are rejected before the intersection math.
+The placement score and ordering are unchanged, so a randomized 600-placement
+sequence produces identical origins. Paired seven-run medians on the same
+machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Placing five two-line label blocks per frame (median) | 235 µs | **168 µs** |
+| Marker annotation draw, three boards plus driver previews (median) | 874 µs | **821 µs** |
+| Full preview worker render including scaling and bake (median, context) | 2.885 ms | **2.866 ms** |
+
+Label placement is 28% faster and marker annotation drawing is about 6% faster
+while outputs remain byte-identical; the full worker render only moves within
+noise because scaling and rasterisation dominate it. A regression test covers
+labels anchored at opposite frame corners to verify clamped candidates stay
+inside the frame and do not overlap.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

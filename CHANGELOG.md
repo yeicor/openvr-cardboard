@@ -7,6 +7,13 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Overlay label placement now scans a precomputed ring-candidate table and
+  uses allocation-free clamping, overlap rejection and switch checks while
+  preserving identical slot decisions. A paired seven-run median of placing five
+  two-line blocks fell from 235 µs to 168 µs (~28% faster), marker annotation
+  drawing fell from 874 µs to 821 µs (~6% faster), and the full preview worker
+  render stayed at parity while clamped edge-placement regression tests were
+  added.
 - The preview canvas now repaints only the letterbox bars around an opaque,
   pixel-aligned frame instead of filling the entire canvas before every blit,
   while translucent frames keep the full background fill under them. Seven

@@ -22,6 +22,16 @@ BASE_SHORT_SIDE = 720.0
 MIN_OVERLAY_SCALE = 1.0
 MAX_OVERLAY_SCALE = 3.0
 
+# Candidate ring offsets searched around a label anchor, in the original
+# ring-by-ring order so placement decisions stay deterministic.
+_LABEL_RING_OFFSETS: tuple[tuple[int, int], ...] = tuple(
+    (i, j)
+    for ring in range(1, 3)
+    for i in range(-ring, ring + 1)
+    for j in range(-ring, ring + 1)
+    if max(abs(i), abs(j)) == ring
+)
+
 # OpenCV's getTextSize is a C++ call per string and was measurable in the
 # preview profile (15 measurements per annotated frame).  Keep a small cache
 # keyed by text/font/scale/thickness; static legend and helper strings hit on
@@ -357,33 +367,34 @@ class LabelLayout:
 
         horizontal = max(1.0, box_width + spacing)
         vertical = max(1.0, box_height + spacing)
-        offsets: list[tuple[float, float]] = []
-        seen: set[tuple[int, int]] = set()
-
-        def add_offset(ox: float, oy: float) -> None:
-            # Quantise only for duplicate removal; positions stay float.
-            marker_key = (int(round(ox * 4.0)), int(round(oy * 4.0)))
-            if marker_key in seen:
-                return
-            seen.add(marker_key)
-            offsets.append((float(ox), float(oy)))
-
-        add_offset(*previous_offset)
-        add_offset(0.0, 0.0)
         # Search a small neighbourhood around the smoothed anchor.  Candidate
         # offsets are expressed in whole label boxes so the chosen slot is
         # stable from frame to frame instead of drifting continuously.
-        for ring in range(1, 3):
-            for i in range(-ring, ring + 1):
-                for j in range(-ring, ring + 1):
-                    if max(abs(i), abs(j)) != ring:
-                        continue
-                    add_offset(i * horizontal, j * vertical)
+        small_step = max(spacing * 2.0, box_height * 0.5)
+        candidates = [
+            (previous_offset[0], previous_offset[1]),
+            (0.0, 0.0),
+        ]
+        for step_i, step_j in _LABEL_RING_OFFSETS:
+            candidates.append((step_i * horizontal, step_j * vertical))
         # Extra half-height nudges help when two blocks of different heights
         # overlap vertically without being a whole box apart.
-        small_step = max(spacing * 2.0, box_height * 0.5)
-        for oy in (small_step, -small_step, 2.0 * small_step, -2.0 * small_step):
-            add_offset(0.0, oy)
+        candidates.extend(
+            (
+                (0.0, small_step),
+                (0.0, -small_step),
+                (0.0, 2.0 * small_step),
+                (0.0, -2.0 * small_step),
+            )
+        )
+        offsets: list[tuple[float, float]] = []
+        seen: set[tuple[int, int]] = set()
+        for ox, oy in candidates:
+            # Quantise only for duplicate removal; positions stay float.
+            marker_key = (int(round(ox * 4.0)), int(round(oy * 4.0)))
+            if marker_key not in seen:
+                seen.add(marker_key)
+                offsets.append((ox, oy))
 
         switch_penalty = max(24.0, float(style.px(18))) + 0.15 * min(
             float(box_width), 260.0 * max(0.25, float(style.scale))
@@ -393,21 +404,45 @@ class LabelLayout:
         best_left = base_left
         best_top = base_top
         best_rect = None
+        previous_x, previous_y = previous_offset
+        occupied = self._occupied
         for ox, oy in offsets:
-            left = min(max(margin, base_left + ox), max_left)
-            top = min(max(margin, base_top + oy), max_top)
+            left = base_left + ox
+            if left < margin:
+                left = margin
+            elif left > max_left:
+                left = max_left
+            top = base_top + oy
+            if top < margin:
+                top = margin
+            elif top > max_top:
+                top = max_top
             right = left + box_width
             bottom = top + box_height
             overlap = 0.0
-            for occ_left, occ_top, occ_right, occ_bottom in self._occupied:
-                ix = min(right, occ_right + pad) - max(left, occ_left - pad)
-                iy = min(bottom, occ_bottom + pad) - max(top, occ_top - pad)
-                if ix > 0.0 and iy > 0.0:
-                    overlap += ix * iy
+            for occ_left, occ_top, occ_right, occ_bottom in occupied:
+                occ_left_edge = occ_left - pad
+                occ_right_edge = occ_right + pad
+                if right <= occ_left_edge or left >= occ_right_edge:
+                    continue
+                occ_top_edge = occ_top - pad
+                occ_bottom_edge = occ_bottom + pad
+                if bottom <= occ_top_edge or top >= occ_bottom_edge:
+                    continue
+                ix = (
+                    right if right < occ_right_edge else occ_right_edge
+                ) - (left if left > occ_left_edge else occ_left_edge)
+                iy = (
+                    bottom if bottom < occ_bottom_edge else occ_bottom_edge
+                ) - (top if top > occ_top_edge else occ_top_edge)
+                overlap += ix * iy
             distance = math.hypot(left - base_left, top - base_top)
-            switched = abs(ox - previous_offset[0]) > 0.25 or abs(
-                oy - previous_offset[1]
-            ) > 0.25
+            switched = (
+                ox - previous_x > 0.25
+                or previous_x - ox > 0.25
+                or oy - previous_y > 0.25
+                or previous_y - oy > 0.25
+            )
             score = (
                 overlap * 1_000_000.0
                 + distance

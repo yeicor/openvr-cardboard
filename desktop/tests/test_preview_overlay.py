@@ -573,6 +573,37 @@ def test_label_layout_keeps_its_slot_stable_across_nearby_frames():
         first_frame = second
 
 
+def test_label_layout_clamps_edge_candidates_and_keeps_slots_inside_frame():
+    metrics = _TextMetrics()
+    style = OverlayStyle(1.0, 240, 160)
+    layout = LabelLayout()
+    layout.begin_frame(1.0, 240, 160)
+    text = "EDGE"
+    for corner in ((0, 0), (240, 160)):
+        placed = [
+            layout.place_text(
+                (corner, index),
+                corner,
+                text,
+                metrics,
+                style,
+                font_scale=1.0,
+                thickness=2,
+                now=1.0,
+            )
+            for index in range(3)
+        ]
+        rects = [_label_rect(origin, text) for origin in placed]
+        for rect in rects:
+            assert rect[0] >= 1
+            assert rect[1] >= 1
+            assert rect[2] <= 239
+            assert rect[3] <= 159
+        for first in range(len(rects)):
+            for second in range(first + 1, len(rects)):
+                assert not _rects_overlap(rects[first], rects[second])
+
+
 def test_label_layout_ignores_non_finite_anchors_without_freezing():
     metrics = _TextMetrics()
     style = OverlayStyle(1.0, 800, 600)
