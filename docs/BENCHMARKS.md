@@ -960,6 +960,26 @@ previous painter for representative mirrored, unmirrored, scaled and fractional
 origin scenes; every rendered pixel is identical. A regression test covers
 non-zero fractional target origins and mirrored mapping.
 
+The preview canvas also stopped clearing the whole widget on every frame. When
+an opaque frame already matches the fitted rectangle at an integer offset, its
+pixels cover the target completely, so `paintEvent()` now fills only the
+letterbox bars (and skips the fill entirely when the target is the whole
+canvas). Translucent frames still receive the full preview background beneath
+them, and the fast path is used only for pixel-aligned blits. Seven paired runs
+of `scripts/benchmark_ui.py` on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Preview canvas repaint without overlays (median) | 464 µs | **404 µs** |
+| Pre-baked GUI upload + paint (median) | 430 µs | **363 µs** |
+| GUI upload + paint without overlays (median) | 458 µs | **378 µs** |
+
+That is a 13% reduction in the canvas paint itself and 16–17% in the complete
+GUI upload-and-paint path. Regression tests prime the canvas with a frame that
+covers the new bars and verify that landscape, portrait and square aspect
+changes both clear the stale pixels outside the target and paint the target
+exactly, while an alpha-containing frame still composites over `preview_bg`.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

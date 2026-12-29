@@ -389,6 +389,7 @@ class _PreviewCanvas(QLabel):
         self._target = QRectF()
         self._scene: Optional[OverlayScene] = None
         self._overlay_baked = False
+        self._opaque = False
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
     def set_surface(
@@ -398,11 +399,13 @@ class _PreviewCanvas(QLabel):
         scene: Optional[OverlayScene],
         *,
         overlay_baked: bool = False,
+        opaque: bool = False,
     ) -> None:
         self._pixmap = pixmap
         self._target = QRectF(target)
         self._scene = scene
         self._overlay_baked = bool(overlay_baked)
+        self._opaque = bool(opaque)
         self.update()
 
     def clear_surface(self) -> None:
@@ -410,35 +413,64 @@ class _PreviewCanvas(QLabel):
         self._target = QRectF()
         self._scene = None
         self._overlay_baked = False
+        self._opaque = False
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         del event
-        # Paint the solid preview background directly instead of routing
-        # through QLabel's stylesheet machinery on every 30 Hz frame.  The
-        # stylesheet only fills this label with preview_bg (its radius is not
-        # visible in Qt's QLabel background fill), so the pixels are identical.
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(theme.color("preview_bg")))
         pixmap = self._pixmap
         target = self._target
         if pixmap is None or pixmap.isNull() or target.isEmpty():
+            # Paint the solid preview background directly instead of routing
+            # through QLabel's stylesheet machinery on every 30 Hz frame.  The
+            # stylesheet only fills this label with preview_bg (its radius is
+            # not visible in Qt's QLabel background fill), so the pixels are
+            # identical.
+            painter.fillRect(self.rect(), QColor(theme.color("preview_bg")))
             painter.end()
             return
+        target_width = int(round(target.width()))
+        target_height = int(round(target.height()))
+        target_left = int(round(target.left()))
+        target_top = int(round(target.top()))
         if (
-            pixmap.width() == int(round(target.width()))
-            and pixmap.height() == int(round(target.height()))
-            and target.left() == round(target.left())
-            and target.top() == round(target.top())
+            pixmap.width() == target_width
+            and pixmap.height() == target_height
+            and target.left() == target_left
+            and target.top() == target_top
         ):
             # The pipeline already scaled the frame to this exact surface, so
-            # a pixel-aligned blit avoids the smooth-transform path.
-            painter.drawPixmap(
-                int(round(target.left())),
-                int(round(target.top())),
-                pixmap,
-            )
+            # a pixel-aligned blit avoids the smooth-transform path.  Opaque
+            # frames also cover their target completely, so only the
+            # letterbox bars need the theme background instead of the whole
+            # canvas.
+            if not self._opaque:
+                painter.fillRect(self.rect(), QColor(theme.color("preview_bg")))
+            elif (
+                target_left > 0
+                or target_top > 0
+                or target_left + target_width < self.width()
+                or target_top + target_height < self.height()
+            ):
+                background = QColor(theme.color("preview_bg"))
+                if target_left > 0:
+                    painter.fillRect(0, 0, target_left, self.height(), background)
+                right = target_left + target_width
+                if right < self.width():
+                    painter.fillRect(
+                        right, 0, self.width() - right, self.height(), background
+                    )
+                if target_top > 0:
+                    painter.fillRect(0, 0, self.width(), target_top, background)
+                bottom = target_top + target_height
+                if bottom < self.height():
+                    painter.fillRect(
+                        0, bottom, self.width(), self.height() - bottom, background
+                    )
+            painter.drawPixmap(target_left, target_top, pixmap)
         else:
+            painter.fillRect(self.rect(), QColor(theme.color("preview_bg")))
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
         if not self._overlay_baked:
@@ -496,6 +528,7 @@ class PreviewWidget(QFrame):
         self._source_pixmap: Optional[QPixmap] = None
         self._source_qimage: Optional[QImage] = None
         self._source_size: tuple[int, int] = (0, 0)
+        self._source_opaque = False
         self._surface_size: tuple[int, int] = (0, 0)
         self._scene: Optional[OverlayScene] = None
         self._overlay_baked = False
@@ -549,6 +582,7 @@ class PreviewWidget(QFrame):
             self._source_size = (int(scene.width), int(scene.height))
         else:
             self._source_size = (image.width(), image.height())
+        self._source_opaque = not image.hasAlphaChannel()
         self._placeholder_title.hide()
         self._placeholder_subtitle.hide()
         self._placeholder_key = None
@@ -567,6 +601,7 @@ class PreviewWidget(QFrame):
         self._scene = None
         self._overlay_baked = False
         self._source_size = (0, 0)
+        self._source_opaque = False
         self._placeholder_key = None
         self._image.clear_surface()
 
@@ -647,6 +682,7 @@ class PreviewWidget(QFrame):
             target,
             self._scene,
             overlay_baked=self._overlay_baked,
+            opaque=self._source_opaque,
         )
         surface_size = (int(target.width()), int(target.height()))
         if surface_size != self._surface_size:

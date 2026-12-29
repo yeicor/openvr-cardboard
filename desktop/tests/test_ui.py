@@ -27,7 +27,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QEvent, Qt  # noqa: E402
-from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtGui import QColor, QImage  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
@@ -1310,6 +1310,80 @@ def test_preview_canvas_paints_theme_background_and_bgra_surface(app):
     assert (center.red(), center.green(), center.blue()) == (30, 20, 10)
     corner = rendered.pixelColor(0, 0)
     assert corner.name().lower() == background
+    preview.close()
+
+
+def test_preview_canvas_clears_letterbox_bars_when_frame_aspect_changes(app):
+    theme.apply_theme(app, True)
+    preview = PreviewWidget()
+    preview.resize(240, 160)
+    preview.show()
+    app.processEvents()
+    background = theme.color("preview_bg").lower()
+
+    # Prime with a square frame that fills the full canvas height, then switch
+    # to an ultrawide frame so stale pixels would show in the new top/bottom
+    # bars if the letterbox area were not repainted.
+    square = QImage(200, 200, QImage.Format.Format_RGB32)
+    square.fill(QColor(0, 255, 255))
+    preview.set_frame(square)
+    app.processEvents()
+    preview._image.grab()
+
+    landscape = QImage(300, 80, QImage.Format.Format_RGB32)
+    landscape.fill(QColor(0, 255, 0))
+    preview.set_frame(landscape)
+    app.processEvents()
+    rendered = preview._image.grab().toImage()
+    target = preview._image._target
+    assert target.top() > 1.0
+    above = rendered.pixelColor(int(target.center().x()), 0)
+    assert above.name().lower() == background
+    center = rendered.pixelColor(int(target.center().x()), int(target.center().y()))
+    assert (center.red(), center.green(), center.blue()) == (0, 255, 0)
+
+    # A tall frame in the wide canvas must repaint the side bars too.
+    preview.set_frame(square)
+    app.processEvents()
+    preview._image.grab()
+    portrait = QImage(80, 300, QImage.Format.Format_RGB32)
+    portrait.fill(QColor(255, 0, 255))
+    preview.set_frame(portrait)
+    app.processEvents()
+    rendered = preview._image.grab().toImage()
+    target = preview._image._target
+    assert target.left() > 1.0
+    side = rendered.pixelColor(0, int(target.center().y()))
+    assert side.name().lower() == background
+    center = rendered.pixelColor(int(target.center().x()), int(target.center().y()))
+    assert (center.red(), center.green(), center.blue()) == (255, 0, 255)
+    preview.close()
+
+
+def test_preview_canvas_keeps_background_under_translucent_frames(app):
+    theme.apply_theme(app, True)
+    preview = PreviewWidget()
+    preview.resize(240, 160)
+    preview.show()
+    app.processEvents()
+    background = theme.color("preview_bg").lower()
+
+    opaque = QImage(160, 90, QImage.Format.Format_RGB32)
+    opaque.fill(QColor(255, 255, 255))
+    preview.set_frame(opaque)
+    app.processEvents()
+    preview._image.grab()
+
+    # Fully transparent ARGB32 frames must still expose preview_bg rather
+    # than the previous opaque frame.
+    transparent = QImage(160, 90, QImage.Format.Format_ARGB32)
+    transparent.fill(QColor(255, 255, 255, 0))
+    preview.set_frame(transparent)
+    app.processEvents()
+    rendered = preview._image.grab().toImage()
+    target = preview._image._target
+    center = rendered.pixelColor(int(target.center().x()), int(target.center().y()))
+    assert center.name().lower() == background
     preview.close()
 
 

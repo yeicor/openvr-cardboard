@@ -7,6 +7,15 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- The preview canvas now repaints only the letterbox bars around an opaque,
+  pixel-aligned frame instead of filling the entire canvas before every blit,
+  while translucent frames keep the full background fill under them. Seven
+  paired runs of `scripts/benchmark_ui.py` lowered the canvas repaint median
+  from 464 µs to 404 µs (~13% faster), the pre-baked GUI upload + paint path
+  from 430 µs to 363 µs (~16% faster), and the no-overlay GUI upload + paint
+  path from 458 µs to 378 µs (~17% faster). New tests verify that aspect-ratio
+  changes clear both letterbox and pillarbox bars and that fully transparent
+  frames still composite over the preview background.
 - Preview refreshes now read the image, pre-downscaled display copy, overlay
   scene, timestamp and sequence atomically from one state lock, eliminating
   torn image/scene combinations and cutting preview lock traffic from three
