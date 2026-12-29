@@ -28,6 +28,7 @@ import time
 import types
 from collections import deque
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -87,6 +88,7 @@ LEGEND_BG_COLOR = (24, 24, 24)
 # strong-difference colour and draws a connector so the divergence is obvious.
 STRONG_DIFF_POSITION_M = 0.012
 STRONG_DIFF_ANGLE_RAD = math.radians(2.0)
+_LABEL_SORT_KEY = itemgetter(0, 1)
 
 
 def _device_name(device_id: int) -> str:
@@ -114,10 +116,21 @@ def _debug_projection_failure(axis_count: int, extra_count: int):
 
 
 def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
-    x = float(q[0])
-    y = float(q[1])
-    z = float(q[2])
-    w = float(q[3])
+    if (
+        type(q) is np.ndarray
+        and q.dtype == np.float64
+        and q.ndim == 1
+        and q.shape[0] == 4
+    ):
+        # Converting the whole tiny float64 quaternion in C avoids four scalar
+        # NumPy element conversions on the hot preview path; tolist() yields
+        # Python floats with the exact same values.
+        x, y, z, w = q.tolist()
+    else:
+        x = float(q[0])
+        y = float(q[1])
+        z = float(q[2])
+        w = float(q[3])
     length = math.sqrt(x * x + y * y + z * z + w * w)
     if not math.isfinite(length) or length < 1e-12:
         return (0.0, 0.0, 0.0, 1.0)
@@ -1311,14 +1324,14 @@ class BoardTracker:
                     outline = projected[start : start + count]
                 elif kind == "triad":
                     triads[index] = [
-                        (int(round(float(point[0]))), int(round(float(point[1]))))
+                        (round(float(point[0])), round(float(point[1])))
                         for point in projected[start : start + 4]
                     ]
                 else:
                     point = projected[start]
                     extras[index] = (
-                        int(round(float(point[0]))),
-                        int(round(float(point[1]))),
+                        round(float(point[0])),
+                        round(float(point[1])),
                     )
             return outline, triads, extras
         except Exception:
@@ -1354,16 +1367,19 @@ class BoardTracker:
             cx = float(projection_model.cx)
             cy = float(projection_model.cy)
             isfinite = math.isfinite
+            normalize_quat = _normalized_quaternion_tuple
+            rotation_matrix = _rotation_matrix_from_quaternion
+            rotate_quat = _scalar_rotate_quaternion
 
             position, rotation = outline_pose
-            rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+            rx, ry, rz, rw = normalize_quat(rotation)
             quaternion = (rx, ry, rz, rw)
             r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
-                _rotation_matrix_from_quaternion(
+                rotation_matrix(
                     rx, ry, rz, rw, board_quaternion
                 )
             )
-            offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
+            offset_x, offset_y, offset_z = rotate_quat(
                 quaternion, board_offset
             )
             ox = float(position[0]) + offset_x
@@ -1400,14 +1416,14 @@ class BoardTracker:
             triads: list[Optional[list[tuple[int, int]]]] = []
             for position, rotation in axis_poses:
                 if position is not last_position or rotation is not last_rotation:
-                    rx, ry, rz, rw = _normalized_quaternion_tuple(rotation)
+                    rx, ry, rz, rw = normalize_quat(rotation)
                     quaternion = (rx, ry, rz, rw)
                     r00, r01, r02, r10, r11, r12, r20, r21, r22 = (
-                        _rotation_matrix_from_quaternion(
+                        rotation_matrix(
                             rx, ry, rz, rw, board_quaternion
                         )
                     )
-                    offset_x, offset_y, offset_z = _scalar_rotate_quaternion(
+                    offset_x, offset_y, offset_z = rotate_quat(
                         quaternion, board_offset
                     )
                     ox = float(position[0]) + offset_x
@@ -1437,7 +1453,7 @@ class BoardTracker:
                         return _debug_projection_failure(
                             len(axis_poses), len(extra_points)
                         )
-                    quad.append((int(round(u)), int(round(v))))
+                    quad.append((round(u), round(v)))
                 triads.append(quad)
 
             projected_extras: list[Optional[tuple[int, int]]] = []
@@ -1465,7 +1481,7 @@ class BoardTracker:
                     return _debug_projection_failure(
                         len(axis_poses), len(extra_points)
                     )
-                projected_extras.append((int(round(u)), int(round(v))))
+                projected_extras.append((round(u), round(v)))
             return outline, triads, projected_extras
         except Exception:
             return (
@@ -1576,6 +1592,15 @@ class BoardTracker:
         cv2 = self._load_cv2() if cv2_module is None else cv2_module
         stamp = time.monotonic() if now is None else float(now)
         style = OverlayStyle.for_frame(frame_bgr)
+        style_px = style.px
+        style_font = style.font
+        isfinite = math.isfinite
+        hypot = math.hypot
+        sqrt = math.sqrt
+        degrees = math.degrees
+        boards = self.boards
+        project_board_debug = self._project_board_debug
+        paint_axis_triad = self._paint_axis_triad
         if label_layout is None:
             label_layout = self._label_layout
             label_layout.begin_frame(stamp, style.width, style.height)
@@ -1588,17 +1613,19 @@ class BoardTracker:
                 tuple[LabelLine, ...],
             ]
         ] = []
-        thin = style.px(1)
-        medium = style.px(2)
-        bold = style.px(3)
+        thin = style_px(1)
+        medium = style_px(2)
+        bold = style_px(3)
         text_thickness = max(2, medium)
-        font_label = style.font(0.78)
-        font_detail = style.font(0.72)
-        font_driver = style.font(0.70)
-        label_dx = style.px(6)
-        label_dy = style.px(8)
-        detail_dy = style.px(25)
-        driver_dy = style.px(50)
+        font_label = style_font(0.78)
+        font_detail = style_font(0.72)
+        font_driver = style_font(0.70)
+        label_dx = style_px(6)
+        label_dy = style_px(8)
+        detail_dy = style_px(25)
+        driver_dy = style_px(50)
+        driver_label_dx = style_px(8)
+        lost_arm = style_px(7)
         # Project with intrinsics matching the actual image dimensions even if
         # the caller forgot to update ``self.model`` after a camera fallback
         # picked a lower resolution.
@@ -1616,11 +1643,12 @@ class BoardTracker:
         }
         previews = driver_poses
         device_boards: dict[int, BoardSpec] = {}
+        marker_to_board = self._marker_to_board
         for marker_id, device_id in marker_devices.items():
-            board_name = self._marker_to_board.get(marker_id)
+            board_name = marker_to_board.get(marker_id)
             if board_name is None:
                 continue
-            board = self.boards.get(board_name)
+            board = boards.get(board_name)
             if board is not None:
                 device_boards[device_id] = board
         drawn_devices: set[int] = set()
@@ -1630,7 +1658,7 @@ class BoardTracker:
         corner_inliers: list[np.ndarray] = []
         corner_outliers: list[np.ndarray] = []
         for detection in detections.values():
-            outlier_ids = set(detection.outlier_ids)
+            outlier_ids = detection.outlier_ids
             # Draw the corners carried by this exact detection rather than
             # looking up ``_last_estimates``.  The tracking thread may already
             # have solved a newer frame while preview is rendering an older
@@ -1641,16 +1669,14 @@ class BoardTracker:
                 marker_ids = tuple(detection.marker_ids)
                 if marker_ids and flat.shape[0] == 4 * len(marker_ids):
                     for index, marker_id in enumerate(marker_ids):
-                        shaped = flat[index * 4 : index * 4 + 4].reshape(4, 1, 2)
+                        quad = flat[index * 4 : index * 4 + 4]
                         if int(marker_id) in outlier_ids:
-                            corner_outliers.append(shaped)
+                            corner_outliers.append(quad)
                         else:
-                            corner_inliers.append(shaped)
+                            corner_inliers.append(quad)
                 else:
                     for start in range(0, len(flat) - 3, 4):
-                        corner_inliers.append(
-                            flat[start : start + 4].reshape(4, 1, 2)
-                        )
+                        corner_inliers.append(flat[start : start + 4])
         if corner_inliers:
             cv2.polylines(
                 frame_bgr, corner_inliers, True, CORNER_INLIER_COLOR, medium
@@ -1661,33 +1687,53 @@ class BoardTracker:
             )
 
         for marker_id, detection in detections.items():
-            board = self.boards.get(detection.board)
+            board = boards.get(detection.board)
             if board is None:
                 continue
-            raw_position = np.asarray(detection.raw_position, dtype=np.float64).reshape(3)
-            raw_rotation_raw = np.asarray(detection.raw_rotation, dtype=np.float64).reshape(4)
+            raw_position = detection.raw_position
+            if not (
+                type(raw_position) is np.ndarray
+                and raw_position.dtype == np.float64
+                and raw_position.shape == (3,)
+            ):
+                raw_position = np.asarray(raw_position, dtype=np.float64).reshape(3)
+            raw_rotation_raw = detection.raw_rotation
+            if not (
+                type(raw_rotation_raw) is np.ndarray
+                and raw_rotation_raw.dtype == np.float64
+                and raw_rotation_raw.shape == (4,)
+            ):
+                raw_rotation_raw = np.asarray(
+                    raw_rotation_raw, dtype=np.float64
+                ).reshape(4)
+            pos_x, pos_y, pos_z = raw_position.tolist()
+            rot_x, rot_y, rot_z, rot_w = raw_rotation_raw.tolist()
             if (
                 not (
-                    math.isfinite(float(raw_position[0]))
-                    and math.isfinite(float(raw_position[1]))
-                    and math.isfinite(float(raw_position[2]))
-                    and math.isfinite(float(raw_rotation_raw[0]))
-                    and math.isfinite(float(raw_rotation_raw[1]))
-                    and math.isfinite(float(raw_rotation_raw[2]))
-                    and math.isfinite(float(raw_rotation_raw[3]))
+                    isfinite(pos_x)
+                    and isfinite(pos_y)
+                    and isfinite(pos_z)
+                    and isfinite(rot_x)
+                    and isfinite(rot_y)
+                    and isfinite(rot_z)
+                    and isfinite(rot_w)
                 )
-                or math.hypot(
-                    float(raw_rotation_raw[0]),
-                    float(raw_rotation_raw[1]),
-                    float(raw_rotation_raw[2]),
-                    float(raw_rotation_raw[3]),
-                )
-                < 0.5
+                or hypot(rot_x, rot_y, rot_z, rot_w) < 0.5
             ):
                 raw_position = np.asarray(detection.position, dtype=np.float64).reshape(3)
                 raw_rotation = _normalized_quaternion_tuple(detection.rotation)
             else:
-                raw_rotation = _normalized_quaternion_tuple(raw_rotation_raw)
+                length = sqrt(rot_x * rot_x + rot_y * rot_y + rot_z * rot_z + rot_w * rot_w)
+                if not isfinite(length) or length < 1e-12:
+                    raw_rotation = (0.0, 0.0, 0.0, 1.0)
+                else:
+                    inverse = 1.0 / length
+                    raw_rotation = (
+                        rot_x * inverse,
+                        rot_y * inverse,
+                        rot_z * inverse,
+                        rot_w * inverse,
+                    )
 
             device_id_opt = marker_devices.get(int(marker_id))
             device_key = int(device_id_opt) if device_id_opt is not None else None
@@ -1726,7 +1772,7 @@ class BoardTracker:
             rgb_arrow_indices: Optional[tuple[int, int]] = None
             if use_driver_pose and preview is not None and device_key is not None:
                 drawn_devices.add(int(device_key))
-                delta_position = math.hypot(
+                delta_position = hypot(
                     float(preview.pose.position[0]) - float(raw_position[0]),
                     float(preview.pose.position[1]) - float(raw_position[1]),
                     float(preview.pose.position[2]) - float(raw_position[2]),
@@ -1755,7 +1801,7 @@ class BoardTracker:
                     + f"DRIVER {_device_name(device_key)} "
                     + f"{preview.source or '?'} +{preview.horizon_ms:.0f}ms "
                     + f"d={delta_position * 1000:.1f}mm "
-                    + f"a={math.degrees(delta_angle):.1f}deg"
+                    + f"a={degrees(delta_angle):.1f}deg"
                     + (" STALE" if preview.stale else "")
                 )
                 raw_thickness = thin
@@ -1778,7 +1824,7 @@ class BoardTracker:
             raw_axis_index = len(axis_poses)
             axis_poses.append((raw_position, raw_rotation))
             axis_styles.append((RAW_AXIS_COLOR, raw_thickness))
-            outline, triads, extra_points = self._project_board_debug(
+            outline, triads, extra_points = project_board_debug(
                 board,
                 (outline_position, outline_rotation),
                 axis_poses,
@@ -1786,10 +1832,25 @@ class BoardTracker:
                 model,
             )
             detection.board_corners = outline
-            if outline.any():
+            # Debug outlines are 4x2 arrays; truthiness preserves the exact
+            # non-zero test of ndarray.any() without ufunc dispatch overhead.
+            if type(outline) is np.ndarray and outline.shape == (4, 2):
+                has_outline = bool(
+                    outline[0, 0]
+                    or outline[0, 1]
+                    or outline[1, 0]
+                    or outline[1, 1]
+                    or outline[2, 0]
+                    or outline[2, 1]
+                    or outline[3, 0]
+                    or outline[3, 1]
+                )
+            else:
+                has_outline = bool(outline.any())
+            if has_outline:
                 cv2.polylines(
                     frame_bgr,
-                    [outline.astype(np.int32).reshape(-1, 1, 2)],
+                    [outline.astype(np.int32).reshape(-1, 2)],
                     True,
                     BOARD_OUTLINE_COLOR,
                     thin,
@@ -1815,7 +1876,7 @@ class BoardTracker:
                 cv2.circle(
                     frame_bgr,
                     driver_point,
-                    style.px(6),
+                    label_dx,
                     driver_color,
                     medium,
                     cv2.LINE_AA,
@@ -1835,7 +1896,7 @@ class BoardTracker:
                     )
             for triad, (axis_color, axis_thickness) in zip(triads, axis_styles):
                 if triad is not None:
-                    self._paint_axis_triad(
+                    paint_axis_triad(
                         cv2,
                         frame_bgr,
                         triad,
@@ -1845,14 +1906,36 @@ class BoardTracker:
                     )
 
             if detection.corners.size:
-                corners = detection.corners
-                centre = np.add.reduce(corners, axis=0) / len(corners)
+                centre_points = detection.corners
             elif outline.size:
-                centre = np.add.reduce(outline, axis=0) / len(outline)
+                centre_points = outline
             else:
-                centre = np.zeros(2, dtype=np.float64)
-            x = int(centre[0]) + label_dx
-            y = int(centre[1]) - label_dy
+                centre_points = None
+            centre_x = 0.0
+            centre_y = 0.0
+            if centre_points is not None:
+                if (
+                    type(centre_points) is np.ndarray
+                    and centre_points.dtype == np.float64
+                    and centre_points.ndim == 2
+                    and centre_points.shape[1] == 2
+                ):
+                    # Mean corner labels: summing in row order matches
+                    # np.add.reduce(..., axis=0) bit-for-bit for these small
+                    # float64 corner arrays without NumPy dispatch overhead.
+                    rows = centre_points.tolist()
+                    for row_x, row_y in rows:
+                        centre_x += row_x
+                        centre_y += row_y
+                    count = float(len(rows))
+                    centre_x /= count
+                    centre_y /= count
+                else:
+                    centre = np.add.reduce(centre_points, axis=0) / len(centre_points)
+                    centre_x = float(centre[0])
+                    centre_y = float(centre[1])
+            x = int(centre_x) + label_dx
+            y = int(centre_y) - label_dy
             label = (
                 f"{detection.board} {detection.state.value} "
                 f"n={detection.marker_count} err={detection.reprojection_error:.1f}px "
@@ -1861,7 +1944,7 @@ class BoardTracker:
             detail = (
                 f"d={detection.distance:.2f}m "
                 f"sp={detection.position_sigma * 1000:.1f}mm "
-                f"sq={math.degrees(detection.orientation_sigma):.2f}deg"
+                f"sq={degrees(detection.orientation_sigma):.2f}deg"
             )
             board_lines = [
                 LabelLine(
@@ -1914,13 +1997,13 @@ class BoardTracker:
                     point = self._project_play_point(pose.position, model)
                     if point is not None:
                         px, py = point
-                        arm = style.px(7)
+                        arm = lost_arm
                         cv2.line(
                             frame_bgr,
                             (px - arm, py - arm),
                             (px + arm, py + arm),
                             DRIVER_LOST_COLOR,
-                            style.px(2),
+                            medium,
                             cv2.LINE_AA,
                         )
                         cv2.line(
@@ -1928,7 +2011,7 @@ class BoardTracker:
                             (px - arm, py + arm),
                             (px + arm, py - arm),
                             DRIVER_LOST_COLOR,
-                            style.px(2),
+                            medium,
                             cv2.LINE_AA,
                         )
                         label_blocks.append(
@@ -1937,14 +2020,14 @@ class BoardTracker:
                                 f"driver:{int(device_id)}:lost",
                                 ("driver", int(device_id)),
                                 (
-                                    float(px + style.px(8)),
-                                    float(py - style.px(6)),
+                                    float(px + driver_label_dx),
+                                    float(py - label_dx),
                                 ),
                                 (
                                     LabelLine(
                                         f"DRIVER {_device_name(device_id)} "
                                         f"{source} LOST",
-                                        style.font(0.70),
+                                        font_driver,
                                         text_thickness,
                                         DRIVER_LOST_COLOR,
                                         0.0,
@@ -1963,7 +2046,7 @@ class BoardTracker:
                         pose.position,
                         pose.rotation,
                         color,
-                        style.px(2),
+                        medium,
                         model,
                         style=style,
                     )
@@ -1973,7 +2056,7 @@ class BoardTracker:
                         frame_bgr,
                         pose,
                         color,
-                        style.px(2),
+                        medium,
                         model,
                         style=style,
                     )
@@ -1992,13 +2075,13 @@ class BoardTracker:
                             f"driver:{int(device_id)}",
                             ("driver", int(device_id)),
                             (
-                                float(point[0] + style.px(8)),
-                                float(point[1] - style.px(6)),
+                                float(point[0] + driver_label_dx),
+                                float(point[1] - label_dx),
                             ),
                             (
                                 LabelLine(
                                     label,
-                                    style.font(0.70),
+                                    font_driver,
                                     text_thickness,
                                     color,
                                     0.0,
@@ -2026,9 +2109,8 @@ class BoardTracker:
                     )
             except Exception:
                 legend = None
-        for _priority, _sort_key, key, anchor, lines in sorted(
-            label_blocks, key=lambda item: (item[0], item[1])
-        ):
+        label_blocks.sort(key=_LABEL_SORT_KEY)
+        for _priority, _sort_key, key, anchor, lines in label_blocks:
             # Measure each label row once and share the metrics between layout
             # and text recording instead of measuring it in both places.
             line_sizes = [
@@ -2049,6 +2131,7 @@ class BoardTracker:
                     thickness=line.thickness,
                     style=style,
                     size=size,
+                    margin=thin,
                 )
         if previews:
             self._draw_legend(
@@ -2109,7 +2192,7 @@ class BoardTracker:
             if projected is None:
                 return None
             points = [
-                (int(round(float(point[0]))), int(round(float(point[1]))))
+                (round(float(point[0])), round(float(point[1])))
                 for point in projected
             ]
             axis_origin, x_tip, y_tip, z_tip = points
@@ -2466,7 +2549,7 @@ class BoardTracker:
                 slice_points = projected[index * 4 : index * 4 + 4]
                 result.append(
                     [
-                        (int(round(float(point[0]))), int(round(float(point[1]))))
+                        (round(float(point[0])), round(float(point[1])))
                         for point in slice_points
                     ]
                 )
@@ -2484,23 +2567,25 @@ class BoardTracker:
         style: OverlayStyle,
     ) -> None:
         origin, x_tip, y_tip, z_tip = points
+        line = cv2.line
+        line_type = cv2.LINE_AA
         if color is None:
             # RGB axes: X red, Y green, Z blue.
-            cv2.line(frame, origin, x_tip, (40, 40, 240), thickness, cv2.LINE_AA)
-            cv2.line(frame, origin, y_tip, (40, 220, 40), thickness, cv2.LINE_AA)
-            cv2.line(frame, origin, z_tip, (240, 160, 40), thickness, cv2.LINE_AA)
+            line(frame, origin, x_tip, (40, 40, 240), thickness, line_type)
+            line(frame, origin, y_tip, (40, 220, 40), thickness, line_type)
+            line(frame, origin, z_tip, (240, 160, 40), thickness, line_type)
             cv2.circle(
                 frame,
                 origin,
                 max(2, style.px(thickness + 1)),
                 (255, 255, 255),
                 -1,
-                cv2.LINE_AA,
+                line_type,
             )
         else:
-            cv2.line(frame, origin, x_tip, color, thickness, cv2.LINE_AA)
-            cv2.line(frame, origin, y_tip, color, thickness, cv2.LINE_AA)
-            cv2.line(frame, origin, z_tip, color, thickness, cv2.LINE_AA)
+            line(frame, origin, x_tip, color, thickness, line_type)
+            line(frame, origin, y_tip, color, thickness, line_type)
+            line(frame, origin, z_tip, color, thickness, line_type)
 
     def _draw_axes(
         self,
@@ -2647,7 +2732,7 @@ class BoardTracker:
         if projected is None:
             return None
         point = projected[0]
-        return (int(round(point[0])), int(round(point[1])))
+        return (round(point[0]), round(point[1]))
 
 
 __all__ = ["BoardError", "BoardTracker", "MarkerDetection"]

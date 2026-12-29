@@ -7,6 +7,24 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Overlay recording and marker drawing now avoid hot-path allocations, Python
+  wrappers and NumPy dispatch while preserving recorded primitives, rendered
+  pixels and pose metadata. Overlay ops and `LabelLine` are NamedTuples,
+  `OverlayStyle.px`, clipping and debug rounding avoid redundant wrappers,
+  `text_size` uses plain FIFO eviction and proxy metadata, polyline conversion
+  unrolls 2D corner quads, and marker drawing caches constants, passes 2D
+  corner quads directly, normalizes raw poses with scalar helpers and sums
+  float64 label centroids in row order with a NumPy fallback;
+  `extrapolate_pose` builds the result `Pose` once and preserves `valid`,
+  `orientation_only` and `source`. Seven interleaved paired runs on the same
+  machine lowered marker annotation drawing from 303.9 µs to 235.9 µs (~22%
+  faster) and the full preview worker render from 2.286 ms to 2.105 ms (~8%
+  faster), while label placement stayed at parity (94.6 µs vs 93.9 µs).
+  Recorded vector scenes remain byte-identical, and new regression tests cover
+  NamedTuple semantics, 2D and odd-shaped polyline recording, quaternion
+  fast-path parity across dtypes and non-finite inputs, centroid
+  fast-path/fallback parity, text-size cache eviction and proxy sharing,
+  explicit text margins and extrapolated pose metadata.
 - Overlay recording and painting now skip per-frame allocations and repeated
   lookups while keeping recorded primitives and rendered pixels identical.
   Marker drawing returns the pinhole debug projection before allocating fallback

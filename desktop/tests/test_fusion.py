@@ -939,6 +939,8 @@ def test_extrapolate_pose_matches_wire_velocity_and_left_multiplied_rotation():
         timestamp=10.0,
         velocity=np.array([1.0, -2.0, 0.5], dtype=np.float64),
         angular_velocity=omega,
+        orientation_only=True,
+        source="markers",
     )
     result = extrapolate_pose(pose, 0.2)
     assert result is not pose
@@ -950,6 +952,9 @@ def test_extrapolate_pose_matches_wire_velocity_and_left_multiplied_rotation():
     assert result.velocity == pytest.approx(pose.velocity)
     assert result.angular_velocity == pytest.approx(omega)
     assert result.timestamp == pytest.approx(10.2)
+    assert result.valid is True
+    assert result.orientation_only is True
+    assert result.source == "markers"
     # The published pose itself must stay untouched.
     assert pose.position == pytest.approx([0.1, 1.6, -0.4])
     assert pose.timestamp == pytest.approx(10.0)

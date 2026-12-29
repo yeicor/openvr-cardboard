@@ -13,6 +13,8 @@ import random
 import numpy as np
 import pytest
 
+import openvrcardboard.overlay as overlay_module
+from openvrcardboard import markers as markers_module
 from openvrcardboard.boards import boards_from_config
 from openvrcardboard.calibration import CameraModel
 from openvrcardboard.config import AppConfig
@@ -40,13 +42,17 @@ from openvrcardboard.mathutil import (
     to_matrix,
 )
 from openvrcardboard.overlay import (
+    CircleOp,
     LabelLayout,
     LabelLine,
+    LineOp,
     MirroredTextCv2,
     OverlayScene,
     OverlayStyle,
     PolylineOp,
+    RectOp,
     SceneCv2,
+    TextOp,
     overlay_scale,
     put_text,
     text_size,
@@ -1410,6 +1416,220 @@ def test_project_board_debug_failure_returns_empty_arrays():
     assert not outline.any()
     assert triads == [None, None]
     assert extras == [None, None]
+
+
+def test_scene_cv2_polyline_fast_paths_match_flattened_reference():
+    cases = (
+        np.array([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=np.int32),
+        np.array(
+            [[1.5, 2.5], [3.5, 4.5], [5.5, 6.5], [7.5, 8.5]], dtype=np.float64
+        ),
+        np.array([[1.25, 2.5], [3.75, 5.0]], dtype=np.float32),
+        np.arange(12, dtype=np.float64).reshape(3, 4),
+    )
+    for array in cases:
+        scene = OverlayScene(100, 100)
+        SceneCv2(scene).polylines(None, array, True, (1, 2, 3), 2)
+        expected = tuple(
+            (float(x), float(y))
+            for x, y in np.asarray(array).reshape(-1, 2).tolist()
+        )
+        assert scene.ops == [PolylineOp(expected, (1, 2, 3), 2, True)]
+        assert all(
+            type(value) is float
+            for point in scene.ops[0].points
+            for value in point
+        )
+
+
+def test_normalized_quaternion_tuple_fast_paths_match_scalar_reference():
+    def reference(q):
+        x = float(q[0])
+        y = float(q[1])
+        z = float(q[2])
+        w = float(q[3])
+        length = math.sqrt(x * x + y * y + z * z + w * w)
+        if not math.isfinite(length) or length < 1e-12:
+            return (0.0, 0.0, 0.0, 1.0)
+        inverse = 1.0 / length
+        return (x * inverse, y * inverse, z * inverse, w * inverse)
+
+    cases = (
+        np.array([0.1, -0.2, 0.3, 0.4], dtype=np.float64),
+        np.array([0.1, -0.2, 0.3, 0.4], dtype=np.float32),
+        np.array([1, 2, 3, 4], dtype=np.int64),
+        (0.1, -0.2, 0.3, 0.4),
+        [0.1, -0.2, 0.3, 0.4],
+        np.zeros(4, dtype=np.float64),
+        np.array([float("nan"), 0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([float("inf"), 0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([1e308, 1e308, 0.0, 0.0], dtype=np.float64),
+    )
+    for q in cases:
+        assert markers_module._normalized_quaternion_tuple(q) == reference(q)
+
+
+def test_draw_label_centroid_fast_path_and_fallback_match_numpy_reference():
+    scene, tracker, _boards, _config, _marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    marker_id, detection = next(iter(detections.items()))
+    style = OverlayStyle.for_frame(frame)
+
+    def origin_for(corners):
+        detection.corners = corners
+        recorder = _CvRecorder(tracker._load_cv2())
+        previous = tracker._cv2
+        tracker._cv2 = recorder
+        try:
+            tracker.draw(
+                frame,
+                {marker_id: detection},
+                now=0.0,
+                marker_devices={marker_id: int(DeviceId.HMD)},
+                label_layout=LabelLayout(),
+            )
+        finally:
+            tracker._cv2 = previous
+        calls = [
+            args
+            for name, args, _kwargs in recorder.calls
+            if name == "putText" and str(args[1]).startswith(f"{detection.board} ")
+        ]
+        assert len(calls) == 1
+        return calls[0][2]
+
+    def expected_origin(corners):
+        values = np.asarray(corners)
+        centre = np.add.reduce(values, axis=0) / len(values)
+        return (int(centre[0]) + style.px(6), int(centre[1]) - style.px(8))
+
+    points = np.array(
+        [[500.1, 300.2], [501.3, 301.4], [502.5, 302.6], [503.7, 303.8]],
+        dtype=np.float64,
+    )
+    assert origin_for(points.copy()) == expected_origin(points)
+    assert origin_for(points.astype(np.float32)) == expected_origin(
+        points.astype(np.float32)
+    )
+    assert origin_for(points.astype(object)) == expected_origin(points)
+
+    # With no detected corners the label falls back to the projected board
+    # outline, which also uses the float64 scalar path.
+    detection.corners = np.empty((0, 2), dtype=np.float64)
+    outline_origin = origin_for(detection.corners)
+    assert outline_origin == expected_origin(detection.board_corners)
+
+
+def test_text_size_cache_and_scene_proxy_metadata(monkeypatch):
+    class CountingCv2:
+        FONT_HERSHEY_SIMPLEX = 1
+        __version__ = "test-version"
+
+        def __init__(self):
+            self.calls = []
+
+        def getTextSize(self, text, font, scale, thickness):
+            self.calls.append((text, font, scale, thickness))
+            return ((len(str(text)) * 7, 13), 4)
+
+    backend = CountingCv2()
+    monkeypatch.setattr(overlay_module, "_TEXT_SIZE_CACHE", {})
+    monkeypatch.setattr(overlay_module, "_TEXT_SIZE_CACHE_MAX", 2)
+
+    assert text_size(backend, "Aa", 0.5, 1) == (14, 13, 4)
+    assert text_size(backend, "Aa", 0.5000001, 1) == (14, 13, 4)
+    assert len(backend.calls) == 1
+
+    # SceneCv2 forwards the same font and version metadata, so it shares
+    # measurements with the real module instead of measuring again.
+    proxy = SceneCv2(OverlayScene(100, 100), backend)
+    assert text_size(proxy, "Aa", 0.5, 1) == (14, 13, 4)
+    assert len(backend.calls) == 1
+
+    assert text_size(backend, "Bb", 0.5, 1) == (14, 13, 4)
+    assert len(overlay_module._TEXT_SIZE_CACHE) == 2
+    assert text_size(backend, "Cc", 0.5, 1) == (14, 13, 4)
+    assert len(overlay_module._TEXT_SIZE_CACHE) == 2
+    # Bounded FIFO eviction keeps the cache small while still returning the
+    # same deterministic fallback/measurement results.
+    assert text_size(backend, "Aa", 0.5, 1) == (14, 13, 4)
+    assert len(backend.calls) == 4
+
+    offline_scene = SceneCv2(OverlayScene(100, 100))
+    assert text_size(offline_scene, "xyz", 0.5, 1) == (18, 15, 3)
+
+
+def test_put_text_explicit_margin_and_rounding_match_reference():
+    style = OverlayStyle(1.5, 640, 360)
+    text = "edge label"
+    scale = 0.72
+    thickness = 2
+    color = (255, 220, 0)
+    metrics = text_size(cv2, text, scale, thickness)
+    width, height, baseline = metrics
+    for margin in (style.px(1), 5):
+        for origin in ((0.4, 40.5), (639.5, 359.5), (100.0, 80.0)):
+            actual_scene = OverlayScene(640, 360)
+            returned = put_text(
+                SceneCv2(actual_scene, cv2),
+                None,
+                text,
+                origin,
+                color,
+                font_scale=scale,
+                thickness=thickness,
+                style=style,
+                size=metrics,
+                margin=margin,
+            )
+            x = min(
+                max(margin, origin[0]),
+                max(margin, style.width - width - margin),
+            )
+            min_y = min(style.height - margin, height + margin)
+            y = min(
+                max(min_y, origin[1]),
+                max(min_y, style.height - baseline - margin),
+            )
+            assert returned == (round(x), round(y))
+            assert actual_scene.ops == [
+                TextOp(
+                    text,
+                    (float(round(x)), float(round(y))),
+                    float(scale),
+                    color,
+                    thickness,
+                    width,
+                )
+            ]
+
+
+def test_overlay_primitives_and_label_lines_keep_namedtuple_semantics():
+    line = LineOp((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 2)
+    assert isinstance(line, tuple)
+    assert line._fields == (
+        "start",
+        "end",
+        "color",
+        "thickness",
+        "arrow",
+        "tip_length",
+    )
+    assert line.arrow is False and line.tip_length == 0.1
+    assert line == ((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 2, False, 0.1)
+    assert hash(line) == hash(((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 2, False, 0.1))
+    assert line._replace(thickness=4).thickness == 4
+    assert PolylineOp(((1.0, 2.0),), (1, 2, 3), 2).closed is False
+    assert CircleOp((1.0, 2.0), 3.0, (1, 2, 3), -1).radius == 3.0
+    assert RectOp((1.0, 2.0), (3.0, 4.0), (1, 2, 3), 2).end == (3.0, 4.0)
+    assert TextOp("x", (1.0, 2.0), 0.5, (1, 2, 3), 1, 9).width == 9
+    label_line = LabelLine("text", 0.8, 2, (1, 2, 3))
+    assert isinstance(label_line, tuple)
+    assert label_line.dy == 0.0
+    assert label_line == ("text", 0.8, 2, (1, 2, 3), 0.0)
+    with pytest.raises(AttributeError):
+        line.thickness = 3
 
 
 def test_pose_axis_projection_matches_numpy_reference():

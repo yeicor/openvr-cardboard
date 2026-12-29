@@ -1109,6 +1109,34 @@ overload pixel-for-pixel, cover mirrored closed thick polylines, and verify
 NumPy polyline recording, outlier corner grouping, legend cache-key reuse and
 failed debug projection.
 
+A further overlay hot-path pass removes per-frame allocations, Python wrapper
+calls and NumPy dispatch without changing recorded primitives, rendered pixels
+or pose metadata. Overlay ops and `LabelLine` use `NamedTuple`; `text_size`
+uses proxy metadata and plain dict FIFO eviction; `put_text` shares a
+precomputed margin and direct `round()`; `_polyline_points` unrolls 2D 4×2
+corner quads; and marker drawing localizes style, math and board lookups, passes
+2D corner quads directly, normalizes raw poses with scalar helpers, sums
+float64 label centroids in row order, sorts label blocks in place and checks
+4×2 debug outlines without `ndarray.any()`. `extrapolate_pose` constructs the
+result `Pose` once. Seven interleaved paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Placing five mixed label blocks per frame (median) | 94.6 µs | **93.9 µs** |
+| Marker annotation draw, three boards plus driver previews (median) | 303.9 µs | **235.9 µs** |
+| Full preview worker render including scaling and bake (median, context) | 2.286 ms | **2.105 ms** |
+
+Marker annotation drawing is about 22% faster and the full preview worker
+render about 8% faster; label placement is at parity. Every paired run lowered
+marker drawing and worker render. Recorded vector scenes for a representative
+synthetic frame remain byte-identical, the scalar float64 centroid path matches
+`np.add.reduce(..., axis=0)` bit-for-bit with a NumPy fallback for other dtypes
+and shapes, and new tests cover NamedTuple field/default/equality/hash
+semantics, 2D and odd-shaped polyline recording, quaternion fast-path parity
+across dtypes, non-finite and overflow inputs, centroid fast-path and fallback
+parity, text-size cache FIFO eviction and proxy metadata sharing, explicit text
+margins and extrapolated pose metadata preservation.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

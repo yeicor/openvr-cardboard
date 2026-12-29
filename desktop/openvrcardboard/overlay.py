@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import math
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import NamedTuple
 
 import numpy as np
 
@@ -35,11 +35,12 @@ _LABEL_RING_OFFSETS: tuple[tuple[int, int], ...] = tuple(
 )
 
 # OpenCV's getTextSize is a C++ call per string and was measurable in the
-# preview profile (15 measurements per annotated frame).  Keep a small cache
-# keyed by text/font/scale/thickness; static legend and helper strings hit on
-# every frame while dynamic labels still avoid repeated measurement within the
-# same frame (layout + draw).
-_TEXT_SIZE_CACHE: "OrderedDict[tuple, tuple[int, int, int]]" = OrderedDict()
+# preview profile (15 measurements per annotated frame).  Keep a small bounded
+# cache keyed by text/font/scale/thickness; static legend and helper strings hit
+# on every frame while dynamic labels still avoid repeated measurement within
+# the same frame (layout + draw).  Plain dict FIFO eviction avoids per-hit LRU
+# bookkeeping in this hot path.
+_TEXT_SIZE_CACHE: dict[tuple, tuple[int, int, int]] = {}
 _TEXT_SIZE_CACHE_MAX = 1024
 
 
@@ -75,7 +76,8 @@ class OverlayStyle:
 
     def px(self, value: float, minimum: int = 1) -> int:
         """Scale a pixel length, rounding half up."""
-        return max(minimum, int(float(value) * self.scale + 0.5))
+        result = int(float(value) * self.scale + 0.5)
+        return result if result >= minimum else minimum
 
     def font(self, base: float) -> float:
         """Scale a 720p font scale for this image."""
@@ -89,11 +91,15 @@ def text_size(
     thickness: int,
 ) -> tuple[int, int, int]:
     """Return ``(width, height, baseline)`` with a safe fallback."""
-    font = int(getattr(cv2, "FONT_HERSHEY_SIMPLEX", 0))
-    try:
-        version = str(getattr(cv2, "__version__", ""))
-    except Exception:
-        version = ""
+    if type(cv2) is SceneCv2:
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        version = cv2.__version__
+    else:
+        font = int(getattr(cv2, "FONT_HERSHEY_SIMPLEX", 0))
+        try:
+            version = str(getattr(cv2, "__version__", ""))
+        except Exception:
+            version = ""
     # A recording proxy forwards cv2.__version__, so it shares measurements
     # with the real module; test doubles get their own short-lived backend key.
     backend = version if version else -id(cv2)
@@ -106,9 +112,9 @@ def text_size(
         int(round(float(font_scale) * 10000.0)),
         int(thickness),
     )
-    cached = _TEXT_SIZE_CACHE.get(key)
+    cache = _TEXT_SIZE_CACHE
+    cached = cache.get(key)
     if cached is not None:
-        _TEXT_SIZE_CACHE.move_to_end(key)
         return cached
     try:
         size, baseline = cv2.getTextSize(
@@ -124,9 +130,9 @@ def text_size(
         height = max(8, int(round(float(font_scale) * 30.0)))
         width = max(1, int(round(len(str(text)) * float(font_scale) * 12.0)))
         result = (width, height, max(2, height // 4))
-    if len(_TEXT_SIZE_CACHE) >= _TEXT_SIZE_CACHE_MAX:
-        _TEXT_SIZE_CACHE.popitem(last=False)
-    _TEXT_SIZE_CACHE[key] = result
+    if len(cache) >= _TEXT_SIZE_CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = result
     return result
 
 
@@ -141,6 +147,7 @@ def put_text(
     thickness: int = 1,
     style: OverlayStyle | None = None,
     size: tuple[int, int, int] | None = None,
+    margin: int | None = None,
 ) -> tuple[int, int]:
     """Draw left-baseline text, clamped inside ``frame``.
 
@@ -157,13 +164,14 @@ def put_text(
     else:
         width, height, baseline = size
     # OverlayStyle.px always enforces a minimum of one pixel.
-    margin = style.px(1)
+    if margin is None:
+        margin = style.px(1)
     max_x = max(margin, style.width - width - margin)
     min_y = min(style.height - margin, height + margin)
     max_y = max(min_y, style.height - baseline - margin)
     x = min(max(margin, x), max_x)
     y = min(max(min_y, y), max_y)
-    ix, iy = int(round(x)), int(round(y))
+    ix, iy = round(x), round(y)
     if isinstance(cv2, SceneCv2):
         # Recording only needs the already measured width; skip a second
         # text_size lookup, the OpenCV font/line-type lookups and the generic
@@ -196,8 +204,7 @@ def put_text(
     return ix, iy
 
 
-@dataclass(frozen=True, slots=True)
-class LabelLine:
+class LabelLine(NamedTuple):
     """One text row of an overlay label block."""
 
     text: str
@@ -570,8 +577,8 @@ class LabelLayout:
         origin_x = best_left
         return [
             (
-                int(round(origin_x)),
-                int(round(origin_y + line.dy)),
+                round(origin_x),
+                round(origin_y + line.dy),
             )
             for line in lines
         ]
@@ -687,8 +694,7 @@ class MirroredTextCv2:
         self._pending.clear()
 
 
-@dataclass(frozen=True, slots=True)
-class LineOp:
+class LineOp(NamedTuple):
     """One anti-aliased line segment in source-image coordinates."""
 
     start: tuple[float, float]
@@ -699,8 +705,7 @@ class LineOp:
     tip_length: float = 0.1
 
 
-@dataclass(frozen=True, slots=True)
-class PolylineOp:
+class PolylineOp(NamedTuple):
     """One closed or open polyline in source-image coordinates."""
 
     points: tuple[tuple[float, float], ...]
@@ -709,8 +714,7 @@ class PolylineOp:
     closed: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class CircleOp:
+class CircleOp(NamedTuple):
     """A filled or outlined circle."""
 
     center: tuple[float, float]
@@ -719,8 +723,7 @@ class CircleOp:
     thickness: int
 
 
-@dataclass(frozen=True, slots=True)
-class RectOp:
+class RectOp(NamedTuple):
     """An axis-aligned filled or outlined rectangle."""
 
     start: tuple[float, float]
@@ -729,8 +732,7 @@ class RectOp:
     thickness: int
 
 
-@dataclass(frozen=True, slots=True)
-class TextOp:
+class TextOp(NamedTuple):
     """Text positioned with an OpenCV left-baseline origin."""
 
     text: str
@@ -799,8 +801,25 @@ def _polyline_points(group) -> tuple[tuple[float, float], ...]:
         # generic nested-sequence walk below spent a measurable share of the
         # marker recording path on hasattr checks and list conversion.  A list
         # comprehension plus unpaired tuple unpacking avoids the generator
-        # frame and indexed row lookups for each four-point corner quad.
-        rows = group.reshape(-1, 2).tolist()
+        # frame and indexed row lookups for each four-point corner quad.  The
+        # tracker already passes 2D corner arrays, so avoid the reshape view.
+        if group.ndim == 2 and group.shape[1] == 2:
+            if group.shape == (4, 2):
+                # Corner quads and board outlines dominate the recording path;
+                # unpacking the four rows avoids a comprehension loop and
+                # temporary list for the common case.
+                r0, r1, r2, r3 = group.tolist()
+                return (
+                    (float(r0[0]), float(r0[1])),
+                    (float(r1[0]), float(r1[1])),
+                    (float(r2[0]), float(r2[1])),
+                    (float(r3[0]), float(r3[1])),
+                )
+            rows = group.tolist()
+        else:
+            # Preserve flattening for odd-shaped arrays (and always for 3D
+            # corner groups), matching the previous reshape path exactly.
+            rows = group.reshape(-1, 2).tolist()
         return tuple([(float(x), float(y)) for x, y in rows])
     if hasattr(group, "reshape"):
         reshaped = group.reshape(-1, 2)

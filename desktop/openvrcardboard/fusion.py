@@ -432,25 +432,31 @@ def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
     model (left-multiplied world angular velocity) instead of peeking at the
     EKF's acceleration estimate, which the driver never receives.
     """
-    result = pose.copy()
     try:
         horizon = float(horizon_s)
     except (TypeError, ValueError, OverflowError):
         horizon = 0.0
     if not math.isfinite(horizon) or horizon <= 0.0 or not pose.valid:
-        return result
+        return pose.copy()
     velocity = _finite_vector(pose.velocity, 3)
     angular = _finite_vector(pose.angular_velocity, 3)
-    result.position = np.asarray(pose.position, dtype=np.float64).reshape(3) + velocity * horizon
+    position = np.asarray(pose.position, dtype=np.float64).reshape(3) + velocity * horizon
     rotation = normalize(pose.rotation)
     if math.hypot(float(angular[0]), float(angular[1]), float(angular[2])) > 1e-12:
         rotation = normalize(multiply(from_rotvec(angular * horizon), rotation))
-    result.rotation = rotation
-    result.velocity = velocity
-    result.angular_velocity = angular
-    if float(pose.timestamp) > 0.0:
-        result.timestamp = float(pose.timestamp) + horizon
-    return result
+    timestamp = float(pose.timestamp)
+    if timestamp > 0.0:
+        timestamp += horizon
+    return Pose(
+        position=position,
+        rotation=rotation,
+        velocity=velocity,
+        angular_velocity=angular,
+        timestamp=timestamp,
+        valid=bool(pose.valid),
+        orientation_only=bool(pose.orientation_only),
+        source=pose.source,
+    )
 
 
 def _device_source(frame: ComposedFrame, device_id: int) -> str:
