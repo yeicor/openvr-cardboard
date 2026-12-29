@@ -95,10 +95,11 @@ def _finite_quaternion_components(value):
         and value.ndim == 1
         and value.shape[0] == 4
     ):
-        x = float(value[0])
-        y = float(value[1])
-        z = float(value[2])
-        w = float(value[3])
+        raw = value
+        x = float(raw[0])
+        y = float(raw[1])
+        z = float(raw[2])
+        w = float(raw[3])
     else:
         try:
             raw = np.asarray(value, dtype=np.float64).reshape(-1)
@@ -106,6 +107,7 @@ def _finite_quaternion_components(value):
             return None
         if raw.size < 4:
             return None
+        raw = raw[:4]
         x = float(raw[0])
         y = float(raw[1])
         z = float(raw[2])
@@ -117,10 +119,15 @@ def _finite_quaternion_components(value):
         and math.isfinite(w)
     ):
         return None
-    length = math.sqrt(x * x + y * y + z * z + w * w)
+    # Match the original ``np.linalg.norm(raw); raw / length`` path bit for
+    # bit on every platform.  BLAS/SIMD reduction order can differ from a
+    # scalar sum by an ulp on some targets (notably Windows), so keep the
+    # norm and division in NumPy while the finite checks stay scalar.
+    length = float(np.linalg.norm(raw))
     if not math.isfinite(length) or length < 1e-12:
         return None
-    return (x / length, y / length, z / length, w / length)
+    values = raw / length
+    return (float(values[0]), float(values[1]), float(values[2]), float(values[3]))
 
 
 def _quat_normalize_components(x: float, y: float, z: float, w: float):
@@ -157,7 +164,14 @@ def _quat_slerp_components(
     ax, ay, az, aw = _quat_normalize_components(*a)
     bx, by, bz, bw = _quat_normalize_components(*b)
     t = max(0.0, min(1.0, float(t)))
-    dot = ax * bx + ay * by + az * bz + aw * bw
+    # Use NumPy's dot here to reproduce ``slerp`` bit for bit on every
+    # platform regardless of its reduction order or FMA contraction.
+    dot = float(
+        np.dot(
+            np.array((ax, ay, az, aw), dtype=np.float64),
+            np.array((bx, by, bz, bw), dtype=np.float64),
+        )
+    )
     if dot < 0.0:
         bx, by, bz, bw = -bx, -by, -bz, -bw
         dot = -dot
