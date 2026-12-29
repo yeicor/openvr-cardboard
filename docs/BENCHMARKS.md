@@ -1658,6 +1658,61 @@ unsaved changes. Regression tests cover lazy page materialization, edit
 persistence across pages, reset on unvisited pages, advanced visibility and
 widget/label/first-use API compatibility.
 
+## Phone video streaming and JPEG encoding
+
+`scripts/benchmark_video_stream.py` measures the desktop CPU work between a
+capture source and a compressed phone frame without sockets or hardware:
+RGB-to-JPEG encoding, mono/stereo composition, camera/screen source reads and
+the source `read_encoded` paths at 720p and the default 2400x1080
+side-by-side size. Deterministic synthetic frames stand in for capture
+devices.
+
+```bash
+cd desktop
+python ../scripts/benchmark_video_stream.py --iterations 3 --repeats 3
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| `encode_jpeg` 1280x720 RGB | 8.025 ms | **3.796 ms** |
+| `encode_jpeg` 2400x1080 RGB | 22.014 ms | **9.925 ms** |
+| `compose_image` SBS 1200x1080 | 1.635 ms | 1.532 ms |
+| Camera `read()` 1280x720 | 5.569 ms | **1.262 ms** |
+| Camera SBS `read_encoded()` 1280x720 | 22.273 ms | **4.807 ms** |
+| Screen `read()` 1920x1080 | 15.473 ms | **3.627 ms** |
+| Screen mono `read_encoded()` 1920x1080 | 32.807 ms | **6.103 ms** |
+| Screen SBS `read_encoded()` 1200x1080 | 55.303 ms | **32.479 ms** |
+| Test-pattern SBS `read_encoded()` 1200x1080 | 25.236 ms | **13.679 ms** |
+
+The paired median reductions were 4.229 ms (-52.7%) for 720p encoding,
+12.089 ms (-54.9%) for 2400x1080 encoding, 4.307 ms (-77.3%) for camera reads,
+17.466 ms (-78.4%) for camera SBS encoding, 11.846 ms (-76.6%) for screen
+reads, 26.704 ms (-81.4%) for screen mono encoding, 22.824 ms (-41.3%) for
+screen SBS encoding and 11.557 ms (-45.8%) for test-pattern SBS encoding;
+`compose_image` stayed within noise.
+
+`encode_jpeg` performs the RGB-to-BGR conversion with OpenCV `cvtColor`
+instead of a strided NumPy channel swap. `CameraSource.read_encoded` and
+`ScreenSource.read_encoded` take direct BGR/BGRA fast paths when the captured
+frame already matches the requested eye dimensions and no eye annotations are
+needed: they convert channels once, duplicate the eye into the mono/SBS/
+top-bottom layout in a contiguous buffer, clamp quality exactly like
+`encode_jpeg`, and feed OpenCV directly without constructing PIL images.
+Larger or smaller captures, annotations, KWin frames and missing OpenCV still
+use the original Pillow composition/encoding path. `_fit` also skips a
+redundant `convert("RGB")` for images already in RGB mode, preserving the
+`ImageOps.pad` result pixel for pixel.
+
+Regression tests verify byte-identical OpenCV JPEG output against the NumPy
+channel-swap reference across sizes and qualities, quality clamping and
+Pillow fallback without OpenCV for both fast paths, exact encoded parity with
+the Pillow composition/encoding reference for camera and screen sources across
+layouts/annotations/resizes, and RGB `_fit` pixel parity with `ImageOps.pad`.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

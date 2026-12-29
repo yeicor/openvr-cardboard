@@ -147,8 +147,9 @@ def _load_font(size: int, bold: bool = False):
 def _fit(image: Image.Image, size: tuple[int, int]) -> Image.Image:
     if image.size == size:
         return image
+    source = image if image.mode == "RGB" else image.convert("RGB")
     return ImageOps.pad(
-        image.convert("RGB"),
+        source,
         size,
         method=Image.Resampling.BILINEAR,
         color=(0, 0, 0),
@@ -188,18 +189,115 @@ def compose_image(
     return output
 
 
+def _encode_bgr_jpeg(array: np.ndarray, quality: int) -> Optional[bytes]:
+    """Encode a contiguous BGR uint8 array with OpenCV, or return ``None``."""
+    cv2 = _cv2_encoder()
+    if cv2 is None:
+        return None
+    quality = max(20, min(95, int(quality)))
+    try:
+        contiguous = np.ascontiguousarray(array)
+        ok, buffer = cv2.imencode(
+            ".jpg",
+            contiguous,
+            [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)],
+        )
+    except Exception:
+        return None
+    if not ok:
+        return None
+    try:
+        return buffer.tobytes()
+    except AttributeError:
+        return bytes(buffer)
+
+
+def _rgb_from_bgr(array: np.ndarray) -> np.ndarray:
+    """Return a contiguous RGB array from a BGR array with exact channels."""
+    cv2 = _cv2_encoder()
+    if cv2 is not None:
+        try:
+            return cv2.cvtColor(array, cv2.COLOR_BGR2RGB)
+        except Exception:
+            pass
+    return np.ascontiguousarray(array[:, :, ::-1])
+
+
+def _rgb_from_bgra(array: np.ndarray) -> np.ndarray:
+    """Return a contiguous RGB array from a BGRA array, dropping alpha."""
+    cv2 = _cv2_encoder()
+    if cv2 is not None:
+        try:
+            return cv2.cvtColor(array, cv2.COLOR_BGRA2RGB)
+        except Exception:
+            pass
+    return np.ascontiguousarray(array[:, :, [2, 1, 0]])
+
+
+def _bgr_from_bgra(array: np.ndarray) -> np.ndarray:
+    """Return a contiguous BGR array from a BGRA array, dropping alpha."""
+    cv2 = _cv2_encoder()
+    if cv2 is not None:
+        try:
+            return cv2.cvtColor(array, cv2.COLOR_BGRA2BGR)
+        except Exception:
+            pass
+    return np.ascontiguousarray(array[:, :, :3])
+
+
+def _duplicate_bgr_layout(
+    frame: np.ndarray, layout: str
+) -> np.ndarray:
+    """Duplicate one BGR eye into a stereo layout without a PIL round trip."""
+    height, width = int(frame.shape[0]), int(frame.shape[1])
+    if layout == "sbs":
+        output = np.empty((height, width * 2, 3), dtype=np.uint8)
+        output[:, :width] = frame
+        output[:, width:] = frame
+        return output
+    if layout == "top_bottom":
+        output = np.empty((height * 2, width, 3), dtype=np.uint8)
+        output[:height] = frame
+        output[height:] = frame
+        return output
+    return frame
+
+
+def _encode_pil_frame(
+    image: Image.Image,
+    layout: str,
+    eye_width: int,
+    eye_height: int,
+    quality: int,
+    annotate_eyes: bool = False,
+) -> "EncodedFrame":
+    output = compose_image(
+        image,
+        layout,
+        eye_width,
+        eye_height,
+        annotate_eyes=annotate_eyes,
+    )
+    return EncodedFrame(
+        jpeg=encode_jpeg(output, quality),
+        width=output.width,
+        height=output.height,
+    )
+
+
 def encode_jpeg(image: Image.Image, quality: int = 70) -> bytes:
     quality = max(20, min(95, int(quality)))
     cv2 = _cv2_encoder()
     if cv2 is not None:
         array = np.asarray(image)
         if array.ndim == 3 and array.shape[2] == 3:
-            bgr = np.ascontiguousarray(array[:, :, ::-1])
-            ok, buffer = cv2.imencode(
-                ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-            )
-            if ok:
-                return buffer.tobytes()
+            try:
+                bgr = cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
+            except Exception:
+                bgr = np.ascontiguousarray(array[:, :, ::-1])
+            encoded = _encode_bgr_jpeg(bgr, quality)
+            if encoded is not None:
+                return encoded
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality, optimize=False)
     return buffer.getvalue()
@@ -511,15 +609,15 @@ def _decode_kwin_frame(
     )
     if format_code in (16, 17, 18):
         # QImage::Format_RGBX8888/RGBA8888 are stored as R, G, B, X/A.
-        rgb = pixels[:, :, :3]
+        rgb = np.ascontiguousarray(pixels[:, :, :3])
     elif format_code in (4, 5, 6):
         # QImage::Format_RGB32/ARGB32 store 0xffRRGGBB, little-endian B, G, R, A.
-        rgb = pixels[:, :, [2, 1, 0]]
+        rgb = _rgb_from_bgra(pixels)
     else:
         raise VideoSourceError(
             f"Wayland screen capture uses unsupported pixel format {format_code}"
         )
-    return Image.fromarray(np.ascontiguousarray(rgb), mode="RGB")
+    return Image.fromarray(rgb, mode="RGB")
 
 
 class _KWinScreenCapture:
@@ -770,15 +868,74 @@ class ScreenSource(VideoSource):
         self._mss = instance
         self._capture = mss_capture
 
-    def read(self) -> Image.Image:
-        if self._kwin is not None:
-            return self._kwin.grab()
+    def _grab_mss_bgra(self) -> np.ndarray:
         if self._mss is None or self._capture is None:
             raise VideoSourceError("screen capture is not open")
         shot = self._mss.grab(self._capture)
-        array = np.asarray(shot, dtype=np.uint8)
+        return np.asarray(shot, dtype=np.uint8)
+
+    def read(self) -> Image.Image:
+        if self._kwin is not None:
+            return self._kwin.grab()
+        array = self._grab_mss_bgra()
         # mss returns BGRA; drop alpha and swap blue/red.
-        return Image.fromarray(np.ascontiguousarray(array[:, :, [2, 1, 0]]), mode="RGB")
+        return Image.fromarray(_rgb_from_bgra(array), mode="RGB")
+
+    def read_encoded(
+        self,
+        layout: str,
+        eye_width: int,
+        eye_height: int,
+        quality: int,
+        annotate_eyes: bool = False,
+    ) -> EncodedFrame:
+        if self._kwin is not None:
+            return _encode_pil_frame(
+                self._kwin.grab(),
+                layout,
+                eye_width,
+                eye_height,
+                quality,
+                annotate_eyes,
+            )
+        array = self._grab_mss_bgra()
+        eye_pixel_width = max(16, int(eye_width))
+        eye_pixel_height = max(16, int(eye_height))
+        if (
+            not annotate_eyes
+            and layout in ("mono", "sbs", "top_bottom")
+            and array.ndim == 3
+            and array.shape[2] == 4
+            and int(array.shape[1]) == eye_pixel_width
+            and int(array.shape[0]) == eye_pixel_height
+        ):
+            bgr = _bgr_from_bgra(array)
+            output = _duplicate_bgr_layout(bgr, layout)
+            encoded = _encode_bgr_jpeg(output, quality)
+            if encoded is not None:
+                target_width, target_height = frame_dimensions(
+                    layout, eye_width, eye_height
+                )
+                return EncodedFrame(
+                    jpeg=encoded,
+                    width=target_width,
+                    height=target_height,
+                )
+            image = Image.fromarray(_rgb_from_bgr(output), mode="RGB")
+            return EncodedFrame(
+                jpeg=encode_jpeg(image, quality),
+                width=image.width,
+                height=image.height,
+            )
+        image = Image.fromarray(_rgb_from_bgra(array), mode="RGB")
+        return _encode_pil_frame(
+            image,
+            layout,
+            eye_width,
+            eye_height,
+            quality,
+            annotate_eyes,
+        )
 
     def close(self) -> None:
         if self._mss is not None:
@@ -818,13 +975,64 @@ class CameraSource(VideoSource):
         capture.set(cv2.CAP_PROP_FPS, self.fps)
         self._capture = capture
 
-    def read(self) -> Image.Image:
+    def _read_bgr(self) -> np.ndarray:
         if self._capture is None:
             raise VideoSourceError("camera is not open")
         ok, frame = self._capture.read()
         if not ok or frame is None:
             raise VideoSourceError("camera returned no frame")
-        return Image.fromarray(np.ascontiguousarray(frame[:, :, ::-1]), mode="RGB")
+        return frame
+
+    def read(self) -> Image.Image:
+        frame = self._read_bgr()
+        return Image.fromarray(_rgb_from_bgr(frame), mode="RGB")
+
+    def read_encoded(
+        self,
+        layout: str,
+        eye_width: int,
+        eye_height: int,
+        quality: int,
+        annotate_eyes: bool = False,
+    ) -> EncodedFrame:
+        frame = self._read_bgr()
+        eye_pixel_width = max(16, int(eye_width))
+        eye_pixel_height = max(16, int(eye_height))
+        if (
+            not annotate_eyes
+            and layout in ("mono", "sbs", "top_bottom")
+            and frame.ndim == 3
+            and frame.shape[2] == 3
+            and frame.dtype == np.uint8
+            and int(frame.shape[1]) == eye_pixel_width
+            and int(frame.shape[0]) == eye_pixel_height
+        ):
+            output = _duplicate_bgr_layout(frame, layout)
+            encoded = _encode_bgr_jpeg(output, quality)
+            if encoded is not None:
+                target_width, target_height = frame_dimensions(
+                    layout, eye_width, eye_height
+                )
+                return EncodedFrame(
+                    jpeg=encoded,
+                    width=target_width,
+                    height=target_height,
+                )
+            image = Image.fromarray(_rgb_from_bgr(output), mode="RGB")
+            return EncodedFrame(
+                jpeg=encode_jpeg(image, quality),
+                width=image.width,
+                height=image.height,
+            )
+        image = Image.fromarray(_rgb_from_bgr(frame), mode="RGB")
+        return _encode_pil_frame(
+            image,
+            layout,
+            eye_width,
+            eye_height,
+            quality,
+            annotate_eyes,
+        )
 
     def close(self) -> None:
         if self._capture is not None:

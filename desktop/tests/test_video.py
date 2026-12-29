@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from openvrcardboard.config import PhoneConfig
 from openvrcardboard.openxr import CaptureFrame
@@ -25,6 +25,7 @@ from openvrcardboard.video import (
     TestPatternSource,
     VideoSource,
     VideoSourceError,
+    _fit,
     compose_image,
     create_source,
     encode_jpeg,
@@ -541,6 +542,197 @@ def test_encode_jpeg_is_decodable():
     assert data[:2] == b"\xff\xd8"
     decoded = Image.open(io.BytesIO(data))
     assert decoded.size == (120, 80)
+
+
+def test_encode_jpeg_matches_numpy_channel_swap_reference():
+    from openvrcardboard import video as video_module
+
+    cv2 = video_module._cv2_encoder()
+    if cv2 is None:
+        pytest.skip("OpenCV is not installed")
+    rng = np.random.default_rng(701)
+    for height, width in ((48, 64), (24, 32)):
+        array = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+        image = Image.fromarray(array, mode="RGB")
+        for quality in (20, 65, 95):
+            expected_bgr = np.ascontiguousarray(
+                np.asarray(image)[:, :, ::-1]
+            )
+            ok, buffer = cv2.imencode(
+                ".jpg",
+                expected_bgr,
+                [int(cv2.IMWRITE_JPEG_QUALITY), quality],
+            )
+            assert ok
+            assert encode_jpeg(image, quality) == buffer.tobytes()
+
+
+def test_encode_jpeg_falls_back_to_pillow_without_opencv(monkeypatch):
+    from openvrcardboard import video as video_module
+
+    monkeypatch.setattr(video_module, "_CV2", False)
+    image = TestPatternSource(120, 80, "bars").read()
+    data = encode_jpeg(image, quality=55)
+    assert data[:2] == b"\xff\xd8"
+    assert Image.open(io.BytesIO(data)).size == (120, 80)
+
+
+def test_fit_preserves_pillow_pad_pixels_for_rgb():
+    rng = np.random.default_rng(702)
+    image = Image.fromarray(
+        rng.integers(0, 256, size=(54, 96, 3), dtype=np.uint8),
+        mode="RGB",
+    )
+    expected = ImageOps.pad(
+        image,
+        (64, 36),
+        method=Image.Resampling.BILINEAR,
+        color=(0, 0, 0),
+        centering=(0.5, 0.5),
+    )
+    fitted = _fit(image, (64, 36))
+    assert fitted.size == expected.size
+    assert fitted.tobytes() == expected.tobytes()
+
+
+class _StillCapture:
+    def __init__(self, frame):
+        self.frame = frame
+        self.released = False
+
+    def read(self):
+        return True, self.frame
+
+    def release(self):
+        self.released = True
+
+
+class _StillMSS:
+    def __init__(self, frame):
+        self.frame = frame
+        self.closed = False
+
+    def grab(self, capture):
+        return self.frame
+
+    def close(self):
+        self.closed = True
+
+
+def test_camera_source_read_and_encoded_match_pil_reference():
+    rng = np.random.default_rng(703)
+    bgr = rng.integers(0, 256, size=(48, 64, 3), dtype=np.uint8)
+    source = CameraSource(index=1, width=64, height=48, fps=30)
+    source._capture = _StillCapture(bgr)
+    expected_rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+    read_image = source.read()
+    assert read_image.size == (64, 48)
+    assert read_image.tobytes() == expected_rgb.tobytes()
+    for layout, eye_width, eye_height, annotate in (
+        ("mono", 64, 48, False),
+        ("sbs", 64, 48, False),
+        ("top_bottom", 64, 48, False),
+        ("sbs", 64, 48, True),
+        ("sbs", 32, 24, False),
+    ):
+        expected = encode_jpeg(
+            compose_image(
+                source.read(),
+                layout,
+                eye_width,
+                eye_height,
+                annotate_eyes=annotate,
+            ),
+            65,
+        )
+        encoded = source.read_encoded(
+            layout,
+            eye_width,
+            eye_height,
+            65,
+            annotate_eyes=annotate,
+        )
+        assert encoded.jpeg == expected
+        assert (encoded.width, encoded.height) == frame_dimensions(
+            layout, eye_width, eye_height
+        )
+
+
+def test_screen_source_read_and_encoded_match_pil_reference():
+    rng = np.random.default_rng(704)
+    bgra = rng.integers(0, 256, size=(54, 96, 4), dtype=np.uint8)
+    source = ScreenSource(monitor=1)
+    source._mss = _StillMSS(bgra)
+    source._capture = object()
+    expected_rgb = np.ascontiguousarray(bgra[:, :, [2, 1, 0]])
+    read_image = source.read()
+    assert read_image.size == (96, 54)
+    assert read_image.tobytes() == expected_rgb.tobytes()
+    for layout, eye_width, eye_height, annotate in (
+        ("mono", 96, 54, False),
+        ("sbs", 96, 54, False),
+        ("sbs", 48, 27, False),
+        ("top_bottom", 64, 36, True),
+    ):
+        expected = encode_jpeg(
+            compose_image(
+                source.read(),
+                layout,
+                eye_width,
+                eye_height,
+                annotate_eyes=annotate,
+            ),
+            65,
+        )
+        encoded = source.read_encoded(
+            layout,
+            eye_width,
+            eye_height,
+            65,
+            annotate_eyes=annotate,
+        )
+        assert encoded.jpeg == expected
+        assert (encoded.width, encoded.height) == frame_dimensions(
+            layout, eye_width, eye_height
+        )
+
+
+@pytest.mark.parametrize("source_kind", ["camera", "screen"])
+def test_fast_encoded_sources_clamp_quality_and_fall_back_without_opencv(
+    monkeypatch, source_kind
+):
+    from openvrcardboard import video as video_module
+
+    rng = np.random.default_rng(705)
+    if source_kind == "camera":
+        frame = rng.integers(0, 256, size=(48, 64, 3), dtype=np.uint8)
+        source = CameraSource(index=1, width=64, height=48, fps=30)
+        source._capture = _StillCapture(frame)
+        layout = "sbs"
+        eye_width, eye_height = 64, 48
+    else:
+        frame = rng.integers(0, 256, size=(48, 64, 4), dtype=np.uint8)
+        source = ScreenSource(monitor=1)
+        source._mss = _StillMSS(frame)
+        source._capture = object()
+        layout = "mono"
+        eye_width, eye_height = 64, 48
+
+    for quality in (5, 65, 200):
+        expected = encode_jpeg(
+            compose_image(source.read(), layout, eye_width, eye_height),
+            quality,
+        )
+        encoded = source.read_encoded(layout, eye_width, eye_height, quality)
+        assert encoded.jpeg == expected
+
+    monkeypatch.setattr(video_module, "_CV2", False)
+    expected = encode_jpeg(
+        compose_image(source.read(), layout, eye_width, eye_height),
+        65,
+    )
+    encoded = source.read_encoded(layout, eye_width, eye_height, 65)
+    assert encoded.jpeg == expected
 
 
 def test_video_server_streams_frames_and_answers_ping():

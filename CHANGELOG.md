@@ -7,6 +7,27 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop phone-video streaming hot paths now avoid full-frame channel
+  reorders and Pillow round trips for common webcam and screen captures while
+  keeping JPEG bytes identical. `encode_jpeg` converts RGB to BGR with OpenCV
+  `cvtColor` (falling back to the NumPy channel swap), `CameraSource` and
+  `ScreenSource` add direct BGR/BGRA `read_encoded` paths that clamp JPEG
+  quality exactly like `encode_jpeg` and duplicate matched-size eyes into the
+  requested layout without a PIL round trip, and `_fit` skips a redundant RGB
+  conversion. Six alternating paired runs of the new deterministic
+  `scripts/benchmark_video_stream.py` on the same machine (`--iterations 3
+  --repeats 3`, medians across the six runs) lowered 720p RGB JPEG encoding
+  from 8.025 ms to 3.796 ms (-52.7%), 2400x1080 RGB encoding from 22.014 ms to
+  9.925 ms (-54.9%), camera `read()` from 5.569 ms to 1.262 ms (-77.3%),
+  camera SBS `read_encoded()` from 22.273 ms to 4.807 ms (-78.4%), screen
+  `read()` from 15.473 ms to 3.627 ms (-76.6%), screen mono `read_encoded()`
+  from 32.807 ms to 6.103 ms (-81.4%), screen SBS `read_encoded()` from
+  55.303 ms to 32.479 ms (-41.3%) and animated test-pattern SBS
+  `read_encoded()` from 25.236 ms to 13.679 ms (-45.8%). New regression tests
+  cover byte-exact OpenCV encoding against the NumPy channel-swap reference,
+  quality clamping/fallback without OpenCV for both source fast paths, camera
+  and screen encoded parity with the Pillow composition/encoding reference,
+  and RGB `_fit` pixel parity with `ImageOps.pad`.
 - Settings dialog pages are now built and loaded on first use instead of
   constructing all nine pages eagerly, cutting the time to open the dialog by
   about three quarters while keeping the complete section, binding and reset
