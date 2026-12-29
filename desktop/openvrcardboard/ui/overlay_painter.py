@@ -52,6 +52,23 @@ def _pen(color: tuple[int, int, int], width: float) -> QPen:
     return pen
 
 
+@lru_cache(maxsize=256)
+def _flat_pen(color: tuple[int, int, int], width: float) -> QPen:
+    """Pen with flat caps for the segment-wise thick polyline fast path.
+
+    Qt's anti-aliased generic polygon/polyline stroker takes an outline-path
+    code path for pens wider than one pixel, even for tiny four-point marker
+    quads.  Drawing the individual segments with a flat-capped pen uses the
+    fast span rasteriser; explicit join discs and square end extensions then
+    restore the rounded joins and square caps of the regular pen.
+    """
+    pen = QPen(_qcolor(color))
+    pen.setWidthF(max(1.0, float(width)))
+    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
 @lru_cache(maxsize=64)
 def _font(pixel_size: int, family: str) -> QFont:
     font = QFont(family)
@@ -187,18 +204,67 @@ def _paint_polyline(
 ) -> None:
     if len(op.points) < 2:
         return
-    pen = _pen(op.color, max(1.0, float(op.thickness) * scale))
+    width = max(1.0, float(op.thickness) * scale)
+    points = [map_point(point) for point in op.points]
+    if width <= 1.0:
+        # Up to one pixel wide, Qt's native polyline/polygon path already uses
+        # the fast span rasteriser and needs no join reconstruction.
+        pen = _pen(op.color, width)
+        if state.pen is not pen:
+            painter.setPen(pen)
+            state.pen = pen
+        if state.brush is not Qt.BrushStyle.NoBrush:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            state.brush = Qt.BrushStyle.NoBrush
+        polygon = QPolygonF(points)
+        if op.closed:
+            painter.drawPolygon(polygon)
+        else:
+            painter.drawPolyline(polygon)
+        return
+
+    # Qt's anti-aliased polygon stroker switches to a much slower outline-path
+    # rasteriser as soon as the pen is wider than one device pixel, even for
+    # tiny four-point marker quads.  Draw each segment as a fast flat-capped
+    # line, extend the two ends of open polylines by half a pen width to form
+    # square caps, and fill the vertices with discs to reproduce round joins.
+    pen = _flat_pen(op.color, width)
     if state.pen is not pen:
         painter.setPen(pen)
         state.pen = pen
     if state.brush is not Qt.BrushStyle.NoBrush:
         painter.setBrush(Qt.BrushStyle.NoBrush)
         state.brush = Qt.BrushStyle.NoBrush
-    polygon = QPolygonF([map_point(point) for point in op.points])
     if op.closed:
-        painter.drawPolygon(polygon)
+        for index, start in enumerate(points):
+            painter.drawLine(start, points[(index + 1) % len(points)])
+        join_points = points
     else:
-        painter.drawPolyline(polygon)
+        for start, end in zip(points, points[1:]):
+            painter.drawLine(start, end)
+        join_points = points[1:-1]
+        half_width = width * 0.5
+        for anchor, neighbor in ((points[0], points[1]), (points[-1], points[-2])):
+            dx = anchor.x() - neighbor.x()
+            dy = anchor.y() - neighbor.y()
+            length = math.hypot(dx, dy)
+            if length > 0.0:
+                extension = QPointF(
+                    anchor.x() + dx / length * half_width,
+                    anchor.y() + dy / length * half_width,
+                )
+                painter.drawLine(anchor, extension)
+    if not join_points:
+        return
+    painter.setPen(Qt.PenStyle.NoPen)
+    state.pen = Qt.PenStyle.NoPen
+    brush = _qcolor(op.color)
+    if state.brush is not brush:
+        painter.setBrush(brush)
+        state.brush = brush
+    radius = width * 0.5
+    for point in join_points:
+        painter.drawEllipse(point, radius, radius)
 
 
 def _paint_circle(

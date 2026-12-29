@@ -59,6 +59,20 @@ follows semantic versioning for the desktop package and the release tags.
   at 30 Hz. Rendered pixels remain byte-identical to GUI vector painting; the
   GUI path is preserved as the fallback when Qt, the scene, or the target
   rectangle does not match.
+- Thick polylines now avoid Qt's slow wide anti-aliased polygon stroker by
+  drawing flat-capped segments with round join discs and square end extensions;
+  strokes up to one pixel keep the native polyline path. A paired seven-run
+  median overlay repaint fell from 1.902 ms to 1.091 ms (~43% faster), the
+  preview worker bake fell from 1.982 ms to 1.173 ms, and GUI vector paint fell
+  from 2.462 ms to 1.636 ms, with join and cap geometry covered by regression
+  tests.
+- Preview display scaling now uses a single-pass `warpAffine` path for
+  reductions up to 2×, combining mirroring, linear resampling and BGRA
+  conversion with edge replication while matching the previous flip + resize +
+  BGRA output within 1 LSB. Larger reductions keep the stepped `INTER_AREA`
+  path for anti-aliasing. A seven-run median display-surface timing fell from
+  796 µs to 644 µs unmirrored (~19% faster) and from 894 µs to 713 µs mirrored
+  (~20% faster).
 
 ## [1.2.3] - 2026-12-28
 

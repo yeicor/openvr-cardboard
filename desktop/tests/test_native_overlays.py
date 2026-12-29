@@ -168,6 +168,51 @@ def test_native_scene_renderer_mirrors_geometry_and_fills_shapes(app):
     assert rect.red() > 180 and rect.blue() < 60 and rect.green() < 60
 
 
+def test_fast_thick_polyline_keeps_round_joins_and_square_caps(app):
+    blue = (255, 0, 0)
+    open_corner = OverlayScene(
+        width=100,
+        height=100,
+        ops=[
+            PolylineOp(
+                ((30.0, 30.0), (70.0, 30.0), (70.0, 70.0)),
+                blue,
+                4,
+                False,
+            )
+        ],
+    )
+    rendered = _render_scene(open_corner, 400, 400)
+    # The interior 90-degree vertex is at target (280, 120), pen width 16.
+    # A round join fills the diagonal corner outside both butt-ended strips.
+    assert _is_blue(rendered, 284, 116)
+    # It must not extend as far as a square cap on the outside diagonal.
+    assert not _is_blue(rendered, 291, 109)
+    # The open start at target (120, 120) has a square end extending 8 px
+    # backwards along the segment.
+    assert _is_blue(rendered, 115, 120)
+    assert not _is_blue(rendered, 107, 120)
+
+    closed = OverlayScene(
+        width=100,
+        height=100,
+        ops=[
+            PolylineOp(
+                ((20.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0)),
+                blue,
+                4,
+                True,
+            )
+        ],
+    )
+    rendered = _render_scene(closed, 400, 400)
+    for x, y in ((200, 80), (320, 200), (200, 320), (80, 200)):
+        assert _is_blue(rendered, x, y)
+    # The closed corner at target (320, 80) still fills the rounded join.
+    assert _is_blue(rendered, 324, 76)
+    assert not _is_blue(rendered, 331, 69)
+
+
 def test_native_text_stays_upright_when_preview_is_mirrored(app):
     width = 240
     text = "DRIVER HMD +35ms"

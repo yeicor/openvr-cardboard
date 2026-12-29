@@ -105,6 +105,70 @@ def _downscale_preview(cv2, image, target_width: int, target_height: int):
     )
 
 
+def _scale_preview_surface_bgra(
+    cv2,
+    image,
+    target_width: int,
+    target_height: int,
+    *,
+    mirrored: bool,
+) -> Optional[np.ndarray]:
+    """Scale (and optionally mirror) directly into a BGRA preview surface.
+
+    For reductions up to 2x, OpenCV's 4-channel ``warpAffine`` combines the
+    optional horizontal flip, the linear resample and BGRA conversion in one
+    pass with edge replication, avoiding a full-resolution flipped copy and a
+    separate 3-channel resize.  The pixel centres match ``cv2.flip`` followed
+    by ``cv2.resize(..., INTER_LINEAR)`` to within one LSB.  Larger reductions
+    return ``None`` so the caller keeps the stepped ``INTER_AREA`` downscale
+    in :func:`_downscale_preview` and its anti-aliasing quality.
+    """
+    try:
+        height, width = image.shape[:2]
+    except Exception:
+        return None
+    try:
+        width = int(width)
+        height = int(height)
+        target_width = int(target_width)
+        target_height = int(target_height)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if width <= 0 or height <= 0 or target_width <= 0 or target_height <= 0:
+        return None
+    if width >= target_width * 2:
+        return None
+    surface = _preview_surface_bgra(cv2, image)
+    if surface is None:
+        return None
+    sx = float(target_width) / float(width)
+    sy = float(target_height) / float(height)
+    if mirrored:
+        matrix_values = (
+            (-sx, 0.0, (width - 0.5) * sx - 0.5),
+            (0.0, sy, 0.5 * sy - 0.5),
+        )
+    else:
+        matrix_values = (
+            (sx, 0.0, 0.5 * sx - 0.5),
+            (0.0, sy, 0.5 * sy - 0.5),
+        )
+    matrix = np.asarray(matrix_values, dtype=np.float32)
+    try:
+        result = cv2.warpAffine(
+            surface,
+            matrix,
+            (target_width, target_height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    except Exception:
+        return None
+    if result is None or result.shape[:2] != (target_height, target_width):
+        return None
+    return result
+
+
 def _preview_surface_bgra(cv2, image):
     """Return a 32-bit BGRA preview surface for QImage's native format.
 
@@ -1210,13 +1274,24 @@ class TrackingWorker:
             try:
                 if target_width > 0 and target_height > 0:
                     # ``preview_image`` already has the requested mirroring.
-                    scaled = _downscale_preview(
+                    # Single-pass reductions can convert and resample the
+                    # original frame directly with warpAffine; larger
+                    # reductions keep the stepped INTER_AREA path.
+                    display_image = _scale_preview_surface_bgra(
                         real_cv2,
-                        preview_image,
+                        job.image,
                         target_width,
                         target_height,
+                        mirrored=mirror,
                     )
-                    display_image = _preview_surface_bgra(real_cv2, scaled)
+                    if display_image is None:
+                        scaled = _downscale_preview(
+                            real_cv2,
+                            preview_image,
+                            target_width,
+                            target_height,
+                        )
+                        display_image = _preview_surface_bgra(real_cv2, scaled)
                 else:
                     display_image = _preview_surface_bgra(real_cv2, preview_image)
             except Exception:

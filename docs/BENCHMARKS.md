@@ -896,6 +896,51 @@ thread. The new metrics are `preview_gui_vector_us`, `preview_gui_baked_us` and
 `preview_bake_us`; `preview_gui_us` remains the no-overlay baseline, and the
 deterministic hidden-page, timer, lock and exact-blit checks are unchanged.
 
+A further vector-raster pass removes Qt's slow wide-pen polygon stroker from the
+overlay hot path. For strokes wider than one device pixel, the overlay painter
+draws each polyline segment with a flat-capped pen, adds round join discs at
+vertices, and extends the ends of open polylines by half a pen width for square
+caps. Strokes up to one pixel keep the native polygon/polyline path. Geometry
+tests verify that rounded joins stay inside the expected diagonal and that open
+square caps extend by the right amount; a visual comparison against the
+previous Qt-wide polygon stroke showed equivalent 5×-zoomed output (10,427
+differing edge pixels across the representative scene, mean difference 1.48 on
+painted pixels). Seven paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Overlay repaint, representative 57-op scene at 1120×630 (median) | 1.902 ms | **1.091 ms** |
+| Preview worker vector bake into BGRA surface (median) | 1.982 ms | **1.173 ms** |
+| GUI preview vector paint with overlays (median) | 2.462 ms | **1.636 ms** |
+| Pre-baked GUI blit path, no vector repaint (median, context) | 0.429 ms | 0.428 ms |
+
+Thick polylines were the dominant cost in the representative scene (18 of 57
+ops); segment-wise flat-capped lines use Qt's fast span rasteriser. The
+pre-baked blit path is unchanged because it skips vector painting entirely.
+
+Preview display scaling also moved to a single-pass path for reductions up to
+2×. Instead of flipping/copying to the preview image, resizing 3-channel BGR,
+and converting to BGRA, `_scale_preview_surface_bgra()` converts the original
+frame once and uses OpenCV's 4-channel `warpAffine` with a pixel-centre-matched
+affine matrix and edge replication to combine optional mirroring, linear
+resampling and BGRA conversion. Larger reductions still take the stepped
+`INTER_AREA` downscale so anti-aliasing quality is retained. Parity tests
+confirm the warped output matches the legacy flip + resize + BGRA path within
+1 LSB with alpha 255 for mirrored and unmirrored reductions. Seven paired runs
+using `scripts/benchmark_ui.py` gave:
+
+| Metric (display surface only) | Legacy path (median) | Single-pass warp (median) |
+| --- | ---: | ---: |
+| Unmirrored resize + BGRA | 796 µs | **644 µs** |
+| Mirrored flip + resize + BGRA | 894 µs | **713 µs** |
+
+The paired runs include the full-frame preview copy/flip that the pipeline
+still publishes, so the surface scaling itself improved by about 19–20% in the
+end-to-end preview path; isolated microbenchmarks of the surface step alone
+showed a 12–23% reduction. The new metrics are
+`preview_surface_legacy_us`, `preview_surface_warp_us`,
+`preview_surface_mirrored_legacy_us` and `preview_surface_mirrored_warp_us`.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

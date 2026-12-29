@@ -21,11 +21,13 @@ from openvrcardboard.overlay import LineOp, TextOp
 from openvrcardboard.pipeline import (
     FusionWorker,
     TrackingWorker,
+    _downscale_preview,
     _InferenceWorker,
     _preview_display_size,
     _preview_surface_bgra,
     _PreviewJob,
     _resize_for_inference,
+    _scale_preview_surface_bgra,
     gpu_artifact_rates,
 )
 from openvrcardboard.pose_tracking import body_joint_names
@@ -622,6 +624,87 @@ def test_preview_surface_bgra_converts_masks_and_preserves_existing_surfaces():
     contiguous = _preview_surface_bgra(cv2, view)
     assert contiguous.flags.c_contiguous
     assert contiguous.shape == (2, 2, 4)
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_single_pass_warp_surface_matches_flip_resize_bgra(mirrored):
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(31)
+    source = rng.integers(0, 256, (90, 160, 3), dtype=np.uint8)
+    target = (133, 75)
+    legacy_source = cv2.flip(source, 1) if mirrored else source.copy()
+    legacy = _preview_surface_bgra(
+        cv2,
+        _downscale_preview(cv2, legacy_source, *target),
+    )
+    fast = _scale_preview_surface_bgra(
+        cv2,
+        source,
+        *target,
+        mirrored=mirrored,
+    )
+    assert fast is not None
+    assert legacy is not None
+    assert fast.shape == (target[1], target[0], 4)
+    assert fast.dtype == np.uint8
+    assert np.all(fast[..., 3] == 255)
+    difference = np.abs(fast.astype(np.int16) - legacy.astype(np.int16))
+    assert int(difference.max()) <= 1
+
+
+def test_single_pass_warp_surface_skips_large_reductions():
+    cv2 = pytest.importorskip("cv2")
+    source = np.zeros((90, 160, 3), dtype=np.uint8)
+    # Width 160 is exactly twice the 80 px target; keep the stepped
+    # INTER_AREA path for anti-aliasing.
+    assert _scale_preview_surface_bgra(
+        cv2,
+        source,
+        80,
+        45,
+        mirrored=True,
+    ) is None
+
+
+def test_tracking_preview_uses_single_pass_mirrored_surface():
+    image = np.zeros((90, 160, 3), dtype=np.uint8)
+    image[:, :80] = (10, 20, 30)
+    image[:, 80:] = (200, 150, 100)
+    frame_model = CameraModel.estimate(160, 90, 60.0)
+    config = AppConfig()
+    config.camera.mirror_preview = True
+    config.ui.preview_width = 1280
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    state = SharedState()
+    state.set_preview_target(100, 56)
+    worker = TrackingWorker(
+        state,
+        config,
+        frame_model,
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=object(),
+    )
+    job = _PreviewJob(
+        image=image,
+        timestamp=1.0,
+        model=frame_model,
+        detections={},
+        hands={},
+        body=None,
+    )
+    worker._render_preview(job)
+    preview, display, _, _, sequence = state.preview_bundle()
+    assert sequence == 1
+    assert preview is not None
+    assert np.array_equal(preview, image[:, ::-1])
+    assert display is not None
+    assert display.shape == (56, 100, 4)
+    assert np.all(display[..., 3] == 255)
+    assert display[10, 10].tolist() == [200, 150, 100, 255]
+    assert display[10, 90].tolist() == [10, 20, 30, 255]
 
 
 def test_tracking_preview_skips_rendering_while_hidden():

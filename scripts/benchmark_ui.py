@@ -43,7 +43,10 @@ from openvrcardboard.overlay import (  # noqa: E402
 from openvrcardboard.pipeline import (  # noqa: E402
     TrackingWorker,
     _bake_preview_overlays,
+    _downscale_preview,
+    _preview_surface_bgra,
     _PreviewJob,
+    _scale_preview_surface_bgra,
 )
 from openvrcardboard.runtime import Runtime  # noqa: E402
 from openvrcardboard.setup_guide import SetupReport  # noqa: E402
@@ -227,6 +230,61 @@ def _measure_preview_bake_us(
     return (time.perf_counter() - started) / max(1, iterations) * 1e6
 
 
+def _measure_preview_surface_us(
+    source,
+    target_width: int,
+    target_height: int,
+    *,
+    mirrored: bool,
+    iterations: int,
+) -> tuple[float | None, float | None]:
+    """Compare legacy resize+BGRA with the single-pass warp surface path."""
+    try:
+        import cv2
+    except ImportError:
+        return None, None
+
+    def legacy():
+        if mirrored:
+            frame = cv2.flip(source, 1)
+        else:
+            frame = source.copy()
+        scaled = _downscale_preview(cv2, frame, target_width, target_height)
+        return _preview_surface_bgra(cv2, scaled)
+
+    def warp():
+        # The pipeline still publishes the full-resolution preview image, so
+        # both paths pay the same copy/flip; the comparison isolates the
+        # scaled BGRA display surface.
+        if mirrored:
+            cv2.flip(source, 1)
+        else:
+            source.copy()
+        return _scale_preview_surface_bgra(
+            cv2,
+            source,
+            target_width,
+            target_height,
+            mirrored=mirrored,
+        )
+
+    if warp() is None:
+        return None, None
+    for _ in range(5):
+        legacy()
+        warp()
+    count = max(1, iterations)
+    started = time.perf_counter()
+    for _ in range(count):
+        legacy()
+    legacy_us = (time.perf_counter() - started) / count * 1e6
+    started = time.perf_counter()
+    for _ in range(count):
+        warp()
+    warp_us = (time.perf_counter() - started) / count * 1e6
+    return legacy_us, warp_us
+
+
 def measure(iterations: int, timer_seconds: float) -> dict:
     app = QApplication.instance() or QApplication([])
     theme.apply_theme(app, True)
@@ -339,6 +397,32 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 if display is not None and display.ndim == 3
                 else (1 if display is not None else 0)
             )
+            preview_surface_legacy_us = None
+            preview_surface_warp_us = None
+            preview_surface_mirrored_legacy_us = None
+            preview_surface_mirrored_warp_us = None
+            if surface_width > 0 and surface_height > 0:
+                scale_iterations = min(max(1, iterations), 200)
+                (
+                    preview_surface_legacy_us,
+                    preview_surface_warp_us,
+                ) = _measure_preview_surface_us(
+                    preview_image,
+                    surface_width,
+                    surface_height,
+                    mirrored=False,
+                    iterations=scale_iterations,
+                )
+                (
+                    preview_surface_mirrored_legacy_us,
+                    preview_surface_mirrored_warp_us,
+                ) = _measure_preview_surface_us(
+                    preview_image,
+                    surface_width,
+                    surface_height,
+                    mirrored=True,
+                    iterations=scale_iterations,
+                )
 
             real_lock = runtime.state._lock
             counter = _CountingLock(real_lock)
@@ -495,6 +579,26 @@ def measure(iterations: int, timer_seconds: float) -> dict:
                 "preview_bake_us": (
                     round(preview_bake_us, 2)
                     if preview_bake_us is not None
+                    else None
+                ),
+                "preview_surface_legacy_us": (
+                    round(preview_surface_legacy_us, 2)
+                    if preview_surface_legacy_us is not None
+                    else None
+                ),
+                "preview_surface_warp_us": (
+                    round(preview_surface_warp_us, 2)
+                    if preview_surface_warp_us is not None
+                    else None
+                ),
+                "preview_surface_mirrored_legacy_us": (
+                    round(preview_surface_mirrored_legacy_us, 2)
+                    if preview_surface_mirrored_legacy_us is not None
+                    else None
+                ),
+                "preview_surface_mirrored_warp_us": (
+                    round(preview_surface_mirrored_warp_us, 2)
+                    if preview_surface_mirrored_warp_us is not None
                     else None
                 ),
             }
