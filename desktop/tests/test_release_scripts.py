@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -98,6 +99,10 @@ def test_prepare_release_reports_missing_linux_demo(tmp_path):
         prepare_release.collect(assets, None, tmp_path / "out", "1.2.3")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="package_demo_linux.sh runs under a POSIX bash/tar environment",
+)
 def test_package_demo_linux_script_creates_standalone_bundle(tmp_path):
     prefix = tmp_path / "openxr"
     (prefix / "bin").mkdir(parents=True)
