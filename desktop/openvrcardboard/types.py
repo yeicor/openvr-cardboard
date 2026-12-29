@@ -39,24 +39,44 @@ class Pose:
 
     def copy(self) -> "Pose":
         position = self.position
+        rotation = self.rotation
+        velocity = self.velocity
+        angular_velocity = self.angular_velocity
+        if (
+            type(position) is np.ndarray
+            and position.dtype == _FLOAT64_DTYPE
+            and type(rotation) is np.ndarray
+            and rotation.dtype == _FLOAT64_DTYPE
+            and type(velocity) is np.ndarray
+            and velocity.dtype == _FLOAT64_DTYPE
+            and type(angular_velocity) is np.ndarray
+            and angular_velocity.dtype == _FLOAT64_DTYPE
+        ):
+            return Pose(
+                position.copy(order="K"),
+                rotation.copy(order="K"),
+                velocity.copy(order="K"),
+                angular_velocity.copy(order="K"),
+                float(self.timestamp),
+                bool(self.valid),
+                bool(self.orientation_only),
+                self.source,
+            )
         position = (
             position.copy(order="K")
             if type(position) is np.ndarray and position.dtype == _FLOAT64_DTYPE
             else np.array(position, dtype=np.float64, copy=True)
         )
-        rotation = self.rotation
         rotation = (
             rotation.copy(order="K")
             if type(rotation) is np.ndarray and rotation.dtype == _FLOAT64_DTYPE
             else np.array(rotation, dtype=np.float64, copy=True)
         )
-        velocity = self.velocity
         velocity = (
             velocity.copy(order="K")
             if type(velocity) is np.ndarray and velocity.dtype == _FLOAT64_DTYPE
             else np.array(velocity, dtype=np.float64, copy=True)
         )
-        angular_velocity = self.angular_velocity
         angular_velocity = (
             angular_velocity.copy(order="K")
             if type(angular_velocity) is np.ndarray

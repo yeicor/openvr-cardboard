@@ -1,3 +1,4 @@
+import copy
 import math
 import time
 
@@ -7,6 +8,7 @@ import pytest
 from openvrcardboard.config import TrackingConfig
 from openvrcardboard.filters import _finite_vector
 from openvrcardboard.fusion import (
+    _SCREEN_CONJUGATE_BY_INDEX,
     PREVIEW_STALE_AFTER_S,
     AdaptiveQuaternionFilter,
     ComposedFrame,
@@ -15,8 +17,13 @@ from openvrcardboard.fusion import (
     PhonePoseEstimator,
     PoseComposer,
     PoseSmoother,
+    _clock,
     _finite_quaternion,
     _finite_quaternion_components,
+    _hold_pose,
+    _invalid_copy,
+    _normalized_conjugate_components,
+    _phone_screen_quaternion_array,
     _phone_screen_quaternion_components,
     _quat_multiply_components,
     _quat_normalize_components,
@@ -24,6 +31,7 @@ from openvrcardboard.fusion import (
     _quat_yaw_only_components,
     _relative_rotvec_components,
     _screen_body_omega,
+    _screen_body_omega_prepared,
     _screen_rotation_components,
     android_quaternion_to_play,
     apply_local_offset,
@@ -2137,3 +2145,176 @@ def test_pose_smoother_preserves_pose_copy_validation_errors():
     bad_timestamp.timestamp = None
     with pytest.raises(TypeError):
         smoother.update(bad_timestamp, 2.0)
+
+
+def test_phone_screen_quaternion_array_matches_reference_and_fallbacks():
+    rng = np.random.default_rng(1234)
+    base = rng.normal(size=12)
+    inputs = [
+        np.array([0.1, 0.2, 0.3, 0.9], dtype=np.float64),
+        base[::2][:4],
+        np.asarray([0.1, 0.2, 0.3, 0.9], dtype=np.float32),
+        np.array([0.4, -0.2, 0.8, 1.2, 9.0, 8.0])[::2],
+        [0.4, -0.2, 0.8, 1.2],
+        (0.4, -0.2, 0.8, 1.2, 8.0),
+        np.zeros(4, dtype=np.float64),
+        np.array([float("nan"), 0.0, 0.0, 1.0]),
+        np.array([float("inf"), 0.0, 0.0, 1.0]),
+        np.array([1e-300, 0.0, 0.0, 0.0]),
+        "bad",
+        None,
+        np.zeros(3, dtype=np.float64),
+    ]
+    for rotation in (0, 1, 2, 3, -1, 4, 1.9, "bad", None):
+        screen = _screen_rotation_components(rotation)
+        index = int(rotation) & 3 if isinstance(rotation, (int, float)) else 0
+        conjugate = _normalized_conjugate_components(screen)
+        assert conjugate == _SCREEN_CONJUGATE_BY_INDEX[index]
+        for value in inputs:
+            components = _finite_quaternion_components(value)
+            expected = (
+                None
+                if components is None
+                else _phone_screen_quaternion_components(components, screen)
+            )
+            actual = _phone_screen_quaternion_array(value, screen)
+            if expected is None:
+                assert actual is None
+            else:
+                assert actual is not None
+                assert actual.dtype == np.float64
+                assert actual.shape == (4,)
+                assert actual.tobytes() == np.array(
+                    expected, dtype=np.float64
+                ).tobytes()
+                gyro = np.array([0.3, -0.5, 0.7], dtype=np.float64)
+                assert _screen_body_omega_prepared(
+                    conjugate, gyro
+                ).tobytes() == _screen_body_omega(screen, gyro).tobytes()
+
+
+def _reference_phone_pose(estimator, now):
+    base = estimator._base_rotation
+    if estimator._last_pose is None or base is None:
+        return None
+    now = _clock(now)
+    age = max(0.0, now - estimator._base_timestamp)
+    stale = age > estimator.valid_age_s
+    if stale:
+        rotation = base.copy()
+        estimator._body_angular_velocity = np.zeros(3, dtype=np.float64)
+    else:
+        horizon = min(age, estimator.max_prediction_s)
+        rotation = estimator._predict(
+            base, estimator._body_angular_velocity, horizon
+        )
+    valid = age <= estimator.timeout_s and not stale
+    pose = estimator._build_pose(rotation, now, valid=valid)
+    if stale:
+        pose.angular_velocity = np.zeros(3, dtype=np.float64)
+    estimator._last_pose = pose
+    return pose
+
+
+def _assert_pose_bit_exact(actual, expected):
+    assert actual.position.tobytes() == expected.position.tobytes()
+    assert actual.rotation.tobytes() == expected.rotation.tobytes()
+    assert actual.velocity.tobytes() == expected.velocity.tobytes()
+    assert actual.angular_velocity.tobytes() == expected.angular_velocity.tobytes()
+    assert actual.timestamp == expected.timestamp
+    assert actual.valid == expected.valid
+    assert actual.orientation_only == expected.orientation_only
+    assert actual.source == expected.source
+
+
+def test_phone_estimator_pose_fast_path_matches_reference_paths():
+    rng = np.random.default_rng(4321)
+    estimator = PhonePoseEstimator()
+    estimator.update(
+        phone_sample(
+            [0.2, -0.1, 0.3, 0.9],
+            gyroscope=(0.4, -0.3, 0.2),
+            screen_rotation=1,
+        ),
+        now=10.0,
+    )
+    stamp = 10.0
+    horizons = (0.0, 0.001, 0.004, 0.02, 0.06, 0.25, 1.5)
+    for step in range(120):
+        now = stamp + horizons[step % len(horizons)]
+        reference_state = copy.copy(estimator)
+        expected = _reference_phone_pose(reference_state, now)
+        actual = estimator.pose(now)
+        assert actual is not None and expected is not None
+        _assert_pose_bit_exact(actual, expected)
+        assert estimator._body_angular_velocity.tobytes() == (
+            reference_state._body_angular_velocity.tobytes()
+        )
+        if step % 3 == 0:
+            quaternion = rng.normal(size=4)
+            quaternion /= np.linalg.norm(quaternion)
+            gyro = rng.normal(size=3) * (0.0 if step % 9 == 0 else 1.5)
+            stamp = max(now, stamp) + 0.004
+            estimator.update(
+                phone_sample(
+                    quaternion,
+                    gyroscope=gyro,
+                    screen_rotation=step % 4,
+                ),
+                now=stamp,
+            )
+
+    # Stale first call must zero the gyro and still match the reference.
+    stale = PhonePoseEstimator()
+    stale.update(phone_sample([0.1, 0.2, 0.3, 0.9], (0.4, 0.5, 0.6)), now=1.0)
+    reference_state = copy.copy(stale)
+    expected = _reference_phone_pose(reference_state, 5.0)
+    actual = stale.pose(5.0)
+    assert actual is not None and expected is not None
+    _assert_pose_bit_exact(actual, expected)
+    assert not actual.valid
+    assert not np.any(stale._body_angular_velocity)
+
+    # Non-float64 arrays take the historical fallback path.
+    fallback = PhonePoseEstimator()
+    fallback.update(phone_sample([0.1, 0.2, 0.3, 0.9], (0.4, 0.5, 0.6)), now=1.0)
+    fallback._base_rotation = np.array([0.1, 0.2, 0.3, 0.9], dtype=np.float32)
+    fallback._body_angular_velocity = np.array(
+        [0.4, 0.5, 0.6], dtype=np.float32
+    )
+    reference_state = copy.copy(fallback)
+    expected = _reference_phone_pose(reference_state, 1.01)
+    actual = fallback.pose(1.01)
+    assert actual is not None and expected is not None
+    _assert_pose_bit_exact(actual, expected)
+
+
+def test_hold_pose_and_invalid_copy_isolate_last_known_arrays():
+    pose = Pose(
+        position=np.array([0.1, 1.5, -0.2], dtype=np.float64),
+        rotation=np.array([0.0, 0.1, 0.0, 0.99], dtype=np.float64),
+        velocity=np.array([0.3, 0.0, 0.0], dtype=np.float64),
+        angular_velocity=np.array([0.0, 0.4, 0.0], dtype=np.float64),
+        timestamp=4.0,
+        valid=True,
+        source="markers",
+    )
+    held = _hold_pose(pose)
+    assert held is not pose
+    assert held.position is not pose.position
+    assert held.rotation is not pose.rotation
+    assert not np.shares_memory(held.position, pose.position)
+    assert not np.shares_memory(held.rotation, pose.rotation)
+    assert held.position.tobytes() == pose.position.tobytes()
+    assert held.rotation.tobytes() == pose.rotation.tobytes()
+    invalid = _invalid_copy(held)
+    assert not invalid.valid
+    assert invalid.source == "markers"
+    assert not np.any(invalid.velocity)
+    assert not np.any(invalid.angular_velocity)
+    assert not np.shares_memory(invalid.position, held.position)
+    assert not np.shares_memory(invalid.rotation, held.rotation)
+    invalid.position[0] = 99.0
+    invalid.rotation[3] = -1.0
+    assert held.position[0] == pytest.approx(0.1)
+    assert held.rotation[3] == pytest.approx(0.99)

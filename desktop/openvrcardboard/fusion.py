@@ -48,6 +48,16 @@ from .mathutil import (
 from .protocol import ControllerInput, DeviceId
 from .types import PhoneSample, Pose, TrackingSnapshot
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+_SQRT = math.sqrt
+_ISFINITE = math.isfinite
+_ATAN2 = math.atan2
+_SIN = math.sin
+_COS = math.cos
+_EXP = math.exp
+_ACOS = math.acos
+_ZERO3 = np.zeros(3, dtype=np.float64)
+
 # Android world frame (X east, Y north, Z up) -> OpenVR play frame
 # (X right/east, Y up, Z south/backward).
 ANDROID_TO_OPENVR = from_axis_angle((1.0, 0.0, 0.0), -math.pi / 2.0)
@@ -65,14 +75,14 @@ SCREEN_ROTATIONS = {
 def _clock(value) -> float:
     """Return a finite clock value, replacing invalid input with monotonic time."""
     if type(value) is float:
-        return value if math.isfinite(value) else time.monotonic()
+        return value if _ISFINITE(value) else time.monotonic()
     if value is None:
         return time.monotonic()
     try:
         stamp = float(value)
     except (TypeError, ValueError, OverflowError):
         return time.monotonic()
-    return stamp if math.isfinite(stamp) else time.monotonic()
+    return stamp if _ISFINITE(stamp) else time.monotonic()
 
 
 def _finite_quaternion(value) -> Optional[np.ndarray]:
@@ -86,14 +96,14 @@ def _finite_quaternion(value) -> Optional[np.ndarray]:
     if components is None:
         return None
     x, y, z, w = components
-    return np.array([x, y, z, w], dtype=np.float64)
+    return np.array((x, y, z, w), dtype=_FLOAT64_DTYPE)
 
 
 def _finite_quaternion_components(value):
     """Return normalized ``(x, y, z, w)`` floats, or ``None`` if invalid."""
     if (
-        isinstance(value, np.ndarray)
-        and value.dtype == np.float64
+        type(value) is np.ndarray
+        and value.dtype is _FLOAT64_DTYPE
         and value.ndim == 1
         and value.shape[0] == 4
     ):
@@ -108,27 +118,31 @@ def _finite_quaternion_components(value):
             return None
         raw = raw[:4]
         x, y, z, w = raw.tolist()
-    if not (
-        math.isfinite(x)
-        and math.isfinite(y)
-        and math.isfinite(z)
-        and math.isfinite(w)
-    ):
+    # A single sum is non-finite whenever any component is NaN or infinite.
+    # Finite components whose sum overflows (magnitudes near the float64
+    # limit) also produce a non-finite squared norm below, so the result is
+    # identical to checking each component separately.
+    if not _ISFINITE(x + y + z + w):
         return None
     # Match the original ``np.linalg.norm(raw); raw / length`` path bit for
     # bit on every platform.  BLAS/SIMD reduction order can differ from a
     # scalar sum by an ulp on some targets (notably Windows), so keep the
     # NumPy dot reduction while the divisions and finite checks stay scalar.
-    flat = raw.ravel(order="K")
-    length = math.sqrt(float(flat.dot(flat)))
-    if not math.isfinite(length) or length < 1e-12:
+    # Contiguous 1-D arrays dot directly (same buffer and reduction order as
+    # ravel(order="K")), avoiding a temporary view on the hot path.
+    if raw.flags.c_contiguous:
+        length = _SQRT(float(raw.dot(raw)))
+    else:
+        flat = raw.ravel(order="K")
+        length = _SQRT(float(flat.dot(flat)))
+    if not _ISFINITE(length) or length < 1e-12:
         return None
     return (x / length, y / length, z / length, w / length)
 
 
 def _quat_normalize_components(x: float, y: float, z: float, w: float):
-    length = math.sqrt(x * x + y * y + z * z + w * w)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(x * x + y * y + z * z + w * w)
+    if not _ISFINITE(length) or length < 1e-12:
         return 0.0, 0.0, 0.0, 1.0
     inv = 1.0 / length
     return (x * inv, y * inv, z * inv, w * inv)
@@ -174,8 +188,8 @@ def _relative_rotvec_components(
     qy = aw * by - ax * bz + ay * bw + az * bx
     qz = aw * bz + ax * by - ay * bx + az * bw
     qw = aw * bw - ax * bx - ay * by - az * bz
-    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not _ISFINITE(length) or length < 1e-12:
         return 0.0, 0.0, 0.0
     inv = 1.0 / length
     qx *= inv
@@ -185,8 +199,8 @@ def _relative_rotvec_components(
     if qw < 0.0:
         qx, qy, qz, qw = -qx, -qy, -qz, -qw
     w = max(-1.0, min(1.0, qw))
-    angle = 2.0 * math.acos(w)
-    s = math.sqrt(max(0.0, 1.0 - w * w))
+    angle = 2.0 * _ACOS(w)
+    s = _SQRT(max(0.0, 1.0 - w * w))
     if s < 1e-8:
         return 0.0, 0.0, 0.0
     scale = angle / s
@@ -199,8 +213,8 @@ def _quat_slerp_components(
     t: float,
 ):
     ax, ay, az, aw = a
-    length = math.sqrt(ax * ax + ay * ay + az * az + aw * aw)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(ax * ax + ay * ay + az * az + aw * aw)
+    if not _ISFINITE(length) or length < 1e-12:
         ax = ay = az = 0.0
         aw = 1.0
     else:
@@ -210,8 +224,8 @@ def _quat_slerp_components(
         az = az * inv
         aw = aw * inv
     bx, by, bz, bw = b
-    length = math.sqrt(bx * bx + by * by + bz * bz + bw * bw)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(bx * bx + by * by + bz * bz + bw * bw)
+    if not _ISFINITE(length) or length < 1e-12:
         bx = by = bz = 0.0
         bw = 1.0
     else:
@@ -242,8 +256,8 @@ def _quat_slerp_components(
         # platform regardless of its reduction order or FMA contraction.
         dot = float(
             np.dot(
-                np.array((ax, ay, az, aw), dtype=np.float64),
-                np.array((bx, by, bz, bw), dtype=np.float64),
+                np.array((ax, ay, az, aw), dtype=_FLOAT64_DTYPE),
+                np.array((bx, by, bz, bw), dtype=_FLOAT64_DTYPE),
             )
         )
         if dot < 0.0:
@@ -255,25 +269,25 @@ def _quat_slerp_components(
             oz = az + t * (bz - az)
             ow = aw + t * (bw - aw)
         else:
-            theta_0 = math.acos(max(-1.0, min(1.0, dot)))
-            sin_theta_0 = math.sin(theta_0)
+            theta_0 = _ACOS(max(-1.0, min(1.0, dot)))
+            sin_theta_0 = _SIN(theta_0)
             theta = theta_0 * t
-            s0 = math.sin(theta_0 - theta) / sin_theta_0
-            s1 = math.sin(theta) / sin_theta_0
+            s0 = _SIN(theta_0 - theta) / sin_theta_0
+            s1 = _SIN(theta) / sin_theta_0
             ox = s0 * ax + s1 * bx
             oy = s0 * ay + s1 * by
             oz = s0 * az + s1 * bz
             ow = s0 * aw + s1 * bw
-    length = math.sqrt(ox * ox + oy * oy + oz * oz + ow * ow)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(ox * ox + oy * oy + oz * oz + ow * ow)
+    if not _ISFINITE(length) or length < 1e-12:
         return 0.0, 0.0, 0.0, 1.0
     inv = 1.0 / length
     return ox * inv, oy * inv, oz * inv, ow * inv
 
 
 def _quat_yaw_only_components(x: float, y: float, z: float, w: float):
-    length = math.sqrt(x * x + y * y + z * z + w * w)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(x * x + y * y + z * z + w * w)
+    if not _ISFINITE(length) or length < 1e-12:
         x = y = z = 0.0
         w = 1.0
     else:
@@ -282,13 +296,13 @@ def _quat_yaw_only_components(x: float, y: float, z: float, w: float):
         y = y * inv
         z = z * inv
         w = w * inv
-    yaw = math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
+    yaw = _ATAN2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + x * x))
     half = yaw * 0.5
-    s = math.sin(half)
+    s = _SIN(half)
     # Match ``from_axis_angle((0, 1, 0), yaw)`` exactly, including the sign
     # of zero in the x/z components when sine is negative.
     zero = 0.0 * s
-    return zero, s, zero, math.cos(half)
+    return zero, s, zero, _COS(half)
 
 
 class PoseSmoother:
@@ -341,7 +355,7 @@ class PoseSmoother:
             stamp = float(timestamp)
         except (TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(stamp):
+        if not _ISFINITE(stamp):
             return None
         horizon = stamp - self._last_time
         if horizon <= 1e-4:
@@ -392,7 +406,7 @@ class PoseSmoother:
         raw_position = pose.position
         if (
             type(raw_position) is np.ndarray
-            and raw_position.dtype == np.float64
+            and raw_position.dtype is _FLOAT64_DTYPE
             and raw_position.ndim == 1
             and raw_position.shape == (3,)
         ):
@@ -401,7 +415,7 @@ class PoseSmoother:
             pz = float(raw_position[2])
             position = (
                 raw_position
-                if math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)
+                if _ISFINITE(px) and _ISFINITE(py) and _ISFINITE(pz)
                 else None
             )
         else:
@@ -520,24 +534,51 @@ def android_quaternion_to_play(quaternion) -> np.ndarray:
 
 
 _ANDROID_TO_OPENVR_COMPONENTS = tuple(float(v) for v in ANDROID_TO_OPENVR)
-_SCREEN_ROTATION_COMPONENTS = {
-    index: tuple(
-        float(v)
-        for v in from_axis_angle((0.0, 0.0, 1.0), angle)
+_SCREEN_ROTATION_COMPONENTS: dict[
+    int, tuple[float, float, float, float]
+] = {
+    index: cast(
+        tuple[float, float, float, float],
+        tuple(float(v) for v in from_axis_angle((0.0, 0.0, 1.0), angle)),
     )
     for index, angle in SCREEN_ROTATIONS.items()
 }
 
 
-def _screen_rotation_components(rotation: int) -> tuple[float, float, float, float]:
+def _screen_rotation_index(rotation) -> int:
+    if type(rotation) is int:
+        return rotation & 0x03
     try:
-        index = int(rotation) & 0x03
+        return int(rotation) & 0x03
     except (TypeError, ValueError, OverflowError):
-        index = 0
+        return 0
+
+
+def _screen_rotation_components(rotation: int) -> tuple[float, float, float, float]:
     return cast(
         tuple[float, float, float, float],
-        _SCREEN_ROTATION_COMPONENTS[index],
+        _SCREEN_ROTATION_COMPONENTS[_screen_rotation_index(rotation)],
     )
+
+
+def _normalized_conjugate_components(
+    screen: tuple[float, float, float, float],
+):
+    rx = -screen[0]
+    ry = -screen[1]
+    rz = -screen[2]
+    rw = screen[3]
+    length = _SQRT(rx * rx + ry * ry + rz * rz + rw * rw)
+    if not _ISFINITE(length) or length < 1e-12:
+        return 0.0, 0.0, 0.0, 1.0
+    inv = 1.0 / length
+    return rx * inv, ry * inv, rz * inv, rw * inv
+
+
+_SCREEN_CONJUGATE_BY_INDEX = {
+    index: _normalized_conjugate_components(components)
+    for index, components in _SCREEN_ROTATION_COMPONENTS.items()
+}
 
 
 def _phone_screen_quaternion_components(
@@ -553,8 +594,8 @@ def _phone_screen_quaternion_components(
     without allocating the three temporary quaternion arrays.
     """
     qx, qy, qz, qw = quaternion
-    length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not _ISFINITE(length) or length < 1e-12:
         nx = ny = nz = 0.0
         nw = 1.0
     else:
@@ -570,8 +611,8 @@ def _phone_screen_quaternion_components(
     mz = aw * nz + ax * ny - ay * nx + az * nw
     mw = aw * nw - ax * nx - ay * ny - az * nz
 
-    length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+    if not _ISFINITE(length) or length < 1e-12:
         px = py = pz = 0.0
         pw = 1.0
     else:
@@ -590,38 +631,114 @@ def _phone_screen_quaternion_components(
     )
 
 
+def _phone_screen_quaternion_array(value, screen):
+    """Normalize an input quaternion and convert it to a screen quaternion.
+
+    Fusing the finite-quaternion validation and screen conversion avoids the
+    intermediate Python tuple and array allocation on every 240 Hz IMU sample.
+    The scalar operations and expression order are identical to
+    ``_finite_quaternion_components`` followed by
+    ``_phone_screen_quaternion_components``.
+    """
+    if (
+        type(value) is np.ndarray
+        and value.dtype is _FLOAT64_DTYPE
+        and value.ndim == 1
+        and value.shape[0] == 4
+    ):
+        raw = value
+        x, y, z, w = raw.tolist()
+    else:
+        try:
+            raw = np.asarray(value, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if raw.size < 4:
+            return None
+        raw = raw[:4]
+        x, y, z, w = raw.tolist()
+    if not _ISFINITE(x + y + z + w):
+        return None
+    if raw.flags.c_contiguous:
+        length = _SQRT(float(raw.dot(raw)))
+    else:
+        flat = raw.ravel(order="K")
+        length = _SQRT(float(flat.dot(flat)))
+    if not _ISFINITE(length) or length < 1e-12:
+        return None
+    qx = x / length
+    qy = y / length
+    qz = z / length
+    qw = w / length
+
+    length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not _ISFINITE(length) or length < 1e-12:
+        nx = ny = nz = 0.0
+        nw = 1.0
+    else:
+        inv = 1.0 / length
+        nx = qx * inv
+        ny = qy * inv
+        nz = qz * inv
+        nw = qw * inv
+
+    ax, ay, az, aw = _ANDROID_TO_OPENVR_COMPONENTS
+    mx = aw * nx + ax * nw + ay * nz - az * ny
+    my = aw * ny - ax * nz + ay * nw + az * nx
+    mz = aw * nz + ax * ny - ay * nx + az * nw
+    mw = aw * nw - ax * nx - ay * ny - az * nz
+
+    length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+    if not _ISFINITE(length) or length < 1e-12:
+        px = py = pz = 0.0
+        pw = 1.0
+    else:
+        inv = 1.0 / length
+        px = mx * inv
+        py = my * inv
+        pz = mz * inv
+        pw = mw * inv
+
+    sx, sy, sz, sw = screen
+    return np.array(
+        (
+            pw * sx + px * sw + py * sz - pz * sy,
+            pw * sy - px * sz + py * sw + pz * sx,
+            pw * sz + px * sy - py * sx + pz * sw,
+            pw * sw - px * sx - py * sy - pz * sz,
+        ),
+        dtype=_FLOAT64_DTYPE,
+    )
+
+
+def _screen_body_omega_prepared(
+    conjugate: tuple[float, float, float, float],
+    gyroscope: np.ndarray,
+) -> np.ndarray:
+    qx, qy, qz, qw = conjugate
+    vx = float(gyroscope[0])
+    vy = float(gyroscope[1])
+    vz = float(gyroscope[2])
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return np.array(
+        (
+            vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx),
+        ),
+        dtype=_FLOAT64_DTYPE,
+    )
+
+
 def _screen_body_omega(
     screen: tuple[float, float, float, float],
     gyroscope: np.ndarray,
 ) -> np.ndarray:
     """Return ``rotate(conjugate(screen), gyroscope)`` without temporaries."""
-    vx = float(gyroscope[0])
-    vy = float(gyroscope[1])
-    vz = float(gyroscope[2])
-    rx = -screen[0]
-    ry = -screen[1]
-    rz = -screen[2]
-    rw = screen[3]
-    length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
-    if not math.isfinite(length) or length < 1e-12:
-        qx = qy = qz = 0.0
-        qw = 1.0
-    else:
-        inv = 1.0 / length
-        qx = rx * inv
-        qy = ry * inv
-        qz = rz * inv
-        qw = rw * inv
-    tx = 2.0 * (qy * vz - qz * vy)
-    ty = 2.0 * (qz * vx - qx * vz)
-    tz = 2.0 * (qx * vy - qy * vx)
-    return np.array(
-        [
-            vx + qw * tx + (qy * tz - qz * ty),
-            vy + qw * ty + (qz * tx - qx * tz),
-            vz + qw * tz + (qx * ty - qy * tx),
-        ],
-        dtype=np.float64,
+    return _screen_body_omega_prepared(
+        _normalized_conjugate_components(screen), gyroscope
     )
 
 
@@ -663,8 +780,36 @@ def pose_is_fresh(pose: Optional[Pose], now: float, max_age: float) -> bool:
     return (now - pose.timestamp) <= max_age
 
 
+def _hold_pose(pose: Pose) -> Pose:
+    """Keep private position/orientation copies for a last-known fallback.
+
+    Velocity fields are replaced by zeros when a held pose is emitted as
+    invalid, so only position and rotation need to be isolated here.
+    """
+    position = pose.position
+    if type(position) is np.ndarray and position.dtype == _FLOAT64_DTYPE:
+        position = position.copy(order="K")
+    else:
+        position = np.array(position, dtype=np.float64, copy=True)
+    rotation = pose.rotation
+    if type(rotation) is np.ndarray and rotation.dtype == _FLOAT64_DTYPE:
+        rotation = rotation.copy(order="K")
+    else:
+        rotation = np.array(rotation, dtype=np.float64, copy=True)
+    return Pose(
+        position,
+        rotation,
+        pose.velocity,
+        pose.angular_velocity,
+        float(pose.timestamp),
+        bool(pose.valid),
+        bool(pose.orientation_only),
+        pose.source,
+    )
+
+
 def _invalid_copy(pose: Pose) -> Pose:
-    result = pose.copy()
+    result = _hold_pose(pose)
     result.valid = False
     result.velocity = np.zeros(3, dtype=np.float64)
     result.angular_velocity = np.zeros(3, dtype=np.float64)
@@ -749,9 +894,6 @@ class DriverPosePreview:
     stale: bool = False
 
 
-_FLOAT64_DTYPE = np.dtype(np.float64)
-
-
 def _extrapolated_rotation(rotation_value, angular, horizon: float) -> np.ndarray:
     """Rotate a pose by the world angular velocity over ``horizon``.
 
@@ -774,8 +916,8 @@ def _extrapolated_rotation(rotation_value, angular, horizon: float) -> np.ndarra
         ry = float(rotation_value[1])
         rz = float(rotation_value[2])
         rw = float(rotation_value[3])
-        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not _ISFINITE(length) or length < 1e-12:
             rx = 0.0
             ry = 0.0
             rz = 0.0
@@ -793,25 +935,25 @@ def _extrapolated_rotation(rotation_value, angular, horizon: float) -> np.ndarra
         sx = a0 * horizon
         sy = a1 * horizon
         sz = a2 * horizon
-        angle = math.sqrt(sx * sx + sy * sy + sz * sz)
-        if not math.isfinite(angle) or angle < 1e-12:
+        angle = _SQRT(sx * sx + sy * sy + sz * sz)
+        if not _ISFINITE(angle) or angle < 1e-12:
             qx = 0.0
             qy = 0.0
             qz = 0.0
             qw = 1.0
         else:
             half = 0.5 * angle
-            scale = math.sin(half) / angle
+            scale = _SIN(half) / angle
             qx = sx * scale
             qy = sy * scale
             qz = sz * scale
-            qw = math.cos(half)
+            qw = _COS(half)
         mx = qw * rx + qx * rw + qy * rz - qz * ry
         my = qw * ry - qx * rz + qy * rw + qz * rx
         mz = qw * rz + qx * ry - qy * rx + qz * rw
         mw = qw * rw - qx * rx - qy * ry - qz * rz
-        length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+        if not _ISFINITE(length) or length < 1e-12:
             return IDENTITY.copy()
         inverse = 1.0 / length
         return np.array(
@@ -837,7 +979,7 @@ def extrapolate_pose(pose: Pose, horizon_s: float) -> Pose:
         horizon = float(horizon_s)
     except (TypeError, ValueError, OverflowError):
         horizon = 0.0
-    if not math.isfinite(horizon) or horizon <= 0.0 or not pose.valid:
+    if not _ISFINITE(horizon) or horizon <= 0.0 or not pose.valid:
         return pose.copy()
     velocity = _finite_vector(pose.velocity, 3)
     angular = _finite_vector(pose.angular_velocity, 3)
@@ -911,7 +1053,7 @@ def prediction_horizon_ms(
         strength = float(strength_percent)
     except (TypeError, ValueError, OverflowError):
         strength = 0.0
-    if not math.isfinite(strength) or strength <= 0.0:
+    if not _ISFINITE(strength) or strength <= 0.0:
         return 0.0
     strength = min(100.0, strength) / 100.0
 
@@ -919,23 +1061,23 @@ def prediction_horizon_ms(
         age_ms = float(capture_age_ms)
     except (TypeError, ValueError, OverflowError):
         age_ms = 0.0
-    if not math.isfinite(age_ms) or age_ms < 0.0:
+    if not _ISFINITE(age_ms) or age_ms < 0.0:
         age_ms = 0.0
 
     try:
         fps = float(processed_fps)
     except (TypeError, ValueError, OverflowError):
         fps = 0.0
-    if not math.isfinite(fps) or fps <= 0.0:
+    if not _ISFINITE(fps) or fps <= 0.0:
         try:
             fps = float(fallback_fps)
         except (TypeError, ValueError, OverflowError):
             fps = 0.0
-    if not math.isfinite(fps) or fps <= 0.0:
+    if not _ISFINITE(fps) or fps <= 0.0:
         fps = 0.0
     frame_interval_ms = 1000.0 / fps if fps > 0.0 else 0.0
     horizon = (age_ms + frame_interval_ms) * strength
-    if not math.isfinite(horizon):
+    if not _ISFINITE(horizon):
         return 0.0
     return max(0.0, min(MAX_PREDICTION_MS, horizon))
 
@@ -960,7 +1102,7 @@ def build_driver_previews(
         horizon_ms = float(prediction_ms)
     except (TypeError, ValueError, OverflowError):
         horizon_ms = 0.0
-    if not math.isfinite(horizon_ms):
+    if not _ISFINITE(horizon_ms):
         horizon_ms = 0.0
     horizon_ms = clamp(horizon_ms, 0.0, 1000.0)
     try:
@@ -969,7 +1111,7 @@ def build_driver_previews(
     except (TypeError, ValueError, OverflowError):
         published = stamp = 0.0
     age_s = 0.0
-    if math.isfinite(published) and published > 0.0 and math.isfinite(stamp):
+    if _ISFINITE(published) and published > 0.0 and _ISFINITE(stamp):
         age_s = max(0.0, stamp - published)
     try:
         stale_after = max(0.0, float(stale_after_s))
@@ -1275,7 +1417,7 @@ class PoseComposer:
 
         if mode == "manual":
             manual_pose = self._manual_hmd(now)
-            self._last_hmd = manual_pose.copy()
+            self._last_hmd = _hold_pose(manual_pose)
             self._hmd_held_position = manual_pose.position.copy()
             frame.sources["hmd"] = "manual"
             return manual_pose
@@ -1362,7 +1504,7 @@ class PoseComposer:
             if offset is not None:
                 pose = apply_local_offset(pose, offset)
             self._ever_tracked_hmd = True
-            self._last_hmd = pose.copy()
+            self._last_hmd = _hold_pose(pose)
             frame.sources["hmd"] = source
             return pose
 
@@ -1371,7 +1513,7 @@ class PoseComposer:
             return _invalid_copy(self._last_hmd)
 
         pose = self._manual_hmd(now)
-        self._last_hmd = pose.copy()
+        self._last_hmd = _hold_pose(pose)
         frame.sources["hmd"] = "manual"
         if mode not in ("auto", "manual"):
             frame.warnings.append(f"no {mode} HMD pose; using manual pose")
@@ -1467,7 +1609,7 @@ class PoseComposer:
                 pose = apply_local_offset(pose, offset)
             if source != "synthetic":
                 self._ever_tracked_controller[side] = True
-                self._last_controller[side] = pose.copy()
+                self._last_controller[side] = _hold_pose(pose)
             frame.sources[side] = source
             return pose
 
@@ -1573,7 +1715,7 @@ class PoseComposer:
                 value = float(value)
             except (TypeError, ValueError, OverflowError):
                 return fallback
-            return value if math.isfinite(value) else fallback
+            return value if _ISFINITE(value) else fallback
 
         return ControllerInput(
             device_id=int(item.device_id),
@@ -1746,8 +1888,8 @@ class PhonePoseEstimator:
         ry = aw * qsy - ax * qsz + ay * qsw + az * qsx
         rz = aw * qsz + ax * qsy - ay * qsx + az * qsw
         rw = aw * qsw - ax * qsx - ay * qsy - az * qsz
-        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not _ISFINITE(length) or length < 1e-12:
             px = py = pz = 0.0
             pw = 1.0
         else:
@@ -1766,8 +1908,8 @@ class PhonePoseEstimator:
         mz = mkw * cpz + mkx * cpy - mky * cpx + mkz * pw
         mw = mkw * pw - mkx * cpx - mky * cpy - mkz * cpz
 
-        length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+        if not _ISFINITE(length) or length < 1e-12:
             nx = ny = nz = 0.0
             nw = 1.0
         else:
@@ -1776,13 +1918,13 @@ class PhonePoseEstimator:
             ny = my * inv
             nz = mz * inv
             nw = mw * inv
-        yaw = math.atan2(
+        yaw = _ATAN2(
             2.0 * (nw * ny + nx * nz), 1.0 - 2.0 * (ny * ny + nx * nx)
         )
         half = yaw * 0.5
-        s = math.sin(half)
+        s = _SIN(half)
         zero = 0.0 * s
-        target = (zero, s, zero, math.cos(half))
+        target = (zero, s, zero, _COS(half))
 
         if self.marker_blend_tau_s <= 1e-6:
             correction = target
@@ -1799,7 +1941,7 @@ class PhonePoseEstimator:
             elif dt > 1.0:
                 alpha = 1.0
             else:
-                alpha = 1.0 - math.exp(-dt / self.marker_blend_tau_s)
+                alpha = 1.0 - _EXP(-dt / self.marker_blend_tau_s)
             existing = self._marker_correction
             blended = _quat_slerp_components(
                 (
@@ -1812,8 +1954,8 @@ class PhonePoseEstimator:
                 max(0.0, min(1.0, alpha)),
             )
             qx, qy, qz, qw = blended
-            length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-            if not math.isfinite(length) or length < 1e-12:
+            length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
+            if not _ISFINITE(length) or length < 1e-12:
                 nx = ny = nz = 0.0
                 nw = 1.0
             else:
@@ -1822,13 +1964,13 @@ class PhonePoseEstimator:
                 ny = qy * inv
                 nz = qz * inv
                 nw = qw * inv
-            yaw = math.atan2(
+            yaw = _ATAN2(
                 2.0 * (nw * ny + nx * nz), 1.0 - 2.0 * (ny * ny + nx * nx)
             )
             half = yaw * 0.5
-            s = math.sin(half)
+            s = _SIN(half)
             zero = 0.0 * s
-            correction = (zero, s, zero, math.cos(half))
+            correction = (zero, s, zero, _COS(half))
             if not self._marker_initialized or dt > 0.0:
                 self._marker_update_time = stamp
             self._marker_initialized = True
@@ -1836,7 +1978,7 @@ class PhonePoseEstimator:
         existing_correction = self._marker_correction
         if (
             type(existing_correction) is np.ndarray
-            and existing_correction.dtype == np.float64
+            and existing_correction.dtype is _FLOAT64_DTYPE
             and existing_correction.shape == (4,)
             and existing_correction.flags.writeable
             and existing_correction is not self._reference
@@ -1856,8 +1998,8 @@ class PhonePoseEstimator:
         fy = bw * ncy - bx * ncz + by * cw + bz * ncx
         fz = bw * ncz + bx * ncy - by * ncx + bz * cw
         fw = bw * cw - bx * ncx - by * ncy - bz * ncz
-        length = math.sqrt(fx * fx + fy * fy + fz * fz + fw * fw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(fx * fx + fy * fy + fz * fz + fw * fw)
+        if not _ISFINITE(length) or length < 1e-12:
             fx = fy = fz = 0.0
             fw = 1.0
         else:
@@ -1869,7 +2011,7 @@ class PhonePoseEstimator:
         existing_reference = self._reference
         if (
             type(existing_reference) is np.ndarray
-            and existing_reference.dtype == np.float64
+            and existing_reference.dtype is _FLOAT64_DTYPE
             and existing_reference.shape == (4,)
             and existing_reference.flags.writeable
             and existing_reference is not self._reference_base
@@ -1890,8 +2032,8 @@ class PhonePoseEstimator:
         ry = aw * qsy - ax * qsz + ay * qsw + az * qsx
         rz = aw * qsz + ax * qsy - ay * qsx + az * qsw
         rw = aw * qsw - ax * qsx - ay * qsy - az * qsz
-        length = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
-        if not math.isfinite(length) or length < 1e-12:
+        length = _SQRT(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not _ISFINITE(length) or length < 1e-12:
             rx = ry = rz = 0.0
             rw = 1.0
         else:
@@ -1903,7 +2045,7 @@ class PhonePoseEstimator:
         existing_base_rotation = self._base_rotation
         if (
             type(existing_base_rotation) is np.ndarray
-            and existing_base_rotation.dtype == np.float64
+            and existing_base_rotation.dtype is _FLOAT64_DTYPE
             and existing_base_rotation.shape == (4,)
             and existing_base_rotation.flags.writeable
             and existing_base_rotation is not self._reference
@@ -1935,15 +2077,17 @@ class PhonePoseEstimator:
         """Process a new IMU sample and return the current predicted pose."""
         now = _clock(now)
 
-        quaternion = _finite_quaternion_components(sample.quaternion)
-        if quaternion is None:
-            return self._last_pose
-
-        screen_components = _screen_rotation_components(sample.screen_rotation)
-        q_screen = np.array(
-            _phone_screen_quaternion_components(quaternion, screen_components),
-            dtype=np.float64,
+        screen_rotation = sample.screen_rotation
+        if type(screen_rotation) is int:
+            screen_index = screen_rotation & 0x03
+        else:
+            screen_index = _screen_rotation_index(screen_rotation)
+        screen_components = _SCREEN_ROTATION_COMPONENTS[screen_index]
+        q_screen = _phone_screen_quaternion_array(
+            sample.quaternion, screen_components
         )
+        if q_screen is None:
+            return self._last_pose
         if self._filter is not None:
             q_screen = self._filter.filter(q_screen, now)
 
@@ -1973,11 +2117,18 @@ class PhonePoseEstimator:
             sy = float(q_screen[1])
             sz = float(q_screen[2])
             sw = float(q_screen[3])
+            ax = -rx
+            ay = -ry
+            az = -rz
+            aw = rw
             q_relative = np.array(
-                _quat_multiply_components(
-                    -rx, -ry, -rz, rw, sx, sy, sz, sw
+                (
+                    aw * sx + ax * sw + ay * sz - az * sy,
+                    aw * sy - ax * sz + ay * sw + az * sx,
+                    aw * sz + ax * sy - ay * sx + az * sw,
+                    aw * sw - ax * sx - ay * sy - az * sz,
                 ),
-                dtype=np.float64,
+                dtype=_FLOAT64_DTYPE,
             )
         else:
             q_relative = q_screen.copy()
@@ -1985,13 +2136,25 @@ class PhonePoseEstimator:
         # Gyroscope values are in the physical device frame. After applying the
         # screen rotation the sensor axes are the screen frame, hence the
         # inverse screen rotation on the angular velocity.
-        gyroscope = _finite_vector(sample.gyroscope, 3)
-        body_omega = _screen_body_omega(screen_components, gyroscope)
+        gyroscope = sample.gyroscope
+        if not (
+            type(gyroscope) is np.ndarray
+            and gyroscope.dtype is _FLOAT64_DTYPE
+            and gyroscope.ndim == 1
+            and gyroscope.shape == (3,)
+            and _ISFINITE(gyroscope[0])
+            and _ISFINITE(gyroscope[1])
+            and _ISFINITE(gyroscope[2])
+        ):
+            gyroscope = _finite_vector(gyroscope, 3)
+        body_omega = _screen_body_omega_prepared(
+            _SCREEN_CONJUGATE_BY_INDEX[screen_index], gyroscope
+        )
         # ``np.linalg.norm`` on a 1-D float64 array is sqrt(ravel(x).dot(...)),
         # so keep the same NumPy dot reduction without the Python dispatcher
         # on every 240 Hz IMU sample.
         omega_dot = float(body_omega.dot(body_omega))
-        if math.sqrt(omega_dot) < 1e-5 and self._base_rotation is not None:
+        if _SQRT(omega_dot) < 1e-5 and self._base_rotation is not None:
             dt = now - self._base_timestamp
             if 0.0 < dt < 0.5:
                 body_omega = to_rotvec(
@@ -2002,7 +2165,7 @@ class PhonePoseEstimator:
             rate_stamp = float(sample.timestamp)
         except (TypeError, ValueError, OverflowError):
             rate_stamp = float("nan")
-        if math.isfinite(rate_stamp) and rate_stamp > 0.0:
+        if _ISFINITE(rate_stamp) and rate_stamp > 0.0:
             if self._last_sample_time > 0.0:
                 delta = rate_stamp - self._last_sample_time
                 if 1e-4 < delta < 1.0:
@@ -2035,22 +2198,135 @@ class PhonePoseEstimator:
 
     def pose(self, now: Optional[float] = None) -> Optional[Pose]:
         """Return the latest pose, extrapolated to ``now``."""
-        if self._last_pose is None or self._base_rotation is None:
+        base = self._base_rotation
+        if self._last_pose is None or base is None:
             return None
         now = _clock(now)
         age = max(0.0, now - self._base_timestamp)
         stale = age > self.valid_age_s
+        omega = self._body_angular_velocity
+        if (
+            type(base) is np.ndarray
+            and base.dtype is _FLOAT64_DTYPE
+            and base.ndim == 1
+            and base.shape[0] == 4
+            and type(omega) is np.ndarray
+            and omega.dtype is _FLOAT64_DTYPE
+            and omega.ndim == 1
+            and omega.shape[0] == 3
+        ):
+            # Fuse the prediction, normalization and pose construction while
+            # keeping both normalization passes of the historical
+            # ``_predict`` + ``_build_pose`` path.  Dropping the second pass
+            # would change the last bit of the reported orientation.
+            if stale:
+                self._body_angular_velocity = np.zeros(3, dtype=np.float64)
+                bx = float(base[0])
+                by = float(base[1])
+                bz = float(base[2])
+                bw = float(base[3])
+                length = _SQRT(bx * bx + by * by + bz * bz + bw * bw)
+                if not _ISFINITE(length) or length < 1e-12:
+                    qx = qy = qz = 0.0
+                    qw = 1.0
+                else:
+                    inv = 1.0 / length
+                    qx = bx * inv
+                    qy = by * inv
+                    qz = bz * inv
+                    qw = bw * inv
+                pose = Pose(
+                    self.neutral_position.copy(),
+                    np.array((qx, qy, qz, qw), dtype=_FLOAT64_DTYPE),
+                    _ZERO3.copy(),
+                    np.zeros(3, dtype=np.float64),
+                    float(now),
+                    False,
+                    True,
+                    "phone",
+                )
+                self._last_pose = pose
+                return pose
+            horizon = min(age, self.max_prediction_s)
+            rx = float(base[0])
+            ry = float(base[1])
+            rz = float(base[2])
+            rw = float(base[3])
+            wx = float(omega[0])
+            wy = float(omega[1])
+            wz = float(omega[2])
+            if horizon > 0.0 and _SQRT(wx * wx + wy * wy + wz * wz) >= 1e-8:
+                dx = wx * horizon
+                dy = wy * horizon
+                dz = wz * horizon
+                angle = _SQRT(dx * dx + dy * dy + dz * dz)
+                if not _ISFINITE(angle) or angle < 1e-12:
+                    sx = sy = sz = 0.0
+                    sw = 1.0
+                else:
+                    half = 0.5 * angle
+                    scale = _SIN(half) / angle
+                    sx = dx * scale
+                    sy = dy * scale
+                    sz = dz * scale
+                    sw = _COS(half)
+                mx = rw * sx + rx * sw + ry * sz - rz * sy
+                my = rw * sy - rx * sz + ry * sw + rz * sx
+                mz = rw * sz + rx * sy - ry * sx + rz * sw
+                mw = rw * sw - rx * sx - ry * sy - rz * sz
+                length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+                if not _ISFINITE(length) or length < 1e-12:
+                    rx = ry = rz = 0.0
+                    rw = 1.0
+                else:
+                    inv = 1.0 / length
+                    rx = mx * inv
+                    ry = my * inv
+                    rz = mz * inv
+                    rw = mw * inv
+            length = _SQRT(rx * rx + ry * ry + rz * rz + rw * rw)
+            if not _ISFINITE(length) or length < 1e-12:
+                qx = qy = qz = 0.0
+                qw = 1.0
+            else:
+                inv = 1.0 / length
+                qx = rx * inv
+                qy = ry * inv
+                qz = rz * inv
+                qw = rw * inv
+            tx = 2.0 * (qy * wz - qz * wy)
+            ty = 2.0 * (qz * wx - qx * wz)
+            tz = 2.0 * (qx * wy - qy * wx)
+            angular_velocity = np.array(
+                (
+                    wx + qw * tx + (qy * tz - qz * ty),
+                    wy + qw * ty + (qz * tx - qx * tz),
+                    wz + qw * tz + (qx * ty - qy * tx),
+                ),
+                dtype=_FLOAT64_DTYPE,
+            )
+            pose = Pose(
+                self.neutral_position.copy(),
+                np.array((qx, qy, qz, qw), dtype=_FLOAT64_DTYPE),
+                _ZERO3.copy(),
+                angular_velocity,
+                float(now),
+                age <= self.timeout_s,
+                True,
+                "phone",
+            )
+            self._last_pose = pose
+            return pose
+
         if stale:
             # Do not extrapolate stale gyro data even on the first stale call.
             # A frozen orientation with a live gyro vector makes the driver
             # keep rotating a pose that no longer receives samples.
-            rotation = self._base_rotation.copy()
+            rotation = base.copy()
             self._body_angular_velocity = np.zeros(3, dtype=np.float64)
         else:
             horizon = min(age, self.max_prediction_s)
-            rotation = self._predict(
-                self._base_rotation, self._body_angular_velocity, horizon
-            )
+            rotation = self._predict(base, omega, horizon)
         valid = age <= self.timeout_s and not stale
         pose = self._build_pose(rotation, now, valid=valid)
         if stale:
@@ -2059,35 +2335,37 @@ class PhonePoseEstimator:
         return pose
 
     def _predict(self, rotation: np.ndarray, body_omega: np.ndarray, seconds: float) -> np.ndarray:
+        if seconds <= 0.0:
+            return rotation.copy()
         if (
-            isinstance(rotation, np.ndarray)
-            and rotation.dtype == np.float64
+            type(rotation) is np.ndarray
+            and rotation.dtype is _FLOAT64_DTYPE
             and rotation.ndim == 1
             and rotation.shape[0] == 4
-            and isinstance(body_omega, np.ndarray)
-            and body_omega.dtype == np.float64
+            and type(body_omega) is np.ndarray
+            and body_omega.dtype is _FLOAT64_DTYPE
             and body_omega.ndim == 1
             and body_omega.shape[0] == 3
         ):
             wx = float(body_omega[0])
             wy = float(body_omega[1])
             wz = float(body_omega[2])
-            if seconds <= 0.0 or math.sqrt(wx * wx + wy * wy + wz * wz) < 1e-8:
+            if _SQRT(wx * wx + wy * wy + wz * wz) < 1e-8:
                 return rotation.copy()
             dx = wx * seconds
             dy = wy * seconds
             dz = wz * seconds
-            angle = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if not math.isfinite(angle) or angle < 1e-12:
+            angle = _SQRT(dx * dx + dy * dy + dz * dz)
+            if not _ISFINITE(angle) or angle < 1e-12:
                 qx = qy = qz = 0.0
                 qw = 1.0
             else:
                 half = 0.5 * angle
-                scale = math.sin(half) / angle
+                scale = _SIN(half) / angle
                 qx = dx * scale
                 qy = dy * scale
                 qz = dz * scale
-                qw = math.cos(half)
+                qw = _COS(half)
             rx = float(rotation[0])
             ry = float(rotation[1])
             rz = float(rotation[2])
@@ -2096,8 +2374,8 @@ class PhonePoseEstimator:
             my = rw * qy - rx * qz + ry * qw + rz * qx
             mz = rw * qz + rx * qy - ry * qx + rz * qw
             mw = rw * qw - rx * qx - ry * qy - rz * qz
-            length = math.sqrt(mx * mx + my * my + mz * mz + mw * mw)
-            if not math.isfinite(length) or length < 1e-12:
+            length = _SQRT(mx * mx + my * my + mz * mz + mw * mw)
+            if not _ISFINITE(length) or length < 1e-12:
                 nx = ny = nz = 0.0
                 nw = 1.0
             else:
@@ -2106,28 +2384,29 @@ class PhonePoseEstimator:
                 ny = my * inv
                 nz = mz * inv
                 nw = mw * inv
-            return np.array([nx, ny, nz, nw], dtype=np.float64)
-        if seconds <= 0.0 or float(np.linalg.norm(body_omega)) < 1e-8:
+            return np.array((nx, ny, nz, nw), dtype=_FLOAT64_DTYPE)
+        if float(np.linalg.norm(body_omega)) < 1e-8:
             return rotation.copy()
         return normalize(multiply(rotation, from_rotvec(body_omega * seconds)))
 
     def _build_pose(self, rotation: np.ndarray, timestamp: float, valid: bool) -> Pose:
+        omega = self._body_angular_velocity
         if (
-            isinstance(rotation, np.ndarray)
-            and rotation.dtype == np.float64
+            type(rotation) is np.ndarray
+            and rotation.dtype is _FLOAT64_DTYPE
             and rotation.ndim == 1
             and rotation.shape[0] == 4
-            and isinstance(self._body_angular_velocity, np.ndarray)
-            and self._body_angular_velocity.dtype == np.float64
-            and self._body_angular_velocity.ndim == 1
-            and self._body_angular_velocity.shape[0] == 3
+            and type(omega) is np.ndarray
+            and omega.dtype is _FLOAT64_DTYPE
+            and omega.ndim == 1
+            and omega.shape[0] == 3
         ):
             qx = float(rotation[0])
             qy = float(rotation[1])
             qz = float(rotation[2])
             qw = float(rotation[3])
-            length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-            if not math.isfinite(length) or length < 1e-12:
+            length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
+            if not _ISFINITE(length) or length < 1e-12:
                 qx = qy = qz = 0.0
                 qw = 1.0
             else:
@@ -2136,28 +2415,28 @@ class PhonePoseEstimator:
                 qy = qy * inv
                 qz = qz * inv
                 qw = qw * inv
-            vx = float(self._body_angular_velocity[0])
-            vy = float(self._body_angular_velocity[1])
-            vz = float(self._body_angular_velocity[2])
+            vx = float(omega[0])
+            vy = float(omega[1])
+            vz = float(omega[2])
             tx = 2.0 * (qy * vz - qz * vy)
             ty = 2.0 * (qz * vx - qx * vz)
             tz = 2.0 * (qx * vy - qy * vx)
             angular_velocity = np.array(
-                [
+                (
                     vx + qw * tx + (qy * tz - qz * ty),
                     vy + qw * ty + (qz * tx - qx * tz),
                     vz + qw * tz + (qx * ty - qy * tx),
-                ],
-                dtype=np.float64,
+                ),
+                dtype=_FLOAT64_DTYPE,
             )
-            normalized = np.array([qx, qy, qz, qw], dtype=np.float64)
+            normalized = np.array((qx, qy, qz, qw), dtype=_FLOAT64_DTYPE)
         else:
-            angular_velocity = rotate(rotation, self._body_angular_velocity)
+            angular_velocity = rotate(rotation, omega)
             normalized = normalize(rotation)
         return Pose(
             self.neutral_position.copy(),
             normalized,
-            np.zeros(3, dtype=np.float64),
+            _ZERO3.copy(),
             angular_velocity,
             float(timestamp),
             bool(valid),

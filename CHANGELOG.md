@@ -7,6 +7,33 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Fusion worker and phone pose hot paths now avoid redundant validation,
+  allocations and prediction passes while preserving every output bit and
+  isolation guarantee. `PhonePoseEstimator.pose` fuses interpolation,
+  normalization and pose construction on the common float64 path while
+  retaining both historical normalization passes; `PhonePoseEstimator.update`
+  fuses quaternion validation/screen conversion, caches normalized screen
+  conjugates and uses a prevalidated gyroscope fast path; `SharedState`'s
+  per-composer tracker predictions reuse a private scratch covariance and avoid
+  per-call native-engine config/class churn while public `predict_to` still
+  returns isolated fresh arrays; and `PoseComposer` holds only private
+  position/rotation copies for its lost-fallback cache (`_invalid_copy` still
+  creates fresh zeroed velocity arrays). `Pose.copy` uses one combined dtype
+  check for its layout-preserving `copy(order="K")` path. Six alternating
+  paired runs of `scripts/benchmark_fusion.py` on the same machine
+  (`--iterations 1200 --repeats 3`, medians across the runs) lowered the 250 Hz
+  fusion worker step from 127.923 µs to 114.556 µs (-10.4%),
+  `PhonePoseEstimator.update` from 14.467 µs to 11.392 µs (-21.3%),
+  `PhonePoseEstimator.pose` from 5.158 µs to 3.300 µs (-36.0%),
+  `align_to_marker_orientation` from 11.230 µs to 10.310 µs (-8.2%),
+  `_snapshot_for_composer` from 20.174 µs to 18.380 µs (-8.9%),
+  `PoseComposer.update` from 11.927 µs to 9.515 µs (-20.2%),
+  `_finite_quaternion_components` from 1.421 µs to 1.129 µs (-20.6%) and
+  `_quat_slerp_components` from 0.893 µs to 0.838 µs (-6.1%). Regression tests
+  cover screen-conversion/body-omega parity across malformed/strided/dtype
+  inputs, fused `pose()` parity with the historical path (stale, zero-horizon,
+  moving and fallback cases), internal `pose_at` prediction parity with public
+  `predict_to` isolation, and held/invalid pose copy isolation.
 - Desktop built-in stereo game rendering now avoids repeated text
   rasterisation and per-primitive Pillow wrapper overhead while preserving
   every rendered pixel. The HUD caches rasterised FreeType glyph masks in a

@@ -866,3 +866,88 @@ def test_status_samples_covariance_sigmas_once(monkeypatch):
     assert status["orientation_sigma_deg"] == pytest.approx(
         round(math.degrees(orientation_sigma), 3)
     )
+
+
+def test_pose_at_internal_prediction_matches_public_predict_without_aliasing(monkeypatch):
+    times = np.arange(0.0, 0.5, 1.0 / 30.0)
+    measurements = []
+    for index, stamp in enumerate(times):
+        measurements.append(
+            measurement(
+                stamp,
+                (0.02 * index, 1.5, 0.01 * index),
+                from_axis_angle((0.0, 1.0, 0.0), 0.04 * index),
+            )
+        )
+
+    for native in (getattr(tracking_state, "_native", None), None):
+        monkeypatch.setattr(tracking_state, "_native", native)
+        tracked = tracker()
+        for value in measurements:
+            tracked.observe(value)
+        assert tracked._blend is None
+        for max_prediction in (1.0, 0.0):
+            tracked.filter.max_prediction_s = max_prediction
+            last_update = tracked.filter.last_update_time
+            for now in (
+                last_update,
+                last_update + 0.004,
+                last_update + 0.2,
+                last_update + 2.0,
+            ):
+                immediate = now <= last_update
+                predicted = tracked.pose_at(now)
+                assert predicted is not None
+                assert tracked._last_output is predicted
+                assert predicted.angular_velocity is not tracked.filter.angular_velocity
+                assert predicted.position is not tracked.filter.position
+                assert predicted.rotation is not tracked.filter.rotation
+                assert predicted.velocity is not tracked.filter.velocity
+                for field in (
+                    "position",
+                    "rotation",
+                    "velocity",
+                    "angular_velocity",
+                    "linear_acceleration",
+                    "angular_acceleration",
+                ):
+                    value = getattr(predicted, field)
+                    assert not np.shares_memory(
+                        value, getattr(tracked.filter, field)
+                    )
+                if immediate:
+                    expected_position = tracked.filter.position
+                    expected_rotation = tracked.filter.rotation
+                    expected_velocity = tracked.filter.velocity
+                else:
+                    state, horizon = tracked.filter.predict_to(now)
+                    expected_position = state["position"]
+                    expected_rotation = state["rotation"]
+                    expected_velocity = state["velocity"]
+                    assert np.array_equal(
+                        predicted.position, expected_position
+                    )
+                    assert np.array_equal(
+                        predicted.rotation, expected_rotation
+                    )
+                    assert np.array_equal(
+                        predicted.velocity, expected_velocity
+                    )
+                assert predicted.position.tobytes() == expected_position.tobytes()
+                assert predicted.rotation.tobytes() == expected_rotation.tobytes()
+                assert predicted.velocity.tobytes() == expected_velocity.tobytes()
+                # Public predictions must not share the private scratch matrix.
+                predicted_cov = state["covariance"] if not immediate else None
+                if predicted_cov is not None:
+                    assert not np.shares_memory(
+                        predicted_cov, tracked._prediction_covariance
+                    )
+                    assert not np.shares_memory(
+                        predicted_cov, tracked.filter.covariance
+                    )
+
+        # Repeated public predictions own distinct covariance buffers.
+        first, _ = tracked.filter.predict_to(tracked.filter.last_update_time + 0.1)
+        second, _ = tracked.filter.predict_to(tracked.filter.last_update_time + 0.1)
+        assert first["covariance"] is not second["covariance"]
+        assert not np.shares_memory(first["covariance"], second["covariance"])

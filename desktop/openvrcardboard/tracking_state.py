@@ -428,6 +428,7 @@ class _ErrorStateEkf:
         # buffer/float marshalling from the EKF hot path while the Python
         # arrays remain the source of truth and the fallback path is intact.
         self._native_engine = None
+        self._native_module = None
         self._native_bound = None
         self._native_config = None
 
@@ -533,15 +534,17 @@ class _ErrorStateEkf:
         module = _native
         if module is None:
             return None
-        engine_cls = getattr(module, "EkfEngine", None)
-        if engine_cls is None:
-            return None
         engine = self._native_engine
-        if engine is None:
-            engine = engine_cls()
-            self._native_engine = engine
-            self._native_bound = None
-            self._native_config = None
+        if engine is None or self._native_module is not module:
+            engine_cls = getattr(module, "EkfEngine", None)
+            if engine_cls is None:
+                return None
+            if engine is None:
+                engine = engine_cls()
+                self._native_engine = engine
+                self._native_bound = None
+                self._native_config = None
+            self._native_module = module
         bound = self._native_bound
         if (
             bound is None
@@ -817,6 +820,55 @@ class _ErrorStateEkf:
         decay = math.exp(-max(0.0, horizon) / 0.10)
         return 0.5 * decay
 
+    def _predict_arrays(self, limited: float, covariance_out=None):
+        """Return fresh predicted pose arrays and covariance for ``limited``."""
+        # ``_propagate`` allocates fresh pose arrays and a fresh covariance
+        # matrix, so the filter's own arrays can be read without copying them
+        # first.  Predicted covariance is only read for its sigma in
+        # ``pose_at``, never stored back into the filter, so the expensive
+        # positive-definiteness check can be skipped on this throwaway copy.
+        engine = self._native_filter_engine()
+        if engine is not None:
+            out_pos = np.empty(3, dtype=np.float64)
+            out_vel = np.empty(3, dtype=np.float64)
+            out_rot = np.empty(4, dtype=np.float64)
+            out_cov = (
+                covariance_out
+                if covariance_out is not None
+                else np.empty((12, 12), dtype=np.float64)
+            )
+            try:
+                result = engine.predict(
+                    limited, out_pos, out_vel, out_rot, out_cov
+                )
+            except Exception:
+                result = None
+            if result is True:
+                return (
+                    out_pos,
+                    out_rot,
+                    out_vel,
+                    # Angular velocity is constant over the prediction
+                    # horizon, but callers receive snapshots that must not
+                    # alias the live filter array.
+                    self.angular_velocity.copy(),
+                    out_cov,
+                )
+        state = self._nominal_state()
+        self._propagate(
+            state,
+            limited,
+            self._acceleration_gain(limited),
+            stabilize=False,
+        )
+        return (
+            state["position"],
+            state["rotation"],
+            state["velocity"],
+            self.angular_velocity.copy(),
+            state["covariance"],
+        )
+
     def predict_to(self, timestamp: float) -> tuple[dict, float]:
         """Return a predicted state copy and the horizon actually used."""
         if not self.initialized:
@@ -824,44 +876,17 @@ class _ErrorStateEkf:
         horizon = max(0.0, float(timestamp) - self.last_update_time)
         limited = min(horizon, self.max_prediction_s) if self.max_prediction_s > 0 else horizon
         if limited > 0.0:
-            # ``_propagate`` allocates fresh pose arrays and a fresh covariance
-            # matrix, so the filter's own arrays can be read without copying
-            # them first.  Predicted covariance is only read for its sigma in
-            # ``pose_at``, never stored back into the filter, so the expensive
-            # positive-definiteness check can be skipped on this throwaway copy.
-            engine = self._native_filter_engine()
-            if engine is not None:
-                out_pos = np.empty(3, dtype=np.float64)
-                out_vel = np.empty(3, dtype=np.float64)
-                out_rot = np.empty(4, dtype=np.float64)
-                out_cov = np.empty((12, 12), dtype=np.float64)
-                try:
-                    result = engine.predict(
-                        limited, out_pos, out_vel, out_rot, out_cov
-                    )
-                except Exception:
-                    result = None
-                if result is True:
-                    return {
-                        "position": out_pos,
-                        "velocity": out_vel,
-                        "rotation": out_rot,
-                        # Angular velocity is constant over the prediction
-                        # horizon, but the caller receives a snapshot that
-                        # must not alias the live filter array.
-                        "angular_velocity": self.angular_velocity.copy(),
-                        "covariance": out_cov,
-                    }, limited
-            state = self._nominal_state()
-            self._propagate(
-                state,
-                limited,
-                self._acceleration_gain(limited),
-                stabilize=False,
+            position, rotation, velocity, angular_velocity, covariance = (
+                self._predict_arrays(limited)
             )
-            state["angular_velocity"] = self.angular_velocity.copy()
-        else:
-            state = self._copy_state()
+            return {
+                "position": position,
+                "velocity": velocity,
+                "rotation": rotation,
+                "angular_velocity": angular_velocity,
+                "covariance": covariance,
+            }, limited
+        state = self._copy_state()
         return state, limited
 
     # ------------------------------------------------------------------
@@ -1280,6 +1305,10 @@ class TrackedObject:
         self._motion_time = 0.0
         self._motion_speed = 0.0
         self._motion_angular_speed = 0.0
+        # Reusable scratch covariance for throwaway EKF predictions in
+        # ``pose_at``; only the two 3x3 sigma blocks are read before the next
+        # locked call overwrites it.
+        self._prediction_covariance = np.empty((12, 12), dtype=np.float64)
         self._lock = threading.RLock()
 
     @property
@@ -1655,24 +1684,55 @@ class TrackedObject:
             # filter time, so there is nothing to propagate.  Building the
             # output from the filter arrays directly avoids copying the full
             # 12x12 covariance just to read two 3x3 sigmas from it.
-            if stamp <= self.filter.last_update_time:
-                covariance = self.filter.covariance
+            filter_state = self.filter
+            stamp_time = float(stamp)
+            last_update = filter_state.last_update_time
+            if stamp_time <= last_update:
+                covariance = filter_state.covariance
                 output_arrays = (
-                    self.filter.position.copy(),
-                    self.filter.rotation.copy(),
-                    self.filter.velocity.copy(),
-                    self.filter.angular_velocity.copy(),
+                    filter_state.position.copy(),
+                    filter_state.rotation.copy(),
+                    filter_state.velocity.copy(),
+                    filter_state.angular_velocity.copy(),
                 )
             else:
-                state, horizon = self.filter.predict_to(stamp)
-                covariance = state["covariance"]
-                # ``predict_to`` already returns freshly allocated arrays.
-                output_arrays = (
-                    state["position"],
-                    state["rotation"],
-                    state["velocity"],
-                    state["angular_velocity"],
+                horizon = max(0.0, stamp_time - last_update)
+                max_prediction = filter_state.max_prediction_s
+                limited = (
+                    min(horizon, max_prediction)
+                    if max_prediction > 0
+                    else horizon
                 )
+                if limited > 0.0:
+                    # Predicted covariance is only sampled for the two sigmas,
+                    # so reuse a private scratch buffer instead of allocating
+                    # and zeroing a fresh 12x12 matrix for every output pose.
+                    (
+                        output_position,
+                        output_rotation,
+                        output_velocity,
+                        output_angular_velocity,
+                        covariance,
+                    ) = filter_state._predict_arrays(
+                        limited, self._prediction_covariance
+                    )
+                    output_arrays = (
+                        output_position,
+                        output_rotation,
+                        output_velocity,
+                        output_angular_velocity,
+                    )
+                else:
+                    # A zero prediction cap behaves like the immediate path;
+                    # copying the covariance is unnecessary since only the
+                    # sigma values are read.
+                    covariance = filter_state.covariance
+                    output_arrays = (
+                        filter_state.position.copy(),
+                        filter_state.rotation.copy(),
+                        filter_state.velocity.copy(),
+                        filter_state.angular_velocity.copy(),
+                    )
             position_sigma, orientation_sigma = _covariance_sigmas(covariance)
             if (
                 self.state != TrackingState.LOST

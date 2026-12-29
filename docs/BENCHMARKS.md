@@ -1412,6 +1412,64 @@ false. Every encoded float and array field was byte-identical. New regression
 tests cover those helper vectors and masks, near-threshold slerp fallbacks,
 bit-exact estimator update state, snapshot isolation and `ObjectPose.copy`.
 
+## Fusion worker and phone pose latency refinement
+
+`scripts/benchmark_fusion.py` drives the 250 Hz fusion worker tick plus
+isolated phone update/pose, marker alignment, composer snapshot and composition
+microbenchmarks with deterministic synthetic boards, phone samples and a fixed
+clock.
+
+```bash
+cd desktop
+python ../scripts/benchmark_fusion.py --iterations 1200 --repeats 3
+```
+
+Six alternating paired runs against the previous commit on the same machine
+(base and optimized checkouts interleaved, medians across the six runs)
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Fusion worker step (250 Hz) | 127.923 µs | **114.556 µs** |
+| `PhonePoseEstimator.update` | 14.467 µs | **11.392 µs** |
+| `PhonePoseEstimator.pose` | 5.158 µs | **3.300 µs** |
+| `align_to_marker_orientation` | 11.230 µs | **10.310 µs** |
+| `_snapshot_for_composer` | 20.174 µs | **18.380 µs** |
+| `PoseComposer.update` | 11.927 µs | **9.515 µs** |
+| `_finite_quaternion_components` | 1.421 µs | **1.129 µs** |
+| `_quat_slerp_components` | 0.893 µs | **0.838 µs** |
+
+The paired median reductions were 13.4 µs (-10.4%) for the worker step,
+3.1 µs (-21.3%) for the phone update, 1.9 µs (-36.0%) for phone pose, 0.9 µs
+(-8.2%) for marker alignment, 1.8 µs (-8.9%) for the composer snapshot,
+2.4 µs (-20.2%) for composer update, 0.29 µs (-20.6%) for finite quaternion
+normalization and 0.06 µs (-6.1%) for quaternion slerp.
+`PhonePoseEstimator.pose` fuses interpolation, normalization and pose
+construction on the validated float64 path while keeping both normalization
+passes of the historical `_predict` plus `_build_pose` sequence.
+`PhonePoseEstimator.update` fuses finite-quaternion validation with the
+Android-to-play/screen conversion, reuses cached normalized screen conjugates
+for body angular velocity and avoids `_finite_vector` dispatch on validated
+float64 gyroscope arrays. Tracker predictions behind
+`_snapshot_for_composer` reuse a private scratch covariance, avoid rebuilding
+the native engine/module lookup every tick and keep public `predict_to`
+returning isolated fresh arrays; the composer's lost-pose cache keeps only
+private position/rotation copies because invalid fallbacks replace velocity
+with fresh zero arrays. `Pose.copy` uses one combined dtype check for its
+layout-preserving `copy(order="K")` fast path.
+
+A deterministic end-to-end parity harness compared baseline and optimized
+packages across 160 fusion worker/composer ticks with periodic tracker
+detection refreshes, phone resets, zero-gyro samples, stale/future pose queries
+and all four screen rotations, plus snapshot marker/tracked-object records and
+an estimator alignment sequence. The complete 696 KB serialized output matched
+byte for byte. Regression tests additionally cover screen conversion/body
+omega parity across malformed, strided and float32 inputs, fused `pose()` parity
+with the historical reference path (stale, zero-horizon, moving and fallback
+states), internal `pose_at` prediction parity with public `predict_to` on
+native and Python paths with isolation checks, and held/invalid pose copy
+isolation.
+
 ## Temporal filters and pose smoothing
 
 `scripts/benchmark_filters.py` isolates the temporal filters that run on every
