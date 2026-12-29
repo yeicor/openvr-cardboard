@@ -941,6 +941,25 @@ showed a 12–23% reduction. The new metrics are
 `preview_surface_legacy_us`, `preview_surface_warp_us`,
 `preview_surface_mirrored_legacy_us` and `preview_surface_mirrored_warp_us`.
 
+A final painter-overhead pass removes Python work from the overlay hot loop.
+`paint_overlay_scene()` now reads the target origin and scale factors once per
+scene, maps point coordinates inline instead of calling per-point closures,
+avoids repeated `QRectF` accessor calls, caches Qt enum constants, and avoids
+repeated pen/brush state checks. Seven paired runs on the same machine gave:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Overlay repaint, representative 57-op scene at 1120×630 (median) | 1.091 ms | **0.997 ms** |
+| Preview worker vector bake into BGRA surface (median) | 1.173 ms | **1.062 ms** |
+| GUI preview vector paint with overlays (median) | 1.636 ms | **1.511 ms** |
+| Pre-baked GUI blit path, no vector repaint (median, context) | 0.428 ms | 0.430 ms |
+
+Repaint, worker bake and GUI vector paint improved by about 8.7%, 9.5% and
+7.7% respectively. The rendered output was checked byte-for-byte against the
+previous painter for representative mirrored, unmirrored, scaled and fractional
+origin scenes; every rendered pixel is identical. A regression test covers
+non-zero fractional target origins and mirrored mapping.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

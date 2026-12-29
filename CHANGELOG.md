@@ -73,6 +73,13 @@ follows semantic versioning for the desktop package and the release tags.
   path for anti-aliasing. A seven-run median display-surface timing fell from
   796 µs to 644 µs unmirrored (~19% faster) and from 894 µs to 713 µs mirrored
   (~20% faster).
+- The native overlay painter now caches the target origin and scale factors
+  once per scene and maps vector coordinates inline, removing per-point helper
+  calls, repeated `QRectF` accessors and enum lookups from the 30 Hz repaint
+  path. Rendered output remains byte-identical for mirrored and unmirrored
+  scenes. A paired seven-run median overlay repaint fell from 1.091 ms to
+  0.997 ms (~9% faster), the worker bake fell from 1.173 ms to 1.062 ms, and
+  GUI vector paint fell from 1.636 ms to 1.511 ms.
 
 ## [1.2.3] - 2026-12-28
 

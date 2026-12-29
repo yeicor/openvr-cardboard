@@ -29,6 +29,8 @@ from ..overlay import (
 FONT_PIXELS_PER_SCALE = 25.0
 FONT_FAMILY = "DejaVu Sans"
 ARROW_ANGLE_RAD = 0.45
+_NO_PEN = Qt.PenStyle.NoPen
+_NO_BRUSH = Qt.BrushStyle.NoBrush
 
 
 @lru_cache(maxsize=128)
@@ -90,23 +92,14 @@ def paint_overlay_scene(
         return
     source_width = max(1, int(scene.width))
     source_height = max(1, int(scene.height))
+    left = float(target.left())
+    top = float(target.top())
     sx = float(target.width()) / source_width
     sy = float(target.height()) / source_height
     # The camera aspect ratio is preserved, so sx and sy are within a rounding
     # pixel of each other.  Use the mean for radially symmetric sizes.
     scale = (sx + sy) * 0.5
     mirrored = bool(scene.mirrored)
-
-    def map_x(x: float) -> float:
-        if mirrored:
-            x = source_width - 1.0 - x
-        return target.left() + float(x) * sx
-
-    def map_y(y: float) -> float:
-        return target.top() + float(y) * sy
-
-    def map_point(point: tuple[float, float]) -> QPointF:
-        return QPointF(map_x(point[0]), map_y(point[1]))
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -117,25 +110,70 @@ def paint_overlay_scene(
     # state is only changed when it actually differs; cached pens/colors/fonts
     # make identity comparisons cheap and keep rendering pixel-identical.
     state = _PainterState()
-    state.brush = Qt.BrushStyle.NoBrush
-    painter.setBrush(state.brush)
+    state.brush = _NO_BRUSH
+    painter.setBrush(_NO_BRUSH)
 
     for op in scene.ops:
         if isinstance(op, LineOp):
-            _paint_line(painter, state, op, map_point, scale)
+            _paint_line(
+                painter,
+                state,
+                op,
+                left,
+                top,
+                sx,
+                sy,
+                source_width,
+                mirrored,
+                scale,
+            )
         elif isinstance(op, PolylineOp):
-            _paint_polyline(painter, state, op, map_point, scale)
+            _paint_polyline(
+                painter,
+                state,
+                op,
+                left,
+                top,
+                sx,
+                sy,
+                source_width,
+                mirrored,
+                scale,
+            )
         elif isinstance(op, CircleOp):
-            _paint_circle(painter, state, op, map_x, map_y, scale)
+            _paint_circle(
+                painter,
+                state,
+                op,
+                left,
+                top,
+                sx,
+                sy,
+                source_width,
+                mirrored,
+                scale,
+            )
         elif isinstance(op, RectOp):
-            _paint_rect(painter, state, op, map_x, map_y, scale)
+            _paint_rect(
+                painter,
+                state,
+                op,
+                left,
+                top,
+                sx,
+                sy,
+                source_width,
+                mirrored,
+                scale,
+            )
         elif isinstance(op, TextOp):
             _paint_text(
                 painter,
                 state,
                 op,
                 scene,
-                target,
+                left,
+                top,
                 sx,
                 sy,
                 mirrored,
@@ -164,7 +202,12 @@ def _paint_line(
     painter: QPainter,
     state: _PainterState,
     op: LineOp,
-    map_point,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
     scale: float,
 ) -> None:
     width = max(1.0, float(op.thickness) * scale)
@@ -172,11 +215,18 @@ def _paint_line(
     if state.pen is not pen:
         painter.setPen(pen)
         state.pen = pen
-    if state.brush is not Qt.BrushStyle.NoBrush:
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        state.brush = Qt.BrushStyle.NoBrush
-    start = map_point(op.start)
-    end = map_point(op.end)
+    if state.brush is not _NO_BRUSH:
+        painter.setBrush(_NO_BRUSH)
+        state.brush = _NO_BRUSH
+    if mirrored:
+        flip = source_width - 1.0
+        start_x = left + (flip - op.start[0]) * sx
+        end_x = left + (flip - op.end[0]) * sx
+    else:
+        start_x = left + op.start[0] * sx
+        end_x = left + op.end[0] * sx
+    start = QPointF(start_x, top + op.start[1] * sy)
+    end = QPointF(end_x, top + op.end[1] * sy)
     painter.drawLine(start, end)
     if not op.arrow:
         return
@@ -199,13 +249,28 @@ def _paint_polyline(
     painter: QPainter,
     state: _PainterState,
     op: PolylineOp,
-    map_point,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
     scale: float,
 ) -> None:
     if len(op.points) < 2:
         return
     width = max(1.0, float(op.thickness) * scale)
-    points = [map_point(point) for point in op.points]
+    if mirrored:
+        flip = source_width - 1.0
+        points = [
+            QPointF(left + (flip - point[0]) * sx, top + point[1] * sy)
+            for point in op.points
+        ]
+    else:
+        points = [
+            QPointF(left + point[0] * sx, top + point[1] * sy)
+            for point in op.points
+        ]
     if width <= 1.0:
         # Up to one pixel wide, Qt's native polyline/polygon path already uses
         # the fast span rasteriser and needs no join reconstruction.
@@ -213,9 +278,9 @@ def _paint_polyline(
         if state.pen is not pen:
             painter.setPen(pen)
             state.pen = pen
-        if state.brush is not Qt.BrushStyle.NoBrush:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            state.brush = Qt.BrushStyle.NoBrush
+        if state.brush is not _NO_BRUSH:
+            painter.setBrush(_NO_BRUSH)
+            state.brush = _NO_BRUSH
         polygon = QPolygonF(points)
         if op.closed:
             painter.drawPolygon(polygon)
@@ -232,16 +297,18 @@ def _paint_polyline(
     if state.pen is not pen:
         painter.setPen(pen)
         state.pen = pen
-    if state.brush is not Qt.BrushStyle.NoBrush:
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        state.brush = Qt.BrushStyle.NoBrush
+    if state.brush is not _NO_BRUSH:
+        painter.setBrush(_NO_BRUSH)
+        state.brush = _NO_BRUSH
+    count = len(points)
     if op.closed:
-        for index, start in enumerate(points):
-            painter.drawLine(start, points[(index + 1) % len(points)])
+        for index in range(count - 1):
+            painter.drawLine(points[index], points[index + 1])
+        painter.drawLine(points[count - 1], points[0])
         join_points = points
     else:
-        for start, end in zip(points, points[1:]):
-            painter.drawLine(start, end)
+        for index in range(count - 1):
+            painter.drawLine(points[index], points[index + 1])
         join_points = points[1:-1]
         half_width = width * 0.5
         for anchor, neighbor in ((points[0], points[1]), (points[-1], points[-2])):
@@ -256,8 +323,8 @@ def _paint_polyline(
                 painter.drawLine(anchor, extension)
     if not join_points:
         return
-    painter.setPen(Qt.PenStyle.NoPen)
-    state.pen = Qt.PenStyle.NoPen
+    painter.setPen(_NO_PEN)
+    state.pen = _NO_PEN
     brush = _qcolor(op.color)
     if state.brush is not brush:
         painter.setBrush(brush)
@@ -271,19 +338,26 @@ def _paint_circle(
     painter: QPainter,
     state: _PainterState,
     op: CircleOp,
-    map_x,
-    map_y,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
     scale: float,
 ) -> None:
     color = _qcolor(op.color)
-    cx = map_x(op.center[0])
-    cy = map_y(op.center[1])
+    if mirrored:
+        cx = left + (source_width - 1.0 - op.center[0]) * sx
+    else:
+        cx = left + op.center[0] * sx
+    cy = top + op.center[1] * sy
     radius = max(0.5, float(op.radius) * scale)
     rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
     if op.thickness < 0:
-        if state.pen is not Qt.PenStyle.NoPen:
-            painter.setPen(Qt.PenStyle.NoPen)
-            state.pen = Qt.PenStyle.NoPen
+        if state.pen is not _NO_PEN:
+            painter.setPen(_NO_PEN)
+            state.pen = _NO_PEN
         if state.brush is not color:
             painter.setBrush(color)
             state.brush = color
@@ -292,9 +366,9 @@ def _paint_circle(
         if state.pen is not pen:
             painter.setPen(pen)
             state.pen = pen
-        if state.brush is not Qt.BrushStyle.NoBrush:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            state.brush = Qt.BrushStyle.NoBrush
+        if state.brush is not _NO_BRUSH:
+            painter.setBrush(_NO_BRUSH)
+            state.brush = _NO_BRUSH
     painter.drawEllipse(rect)
 
 
@@ -302,15 +376,24 @@ def _paint_rect(
     painter: QPainter,
     state: _PainterState,
     op: RectOp,
-    map_x,
-    map_y,
+    left: float,
+    top: float,
+    sx: float,
+    sy: float,
+    source_width: int,
+    mirrored: bool,
     scale: float,
 ) -> None:
     color = _qcolor(op.color)
-    x1 = map_x(op.start[0])
-    y1 = map_y(op.start[1])
-    x2 = map_x(op.end[0])
-    y2 = map_y(op.end[1])
+    if mirrored:
+        flip = source_width - 1.0
+        x1 = left + (flip - op.start[0]) * sx
+        x2 = left + (flip - op.end[0]) * sx
+    else:
+        x1 = left + op.start[0] * sx
+        x2 = left + op.end[0] * sx
+    y1 = top + op.start[1] * sy
+    y2 = top + op.end[1] * sy
     rect = QRectF(
         min(x1, x2),
         min(y1, y2),
@@ -318,9 +401,9 @@ def _paint_rect(
         abs(y2 - y1),
     )
     if op.thickness < 0:
-        if state.pen is not Qt.PenStyle.NoPen:
-            painter.setPen(Qt.PenStyle.NoPen)
-            state.pen = Qt.PenStyle.NoPen
+        if state.pen is not _NO_PEN:
+            painter.setPen(_NO_PEN)
+            state.pen = _NO_PEN
         if state.brush is not color:
             painter.setBrush(color)
             state.brush = color
@@ -329,9 +412,9 @@ def _paint_rect(
         if state.pen is not pen:
             painter.setPen(pen)
             state.pen = pen
-        if state.brush is not Qt.BrushStyle.NoBrush:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            state.brush = Qt.BrushStyle.NoBrush
+        if state.brush is not _NO_BRUSH:
+            painter.setBrush(_NO_BRUSH)
+            state.brush = _NO_BRUSH
     painter.drawRect(rect)
 
 
@@ -340,7 +423,8 @@ def _paint_text(
     state: _PainterState,
     op: TextOp,
     scene: OverlayScene,
-    target: QRectF,
+    left: float,
+    top: float,
     sx: float,
     sy: float,
     mirrored: bool,
@@ -359,8 +443,8 @@ def _paint_text(
         source_x = scene.width - 1.0 - float(op.origin[0]) - float(op.width)
     else:
         source_x = float(op.origin[0])
-    x = target.left() + source_x * sx
-    y = target.top() + float(op.origin[1]) * sy
+    x = left + source_x * sx
+    y = top + float(op.origin[1]) * sy
     painter.drawText(QPointF(x, y), op.text)
 
 

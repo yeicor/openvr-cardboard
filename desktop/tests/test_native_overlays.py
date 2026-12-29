@@ -168,6 +168,47 @@ def test_native_scene_renderer_mirrors_geometry_and_fills_shapes(app):
     assert rect.red() > 180 and rect.blue() < 60 and rect.green() < 60
 
 
+def test_native_painter_applies_fractional_target_origin(app):
+    scene = OverlayScene(
+        width=100,
+        height=100,
+        ops=[
+            RectOp((50.0, 10.0), (70.0, 30.0), (0, 0, 255), -1),
+            LineOp((10.0, 50.0), (30.0, 50.0), (255, 0, 0), 2),
+        ],
+    )
+    width, height = 240, 210
+    target = QRectF(20.5, 10.25, 200.0, 200.0)
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(QColor(0, 0, 0))
+    painter = QPainter(image)
+    paint_overlay_scene(painter, scene, target)
+    painter.end()
+    # Rect x 50..70 maps to 120.5..160.5 at y 30.25..70.25.
+    assert QColor(image.pixel(140, 50)).red() > 180
+    assert QColor(image.pixel(118, 50)).red() < 60
+    assert QColor(image.pixel(163, 50)).red() < 60
+    # Line x 10..30 maps to 40.5..80.5 at y 110.25.
+    assert QColor(image.pixel(60, 110)).blue() > 180
+    assert QColor(image.pixel(34, 110)).blue() < 60
+    assert QColor(image.pixel(84, 110)).blue() < 60
+
+    mirrored = OverlayScene(
+        width=100,
+        height=100,
+        mirrored=True,
+        ops=[RectOp((10.0, 10.0), (30.0, 30.0), (0, 0, 255), -1)],
+    )
+    image.fill(QColor(0, 0, 0))
+    painter = QPainter(image)
+    paint_overlay_scene(painter, mirrored, target)
+    painter.end()
+    # Mirrored source x 10..30 maps to 158.5..198.5.
+    assert QColor(image.pixel(178, 50)).red() > 180
+    assert QColor(image.pixel(155, 50)).red() < 60
+    assert QColor(image.pixel(201, 50)).red() < 60
+
+
 def test_fast_thick_polyline_keeps_round_joins_and_square_caps(app):
     blue = (255, 0, 0)
     open_corner = OverlayScene(
