@@ -7,32 +7,6 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
-- Fusion worker and phone IMU hot paths now avoid NumPy dispatch, temporary
-  quaternion arrays and redundant copies while preserving bit-exact poses,
-  snapshots and composed frames. Quaternion normalization once again uses the
-  same NumPy dot reduction as `np.linalg.norm` with scalar divisions,
-  quaternion slerp takes a scalar near-identity preview with an exact NumPy
-  fallback around the branch threshold, phone Android-to-play/screen
-  conversion and inverse-screen gyroscope rotation run without intermediate
-  quaternion arrays, and `PhonePoseEstimator.update` /
-  `align_to_marker_orientation` reuse their freshly allocated rotation arrays.
-  `ObjectPose` construction/copy and the composer snapshot path use positional
-  dataclass arguments and skip copying unused raw marker detections while the
-  live board tracker is attached. Five alternating paired runs of the new
-  deterministic `scripts/benchmark_fusion.py` on the same machine lowered the
-  `FusionWorker` step by a paired median of 15.9% (1.19x), phone IMU update
-  38.191 → 19.945 µs (1.91x), marker yaw alignment 18.857 → 13.425 µs
-  (1.40x), composer snapshot 26.474 → 24.060 µs (1.10x), quaternion
-  normalization 3.864 → 2.100 µs (1.84x) and scalar slerp 3.015 → 1.328 µs
-  (2.27x); unchanged control paths (`phone_pose` and `composer_update`)
-  fluctuated within concurrent host load and are not claimed as improvements.
-  A deterministic end-to-end parity harness over synthetic board/phone
-  tracking, public/composer snapshots, composed frames, marker alignment,
-  `pose_at` and copies compared every encoded float and array field against
-  the previous commit and was byte-identical. New regression tests cover
-  strided and extreme quaternions, near-threshold/antipodal/NaN slerp, weird
-  screen rotation masks, body-omega conversion, full estimator state parity
-  and legacy phone update formulas.
 - Fusion and phone IMU hot paths now avoid temporary quaternion arrays,
   repeated scalar/NumPy normalization dispatch and redundant copies while
   keeping outputs bit-exact. `_finite_quaternion_components` uses the same
