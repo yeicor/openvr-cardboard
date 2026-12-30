@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from ..calibration import (
     CameraCalibrationStore,
+    assess_calibration_coverage,
     calibrate_camera_views,
     detect_chessboard,
 )
@@ -62,25 +63,64 @@ class _CalibrationBridge(QObject):
     solve_finished = Signal(object)
 
 
+def _detect_corners(
+    gray: np.ndarray, cols: int, rows: int, accurate: bool
+) -> Optional[np.ndarray]:
+    """Call the detector without breaking 3-argument test/plugin stubs."""
+    if not accurate:
+        return detect_chessboard(gray, cols, rows)
+    try:
+        return detect_chessboard(gray, cols, rows, accurate=True)
+    except TypeError as exc:
+        if "accurate" not in str(exc):
+            raise
+        return detect_chessboard(gray, cols, rows)
+
+
 def _detect_frame(
-    image: np.ndarray, cols: int, rows: int, mirror: bool
+    image: np.ndarray,
+    cols: int,
+    rows: int,
+    mirror: bool,
+    *,
+    accurate: bool = False,
 ) -> tuple[Optional[np.ndarray], np.ndarray]:
-    """Convert, detect and annotate one frame; safe to run off the UI thread."""
+    """Convert, detect and annotate one frame; safe to run off the UI thread.
+
+    When no corners are drawn and mirroring is off the input frame is returned
+    unchanged instead of copying a full-resolution buffer every tick. The
+    ``QImage`` conversion in :func:`_qimage` retains that buffer for as long as
+    Qt needs it.
+    """
     import cv2
 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    corners = detect_chessboard(gray, cols, rows)
-    preview = image.copy()
+    corners = _detect_corners(gray, cols, rows, accurate)
     if corners is not None:
+        preview = image.copy()
         cv2.drawChessboardCorners(preview, (cols, rows), corners, True)
+    else:
+        preview = image
     if mirror:
         preview = np.ascontiguousarray(preview[:, ::-1])
     return corners, preview
 
 
-def _qimage(image: np.ndarray):
-    """Convert an OpenCV/NumPy frame into a detached ``QImage``."""
+def _qimage(image: np.ndarray, *, copy: bool = True):
+    """Convert an OpenCV/NumPy frame into a ``QImage``.
+
+    By default the result is detached from ``image``. Internal preview paths
+    pass ``copy=False`` so Qt shares the already-owned frame buffer; the buffer
+    is attached to the ``QImage`` to keep its Python lifetime alive.
+    """
     from PySide6.QtGui import QImage
+
+    def _finish(qimage: QImage, owner: Optional[np.ndarray] = None):
+        if copy:
+            return qimage.copy()
+        if owner is not None:
+            setattr(qimage, "_numpy_buffer", owner)
+        return qimage
 
     array = np.asarray(image)
     if array.ndim == 3:
@@ -90,29 +130,39 @@ def _qimage(image: np.ndarray):
         )
         bgr_format = getattr(QImage.Format, "Format_BGR888", None)
         if bgr_format is not None:
-            return QImage(
-                contiguous.data,
+            return _finish(
+                QImage(
+                    contiguous.data,
+                    width,
+                    height,
+                    contiguous.strides[0],
+                    bgr_format,
+                ),
+                contiguous,
+            )
+        rgb = np.ascontiguousarray(array[:, :, ::-1])
+        return _finish(
+            QImage(
+                rgb.data,
                 width,
                 height,
-                contiguous.strides[0],
-                bgr_format,
-            ).copy()
-        rgb = np.ascontiguousarray(array[:, :, ::-1])
-        return QImage(
-            rgb.data,
+                rgb.strides[0],
+                QImage.Format.Format_RGB888,
+            ),
+            rgb,
+        )
+    height, width = array.shape[:2]
+    contiguous = np.ascontiguousarray(array)
+    return _finish(
+        QImage(
+            contiguous.data,
             width,
             height,
-            rgb.strides[0],
-            QImage.Format.Format_RGB888,
-        ).copy()
-    height, width = array.shape[:2]
-    return QImage(
-        np.ascontiguousarray(array).data,
-        width,
-        height,
-        width,
-        QImage.Format.Format_Grayscale8,
-    ).copy()
+            width,
+            QImage.Format.Format_Grayscale8,
+        ),
+        contiguous,
+    )
 
 
 class CalibrationDialog(QDialog):
@@ -514,12 +564,20 @@ class CalibrationDialog(QDialog):
         self._frame_size = (int(frame.width), int(frame.height))
         self._generation += 1
         generation = self._generation
+        # Preview detections use the fast exhaustive search. Once the board
+        # has been still for two frames the third detection (the one that
+        # auto-captures) enables OpenCV's accuracy pass so stored corners have
+        # full sub-pixel precision without slowing down live aiming.
+        accurate = bool(
+            self.auto_capture.isChecked() and self._stable_frames == 2
+        )
         future = self._executor.submit(
             _detect_frame,
             image,
             self.board_cols.value(),
             self.board_rows.value(),
             bool(getattr(self.config, "mirror_preview", False)),
+            accurate=accurate,
         )
         self._detect_future = future
 
@@ -589,7 +647,7 @@ class CalibrationDialog(QDialog):
         self._consume_detection(current)
 
     def _show(self, image: np.ndarray) -> None:
-        self.preview.set_frame(_qimage(image))
+        self.preview.set_frame(_qimage(image, copy=False))
 
     def _consider_capture(self, corners: np.ndarray) -> None:
         import time
@@ -664,6 +722,35 @@ class CalibrationDialog(QDialog):
                 "Aim for an RMS below 1 px."
             )
         self.finish_button.setEnabled(count >= 3)
+        self.quality_hint.setText(self._coverage_hint(count))
+
+    def _coverage_hint(self, count: int) -> str:
+        if count == 0:
+            return (
+                "Cover the centre, all four corners, close-ups and angled views."
+            )
+        coverage = assess_calibration_coverage(
+            self.views,
+            self._frame_size,
+            self.board_cols.value(),
+            self.board_rows.value(),
+        )
+        parts = [f"Coverage {coverage.zone_count}/9 zones"]
+        if coverage.zone_count < 5:
+            parts.append("move the board toward the edges and corners")
+        elif coverage.zone_count < 8:
+            parts.append("add views in the missing edge and corner zones")
+        else:
+            parts.append("good image spread")
+        if coverage.tilt_directions < 2:
+            parts.append("tilt the board in another direction")
+        min_scale = coverage.min_scale
+        if (
+            min_scale <= 0.0
+            or coverage.max_scale < 1.6 * min_scale
+        ):
+            parts.append("include both closer and farther views")
+        return " · ".join(parts) + "."
 
     # ------------------------------------------------------------------
     # Buttons
@@ -765,7 +852,8 @@ class CalibrationDialog(QDialog):
             QMessageBox.critical(self, "Camera calibration", str(result))
             return
         model, rms, errors = result
-        self._save_and_finish(model, rms, errors)
+        rejected = tuple(getattr(result, "rejected_indices", ()))
+        self._save_and_finish(model, rms, errors, rejected)
 
     def _discard_detection(self) -> None:
         """Drop any in-flight frame detection from before a solve/resume."""
@@ -785,12 +873,24 @@ class CalibrationDialog(QDialog):
         self._update_progress()
         self._timer.start(80)
 
-    def _save_and_finish(self, model, rms, errors) -> None:
+    def _save_and_finish(
+        self,
+        model,
+        rms,
+        errors,
+        rejected_indices: tuple[int, ...] = (),
+    ) -> None:
         suffix = ""
         if errors.size:
             suffix = (
                 f"\nPer-view error: mean {errors.mean():.2f} px, "
                 f"worst {errors.max():.2f} px."
+            )
+        if rejected_indices:
+            noun = "view" if len(rejected_indices) == 1 else "views"
+            suffix += (
+                f"\nIgnored {len(rejected_indices)} outlier {noun} from the "
+                "solve."
             )
         quality = (
             "excellent"

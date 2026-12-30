@@ -6,15 +6,18 @@ import numpy as np
 import pytest
 
 from openvrcardboard.calibration import (
+    CalibrationResult,
     CameraCalibrationStore,
     CameraModel,
     _distort_normalized,
     _distortion_coefficients,
     _undistort_normalized,
+    assess_calibration_coverage,
     calibrate_camera_views,
     camera_model_for_config,
     camera_pose,
     checkerboard_object_points,
+    detect_chessboard,
     direction_from_pixel,
     local_point_from_pixel,
     optical_point_to_play,
@@ -157,6 +160,146 @@ def test_calibrate_camera_views_recovers_synthetic_intrinsics():
     assert model.fy == pytest.approx(600.0, rel=1e-3)
     assert model.cx == pytest.approx(320.0, abs=0.5)
     assert model.cy == pytest.approx(240.0, abs=0.5)
+
+
+def _synthetic_chessboard_views(include_corruption: bool = False):
+    cv2 = pytest.importorskip("cv2")
+    cols, rows, square = 5, 4, 30.0
+    truth = CameraModel(640, 480, 600.0, 600.0, 320.0, 240.0)
+    object_points = checkerboard_object_points(cols, rows, square).astype(
+        np.float64
+    )
+    poses = [
+        (np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 600.0])),
+        (np.array([0.5, 0.0, 0.0]), np.array([-40.0, 10.0, 650.0])),
+        (np.array([0.0, 0.6, 0.0]), np.array([30.0, -20.0, 700.0])),
+        (np.array([0.4, 0.5, 0.0]), np.array([0.0, 30.0, 750.0])),
+        (np.array([-0.5, 0.3, 0.0]), np.array([20.0, 0.0, 680.0])),
+        (np.array([0.2, -0.6, 0.0]), np.array([-20.0, -30.0, 620.0])),
+        (np.array([0.3, 0.3, 0.0]), np.array([10.0, 20.0, 720.0])),
+    ]
+    views = []
+    for rvec, tvec in poses:
+        projected, _ = cv2.projectPoints(
+            object_points, rvec, tvec, truth.matrix, np.zeros(5)
+        )
+        views.append(projected.astype(np.float32))
+    if include_corruption:
+        rng = np.random.default_rng(1)
+        views[3] = views[3] + rng.normal(0.0, 8.0, views[3].shape).astype(
+            np.float32
+        )
+    return cv2, cols, rows, square, object_points, views
+
+
+def test_calibrate_camera_views_rejects_gross_outlier_view():
+    cv2, cols, rows, square, object_points, views = _synthetic_chessboard_views(
+        include_corruption=True
+    )
+    result = calibrate_camera_views(
+        views, (640, 480), cols, rows, square
+    )
+    assert isinstance(result, CalibrationResult)
+    assert isinstance(result, tuple)
+    assert len(result) == 3
+    model, rms, errors = result
+    assert result.rejected_indices == (3,)
+    assert errors.shape == (len(views),)
+    assert errors[3] > 2.0
+    assert rms < 0.1
+    assert model.fx == pytest.approx(600.0, rel=1e-3)
+    assert model.fy == pytest.approx(600.0, rel=1e-3)
+    assert model.cx == pytest.approx(320.0, abs=0.5)
+    assert model.cy == pytest.approx(240.0, abs=0.5)
+
+    # Solving all views without outlier rejection is strongly biased by the
+    # same bad capture; the robust solve above must be much closer to truth.
+    object_views = [object_points.astype(np.float32) for _ in views]
+    naive_rms, naive_matrix, _, _, _ = cv2.calibrateCamera(
+        object_views, views, (640, 480), None, None
+    )
+    assert naive_rms > 1.0
+    assert abs(float(naive_matrix[0, 0]) - 600.0) > 10.0
+
+
+def test_calibrate_camera_views_keeps_last_three_views():
+    _, cols, rows, square, _, views = _synthetic_chessboard_views(
+        include_corruption=True
+    )
+    result = calibrate_camera_views(views[:3], (640, 480), cols, rows, square)
+    assert result.rejected_indices == ()
+    assert result[2].shape == (3,)
+
+
+def _quad_grid_view(quad, cols=5, rows=4):
+    top_left, top_right, bottom_left, bottom_right = (
+        np.asarray(point, dtype=np.float64) for point in quad
+    )
+    points = []
+    for row in range(rows):
+        vertical = row / (rows - 1)
+        for column in range(cols):
+            horizontal = column / (cols - 1)
+            top = top_left + (top_right - top_left) * horizontal
+            bottom = bottom_left + (bottom_right - bottom_left) * horizontal
+            points.append(top + (bottom - top) * vertical)
+    return np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def test_assess_calibration_coverage_tracks_zones_tilt_and_scale():
+    # Top-left tilted board, centre board and a larger bottom-right close-up.
+    top_left = _quad_grid_view(
+        [(20, 10), (150, 30), (10, 100), (120, 130)]
+    )
+    centre = _quad_grid_view(
+        [(240, 190), (400, 210), (250, 310), (390, 330)]
+    )
+    bottom_right = _quad_grid_view(
+        [(430, 300), (630, 320), (410, 470), (610, 480)]
+    )
+    coverage = assess_calibration_coverage(
+        [top_left, centre, bottom_right], (640, 480), 5, 4
+    )
+    assert coverage.zone_count == 3
+    assert coverage.zones[0] and coverage.zones[4] and coverage.zones[8]
+    assert coverage.tilt_directions >= 2
+    assert 0.0 < coverage.min_scale < coverage.max_scale
+    # Non-finite/malformed views are ignored rather than poisoning the hint.
+    bad = np.full((20, 1, 2), np.nan, dtype=np.float32)
+    same = assess_calibration_coverage([bad], (640, 480), 5, 4)
+    assert same.zone_count == 0
+    assert same.min_scale == 0.0
+
+
+def test_detect_chessboard_fast_and_accurate_flags(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    calls: list[int] = []
+    original = cv2.findChessboardCornersSB
+
+    def recording_detector(image, pattern, flags=0):
+        calls.append(flags)
+        return original(image, pattern, flags=flags)
+
+    board = np.full((360, 640), 255, dtype=np.uint8)
+    square = 32
+    for row in range(7):
+        for column in range(10):
+            if (row + column) % 2:
+                y0 = 28 + row * square
+                x0 = 124 + column * square
+                board[y0 : y0 + square, x0 : x0 + square] = 0
+    monkeypatch.setattr(cv2, "findChessboardCornersSB", recording_detector)
+    fast = detect_chessboard(board, 9, 6)
+    accurate = detect_chessboard(board, 9, 6, accurate=True)
+    assert fast is not None and accurate is not None
+    assert fast.shape == (54, 1, 2)
+    assert accurate.shape == (54, 1, 2)
+    assert len(calls) == 2
+    accuracy_bit = int(getattr(cv2, "CALIB_CB_ACCURACY", 0))
+    assert calls[0] & accuracy_bit == 0
+    if accuracy_bit:
+        assert calls[1] & accuracy_bit
+    assert np.max(np.abs(fast - accurate)) < 1.0
 
 
 def test_load_rejects_implausible_intrinsics_and_falls_back(tmp_path):

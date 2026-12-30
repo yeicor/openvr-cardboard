@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 from openvrcardboard import integration, printables  # noqa: E402
 from openvrcardboard.calibration import (  # noqa: E402
+    CalibrationResult,
     CameraCalibrationStore,
     CameraModel,
 )
@@ -5012,6 +5013,201 @@ def test_calibration_dialog_discards_stale_detection_after_solver_failure(
     finally:
         release_first.set()
         release_second.set()
+        dialog.close()
+
+
+def _grid_view_in_rect(
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
+    *,
+    top_inset: float = 0.0,
+    bottom_inset: float = 0.0,
+) -> np.ndarray:
+    points = []
+    cols, rows = 9, 6
+    for row in range(rows):
+        vertical = row / (rows - 1)
+        inset = top_inset + (bottom_inset - top_inset) * vertical
+        for column in range(cols):
+            horizontal = column / (cols - 1)
+            x = (left + inset) + (
+                right - left - 2.0 * inset
+            ) * horizontal
+            y = top + (bottom - top) * vertical
+            points.append((x, y))
+    return np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def test_calibration_detect_frame_copies_only_when_needed(app, monkeypatch):
+    calls: list[bool] = []
+
+    def detector(gray, cols, rows, **kwargs):
+        calls.append(bool(kwargs.get("accurate", False)))
+        return None
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detector)
+    frame = np.arange(120 * 160 * 3, dtype=np.uint8).reshape(120, 160, 3)
+    corners, preview = calibration_dialog_module._detect_frame(
+        frame, 9, 6, False
+    )
+    assert corners is None
+    assert preview is frame
+
+    _, accurate_preview = calibration_dialog_module._detect_frame(
+        frame, 9, 6, False, accurate=True
+    )
+    assert accurate_preview is frame
+    assert calls == [False, True]
+
+    _, mirrored = calibration_dialog_module._detect_frame(
+        frame, 9, 6, True
+    )
+    assert mirrored is not frame
+    assert np.array_equal(mirrored, frame[:, ::-1])
+
+    # Three-argument test/plugin detector stubs still work in accurate mode.
+    monkeypatch.setattr(
+        calibration_dialog_module,
+        "detect_chessboard",
+        lambda gray, cols, rows: _corners(),
+    )
+    corners, annotated = calibration_dialog_module._detect_frame(
+        frame, 9, 6, False, accurate=True
+    )
+    assert corners is not None
+    assert annotated is not frame
+    expected = np.arange(120 * 160 * 3, dtype=np.uint8).reshape(120, 160, 3)
+    assert np.array_equal(frame, expected)
+
+
+def test_calibration_qimage_shared_buffer_and_detached_default(app):
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    image[:, :, 0] = 255
+    shared = calibration_dialog_module._qimage(image, copy=False)
+    assert getattr(shared, "_numpy_buffer", None) is not None
+    detached = calibration_dialog_module._qimage(image)
+    image[:, :, :] = 0
+    detached_pixel = detached.pixelColor(0, 0)
+    assert (detached_pixel.red(), detached_pixel.green(), detached_pixel.blue()) == (
+        0,
+        0,
+        255,
+    )
+    shared_pixel = shared.pixelColor(0, 0)
+    assert (shared_pixel.red(), shared_pixel.green(), shared_pixel.blue()) == (
+        0,
+        0,
+        0,
+    )
+
+
+def test_calibration_dialog_coverage_hint_updates_with_views(app, tmp_path):
+    config = CameraConfig(source="webcam", width=640, height=480)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    try:
+        assert "Cover the centre" in dialog.quality_hint.text()
+        top_left = _grid_view_in_rect(20, 20, 240, 160)
+        bottom_right = _grid_view_in_rect(400, 280, 620, 450)
+        dialog._add_view(top_left)
+        assert "Coverage 1/9 zones" in dialog.quality_hint.text()
+        dialog._add_view(bottom_right)
+        hint = dialog.quality_hint.text()
+        assert "Coverage 2/9 zones" in hint
+        assert "tilt" in hint
+        assert "closer and farther" in hint
+        dialog.reset_button.click()
+        assert "Cover the centre" in dialog.quality_hint.text()
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_uses_accurate_detection_for_auto_capture(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    frame = SimpleNamespace(
+        image=np.zeros((120, 160, 3), dtype=np.uint8),
+        width=160,
+        height=120,
+        timestamp=0.0,
+        sequence=1,
+        source="phone",
+    )
+    source = _FakeCalibrationSource(frame=frame)
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    calls: list[bool] = []
+
+    def detect(gray, cols, rows, **kwargs):
+        calls.append(bool(kwargs.get("accurate", False)))
+        return _corners()
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detect)
+    try:
+        for _ in range(4):
+            dialog._tick()
+            _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert calls == [False, False, False, True]
+        assert len(dialog.views) == 1
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_reports_ignored_outlier_views(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=640,
+        height=480,
+        calibration_min_views=3,
+    )
+    source = _FakeCalibrationSource()
+    store = CameraCalibrationStore(tmp_path / "phone_calibrations.json")
+    model = CameraModel(640, 480, 520.0, 520.0, 320.0, 240.0)
+
+    def fake_calibrate(*args):
+        return CalibrationResult(
+            model,
+            0.42,
+            np.array([0.40, 8.50, 0.44]),
+            rejected_indices=(1,),
+        )
+
+    monkeypatch.setattr(
+        calibration_dialog_module, "calibrate_camera_views", fake_calibrate
+    )
+    info: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: info.append(args)
+    )
+    dialog = CalibrationDialog(
+        config,
+        base_dir=tmp_path,
+        source=source,
+        store=store,
+        camera_key="phone-rear-0",
+        camera_name="Rear camera",
+    )
+    try:
+        for index in range(3):
+            dialog._add_view(_corners(index * 10.0))
+        dialog.finish_button.click()
+        _wait_for_ui(app, lambda: dialog.result() == QDialog.DialogCode.Accepted)
+        assert info
+        message = info[-1][2]
+        assert "Ignored 1 outlier view from the solve." in message
+        assert "0.42 px" in message
+    finally:
         dialog.close()
 
 

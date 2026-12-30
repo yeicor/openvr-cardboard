@@ -488,11 +488,15 @@ minute.
    live preview.
 3. Show the whole board at the centre, near the corners, close up and tilted.
    The wizard captures automatically when the board is still and has moved to a
-   new pose. The progress bar shows accepted views.
+   new pose. The progress bar shows accepted views, and the guidance panel
+   reports 3×3 image coverage, tilt directions and close/far scale spread so
+   missing positions are obvious.
 4. Collect at least 12 views, then press **Calibrate and save…**. The result is
    written to the path in `camera.calibration_file` (by default
    `camera_calibration.json` in the app config directory) and is used
-   immediately, without restarting tracking.
+   immediately, without restarting tracking. When more than three views are
+   supplied, a gross outlier capture is ignored during the solve and called out
+   in the summary so one blurry view cannot skew the intrinsics.
 
 Recalibrate whenever the camera moves, the focus or zoom changes, or you change
 the capture resolution. Calibration is available at any time; it does not

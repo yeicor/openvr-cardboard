@@ -243,8 +243,10 @@ Boards**; the app composes the object pose from the board pose.
    A4/Letter landscape at the configured size if you do not already have one.
 2. In the app choose **Settings → Camera → Calibrate camera…**.
 3. Show the board at the centre, corners, close up and at an angle. The wizard
-   captures automatically when the board is still and has moved to a new pose.
-4. Collect at least 12 views, then choose **Calibrate and save…**.
+   captures automatically when the board is still and has moved to a new pose,
+   and its guidance panel shows image-zone, tilt and distance coverage.
+4. Collect at least 12 views, then choose **Calibrate and save…**. Gross
+   outlier views are left out of the solve and noted in the summary.
 
 The result is written to `camera_calibration.json` in the app configuration
 directory and used immediately. Recalibrate whenever the camera moves, the

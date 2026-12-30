@@ -812,14 +812,119 @@ def checkerboard_object_points(
     return points
 
 
+@dataclass(frozen=True, slots=True)
+class CalibrationCoverage:
+    """Summary of how widely a set of chessboard views covers the image.
+
+    ``zones`` is a row-major 3x3 occupancy grid for chessboard centres.
+    ``tilt_directions`` counts distinct non-frontal board orientations from
+    edge-length convergence, and ``min_scale``/``max_scale`` bound the board's
+    geometric-mean size as a fraction of the image dimensions.  The wizard uses
+    these values to suggest the next useful view instead of only counting
+    captures.
+    """
+
+    zones: tuple[bool, ...]
+    tilt_directions: int
+    min_scale: float
+    max_scale: float
+
+    @property
+    def zone_count(self) -> int:
+        return sum(1 for occupied in self.zones if occupied)
+
+
+_CALIBRATION_GRID = 3
+_CALIBRATION_TILT_LOG_RATIO = 0.08
+
+
+def assess_calibration_coverage(
+    views: list[np.ndarray],
+    image_size: tuple[int, int],
+    cols: int,
+    rows: int,
+) -> CalibrationCoverage:
+    """Summarize image-zone, tilt and scale spread of captured board views."""
+    width, height = (max(1, int(value)) for value in image_size)
+    cols = max(2, int(cols))
+    rows = max(2, int(rows))
+    expected = cols * rows
+    occupied = [False] * (_CALIBRATION_GRID * _CALIBRATION_GRID)
+    tilt_directions: set[tuple[int, int]] = set()
+    scales: list[float] = []
+    for view in views:
+        try:
+            points = np.asarray(view, dtype=np.float64).reshape(-1, 2)
+        except (TypeError, ValueError):
+            continue
+        if points.shape[0] < expected:
+            continue
+        finite = np.isfinite(points).all(axis=1)
+        if not bool(finite.all()):
+            continue
+        center_x = float(points[:, 0].mean()) / width
+        center_y = float(points[:, 1].mean()) / height
+        center_x = min(max(center_x, 0.0), 0.999999)
+        center_y = min(max(center_y, 0.0), 0.999999)
+        column = min(_CALIBRATION_GRID - 1, int(center_x * _CALIBRATION_GRID))
+        row = min(_CALIBRATION_GRID - 1, int(center_y * _CALIBRATION_GRID))
+        occupied[row * _CALIBRATION_GRID + column] = True
+
+        span_x = float(points[:, 0].max() - points[:, 0].min()) / width
+        span_y = float(points[:, 1].max() - points[:, 1].min()) / height
+        if span_x > 0.0 and span_y > 0.0:
+            scales.append(math.sqrt(span_x * span_y))
+
+        top_left = points[0]
+        top_right = points[cols - 1]
+        bottom_left = points[(rows - 1) * cols]
+        bottom_right = points[-1]
+        top = float(np.linalg.norm(top_right - top_left))
+        bottom = float(np.linalg.norm(bottom_right - bottom_left))
+        left = float(np.linalg.norm(bottom_left - top_left))
+        right = float(np.linalg.norm(bottom_right - top_right))
+        if min(top, bottom, left, right) <= 1e-9:
+            continue
+        horizontal = math.log(top / bottom)
+        vertical = math.log(left / right)
+        if max(abs(horizontal), abs(vertical)) < _CALIBRATION_TILT_LOG_RATIO:
+            continue
+        horizontal_sign = (
+            0
+            if abs(horizontal) < _CALIBRATION_TILT_LOG_RATIO
+            else (1 if horizontal > 0 else -1)
+        )
+        vertical_sign = (
+            0
+            if abs(vertical) < _CALIBRATION_TILT_LOG_RATIO
+            else (1 if vertical > 0 else -1)
+        )
+        tilt_directions.add((horizontal_sign, vertical_sign))
+    return CalibrationCoverage(
+        zones=tuple(occupied),
+        tilt_directions=len(tilt_directions),
+        min_scale=min(scales) if scales else 0.0,
+        max_scale=max(scales) if scales else 0.0,
+    )
+
+
 def detect_chessboard(
-    gray: np.ndarray, cols: int, rows: int
+    gray: np.ndarray,
+    cols: int,
+    rows: int,
+    *,
+    accurate: bool = False,
 ) -> Optional[np.ndarray]:
     """Find chessboard inner corners, with sub-pixel refinement when possible.
 
     Returns an ``(N, 1, 2)`` float32 array or ``None``. The symmetric pattern
     detector is preferred because it is much less sensitive to motion blur and
-    uneven lighting than the standard corner detector.
+    uneven lighting than the standard corner detector.  ``accurate=False``
+    keeps the exhaustive multi-radius search but skips OpenCV's extra accuracy
+    pass: on a 1280x720 frame that is about 3x faster while changing corner
+    coordinates by only a few tenths of a pixel, which keeps the live wizard
+    responsive.  Pass ``accurate=True`` for the most precise corners (the
+    wizard uses it for auto-captured views).
     """
     try:
         import cv2
@@ -833,14 +938,16 @@ def detect_chessboard(
     corners = None
     if hasattr(cv2, "findChessboardCornersSB"):
         try:
+            flags = (
+                getattr(cv2, "CALIB_CB_EXHAUSTIVE", 0)
+                | getattr(cv2, "CALIB_CB_NORMALIZE_IMAGE", 0)
+            )
+            if accurate:
+                flags |= getattr(cv2, "CALIB_CB_ACCURACY", 0)
             found, corners = cv2.findChessboardCornersSB(
                 image,
                 pattern,
-                flags=(
-                    cv2.CALIB_CB_EXHAUSTIVE
-                    | cv2.CALIB_CB_ACCURACY
-                    | cv2.CALIB_CB_NORMALIZE_IMAGE
-                ),
+                flags=flags,
             )
         except Exception:
             found = False
@@ -876,17 +983,106 @@ def detect_chessboard(
     return corners.reshape(-1, 1, 2)
 
 
+_OUTLIER_MIN_ERROR_PX = 2.0
+_OUTLIER_MEDIAN_FACTOR = 4.0
+
+
+class CalibrationResult(tuple):
+    """Tuple-compatible ``(model, rms_error_px, errors)`` solve result.
+
+    The extra ``rejected_indices`` attribute records outlier views that were
+    excluded from the intrinsic solve.  ``errors`` still contains one RMS
+    reprojection error per input view, in input order, so callers can diagnose
+    which captures were ignored without changing the historical 3-tuple API.
+    """
+
+    rejected_indices: tuple[int, ...]
+
+    def __new__(
+        cls,
+        model: CameraModel,
+        rms_error: float,
+        errors: np.ndarray,
+        *,
+        rejected_indices: tuple[int, ...] = (),
+    ) -> "CalibrationResult":
+        result = super().__new__(cls, (model, rms_error, errors))
+        result.rejected_indices = tuple(rejected_indices)
+        return result
+
+
+def _projection_errors(
+    cv2,
+    object_views: list[np.ndarray],
+    image_views: list[np.ndarray],
+    indices: list[int],
+    matrix: np.ndarray,
+    distortion: np.ndarray,
+    rvecs,
+    tvecs,
+) -> dict[int, float]:
+    errors: dict[int, float] = {}
+    for local, index in enumerate(indices):
+        projected, _ = cv2.projectPoints(
+            object_views[index],
+            rvecs[local],
+            tvecs[local],
+            matrix,
+            distortion,
+        )
+        difference = projected.reshape(-1, 2) - image_views[index].reshape(-1, 2)
+        errors[index] = float(
+            np.sqrt(np.mean(np.sum(difference * difference, axis=1)))
+        )
+    return errors
+
+
+def _rejected_view_error(
+    cv2,
+    object_view: np.ndarray,
+    image_view: np.ndarray,
+    matrix: np.ndarray,
+    distortion: np.ndarray,
+    fallback: float,
+) -> float:
+    try:
+        solved, rvec, tvec = cv2.solvePnP(
+            np.asarray(object_view, dtype=np.float64),
+            np.asarray(image_view, dtype=np.float64),
+            matrix,
+            distortion,
+        )
+        if solved:
+            projected, _ = cv2.projectPoints(
+                object_view, rvec, tvec, matrix, distortion
+            )
+            difference = projected.reshape(-1, 2) - image_view.reshape(-1, 2)
+            error = float(
+                np.sqrt(np.mean(np.sum(difference * difference, axis=1)))
+            )
+            if math.isfinite(error):
+                return error
+    except Exception as exc:
+        LOGGER.debug("could not evaluate rejected calibration view: %s", exc)
+    return float(fallback)
+
+
 def calibrate_camera_views(
     views: list[np.ndarray],
     image_size: tuple[int, int],
     cols: int,
     rows: int,
     square_mm: float,
-) -> tuple[CameraModel, float, np.ndarray]:
+) -> CalibrationResult:
     """Calibrate intrinsics from chessboard corner views.
 
-    Returns ``(model, rms_error_px, per_view_errors)``. At least three views
-    are required by OpenCV; the wizard normally asks for twelve.
+    Returns a tuple-compatible ``(model, rms_error_px, per_view_errors)``
+    result with an extra ``rejected_indices`` attribute. At least three views
+    are required; the wizard normally asks for twelve. When more than three
+    views are supplied, a view with a grossly larger reprojection error than
+    the other views is excluded iteratively so one blurry capture cannot skew
+    the intrinsics. The final ``rms_error_px`` covers the views actually used
+    while ``per_view_errors`` still has one entry per input view.
     """
     if len(views) < 3:
         raise ValueError("at least three chessboard views are required")
@@ -900,25 +1096,66 @@ def calibrate_camera_views(
     image_views = [
         np.asarray(view, dtype=np.float32).reshape(-1, 1, 2) for view in views
     ]
-    rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
-        object_views,
-        image_views,
-        (width, height),
-        None,
-        None,
-        flags=cv2.CALIB_FIX_K3 if hasattr(cv2, "CALIB_FIX_K3") else 0,
+    calibration_flags = (
+        cv2.CALIB_FIX_K3 if hasattr(cv2, "CALIB_FIX_K3") else 0
     )
-    matrix = np.asarray(matrix, dtype=np.float64)
-    distortion = np.asarray(distortion, dtype=np.float64).reshape(-1)
-    errors = []
-    for index, view in enumerate(image_views):
-        projected, _ = cv2.projectPoints(
-            object_views[index], rvecs[index], tvecs[index], matrix, distortion
+    active = list(range(len(views)))
+    rejected: list[int] = []
+    error_history: dict[int, float] = {}
+    while True:
+        rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
+            [object_views[index] for index in active],
+            [image_views[index] for index in active],
+            (width, height),
+            None,
+            None,
+            flags=calibration_flags,
         )
-        difference = projected.reshape(-1, 2) - view.reshape(-1, 2)
-        errors.append(
-            float(np.sqrt(np.mean(np.sum(difference * difference, axis=1))))
+        matrix = np.asarray(matrix, dtype=np.float64)
+        distortion = np.asarray(distortion, dtype=np.float64).reshape(-1)
+        active_errors = _projection_errors(
+            cv2,
+            object_views,
+            image_views,
+            active,
+            matrix,
+            distortion,
+            rvecs,
+            tvecs,
         )
+        error_history.update(active_errors)
+        if len(active) > 3:
+            values = np.asarray(
+                [active_errors[index] for index in active], dtype=np.float64
+            )
+            median = float(np.median(values))
+            threshold = max(
+                _OUTLIER_MIN_ERROR_PX,
+                median * _OUTLIER_MEDIAN_FACTOR,
+            )
+            worst_position = int(np.argmax(values))
+            worst = float(values[worst_position])
+            if math.isfinite(worst) and worst >= threshold:
+                rejected.append(active.pop(worst_position))
+                continue
+        break
+
+    all_errors = np.asarray(
+        [
+            active_errors[index]
+            if index in active_errors
+            else _rejected_view_error(
+                cv2,
+                object_views[index],
+                image_views[index],
+                matrix,
+                distortion,
+                error_history.get(index, 0.0),
+            )
+            for index in range(len(image_views))
+        ],
+        dtype=np.float64,
+    )
     model = CameraModel(
         width=width,
         height=height,
@@ -928,7 +1165,12 @@ def calibrate_camera_views(
         cy=float(matrix[1, 2]),
         distortion=distortion,
     )
-    return model, float(rms), np.asarray(errors, dtype=np.float64)
+    return CalibrationResult(
+        model,
+        float(rms),
+        all_errors,
+        rejected_indices=tuple(sorted(rejected)),
+    )
 
 
 def optical_point_to_play(

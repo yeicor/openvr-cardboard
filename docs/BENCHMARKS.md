@@ -1961,6 +1961,49 @@ malformed fields, unknown-key removal on save, isolated list/vector results
 across loads, exact saved UTF-8 bytes against `dataclasses.asdict`, generic
 union/`Any` fallback behavior, and benchmark harness metrics.
 
+## Camera calibration detection, solving and preview packaging
+
+`scripts/benchmark_calibration.py` builds a deterministic tilted 9x6-inner-corner
+chessboard on a 1280x720 frame plus a clean synthetic seven-view corner set. It
+measures `detect_chessboard`, a full `calibrate_camera_views` solve and
+`_detect_frame` packaging on a 1080p frame with a no-board detector stub (so the
+last metric isolates grey conversion, copy and annotation overhead rather than
+OpenCV detection). No camera or user configuration is touched.
+
+```bash
+cd desktop
+python ../scripts/benchmark_calibration.py --iterations 2 --repeats 3
+```
+
+Six alternating paired runs against `a24c4e4` on the same machine, with both
+checkouts pinned to one CPU core per run and medians across the six runs,
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| `detect_chessboard()` 1280x720 | 677.915 ms | **216.731 ms** (-68.0%, 3.13× faster) |
+| `calibrate_camera_views()` clean seven-view solve | 16.910 ms | 16.954 ms (+0.3%, noise) |
+| `_detect_frame()` 1080p no-board packaging | 2.950 ms | **2.046 ms** (-30.6%) |
+
+The live wizard now keeps OpenCV's exhaustive multi-radius search but omits the
+extra accuracy pass (`CALIB_CB_ACCURACY`) while aiming, and requests that pass
+on the third stable detection that auto-captures a view. Regression tests check
+the exact flag difference, shape parity and corner agreement within 1 px on a
+synthetic board. Annotated preview packaging returns the input frame unchanged
+when there is no board and no mirroring; Qt shares that owned buffer with a
+retained NumPy owner instead of copying a second full-resolution image.
+
+Multi-view solving also rejects one grossly inconsistent input view at a time
+when more than three views exist and the worst reprojection error is at least
+`max(2 px, 4 × median)`, then re-solves with the remaining views. The
+tuple-compatible result records ignored indices in `rejected_indices` while
+keeping one error per original input view. In the deterministic regression
+scenario with one noisy view, the naive all-view solve produced RMS 3.87 px and
+`fx = 508.3`, whereas the robust solve rejected that view and recovered
+`fx ≈ 600` with RMS below 0.1 px. With exactly three views all views are kept.
+The wizard also reports 3×3 zone coverage, distinct tilt directions and
+close/far scale spread, and mentions ignored outlier views in its save summary.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

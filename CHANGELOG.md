@@ -19,6 +19,29 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Camera calibration is now more accurate, more informative and more
+  responsive. Multi-view solves iteratively exclude a grossly inconsistent view
+  (reprojection error above `max(2 px, 4 × median)`) while retaining at least
+  three views, so one blurry or distorted capture cannot skew intrinsics; the
+  historical 3-tuple return remains compatible and `per_view_errors` still has
+  one entry per input view with the ignored indices exposed via
+  `CalibrationResult.rejected_indices`. The wizard shows live 3×3 image-zone
+  coverage, tilt-direction and close/far distance guidance, reports ignored
+  outlier views in the saved-calibration summary, and uses the fast exhaustive
+  chessboard search for live aiming while requesting OpenCV's accuracy pass for
+  auto-captured views. Annotated preview packaging no longer copies a
+  full-resolution frame when no board is found or mirrors it, and shares an
+  owned buffer with Qt instead of copying twice. Six alternating paired runs of
+  the new deterministic `scripts/benchmark_calibration.py` on the same machine
+  (`--iterations 2 --repeats 3`, pinned to one core per run, medians across the
+  six runs) lowered 1280x720 chessboard detection from 677.915 ms to
+  216.731 ms (**-68.0%, 3.13× faster**) and 1080p no-board preview packaging
+  from 2.950 ms to 2.046 ms (**-30.6%**), while clean multi-view solving stayed
+  within noise (16.910 ms vs 16.954 ms, +0.3%). Regression tests verify
+  synthetic outlier rejection (naive all-view solve RMS 3.87 px / fx 508.3 vs
+  robust RMS < 0.1 px / fx ≈ 600), the three-view floor, fast/accurate detector
+  flag and corner parity, coverage zones/tilt/scale, auto-capture accuracy mode,
+  outlier reporting and preview copy/qimage lifetime behavior.
 - Desktop configuration loading, validation and saving now cache per-dataclass
   field specs and coercion kinds while preserving exact warnings/messages/order,
   clamping, malformed-field handling, unknown-key removal, copy isolation and
