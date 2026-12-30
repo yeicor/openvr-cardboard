@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -44,10 +44,20 @@ from .components import (
 LOGGER = logging.getLogger(__name__)
 
 
+def _integration_status_is_default() -> bool:
+    status_fn = getattr(integration, "status", None)
+    return (
+        getattr(status_fn, "__module__", None) == integration.__name__
+        and getattr(status_fn, "__qualname__", None) == "status"
+    )
+
+
 class IntegrationDialog(QDialog):
     """Shows and edits the reversible SteamVR/OpenXR integration."""
 
     operation_finished = Signal(object, str, str)
+    status_loaded = Signal(int, object, object, object, object, object)
+    xr_apps_loaded = Signal(int, object, object)
 
     def __init__(
         self,
@@ -76,11 +86,14 @@ class IntegrationDialog(QDialog):
         self.resize(780, 680)
         self.setMinimumSize(640, 520)
         self._xr_apps: list = []
+        self._status_generation = 0
+        self._xr_generation = 0
         self._build_ui()
-        self._refresh_xr_apps()
-
         self.operation_finished.connect(self._on_operation_finished)
-        self._refresh()
+        self.status_loaded.connect(self._on_status_loaded)
+        self.xr_apps_loaded.connect(self._on_xr_apps_loaded)
+        self._update_action_buttons()
+        QTimer.singleShot(0, self, self._start_initial_loading)
 
     # ------------------------------------------------------------------
     # Construction
@@ -186,7 +199,7 @@ class IntegrationDialog(QDialog):
                 xr_row,
             )
         )
-        self.xr_app_status = self._status_label("")
+        self.xr_app_status = self._status_label("Scanning…")
         self.xr_app_status.setObjectName("settingDescription")
         xr_card.add_widget(self.xr_app_status)
         layout.addWidget(xr_card)
@@ -335,29 +348,99 @@ class IntegrationDialog(QDialog):
     def _is_linux(self) -> bool:
         return self._platform.startswith("linux")
 
-    def _refresh(self) -> None:
+    def _load_status_snapshot(
+        self, steamvr_override: Optional[Path]
+    ) -> tuple[object, object, object, object, str]:
+        error = ""
         try:
-            state = integration.status(
-                self.state_path,
-                steamvr=self._steamvr_override(),
-                config_home=self._config_home,
-            )
+            if _integration_status_is_default():
+                state, steamvr = integration.status_and_steamvr(
+                    self.state_path,
+                    steamvr=steamvr_override,
+                    config_home=self._config_home,
+                )
+            else:
+                state = integration.status(
+                    self.state_path,
+                    steamvr=steamvr_override,
+                    config_home=self._config_home,
+                )
+                try:
+                    steamvr = integration.find_steamvr(steamvr_override)
+                except Exception:
+                    steamvr = None
         except Exception as exc:  # pragma: no cover - defensive
             state = integration.InstallState()
-            self._show_result(f"Could not read integration state: {exc}", "warn")
-            self._refresh_warning_active = True
-        else:
-            if self._refresh_warning_active:
-                self._show_result("")
-        self._last_state = state
-        try:
-            steamvr = integration.find_steamvr(self._steamvr_override())
-        except Exception:
-            steamvr = None
+            try:
+                steamvr = integration.find_steamvr(steamvr_override)
+            except Exception:
+                steamvr = None
+            error = f"Could not read integration state: {exc}"
         try:
             driver_source, openxr_prefix = integration.bundled_paths()
         except Exception:
             driver_source, openxr_prefix = None, None
+        return state, steamvr, driver_source, openxr_prefix, error
+
+    def _start_initial_loading(self) -> None:
+        self._request_initial_status()
+        self._request_initial_xr_apps()
+
+    def _refresh(self) -> None:
+        self._status_generation += 1
+        snapshot = self._load_status_snapshot(self._steamvr_override())
+        self._apply_status_snapshot(*snapshot)
+
+    def _request_initial_status(self) -> None:
+        self._status_generation += 1
+        token = self._status_generation
+        steamvr_override = self._steamvr_override()
+
+        def worker() -> None:
+            snapshot = self._load_status_snapshot(steamvr_override)
+            self._emit_status_loaded(token, *snapshot)
+
+        threading.Thread(
+            target=worker,
+            name="openvrcardboard-integration-status",
+            daemon=True,
+        ).start()
+
+    def _emit_status_loaded(self, token: int, *snapshot) -> None:
+        try:
+            self.status_loaded.emit(token, *snapshot)
+        except RuntimeError:
+            LOGGER.debug("integration dialog closed before status finished")
+
+    def _on_status_loaded(
+        self,
+        token: int,
+        state,
+        steamvr,
+        driver_source,
+        openxr_prefix,
+        error: str,
+    ) -> None:
+        if token != self._status_generation:
+            return
+        self._apply_status_snapshot(
+            state, steamvr, driver_source, openxr_prefix, error
+        )
+
+    def _apply_status_snapshot(
+        self,
+        state,
+        steamvr,
+        driver_source,
+        openxr_prefix,
+        error: str,
+    ) -> None:
+        if error:
+            self._show_result(error, "warn")
+            self._refresh_warning_active = True
+        elif self._refresh_warning_active:
+            self._show_result("")
+        self._last_state = state
         self._driver_source = driver_source
         self._openxr_prefix = openxr_prefix
         if state.installed:
@@ -602,18 +685,16 @@ class IntegrationDialog(QDialog):
     # ------------------------------------------------------------------
     # Generic XR applications
     # ------------------------------------------------------------------
-    def _refresh_xr_apps(self) -> None:
+    @staticmethod
+    def _discover_xr_applications() -> tuple[object, str]:
         from .. import xr_apps
 
-        selected = self.xr_app_combo.currentData()
-        selected_id = getattr(selected, "id", "") if selected is not None else ""
         try:
-            apps = xr_apps.discover_xr_applications()
+            return list(xr_apps.discover_xr_applications()), ""
         except Exception as exc:  # pragma: no cover - defensive
-            # Keep the previous list usable if a rescan fails.
-            self.xr_app_status.setText(f"Could not scan XR applications: {exc}")
-            self._update_action_buttons()
-            return
+            return None, str(exc)
+
+    def _apply_xr_apps(self, apps, selected_id: str = "") -> None:
         self._xr_apps = list(apps)
         self.xr_app_combo.clear()
         for app in self._xr_apps:
@@ -634,6 +715,48 @@ class IntegrationDialog(QDialog):
                 "registers an X-XR-Plugin desktop entry or use the CLI launcher."
             )
         self._update_action_buttons()
+
+    def _refresh_xr_apps(self) -> None:
+        self._xr_generation += 1
+        selected = self.xr_app_combo.currentData()
+        selected_id = getattr(selected, "id", "") if selected is not None else ""
+        apps, error = self._discover_xr_applications()
+        if error:
+            # Keep the previous list usable if a rescan fails.
+            self.xr_app_status.setText(f"Could not scan XR applications: {error}")
+            self._update_action_buttons()
+            return
+        self._apply_xr_apps(apps, selected_id)
+
+    def _request_initial_xr_apps(self) -> None:
+        self._xr_generation += 1
+        token = self._xr_generation
+        self.xr_app_status.setText("Scanning…")
+
+        def worker() -> None:
+            apps, error = self._discover_xr_applications()
+            self._emit_xr_apps_loaded(token, apps, error)
+
+        threading.Thread(
+            target=worker,
+            name="openvrcardboard-integration-xr-apps",
+            daemon=True,
+        ).start()
+
+    def _emit_xr_apps_loaded(self, token: int, apps, error: str) -> None:
+        try:
+            self.xr_apps_loaded.emit(token, apps, error)
+        except RuntimeError:
+            LOGGER.debug("integration dialog closed before XR scan finished")
+
+    def _on_xr_apps_loaded(self, token: int, apps, error: str) -> None:
+        if token != self._xr_generation:
+            return
+        if error:
+            self.xr_app_status.setText(f"Could not scan XR applications: {error}")
+            self._update_action_buttons()
+            return
+        self._apply_xr_apps(apps or ())
 
     def _launch_xr_app(self) -> None:
         if self._busy:

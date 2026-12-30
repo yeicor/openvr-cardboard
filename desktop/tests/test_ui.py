@@ -243,6 +243,15 @@ def _pump_until(app, predicate, timeout: float = 3.0) -> bool:
     return bool(predicate())
 
 
+def _wait_for_integration_dialog(app, dialog, timeout: float = 3.0) -> None:
+    assert _pump_until(
+        app,
+        lambda: dialog._last_state is not None
+        and dialog.xr_app_status.text() != "Scanning…",
+        timeout=timeout,
+    ), "integration dialog did not finish loading"
+
+
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
@@ -3827,8 +3836,8 @@ def test_integration_dialog_clears_refresh_warning_after_recovery(
     monkeypatch.setattr(integration, "status", flaky_status)
     dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
     dialog.show()
-    app.processEvents()
     try:
+        _wait_for_integration_dialog(app, dialog)
         assert (
             "Could not read integration state: state unreadable"
             in dialog.result_label.text()
@@ -3849,6 +3858,137 @@ def test_integration_dialog_clears_refresh_warning_after_recovery(
         dialog.close()
 
 
+def test_integration_dialog_discovers_steamvr_once_per_refresh(
+    app, integration_env, monkeypatch
+):
+    env = integration_env
+    calls = []
+    real_find = integration.find_steamvr
+
+    def counting_find(explicit=None):
+        calls.append(explicit)
+        return real_find(explicit)
+
+    monkeypatch.setattr(integration, "find_steamvr", counting_find)
+    dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    try:
+        _wait_for_integration_dialog(app, dialog)
+        assert calls == [None]
+        assert f"Found at {env.steamvr}" in dialog.steamvr_status.text()
+        dialog.refresh_button.click()
+        assert calls == [None, None]
+        assert f"Found at {env.steamvr}" in dialog.steamvr_status.text()
+    finally:
+        dialog.close()
+
+
+def test_integration_dialog_opening_is_async_and_ignores_stale_results(
+    app, integration_env, monkeypatch
+):
+    from openvrcardboard import xr_apps
+
+    env = integration_env
+    real_status_and_steamvr = integration.status_and_steamvr
+    status_calls: list[int] = []
+    status_started = threading.Event()
+    release_status = threading.Event()
+
+    def slow_status_and_steamvr(*args, **kwargs):
+        status_calls.append(1)
+        if len(status_calls) == 1:
+            status_started.set()
+            release_status.wait(5.0)
+            return integration.InstallState(installed=True), env.steamvr
+        return real_status_and_steamvr(*args, **kwargs)
+
+    monkeypatch.setattr(
+        integration, "status_and_steamvr", slow_status_and_steamvr
+    )
+
+    fresh = xr_apps.XRApplication("fresh.desktop", "Fresh XR", ("fresh-xr",))
+    stale = xr_apps.XRApplication("stale.desktop", "Stale XR", ("stale-xr",))
+    xr_calls: list[int] = []
+    xr_started = threading.Event()
+    release_xr = threading.Event()
+
+    def slow_discover():
+        xr_calls.append(1)
+        if len(xr_calls) == 1:
+            xr_started.set()
+            release_xr.wait(5.0)
+            return [stale]
+        return [fresh]
+
+    monkeypatch.setattr(xr_apps, "discover_xr_applications", slow_discover)
+    status_emitted = threading.Event()
+    xr_emitted = threading.Event()
+    dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
+    dialog.status_loaded.connect(lambda *args: status_emitted.set())
+    dialog.xr_apps_loaded.connect(lambda *args: xr_emitted.set())
+    try:
+        # Construction returns before either background scan even starts.
+        assert dialog.summary_pill.text() == "Checking…"
+        assert dialog.xr_app_status.text() == "Scanning…"
+        assert not dialog.install_button.isEnabled()
+        assert not dialog.uninstall_button.isEnabled()
+        assert not dialog.xr_launch_button.isEnabled()
+        app.processEvents()
+        # The event loop starts both background scans, which block here.
+        assert status_started.wait(1.0)
+        assert xr_started.wait(1.0)
+        assert dialog.summary_pill.text() == "Checking…"
+        assert dialog.xr_app_status.text() == "Scanning…"
+        assert not dialog.install_button.isEnabled()
+        assert not dialog.uninstall_button.isEnabled()
+        assert not dialog.xr_launch_button.isEnabled()
+
+        # Manual actions stay synchronous and supersede the pending scans.
+        dialog.refresh_button.click()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert f"Found at {env.steamvr}" in dialog.steamvr_status.text()
+        dialog.xr_refresh_button.click()
+        assert dialog.xr_app_combo.count() == 1
+        assert dialog.xr_app_combo.currentText() == "Fresh XR"
+
+        # Releasing the stale initial scans must not overwrite newer results.
+        release_status.set()
+        release_xr.set()
+        assert _pump_until(
+            app, lambda: status_emitted.is_set() and xr_emitted.is_set()
+        )
+        app.processEvents()
+        assert dialog.summary_pill.text() == "Not installed"
+        assert dialog.xr_app_combo.count() == 1
+        assert dialog.xr_app_combo.currentText() == "Fresh XR"
+    finally:
+        release_status.set()
+        release_xr.set()
+        dialog.close()
+
+
+def test_integration_dialog_reports_initial_xr_scan_failure(
+    app, integration_env, monkeypatch
+):
+    from openvrcardboard import xr_apps
+
+    def fail():
+        raise RuntimeError("scan failed")
+
+    monkeypatch.setattr(xr_apps, "discover_xr_applications", fail)
+    dialog = IntegrationDialog(
+        AppConfig(), integration_env.base_dir, platform="linux"
+    )
+    try:
+        assert _pump_until(
+            app,
+            lambda: "Could not scan XR applications: scan failed"
+            in dialog.xr_app_status.text(),
+        )
+        assert not dialog.xr_launch_button.isEnabled()
+    finally:
+        dialog.close()
+
+
 def test_integration_dialog_installs_and_uninstalls(
     app, integration_env, monkeypatch
 ):
@@ -3856,7 +3996,7 @@ def test_integration_dialog_installs_and_uninstalls(
     config = AppConfig()
     dialog = IntegrationDialog(config, env.base_dir, platform="linux")
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     try:
         assert dialog.state_path == env.state_path
         assert dialog.summary_pill.text() == "Not installed"
@@ -3980,6 +4120,7 @@ def test_integration_dialog_missing_bundle_and_failure(
     monkeypatch.setattr(integration, "bundled_paths", lambda: (None, None))
     bundled_missing = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
     try:
+        _wait_for_integration_dialog(app, bundled_missing)
         assert "no bundled driver found" in bundled_missing.bundled_status.text()
         assert "no bundled OpenXR runtime found" in bundled_missing.bundled_status.text()
         assert "missing" in bundled_missing.openxr_status.text()
@@ -4023,7 +4164,7 @@ def test_integration_dialog_missing_bundle_and_failure(
     config.openxr.enabled = False
     dialog = IntegrationDialog(config, env.base_dir, platform="linux")
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     try:
         assert not warning and not critical
         dialog.install_button.click()
@@ -4059,7 +4200,7 @@ def test_integration_dialog_registers_openxr_without_steamvr(
     monkeypatch.setattr(integration, "find_steamvr", lambda *args, **kwargs: None)
     dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     try:
         assert "Not detected" in dialog.steamvr_status.text()
         assert dialog.openxr_status.text() == "Not registered"
@@ -4087,7 +4228,7 @@ def test_integration_dialog_treats_directory_runtime_as_missing_and_blocks_accep
     )
     dialog = IntegrationDialog(AppConfig(), env.base_dir, platform="linux")
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     release = threading.Event()
     try:
         assert "file is missing" in dialog.openxr_status.text()
@@ -4123,11 +4264,23 @@ def test_integration_dialog_worker_emit_after_destroy_is_safe(
     dialog = IntegrationDialog(
         AppConfig(), integration_env.base_dir, platform="linux"
     )
-    emit = dialog._emit_operation
+    _wait_for_integration_dialog(app, dialog)
+    emit_operation = dialog._emit_operation
+    emit_status = dialog._emit_status_loaded
+    emit_xr = dialog._emit_xr_apps_loaded
     dialog.deleteLater()
     _flush_deletes(app)
-    # A worker finishing after the dialog was destroyed must not raise.
-    emit(None, "", "late failure")
+    # Workers finishing after the dialog was destroyed must not raise.
+    emit_operation(None, "", "late failure")
+    emit_status(
+        1,
+        integration.InstallState(),
+        None,
+        None,
+        None,
+        "",
+    )
+    emit_xr(1, [], "")
 
 
 _OUR_RUNTIME_MANIFEST = (
@@ -4174,7 +4327,7 @@ def test_integration_dialog_detects_manual_install_without_record_and_cleans_up(
             invalidated.append(True)
 
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     dialog.attach_runtime(Runtime())
     critical: list[tuple] = []
     prompts: list[tuple] = []
@@ -4240,7 +4393,7 @@ def test_integration_dialog_foreign_files_and_optional_force_uninstall(
         config, env.base_dir, platform="linux", config_home=env.xdg
     )
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     critical: list[tuple] = []
     prompts: list[tuple] = []
     monkeypatch.setattr(
@@ -4372,7 +4525,7 @@ def test_integration_dialog_offers_cleanup_for_backup_only_state(
         AppConfig(), env.base_dir, platform="linux", config_home=env.xdg
     )
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     critical: list[tuple] = []
     prompts: list[tuple] = []
     monkeypatch.setattr(
@@ -6101,7 +6254,7 @@ def test_integration_dialog_lists_and_launches_generic_xr_apps(
         AppConfig(), integration_env.base_dir, platform="linux"
     )
     dialog.show()
-    app.processEvents()
+    _wait_for_integration_dialog(app, dialog)
     try:
         assert dialog.close_button.isDefault()
         assert not dialog.install_button.autoDefault()

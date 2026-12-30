@@ -28,6 +28,24 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- The SteamVR/OpenXR integration dialog now opens without blocking the UI
+  thread: initial integration status and XR application discovery run in
+  daemon workers and apply through queued Qt signals, showing `Checking…` /
+  `Scanning…` placeholders with action buttons disabled until results arrive.
+  Manual refresh and scan actions remain synchronous and supersede pending
+  worker results through generation tokens, and late worker emissions are safe
+  after the dialog is destroyed. Status refreshes now call
+  `integration.status_and_steamvr` once (with the existing fallback when
+  `integration.status` is monkeypatched), eliminating the duplicate SteamVR
+  discovery scan. Six alternating paired runs of the new deterministic
+  `scripts/benchmark_integration_dialog.py` (`--iterations 20 --repeats 7`,
+  pinned to one core per run, medians across the six runs) lowered dialog
+  construction from 27.868 ms to 18.159 ms (**-34.8%**), time until XR
+  applications and status are ready from 78.209 ms to 73.599 ms (-5.9%) and
+  repeated status refresh from 1464.875 µs to 1153.546 µs (-21.3%).
+  Regression tests cover non-blocking opening, synchronous manual actions
+  superseding delayed workers, initial XR scan failure reporting, single
+  SteamVR discovery per refresh and safe late emission after destruction.
 - The Settings dialog now honors a direct `initial_section` entry point
   without first selecting and constructing the Camera page while applying the
   initial advanced-visibility state; unknown sections still fall back to
