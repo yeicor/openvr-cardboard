@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import math
 import os
 import sys
 from pathlib import Path
@@ -130,6 +132,78 @@ def test_discover_xr_applications_filters_precedence_and_sorting(tmp_path):
     assert by_id["vendor-nested.desktop"].command == ("nested-run",)
     assert "hidden.desktop" not in by_id
     assert "missing.desktop" not in by_id
+
+
+def test_discover_prefilter_matches_parser_edge_cases(tmp_path):
+    home = tmp_path / "home-data"
+    system = tmp_path / "system-data"
+    # A non-XR entry in a higher-priority directory still shadows a lower one.
+    _desktop_entry(home, "shadowed.desktop", "Plain override", "plain")
+    _desktop_entry(
+        system,
+        "shadowed.desktop",
+        "Shadowed XR",
+        "shadowed-xr",
+        extra="X-XR-Plugin=true\n",
+    )
+    # Categories are matched case-insensitively and may contain spaces.
+    _desktop_entry(
+        system,
+        "category.desktop",
+        "Category XR",
+        "category-xr",
+        extra="Categories = Graphics;OpenXR;\n",
+    )
+    # Line continuations are joined before parsing, including split keywords
+    # and categories values.
+    directory = system / "applications"
+    (directory / "continued.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Continued XR\n"
+        "Exec=continued-xr\n"
+        "X-XR-\\\n"
+        "Application=true\n",
+        encoding="utf-8",
+    )
+    (directory / "continued-category.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Continued Category XR\n"
+        "Exec=continued-category-xr\n"
+        "Categories=Graphics;X\\\n"
+        "R;\n",
+        encoding="utf-8",
+    )
+    # A double backslash is not a continuation, so the next line is parsed
+    # independently.
+    (directory / "double-backslash.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Double Backslash XR\n"
+        "Exec=double-backslash-xr\n"
+        "Comment=ends with a literal backslash\\\\\n"
+        "X-XR-Plugin=true\n",
+        encoding="utf-8",
+    )
+    # Localized and commented category lines are ignored by the parser.
+    _desktop_entry(
+        system,
+        "localized.desktop",
+        "Localized Only",
+        "localized-only",
+        extra="Categories[fr]=XR;\n# Categories=VR;\n",
+    )
+
+    apps = xr_apps.discover_xr_applications([home, system])
+    assert [item.name for item in apps] == [
+        "Category XR",
+        "Continued Category XR",
+        "Continued XR",
+        "Double Backslash XR",
+    ]
+    assert "shadowed.desktop" not in {item.id for item in apps}
+    assert "localized.desktop" not in {item.id for item in apps}
 
 
 def test_find_and_resolve_launch_targets(tmp_path):
@@ -345,3 +419,25 @@ def test_format_application_list_is_human_readable():
         "a.desktop\tAlpha\talpha --x",
         "b.desktop\tBeta\tbeta 'with space'",
     ]
+
+
+def test_xr_discovery_benchmark_reports_finite_metrics(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "benchmark_xr_discovery.py"
+    )
+    assert script.is_file()
+    spec = importlib.util.spec_from_file_location("_benchmark_xr", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    result = module.run_benchmark(
+        Path(__file__).resolve().parents[2],
+        iterations=1,
+        repeats=1,
+    )
+    assert result["entries"] == 241
+    assert isinstance(result["discover_us"], float)
+    assert math.isfinite(result["discover_us"])
+    assert result["discover_us"] > 0.0

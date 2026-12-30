@@ -28,6 +28,18 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Generic XR application discovery now pre-filters XDG desktop entries before
+  running the line parser, skipping the hundreds of unrelated entries installed
+  on a typical desktop while preserving shadowing precedence, localized keys,
+  comments, continuations and category matching. Six alternating paired runs
+  of the new deterministic `scripts/benchmark_xr_discovery.py`
+  (`--iterations 10 --repeats 3`, pinned to one core per run, medians across
+  the six runs) lowered scanning a 241-entry fixture from 24.426 ms to
+  14.806 ms (**-39.4%**), and opening the integration dialog on the test
+  machine dropped from about 40.7 ms to 29.2 ms. Regression tests cover
+  higher-priority non-XR shadowing, spaced/case-insensitive categories,
+  continued keys and values, literal double backslashes and localized or
+  commented category lines.
 - Quick desktop CLI commands no longer import the runtime, UI or configuration
   modules eagerly. Historical `openvrcardboard.app` attributes remain available
   through lazy module lookup, and new subprocess tests assert that `--version`,

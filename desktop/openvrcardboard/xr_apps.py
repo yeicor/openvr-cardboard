@@ -31,6 +31,15 @@ from .config import AppConfig
 from .monado_ipc import discover_monado_runtime_directory, monado_socket_fits
 
 _FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
+_CONTINUATION_RE = re.compile(rb"(?<!\\)\\(?:\r\n|\r|\n)")
+# Cheap prefilter for desktop entries that might declare an XR application.
+# The full parser still makes every decision; this only skips parsing the
+# hundreds of unrelated entries installed on a typical desktop.
+_XR_CANDIDATE_RE = re.compile(
+    rb"(?m)^[ \t]*(?:x-xr-plugin(?:-exec)?|x-openxr|x-xr-application)[ \t]*="
+    rb"|^[ \t]*categories[ \t]*=[^\r\n]*(?:[=;])[ \t]*(?:xr|openxr|vr|x-xr)"
+    rb"[ \t]*(?:;|\r?$)"
+)
 _SKIPPED_FIELD_CODES = {
     "%f",
     "%F",
@@ -106,9 +115,14 @@ def parse_exec_command(value: str) -> tuple[str, ...]:
 
 def _parse_desktop_file(path: Path) -> dict[str, str]:
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
+    return _parse_desktop_text(text)
+
+
+def _parse_desktop_text(text: str) -> dict[str, str]:
+    lines = text.splitlines()
     section = ""
     values: dict[str, str] = {}
     pending = ""
@@ -174,9 +188,12 @@ def _application_dirs() -> list[Path]:
 
 
 def _entry_to_application(
-    path: Path, desktop_id: str
+    path: Path,
+    desktop_id: str,
+    values: Optional[Mapping[str, str]] = None,
 ) -> Optional[XRApplication]:
-    values = _parse_desktop_file(path)
+    if values is None:
+        values = _parse_desktop_file(path)
     if not values or values.get("Type", "Application") != "Application":
         return None
     if _truthy(values.get("Hidden")):
@@ -240,7 +257,23 @@ def discover_xr_applications(
             if desktop_id in seen:
                 continue
             seen.add(desktop_id)
-            app = _entry_to_application(path, desktop_id)
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            prefilter = raw
+            if b"\\\n" in prefilter or b"\\\r" in prefilter:
+                prefilter = _CONTINUATION_RE.sub(b"", prefilter)
+            lowered = prefilter.lower()
+            if b"xr" not in lowered and b"vr" not in lowered:
+                continue
+            if not _XR_CANDIDATE_RE.search(lowered):
+                continue
+            app = _entry_to_application(
+                path,
+                desktop_id,
+                _parse_desktop_text(raw.decode("utf-8", errors="replace")),
+            )
             if app is not None:
                 apps.append(app)
     apps.sort(key=lambda item: (item.name.casefold(), item.id.casefold()))
