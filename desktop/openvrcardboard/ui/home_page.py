@@ -264,6 +264,10 @@ class HomePage(QWidget):
         self.recenter_button.setToolTip(
             "Re-zero the phone headset orientation (Ctrl+R)"
         )
+        self.recenter_button.setAccessibleName("Recenter view")
+        self.recenter_button.setAccessibleDescription(
+            "Re-zero the phone headset orientation (Ctrl+R)"
+        )
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
         self.preview_widget.add_overlay(
             self.recenter_button,

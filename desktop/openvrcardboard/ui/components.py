@@ -305,6 +305,9 @@ class SliderField(QWidget):
         else:
             text = f"{int(value)}{self._suffix}"
         set_text_if_changed(self.value_label, text)
+        description = f"Current value: {text}"
+        if self.slider.accessibleDescription() != description:
+            self.slider.setAccessibleDescription(description)
 
     def _on_slider_changed(self, value: int) -> None:
         self._value = int(value)

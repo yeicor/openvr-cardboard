@@ -293,6 +293,7 @@ class CalibrationDialog(QDialog):
         )
         self.preview = PreviewWidget()
         self.preview.setMinimumSize(520, 300)
+        self.preview.setAccessibleName("Chessboard calibration preview")
         self.preview.set_placeholder(
             self._waiting_message or "Opening camera…",
             "Point the camera at the printed chessboard.",
@@ -329,6 +330,9 @@ class CalibrationDialog(QDialog):
         self.capture_button.setToolTip(
             "Capture the current view at full resolution (C)"
         )
+        self.capture_button.setAccessibleDescription(
+            "Capture the current chessboard view at full resolution (C)"
+        )
         self.capture_button.clicked.connect(self._capture_clicked)
         self.capture_shortcut = QShortcut(QKeySequence("C"), self)
         self.capture_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -336,6 +340,9 @@ class CalibrationDialog(QDialog):
         self.capture_shortcut.activated.connect(self._capture_clicked)
         self.reset_button = QPushButton("Reset views")
         self.reset_button.setProperty("variant", "ghost")
+        self.reset_button.setAccessibleDescription(
+            "Discard all captured chessboard views"
+        )
         self.reset_button.clicked.connect(self._reset_clicked)
         actions.addWidget(self.capture_button)
         actions.addWidget(self.reset_button)
@@ -393,11 +400,13 @@ class CalibrationDialog(QDialog):
         self.board_cols.setValue(int(self.config.calibration_board_cols))
         self.board_cols.setSuffix(" cols")
         self.board_cols.setToolTip("Inner corners, not squares.")
+        self.board_cols.setAccessibleName("Board inner corner columns")
         self.board_rows = QSpinBox()
         self.board_rows.setRange(3, 20)
         self.board_rows.setValue(int(self.config.calibration_board_rows))
         self.board_rows.setSuffix(" rows")
         self.board_rows.setToolTip("Inner corners, not squares.")
+        self.board_rows.setAccessibleName("Board inner corner rows")
         self.board_cols.valueChanged.connect(self._board_dimensions_changed)
         self.board_rows.valueChanged.connect(self._board_dimensions_changed)
         self.square_mm = QDoubleSpinBox()
@@ -406,10 +415,12 @@ class CalibrationDialog(QDialog):
         self.square_mm.setSuffix(" mm")
         self.square_mm.setValue(float(self.config.calibration_square_mm))
         self.square_mm.setToolTip("Measured square edge length on the printed board.")
+        self.square_mm.setAccessibleName("Chessboard square edge length")
         self.min_views = QSpinBox()
         self.min_views.setRange(3, 60)
         self.min_views.setValue(int(self.config.calibration_min_views))
         self.min_views.setSuffix(" views")
+        self.min_views.setAccessibleName("Minimum calibration views")
         self.min_views.valueChanged.connect(self._update_progress)
 
         board_card.add_widget(

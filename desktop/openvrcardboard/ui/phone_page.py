@@ -85,17 +85,28 @@ class PhonePage(QWidget):
         actions.setSpacing(8)
         self.video_button = CachedButton("Start phone video")
         self.video_button.setProperty("variant", "primary")
+        self.video_button.setAccessibleDescription(
+            "Start or stop streaming phone video over the local network"
+        )
         self.video_button.clicked.connect(self.video_toggle_requested.emit)
         self.recenter_button = CachedButton("Recenter view")
         self.recenter_button.setToolTip(
             "Re-zero the phone headset orientation (Ctrl+R)"
         )
+        self.recenter_button.setAccessibleName("Recenter view")
+        self.recenter_button.setAccessibleDescription(
+            "Re-zero the phone headset orientation (Ctrl+R)"
+        )
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
         self.guide_button = CachedButton("Pairing guide…")
         self.guide_button.setProperty("variant", "ghost")
+        self.guide_button.setAccessibleDescription(
+            "Open the phone pairing instructions"
+        )
         self.guide_button.clicked.connect(self.pairing_guide_requested.emit)
         self.settings_button = CachedButton("Phone settings…")
         self.settings_button.setProperty("variant", "ghost")
+        self.settings_button.setAccessibleDescription("Open phone settings")
         self.settings_button.clicked.connect(self.settings_requested.emit)
         actions.addWidget(self.video_button)
         actions.addWidget(self.recenter_button)
@@ -132,6 +143,9 @@ class PhonePage(QWidget):
         paired_actions.setContentsMargins(0, 4, 0, 0)
         self.forget_button = CachedButton("Forget paired phones")
         self.forget_button.setProperty("variant", "danger")
+        self.forget_button.setAccessibleDescription(
+            "Remove all phones remembered for automatic pairing"
+        )
         self.forget_button.clicked.connect(self.forget_phones_requested.emit)
         self.forget_button.setEnabled(False)
         paired_actions.addWidget(self.forget_button)

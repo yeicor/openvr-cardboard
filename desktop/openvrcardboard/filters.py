@@ -112,16 +112,18 @@ class OneEuroFilter:
 
     def filter(self, value: float, timestamp: float) -> float:
         isfinite = _ISFINITE
-        try:
-            value = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return self._last_value if self._initialized else 0.0
+        if type(value) is not float:
+            try:
+                value = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return self._last_value if self._initialized else 0.0
         if not isfinite(value):
             return self._last_value if self._initialized else 0.0
-        try:
-            timestamp = float(timestamp)
-        except (TypeError, ValueError, OverflowError):
-            timestamp = float("nan")
+        if type(timestamp) is not float:
+            try:
+                timestamp = float(timestamp)
+            except (TypeError, ValueError, OverflowError):
+                timestamp = float("nan")
         if not isfinite(timestamp):
             # Without a usable clock, hold the smoothed value instead of
             # leaking a raw spike through the filter.
@@ -193,16 +195,36 @@ class OneEuroVec3:
     def filter(self, value, timestamp: float) -> np.ndarray:
         # Sanitize per axis: each OneEuroFilter holds its previous value for a
         # non-finite component, so one corrupt coordinate cannot zero the
-        # others or drag valid filter state toward the origin.
-        try:
-            vector = np.asarray(value, dtype=np.float64).reshape(3)
-        except (TypeError, ValueError, OverflowError):
-            vector = np.full(3, np.nan, dtype=np.float64)
+        # others or drag valid filter state toward the origin.  Extract the
+        # three components without materialising an intermediate array on the
+        # common float64-array and tuple/list paths.
+        if (
+            type(value) is np.ndarray
+            and value.dtype is _FLOAT64_DTYPE
+            and value.ndim == 1
+            and value.shape[0] == 3
+        ):
+            x, y, z = value.tolist()
+        elif isinstance(value, (tuple, list)) and len(value) == 3:
+            try:
+                x = float(value[0])
+                y = float(value[1])
+                z = float(value[2])
+            except (TypeError, ValueError, OverflowError):
+                x = y = z = float("nan")
+        else:
+            try:
+                vector = np.asarray(value, dtype=np.float64).reshape(3)
+                x = float(vector[0])
+                y = float(vector[1])
+                z = float(vector[2])
+            except (TypeError, ValueError, OverflowError):
+                x = y = z = float("nan")
         x_filter, y_filter, z_filter = self.filters
         result = np.empty(3, dtype=np.float64)
-        result[0] = x_filter.filter(vector[0], timestamp)
-        result[1] = y_filter.filter(vector[1], timestamp)
-        result[2] = z_filter.filter(vector[2], timestamp)
+        result[0] = x_filter.filter(x, timestamp)
+        result[1] = y_filter.filter(y, timestamp)
+        result[2] = z_filter.filter(z, timestamp)
         return result
 
 
@@ -244,12 +266,17 @@ class AdaptiveQuaternionFilter:
     def reset(self) -> None:
         self._initialized = False
         self._last_time = 0.0
-        self._last = IDENTITY.copy()
-        self._pending: Optional[np.ndarray] = None
+        self._last_components = (0.0, 0.0, 0.0, 1.0)
+        self._pending_components: Optional[
+            tuple[float, float, float, float]
+        ] = None
         self._pending_count = 0
 
     def _held(self) -> np.ndarray:
-        return self._last.copy() if self._initialized else IDENTITY.copy()
+        if not self._initialized:
+            return IDENTITY.copy()
+        x, y, z, w = self._last_components
+        return np.array((x, y, z, w), dtype=np.float64)
 
     def filter(self, quaternion, timestamp: float) -> np.ndarray:
         # Reject non-finite or degenerate quaternions before normalize() can
@@ -262,11 +289,12 @@ class AdaptiveQuaternionFilter:
             and quaternion.shape[0] >= 4
         ):
             raw = quaternion if quaternion.shape[0] == 4 else quaternion[:4]
+            rx, ry, rz, rw = raw.tolist()
             if not (
-                _ISFINITE(raw[0])
-                and _ISFINITE(raw[1])
-                and _ISFINITE(raw[2])
-                and _ISFINITE(raw[3])
+                _ISFINITE(rx)
+                and _ISFINITE(ry)
+                and _ISFINITE(rz)
+                and _ISFINITE(rw)
             ):
                 return self._held()
         else:
@@ -279,45 +307,55 @@ class AdaptiveQuaternionFilter:
             raw = raw[:4]
             if not np.all(np.isfinite(raw)):
                 return self._held()
-        length = float(np.linalg.norm(raw))
+            rx, ry, rz, rw = raw.tolist()
+        # NumPy norm uses the same dot reduction on contiguous 1-D arrays;
+        # computing it directly avoids the generic norm dispatch overhead on
+        # every tracked sample while preserving bit-identical rounding.
+        if raw.flags.c_contiguous:
+            length = math.sqrt(float(raw.dot(raw)))
+        else:
+            length = float(np.linalg.norm(raw))
         if not math.isfinite(length) or length < 1e-12:
             return self._held()
-        q = raw / length
+        # Scalar division matches ``raw / length`` bit for bit while avoiding
+        # an intermediate normalized-array allocation on every sample.
+        qx = rx / length
+        qy = ry / length
+        qz = rz / length
+        qw = rw / length
         if type(timestamp) is not float:
             try:
                 timestamp = float(timestamp)
             except (TypeError, ValueError, OverflowError):
                 timestamp = float("nan")
         if not math.isfinite(timestamp):
-            return self._last.copy() if self._initialized else q
+            if self._initialized:
+                return self._held()
+            return np.array((qx, qy, qz, qw), dtype=np.float64)
 
         if not self._initialized:
             self._initialized = True
             self._last_time = timestamp
-            self._last = q
-            self._pending = None
+            self._last_components = (qx, qy, qz, qw)
+            self._pending_components = None
             self._pending_count = 0
-            return q.copy()
+            return np.array((qx, qy, qz, qw), dtype=np.float64)
 
         dt = timestamp - self._last_time
         if dt <= 0.0:
-            return self._last.copy()
+            return self._held()
         if dt > 1.0:
+            # Re-normalize the same q array the old recursive call received;
+            # long gaps are rare and this preserves its exact rounding.
+            q = np.array((qx, qy, qz, qw), dtype=np.float64)
             self.reset()
             return self.filter(q, timestamp)
 
-        # angle_between() and slerp() both normalize their inputs.  Compute the
-        # normalized arrays once with the exact same scalar arithmetic and reuse
-        # them for both the angle and the slerp dot product.  The dot product is
-        # a single reduction shared by both, matching the two identical NumPy
-        # reductions performed by the original helper calls.
-        last = self._last
-        ax, ay, az, aw = _normalize4_components(
-            float(last[0]), float(last[1]), float(last[2]), float(last[3])
-        )
-        bx, by, bz, bw = _normalize4_components(
-            float(q[0]), float(q[1]), float(q[2]), float(q[3])
-        )
+        # Compute the normalized components once with the exact same scalar
+        # arithmetic used by the quaternion helpers and reuse them for the
+        # angle, glitch check and slerp.
+        ax, ay, az, aw = _normalize4_components(*self._last_components)
+        bx, by, bz, bw = _normalize4_components(qx, qy, qz, qw)
         a_norm = _quat4_array(ax, ay, az, aw)
         b_norm = _quat4_array(bx, by, bz, bw)
         dot = float(np.dot(a_norm, b_norm))
@@ -327,15 +365,10 @@ class AdaptiveQuaternionFilter:
             # tracking glitch.  Never raise alpha to chase it: hold the last
             # good orientation and wait for a short run of consistent samples
             # before accepting that the device really was teleported.
-            pending = self._pending
+            pending = self._pending_components
             consistent = False
             if pending is not None:
-                px, py, pz, pw = _normalize4_components(
-                    float(pending[0]),
-                    float(pending[1]),
-                    float(pending[2]),
-                    float(pending[3]),
-                )
+                px, py, pz, pw = _normalize4_components(*pending)
                 pending_dot = float(
                     np.dot(_quat4_array(px, py, pz, pw), b_norm)
                 )
@@ -343,20 +376,21 @@ class AdaptiveQuaternionFilter:
                     max(-1.0, min(1.0, abs(pending_dot)))
                 )
                 consistent = pending_angle <= math.radians(25.0)
+            sample = (qx, qy, qz, qw)
             if consistent:
                 self._pending_count += 1
-                self._pending = q
+                self._pending_components = sample
             else:
-                self._pending = q
+                self._pending_components = sample
                 self._pending_count = 1
             self._last_time = timestamp
             if self._pending_count >= 3:
-                self._last = q
-                self._pending = None
+                self._last_components = sample
+                self._pending_components = None
                 self._pending_count = 0
-            return self._last.copy()
+            return self._held()
 
-        self._pending = None
+        self._pending_components = None
         self._pending_count = 0
         angular_speed = angle / dt
         cutoff = self.min_cutoff + self.beta * angular_speed
@@ -393,13 +427,13 @@ class AdaptiveQuaternionFilter:
                 s0 * az + s1 * bz,
                 s0 * aw + s1 * bw,
             )
-        self._last = _quat4_array(fx, fy, fz, fw)
+        self._last_components = (fx, fy, fz, fw)
         self._last_time = timestamp
-        return self._last.copy()
+        return np.array((fx, fy, fz, fw), dtype=np.float64)
 
     @property
     def value(self) -> np.ndarray:
-        return self._last.copy()
+        return self._held()
 
 
 class LandmarkSmoother:

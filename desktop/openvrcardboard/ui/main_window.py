@@ -156,6 +156,7 @@ class PairingDialog(QDialog):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.code_label.setToolTip("Confirmation code shown on both devices")
+        self.code_label.setAccessibleName("Pairing code")
         layout.addWidget(self.code_label)
 
         buttons = QHBoxLayout()

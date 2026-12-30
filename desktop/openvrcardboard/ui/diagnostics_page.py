@@ -132,6 +132,9 @@ class DiagnosticsPage(QWidget):
         )
         self.video_button = CachedButton("Start phone video")
         self.video_button.setProperty("compact", "true")
+        self.video_button.setAccessibleDescription(
+            "Start or stop streaming phone video over the local network"
+        )
         self.video_button.clicked.connect(self.video_toggle_requested.emit)
         telemetry_card.header_extra.addWidget(self.video_button)
         for key, title in (
@@ -162,6 +165,9 @@ class DiagnosticsPage(QWidget):
         self.copy_button.setToolTip(
             "Copy the runtime, tracking and setup snapshot to the clipboard."
         )
+        self.copy_button.setAccessibleDescription(
+            "Copy the runtime, tracking and setup snapshot to the clipboard."
+        )
         self.copy_button.clicked.connect(self.copy_requested.emit)
         log_card.header_extra.addWidget(self.copy_button)
         self.log_view = QPlainTextEdit()
@@ -171,6 +177,7 @@ class DiagnosticsPage(QWidget):
         self.log_view.setPlaceholderText(
             "Startup notes and warnings appear here."
         )
+        self.log_view.setAccessibleName("Activity log")
         self.notes = self.log_view
         log_card.add_widget(self.log_view, 1)
         layout.addWidget(log_card, 1)

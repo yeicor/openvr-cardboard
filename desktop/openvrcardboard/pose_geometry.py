@@ -622,6 +622,15 @@ def _visibility_score(visibility, index: int) -> float:
     return value if math.isfinite(value) else 0.0
 
 
+def _normalized_ray_2d(model: CameraModel, u: float, v: float) -> tuple[float, float]:
+    """Return an undistorted normalized image coordinate for one pixel."""
+    xd = (float(u) - model.cx) / model.fx
+    yd = (float(v) - model.cy) / model.fy
+    if model._has_distortion:
+        return _undistort_normalized(xd, yd, model._coefficients)
+    return xd, yd
+
+
 def _body_depth(
     pixels: np.ndarray,
     model: CameraModel,
@@ -642,6 +651,11 @@ def _body_depth(
     focal = max(1.0, 0.5 * (model.fx + model.fy))
     if not math.isfinite(focal):
         return None
+    # A plain square-pixel pinhole camera is exactly modelled by the legacy
+    # focal approximation below.  Distortion or unequal fx/fy biases pixel
+    # widths by several percent, so those cameras estimate depth from
+    # undistorted normalized rays instead.
+    calibrated_geometry = model._has_distortion or model.fx != model.fy
     estimates: list[float] = []
     weights: list[float] = []
     two_columns = pixels.ndim == 2 and pixels.shape[1] == 2
@@ -700,7 +714,22 @@ def _body_depth(
             pair_visibility = min(pair_scores)
             if pair_visibility < min_visibility:
                 continue
-            estimate = focal * float(real_width) / pixel_width
+            if calibrated_geometry:
+                left_x, left_y = _normalized_ray_2d(model, left[0], left[1])
+                right_x, right_y = _normalized_ray_2d(
+                    model, right[0], right[1]
+                )
+                ndx = left_x - right_x
+                ndy = left_y - right_y
+                normalized_width = math.sqrt(ndx * ndx + ndy * ndy)
+                if (
+                    not math.isfinite(normalized_width)
+                    or normalized_width <= 1e-9
+                ):
+                    continue
+                estimate = float(real_width) / normalized_width
+            else:
+                estimate = focal * float(real_width) / pixel_width
             if not math.isfinite(estimate) or estimate <= 0.0:
                 continue
             estimates.append(estimate)
@@ -722,7 +751,28 @@ def _body_depth(
             pair_visibility = min(pair_scores)
             if pair_visibility < min_visibility:
                 continue
-            estimate = focal * float(real_width) / pixel_width
+            if calibrated_geometry:
+                left_x, left_y = _normalized_ray_2d(
+                    model,
+                    float(pixels[left_index, 0]),
+                    float(pixels[left_index, 1]),
+                )
+                right_x, right_y = _normalized_ray_2d(
+                    model,
+                    float(pixels[right_index, 0]),
+                    float(pixels[right_index, 1]),
+                )
+                ndx = left_x - right_x
+                ndy = left_y - right_y
+                norm_squared = ndx * ndx + ndy * ndy
+                if pixels.shape[1] > 2:
+                    extra = pixels[left_index, 2:] - pixels[right_index, 2:]
+                    norm_squared += float(np.dot(extra, extra)) / (focal * focal)
+                if not math.isfinite(norm_squared) or norm_squared <= 1e-18:
+                    continue
+                estimate = float(real_width) / math.sqrt(norm_squared)
+            else:
+                estimate = focal * float(real_width) / pixel_width
             if not math.isfinite(estimate) or estimate <= 0.0:
                 continue
             estimates.append(estimate)
@@ -769,7 +819,41 @@ def _body_depth(
                 hip_left_vis,
                 hip_right_vis,
             )
-            estimate = focal * 0.50 / torso_height
+            if calibrated_geometry:
+                points_2d = (
+                    (float(pixels[POSE_LEFT_SHOULDER, 0]), float(pixels[POSE_LEFT_SHOULDER, 1])),
+                    (float(pixels[POSE_RIGHT_SHOULDER, 0]), float(pixels[POSE_RIGHT_SHOULDER, 1])),
+                    (float(pixels[POSE_LEFT_HIP, 0]), float(pixels[POSE_LEFT_HIP, 1])),
+                    (float(pixels[POSE_RIGHT_HIP, 0]), float(pixels[POSE_RIGHT_HIP, 1])),
+                )
+                rays = [_normalized_ray_2d(model, x, y) for x, y in points_2d]
+                shoulder_nx = 0.5 * (rays[0][0] + rays[1][0])
+                shoulder_ny = 0.5 * (rays[0][1] + rays[1][1])
+                hip_nx = 0.5 * (rays[2][0] + rays[3][0])
+                hip_ny = 0.5 * (rays[2][1] + rays[3][1])
+                ndx = shoulder_nx - hip_nx
+                ndy = shoulder_ny - hip_ny
+                norm_squared = ndx * ndx + ndy * ndy
+                if pixels.shape[1] > 2:
+                    shoulder_extra = 0.5 * (
+                        pixels[POSE_LEFT_SHOULDER, 2:]
+                        + pixels[POSE_RIGHT_SHOULDER, 2:]
+                    )
+                    hip_extra = 0.5 * (
+                        pixels[POSE_LEFT_HIP, 2:]
+                        + pixels[POSE_RIGHT_HIP, 2:]
+                    )
+                    extra = shoulder_extra - hip_extra
+                    norm_squared += float(np.dot(extra, extra)) / (
+                        focal * focal
+                    )
+                estimate = (
+                    0.50 / math.sqrt(norm_squared)
+                    if math.isfinite(norm_squared) and norm_squared > 1e-18
+                    else float("nan")
+                )
+            else:
+                estimate = focal * 0.50 / torso_height
             if math.isfinite(estimate) and estimate > 0.0:
                 estimates.append(estimate)
                 weights.append(max(0.05, torso_visibility))

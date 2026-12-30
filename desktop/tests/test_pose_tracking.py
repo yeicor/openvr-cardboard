@@ -730,6 +730,47 @@ def test_hand_depth_is_distortion_and_anisotropy_aware(camera):
     assert observation.depth == pytest.approx(true_depth, rel=2e-3)
 
 
+def test_body_depth_is_distortion_and_anisotropy_aware(camera):
+    _, position, rotation = camera
+    model = CameraModel(
+        1280,
+        720,
+        900.0,
+        1150.0,
+        640.0,
+        360.0,
+        [0.25, -0.18, 0.02, -0.01, 0.08, -0.05, 0.0, 0.0],
+    )
+    true_depth = 1.8
+    centre_x = 0.55
+    centre_y = 0.15
+    points = np.full((33, 2), np.nan, dtype=np.float64)
+    # Project shoulders and hips off-axis at known widths and torso height.
+    # The old focal-average estimate was biased by about 6% for this lens.
+    points[11] = model.project(
+        np.array([centre_x + 0.20, centre_y + 0.15, true_depth])
+    )
+    points[12] = model.project(
+        np.array([centre_x - 0.20, centre_y + 0.15, true_depth])
+    )
+    points[23] = model.project(
+        np.array([centre_x + 0.16, centre_y - 0.35, true_depth])
+    )
+    points[24] = model.project(
+        np.array([centre_x - 0.16, centre_y - 0.35, true_depth])
+    )
+    observation = body_pose_from_landmarks(
+        points,
+        model,
+        position,
+        rotation,
+        shoulder_width_m=0.40,
+        hip_width_m=0.32,
+    )
+    assert observation is not None
+    assert observation.depth == pytest.approx(true_depth, rel=2e-3)
+
+
 def test_one_euro_derivative_cutoff_updates_cached_tau():
     for cutoff in (0.5, 0.0, float("nan"), -1.0):
         filter_ = OneEuroFilter(1.0, 0.5, 1.0)

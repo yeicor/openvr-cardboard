@@ -1151,6 +1151,19 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
             window.home_page.minimize_button.accessibleName()
             == "Minimize warnings"
         )
+        assert window.home_page.recenter_button.accessibleName() == "Recenter view"
+        assert "Ctrl+R" in window.home_page.recenter_button.accessibleDescription()
+        assert window.phone_page.recenter_button.accessibleName() == "Recenter view"
+        assert "Ctrl+R" in window.phone_page.recenter_button.accessibleDescription()
+        assert (
+            "streaming phone video"
+            in window.phone_page.video_button.accessibleDescription()
+        )
+        assert window.diagnostics_page.log_view.accessibleName() == "Activity log"
+        assert (
+            "clipboard"
+            in window.diagnostics_page.copy_button.accessibleDescription()
+        )
         assert "(Ctrl+T)" in window.tracking_button.toolTip()
         assert "(Ctrl+,)" in window.settings_button.toolTip()
 
@@ -3479,6 +3492,7 @@ def test_pairing_dialog_approves_request_from_worker(app, make_window):
     assert dialog.name_label.text() == "Test Phone"
     assert dialog.address_label.text() == "192.168.1.50:5555"
     assert dialog.code_label.text() == "123 456"
+    assert dialog.code_label.accessibleName() == "Pairing code"
     assert dialog.cancel_button.text() == "Cancel"
     assert dialog.pair_button.text() == "Pair"
     assert dialog.accepted_by_user is False
@@ -4670,6 +4684,14 @@ def test_calibration_dialog_c_key_captures_current_view(app, tmp_path):
         assert len(dialog.views) == 1
         assert dialog.board_cols.value() == config.calibration_board_cols
         assert "C" in dialog.capture_button.toolTip()
+        assert "C" in dialog.capture_button.accessibleDescription()
+        assert dialog.board_cols.accessibleName() == "Board inner corner columns"
+        assert dialog.board_rows.accessibleName() == "Board inner corner rows"
+        assert dialog.square_mm.accessibleName() == "Chessboard square edge length"
+        assert dialog.min_views.accessibleName() == "Minimum calibration views"
+        assert (
+            dialog.preview.accessibleName() == "Chessboard calibration preview"
+        )
     finally:
         dialog.close()
 
@@ -6139,6 +6161,14 @@ def test_preview_quick_sliders_are_separate_and_busy_gated(app, make_window):
         assert (
             home.smoothness_slider.slider.accessibleName() == "Movement smoothness"
         )
+        assert (
+            home.prediction_slider.slider.accessibleDescription()
+            == "Current value: 100%"
+        )
+        assert (
+            home.smoothness_slider.slider.accessibleDescription()
+            == "Current value: Balanced · 50%"
+        )
         assert home.tuning_bar.isVisibleTo(window)
         assert home.preview_widget.isVisibleTo(window)
         assert home.recenter_button.isVisibleTo(window)
@@ -6160,6 +6190,10 @@ def test_preview_quick_sliders_are_separate_and_busy_gated(app, make_window):
         home.smoothness_slider.setValue(0)
         assert events == [("p", 30), ("s", 0)]
         assert home.smoothness_slider.value_label.text() == "Responsive · 0%"
+        assert (
+            home.smoothness_slider.slider.accessibleDescription()
+            == "Current value: Responsive · 0%"
+        )
 
         home.set_busy(True)
         assert not home.prediction_slider.isEnabled()
