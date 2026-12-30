@@ -188,12 +188,80 @@ def test_harness_uses_an_explicit_apk(monkeypatch, tmp_path):
 
 
 def test_harness_probe_time_samples_active_streaming_window():
-    from e2e.emulator import _video_probe_time
+    from e2e.emulator import _video_probe_time, _video_probe_times
 
     assert _video_probe_time(85.0, 69.0) == 69.0
     assert _video_probe_time(4.0, 100.0) == 3.5
     assert _video_probe_time(85.0) == 5.0
     assert _video_probe_time(1.0) == 0.5
+    assert _video_probe_times(0.0) == []
+    assert _video_probe_times(12.0, 30.0) == [11.5, 10.8, 9.0, 6.0, 3.0, 0.0]
+
+
+def test_harness_video_probe_falls_back_when_active_frame_is_blank(tmp_path):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from e2e.emulator import EmulatorE2E
+
+    video = tmp_path / "android-emulator.mp4"
+    video.write_bytes(b"video")
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path / "artifacts"))
+    harness._record_started = 1.0
+    harness._frames_ready_at = 31.0
+    harness._probe_video = lambda path: {"duration": 12.0}  # type: ignore[method-assign]
+    seen: list[str] = []
+
+    def fake_exec(command, **kwargs):
+        frame = harness.artifact_dir / command[-1]
+        at = command[command.index("-ss") + 1]
+        seen.append(at)
+        if at in ("11.50", "10.80"):
+            Image.new("RGB", (16, 16), (0, 0, 0)).save(frame)
+        else:
+            image = Image.new("RGB", (16, 16))
+            for y in range(16):
+                for x in range(16):
+                    image.putpixel((x, y), (x * 16, y * 16, 128))
+            image.save(frame)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    harness._exec = fake_exec  # type: ignore[method-assign]
+    info = harness._probe_and_verify_video(video, "frame.png")
+
+    assert seen[:3] == ["11.50", "10.80", "9.00"]
+    assert info["frame_time"] == 9.0
+    assert info["frame_mean"] > 6.0
+    assert info["frame_std"] > 6.0
+    assert (harness.artifact_dir / "frame.png").is_file()
+
+
+def test_harness_video_probe_rejects_blank_and_missing_frames(tmp_path):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from e2e.emulator import E2EError, EmulatorE2E
+
+    video = tmp_path / "android-emulator.mp4"
+    video.write_bytes(b"video")
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path / "artifacts"))
+    harness._probe_video = lambda path: {"duration": 12.0}  # type: ignore[method-assign]
+
+    def blank_exec(command, **kwargs):
+        Image.new("RGB", (16, 16), (0, 0, 0)).save(harness.artifact_dir / command[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    harness._exec = blank_exec  # type: ignore[method-assign]
+    with pytest.raises(E2EError, match="appears blank"):
+        harness._probe_and_verify_video(video, "blank-frame.png")
+
+    harness._exec = lambda command, **kwargs: SimpleNamespace(
+        returncode=1, stdout="", stderr="invalid"
+    )  # type: ignore[method-assign]
+    with pytest.raises(E2EError, match="could not extract a frame"):
+        harness._probe_and_verify_video(video, "missing-frame.png")
 
 
 def test_harness_writes_summary_and_result(tmp_path):

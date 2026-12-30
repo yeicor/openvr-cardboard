@@ -7,6 +7,15 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Fixed
 
+- Android emulator E2E recording verification now samples several frame times
+  when the predicted active-streaming timestamp falls on a black transition
+  frame or beyond `screenrecord`'s compressed timeline, and fails explicitly
+  instead of silently skipping the check when no frame can be extracted.
+- CI now uses the Node 24 releases of `actions/checkout`, `actions/cache`,
+  `actions/setup-python`, `actions/upload-artifact` and
+  `actions/download-artifact`, removing the Node 20 deprecation warnings.
+  Added `renovate.json` with branch automerge and PR fallback for failed or
+  pending checks so dependency updates run through CI automatically.
 - Linux OpenXR demo launchers (`openxr-simple-example` in the standalone
   archive and `openvrcardboard-demo` in the portable package/AppImage) now
   select the same Vulkan driver and OpenGL vendor as the Monado service,

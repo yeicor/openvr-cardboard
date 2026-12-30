@@ -199,6 +199,25 @@ def _video_probe_time(duration: float, active_at: float = 0.0) -> float:
     return max(0.5, min(duration * 0.5, 5.0))
 
 
+def _video_probe_times(duration: float, active_at: float = 0.0) -> list[float]:
+    """Return candidate frame times, preferring the active streaming window.
+
+    ``screenrecord`` timestamps on a software-rendered CI emulator can run much
+    slower than wall-clock time and skip directly between a black frame and the
+    app UI. Try the predicted streaming time first, then sample the recording
+    broadly so a sparse transition cannot be mistaken for a blank recording.
+    """
+    if duration <= 0.0:
+        return []
+    times = [_video_probe_time(duration, active_at)]
+    last = max(0.0, duration - 0.05)
+    for fraction in (0.9, 0.75, 0.5, 0.25, 0.0):
+        candidate = min(max(0.0, duration * fraction), last)
+        if all(abs(candidate - existing) > 0.05 for existing in times):
+            times.append(candidate)
+    return times
+
+
 class EmulatorE2E:
     """Drive one complete desktop + OpenXR + emulator session."""
 
@@ -1498,39 +1517,60 @@ class EmulatorE2E:
         active_at = 0.0
         if self._frames_ready_at > 0.0 and self._record_started > 0.0:
             active_at = self._frames_ready_at - self._record_started
-        at = _video_probe_time(float(info["duration"]), active_at)
-        result = self._exec(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                f"{at:.2f}",
-                "-i",
-                str(path),
-                "-frames:v",
-                "1",
-                str(frame),
-            ],
-            check=False,
-            quiet=True,
-            timeout=60,
-        )
-        if result.returncode == 0 and frame.exists():
+        times = _video_probe_times(float(info["duration"]), active_at)
+        if not times:
+            raise E2EError(f"{path.name} has no readable duration for frame verification")
+        extracted = 0
+        blank: list[tuple[float, float, float]] = []
+        for at in times:
+            try:
+                frame.unlink()
+            except FileNotFoundError:
+                pass
+            result = self._exec(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-ss",
+                    f"{at:.2f}",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    str(frame),
+                ],
+                check=False,
+                quiet=True,
+                timeout=60,
+            )
+            if result.returncode != 0 or not frame.exists():
+                continue
+            extracted += 1
             try:
                 import numpy as np
                 from PIL import Image
 
                 pixels = np.asarray(Image.open(frame).convert("RGB"), dtype=np.float32)
-                info["frame_mean"] = round(float(pixels.mean()), 2)
-                info["frame_std"] = round(float(pixels.std()), 2)
-                if info["frame_mean"] < 4.0 or info["frame_std"] < 4.0:
-                    raise E2EError(f"{path.name} appears blank")
             except ImportError:
-                pass
-        return info
+                return info
+            mean = round(float(pixels.mean()), 2)
+            std = round(float(pixels.std()), 2)
+            if mean >= 4.0 and std >= 4.0:
+                info["frame_mean"] = mean
+                info["frame_std"] = std
+                info["frame_time"] = round(at, 2)
+                return info
+            blank.append((at, mean, std))
+        if extracted == 0:
+            tried = ", ".join(f"{at:.2f}s" for at in times)
+            raise E2EError(f"could not extract a frame from {path.name} (tried {tried})")
+        at, mean, std = max(blank, key=lambda item: min(item[1], item[2]))
+        raise E2EError(
+            f"{path.name} appears blank (mean {mean:.2f}, std {std:.2f} at {at:.2f}s)"
+        )
 
     def _probe_video(self, path: Path) -> dict:
         result = self._exec(
