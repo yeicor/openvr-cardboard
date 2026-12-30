@@ -271,35 +271,74 @@ def test_assess_calibration_coverage_tracks_zones_tilt_and_scale():
     assert same.min_scale == 0.0
 
 
-def test_detect_chessboard_fast_and_accurate_flags(monkeypatch):
+def _chessboard_board(width=1280, height=720, square=80):
+    cols, rows = 9, 6
+    board = np.full((height, width), 255, dtype=np.uint8)
+    x0 = (width - (cols + 1) * square) // 2
+    y0 = (height - (rows + 1) * square) // 2
+    for row in range(rows + 1):
+        for column in range(cols + 1):
+            if (row + column) % 2:
+                y = y0 + row * square
+                x = x0 + column * square
+                board[y : y + square, x : x + square] = 0
+    return board
+
+
+def test_detect_chessboard_downscales_live_preview_and_refines(monkeypatch):
     cv2 = pytest.importorskip("cv2")
-    calls: list[int] = []
+    calls: list[tuple[tuple[int, ...], int]] = []
+    refine_calls: list[tuple[int, ...]] = []
     original = cv2.findChessboardCornersSB
+    original_subpix = cv2.cornerSubPix
 
     def recording_detector(image, pattern, flags=0):
-        calls.append(flags)
+        calls.append((tuple(image.shape), flags))
         return original(image, pattern, flags=flags)
 
-    board = np.full((360, 640), 255, dtype=np.uint8)
-    square = 32
-    for row in range(7):
-        for column in range(10):
-            if (row + column) % 2:
-                y0 = 28 + row * square
-                x0 = 124 + column * square
-                board[y0 : y0 + square, x0 : x0 + square] = 0
+    def recording_subpix(image, corners, *args):
+        refine_calls.append(tuple(image.shape))
+        return original_subpix(image, corners, *args)
+
+    board = _chessboard_board()
     monkeypatch.setattr(cv2, "findChessboardCornersSB", recording_detector)
+    monkeypatch.setattr(cv2, "cornerSubPix", recording_subpix)
     fast = detect_chessboard(board, 9, 6)
     accurate = detect_chessboard(board, 9, 6, accurate=True)
     assert fast is not None and accurate is not None
     assert fast.shape == (54, 1, 2)
     assert accurate.shape == (54, 1, 2)
-    assert len(calls) == 2
+    # Live preview detects at a capped 640 px long side, then refines the
+    # scaled-back corners on the full-resolution grayscale frame.
+    assert calls[0][0] == (360, 640)
+    assert refine_calls[0] == (720, 1280)
+    # Captures search the full-resolution frame directly and still refine.
+    assert calls[1][0] == (720, 1280)
+    assert refine_calls[1] == (720, 1280)
     accuracy_bit = int(getattr(cv2, "CALIB_CB_ACCURACY", 0))
-    assert calls[0] & accuracy_bit == 0
-    if accuracy_bit:
-        assert calls[1] & accuracy_bit
+    assert all(flags & accuracy_bit == 0 for _, flags in calls)
     assert np.max(np.abs(fast - accurate)) < 1.0
+
+
+def test_detect_chessboard_falls_back_to_full_resolution(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    calls: list[tuple[int, ...]] = []
+    original = cv2.findChessboardCornersSB
+
+    def recording_detector(image, pattern, flags=0):
+        calls.append(tuple(image.shape))
+        if image.shape[1] <= 640:
+            return False, None
+        return original(image, pattern, flags=flags)
+
+    board = _chessboard_board()
+    monkeypatch.setattr(cv2, "findChessboardCornersSB", recording_detector)
+    corners = detect_chessboard(board, 9, 6)
+    assert corners is not None
+    assert corners.shape == (54, 1, 2)
+    # A distant/small board that the downscaled pass misses still triggers a
+    # full-resolution attempt instead of failing the preview.
+    assert calls == [(360, 640), (720, 1280)]
 
 
 def test_load_rejects_implausible_intrinsics_and_falls_back(tmp_path):

@@ -55,9 +55,9 @@ def find_corners(
 ):
     """Detect chessboard corners with the same detector as the desktop app.
 
-    Live preview frames use the fast pass; pressing SPACE re-detects the
-    displayed frame with OpenCV's accuracy pass before storing the view, so
-    aiming stays responsive without sacrificing calibration precision.
+    Live preview frames use the fast downscaled search; pressing SPACE
+    re-detects the displayed frame at full resolution before storing the view,
+    so aiming stays responsive without sacrificing calibration precision.
     """
     del cv2  # kept in the signature for callers of the historical helper
     corners = detect_chessboard(

@@ -573,10 +573,10 @@ class CalibrationDialog(QDialog):
         if image is None:
             return
         self._frame_size = (int(frame.width), int(frame.height))
-        # Preview detections use the fast exhaustive search. Once the board
-        # has been still for two frames the third detection (the one that
-        # auto-captures) enables OpenCV's accuracy pass so stored corners have
-        # full sub-pixel precision without slowing down live aiming.
+        # Preview detections search a downscaled copy and refine the corners
+        # on the full-resolution frame. Once the board has been still for two
+        # frames the third detection (the one that auto-captures) searches the
+        # full-resolution frame so stored corners use the original pixels.
         accurate = bool(
             self.auto_capture.isChecked() and self._stable_frames == 2
         )
@@ -651,9 +651,9 @@ class CalibrationDialog(QDialog):
             return
         corners, preview = result
         if manual_inflight:
-            # Manual captures re-detect the displayed frame with OpenCV's
-            # accuracy pass so their stored corners match auto-captured ones
-            # instead of the fast preview detection.
+            # Manual captures re-detect the displayed frame at full resolution
+            # so their stored corners match auto-captured ones instead of the
+            # fast preview detection.
             self._manual_capture_pending = False
             self.capture_button.setEnabled(True)
             if corners is None:

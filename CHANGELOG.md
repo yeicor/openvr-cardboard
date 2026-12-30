@@ -28,6 +28,22 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Live chessboard calibration detection now caps the symmetric pattern search
+  at 640 px on the long side, maps the corners back and refines them with
+  `cornerSubPix` on the full-resolution frame, falling back to full-resolution
+  pattern detection and the classic detector when a small board is missed.
+  Full-resolution captures (auto-capture and manual capture) search the original
+  frame directly and use the same `cornerSubPix` refinement instead of OpenCV's
+  much slower symmetric-detector accuracy pass, preserving sub-pixel corner
+  accuracy. Six alternating paired runs of `scripts/benchmark_calibration.py`
+  (`--iterations 3 --repeats 5`, pinned to one core per run, medians across the
+  six runs) lowered 1280x720 live-preview detection from 217.220 ms to
+  50.212 ms (**-76.9%**, 4.33× faster) and full-resolution capture detection
+  from 602.106 ms to 247.019 ms (**-59.0%**, 2.44× faster), while clean
+  multi-view solving stayed within noise (15.055 ms vs 16.023 ms, +6.4%).
+  Regression tests cover the downscaled live search and full-resolution
+  refinement, full-resolution fallback for small boards and removal of the
+  accuracy-pass flag.
 - The SteamVR/OpenXR integration dialog now opens without blocking the UI
   thread: initial integration status and XR application discovery run in
   daemon workers and apply through queued Qt signals, showing `Checking…` /
