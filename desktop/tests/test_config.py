@@ -2,6 +2,7 @@ import dataclasses
 import importlib.util
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -601,7 +602,8 @@ def test_save_config_bytes_match_dataclasses_asdict(tmp_path):
     payload["config_version"] = CONFIG_VERSION
     expected = json.dumps(payload, indent=2) + "\n"
     assert path.read_text(encoding="utf-8") == expected
-    assert path.read_bytes() == expected.encode("utf-8")
+    # Text-mode writes translate LF to the platform newline (CRLF on Windows).
+    assert path.read_bytes() == expected.replace("\n", os.linesep).encode("utf-8")
     loaded, warnings = load_config(path)
     assert warnings == []
     assert dataclasses.asdict(loaded) == payload
