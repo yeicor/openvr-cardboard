@@ -75,9 +75,11 @@ Linux packages include a small OpenXR demo with colourful cubes and tracked cont
 
 On Windows, use `openxr-simple-example-*-windows-x64.zip` from the releases or CI artifacts with SteamVR. Any SteamVR title works once the driver badge is green.
 
-### 6. Add the phone (optional)
+### 6. Add your viewer phone (required for phone-based VR)
 
-Install the Android APK from the releases, put the phone in a Cardboard-style holder with the headset board facing the camera, and pair it with the desktop app on the same network (USB with `adb reverse` is recommended). The **Phone** page shows pairing, connected phones and video settings. Choose **Camera** mode in the phone app to use the phone as the tracking camera instead of the webcam.
+Install the Android APK from the releases. The phone acting as the **viewer** is required for the phone-headset setup: put it in a Cardboard-style holder with the headset board facing the tracking camera, then pair it with the desktop app on the same network (USB with `adb reverse` is recommended). The **Phone** page shows pairing, connected phones and video settings.
+
+Using a phone as the tracking camera is **optional** and replaces the webcam. Phone cameras usually capture at much higher framerates than webcams, so if you have a secondary phone with a better camera, using it in **Camera** mode is recommended for a smoother tracking experience.
 
 ## Build from source
 
