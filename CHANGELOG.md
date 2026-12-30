@@ -28,6 +28,19 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- The desktop main window now builds the Phone and Diagnostics pages on first
+  use instead of eagerly constructing them at launch, applying pending busy,
+  status and activity-log state when a page is materialized and preserving the
+  existing page attributes, navigation and signal wiring. Six alternating
+  paired runs of the new deterministic `scripts/benchmark_main_window.py`
+  (`--repeats 7`, pinned to one core per run, medians across the six runs)
+  lowered main-window construction from 80.557 ms to 17.112 ms (**-78.8%**),
+  first show/open from 96.356 ms to 27.949 ms (-71.0%), widgets created at
+  startup from 151 to 40 (-73.5%) and a full visit through every page
+  (including construction, show and first visits) from 137.835 ms to
+  119.205 ms (-13.5%); deferred first visits measured 28.054 ms for Phone and
+  51.898 ms for Diagnostics. Regression tests cover lazy construction, cached
+  status/busy/log replay, navigation and benchmark metrics.
 - Generic XR application discovery now pre-filters XDG desktop entries before
   running the line parser, skipping the hundreds of unrelated entries installed
   on a typical desktop while preserving shadowing precedence, localized keys,

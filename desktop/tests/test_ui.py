@@ -9,6 +9,7 @@ headless CI.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import math
 import os
 import shutil
@@ -1815,6 +1816,82 @@ def test_main_window_preview_timer_stops_off_preview_and_while_hidden(
         assert not runtime.state.preview_enabled
     finally:
         window.close()
+
+
+def test_main_window_builds_secondary_pages_on_first_use(
+    app, make_window, monkeypatch
+):
+    runtime, window = make_window()
+    try:
+        assert set(window._page_widgets) == {"preview"}
+        assert window.pages.count() == 1
+
+        window._append_diagnostics_log("pending event")
+        window._set_busy(True)
+        status = _status(
+            phone_address="192.168.1.9:5555",
+            phone_last_seen=time.monotonic() + 60.0,
+            phone_rate_hz=72.0,
+            phone_accurate=True,
+            notes=["runtime ready"],
+        )
+        tracking = {"running": False, "camera": {}, "phone_camera": {}}
+        monkeypatch.setattr(runtime, "status", lambda: status)
+        monkeypatch.setattr(runtime, "tracking_status", lambda: tracking)
+        window._refresh()
+        assert set(window._page_widgets) == {"preview"}
+
+        phone = window.phone_page
+        assert set(window._page_widgets) == {"preview", "phone"}
+        assert window.pages.count() == 2
+        assert phone.link_pill.text() == "Connected"
+        assert not phone.video_button.isEnabled()
+        assert window.current_page == "preview"
+
+        assert window.select_page("diagnostics") is True
+        assert set(window._page_widgets) == {
+            "preview",
+            "phone",
+            "diagnostics",
+        }
+        diagnostics = window.diagnostics_page
+        assert window.pages.currentWidget() is diagnostics
+        assert "pending event" in diagnostics.log_view.toPlainText()
+        assert "runtime ready" in diagnostics.log_view.toPlainText()
+        assert not diagnostics.copy_button.isEnabled()
+
+        window._set_busy(False)
+        assert phone.video_button.isEnabled()
+        assert diagnostics.copy_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_main_window_benchmark_reports_finite_metrics():
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "benchmark_main_window.py"
+    )
+    assert script.is_file()
+    spec = importlib.util.spec_from_file_location("_benchmark_main_window", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    result = module.run_benchmark(repeats=1)
+    assert result["repeats"] == 1
+    assert isinstance(result["widgets_at_start"], int)
+    assert result["widgets_at_start"] > 0
+    for key in (
+        "construct_us",
+        "open_us",
+        "first_visit_phone_us",
+        "first_visit_diagnostics_us",
+        "full_visit_us",
+    ):
+        assert isinstance(result[key], float)
+        assert math.isfinite(result[key])
+        assert result[key] > 0.0
 
 
 def test_main_window_status_timer_updates_only_visible_page(

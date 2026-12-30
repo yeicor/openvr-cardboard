@@ -181,6 +181,8 @@ class PairingDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    _PAGE_KEYS = ("preview", "phone", "diagnostics")
+
     # Emitted from a worker thread when a slow runtime action finishes. Qt
     # delivers it on the GUI thread through a queued connection.
     action_finished = Signal(object, object, object)
@@ -210,6 +212,7 @@ class MainWindow(QMainWindow):
         self._theme_applied = False
         self._preview_notify_lock = threading.Lock()
         self._preview_notify_pending = False
+        self._pending_diagnostics_log: list[str] = []
         # Set while the preview page is visible and not minimized. Preview
         # workers check this before queueing a GUI wake-up so hidden pages do
         # not receive 30 needless queued signals per second.
@@ -283,15 +286,10 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.setObjectName("pages")
         self.home_page = HomePage()
-        self.phone_page = PhonePage()
-        self.diagnostics_page = DiagnosticsPage()
-        self._page_widgets: dict[str, QWidget] = {
-            "preview": self.home_page,
-            "phone": self.phone_page,
-            "diagnostics": self.diagnostics_page,
-        }
-        for widget in self._page_widgets.values():
-            self.pages.addWidget(widget)
+        self._page_widgets: dict[
+            str, HomePage | PhonePage | DiagnosticsPage
+        ] = {"preview": self.home_page}
+        self.pages.addWidget(self.home_page)
         root.addWidget(self.pages, 1)
         self.setCentralWidget(central)
 
@@ -299,6 +297,62 @@ class MainWindow(QMainWindow):
 
         self.statusBar().showMessage("Ready")
         self.select_page("preview")
+
+    def _ensure_phone_page(self, *, apply_status: bool = True) -> PhonePage:
+        page = self._page_widgets.get("phone")
+        if isinstance(page, PhonePage):
+            return page
+        page = PhonePage()
+        self._add_lazy_page("phone", page, apply_status=apply_status)
+        return page
+
+    def _ensure_diagnostics_page(
+        self, *, apply_status: bool = True
+    ) -> DiagnosticsPage:
+        page = self._page_widgets.get("diagnostics")
+        if isinstance(page, DiagnosticsPage):
+            return page
+        page = DiagnosticsPage()
+        self._add_lazy_page("diagnostics", page, apply_status=apply_status)
+        return page
+
+    def _add_lazy_page(
+        self,
+        key: str,
+        page: HomePage | PhonePage | DiagnosticsPage,
+        *,
+        apply_status: bool = True,
+    ) -> None:
+        self._page_widgets[key] = page
+        self.pages.addWidget(page)
+        if isinstance(page, PhonePage):
+            page.video_toggle_requested.connect(self._toggle_video)
+            page.recenter_requested.connect(self._recenter_clicked)
+            page.pairing_guide_requested.connect(self._show_phone_pairing_guide)
+            page.forget_phones_requested.connect(self._forget_paired_phones)
+            page.settings_requested.connect(lambda: self._open_settings("phone"))
+        elif isinstance(page, DiagnosticsPage):
+            page.video_toggle_requested.connect(self._toggle_video)
+            page.copy_requested.connect(self._copy_diagnostics)
+            if self._pending_diagnostics_log:
+                page.append_log("\n".join(self._pending_diagnostics_log))
+                self._pending_diagnostics_log.clear()
+        if self._busy:
+            page.set_busy(True)
+        if apply_status and self._last_status_snapshot is not None:
+            page.update_status(
+                self._last_status_snapshot,
+                self._last_tracking_snapshot or {},
+                self.runtime,
+            )
+
+    @property
+    def phone_page(self) -> PhonePage:
+        return self._ensure_phone_page()
+
+    @property
+    def diagnostics_page(self) -> DiagnosticsPage:
+        return self._ensure_diagnostics_page()
 
     def _build_top_bar(self) -> QFrame:
         bar = QFrame(self)
@@ -384,21 +438,6 @@ class MainWindow(QMainWindow):
             self._smoothness_tuning_changed
         )
         self.home_page.tuning_committed.connect(self._flush_tuning_save)
-
-        self.phone_page.video_toggle_requested.connect(self._toggle_video)
-        self.phone_page.recenter_requested.connect(self._recenter_clicked)
-        self.phone_page.pairing_guide_requested.connect(
-            self._show_phone_pairing_guide
-        )
-        self.phone_page.forget_phones_requested.connect(
-            self._forget_paired_phones
-        )
-        self.phone_page.settings_requested.connect(
-            lambda: self._open_settings("phone")
-        )
-
-        self.diagnostics_page.video_toggle_requested.connect(self._toggle_video)
-        self.diagnostics_page.copy_requested.connect(self._copy_diagnostics)
         self.home_page.preview_surface_resized.connect(
             self._preview_surface_resized
         )
@@ -471,8 +510,16 @@ class MainWindow(QMainWindow):
     # Navigation
     # ------------------------------------------------------------------
     def select_page(self, key: str) -> bool:
-        widget = self._page_widgets.get(key)
-        if widget is None:
+        widget: HomePage | PhonePage | DiagnosticsPage
+        if key == "preview":
+            widget = self.home_page
+        elif key == "phone":
+            # select_page refreshes the newly shown page below; avoid paying
+            # for a second status pass during materialization.
+            widget = self._ensure_phone_page(apply_status=False)
+        elif key == "diagnostics":
+            widget = self._ensure_diagnostics_page(apply_status=False)
+        else:
             return False
         self.pages.setCurrentWidget(widget)
         self._nav_group.setExclusive(False)
@@ -702,7 +749,7 @@ class MainWindow(QMainWindow):
         self._sync_theme_after_apply()
         self._refresh_setup(invalidate=True)
         if notes:
-            self.diagnostics_page.append_log("\n".join(str(note) for note in notes))
+            self._append_diagnostics_log("\n".join(str(note) for note in notes))
         self._report(problem_list, str(message))
         self._configure_preview_timer()
         self._refresh()
@@ -719,11 +766,28 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("An operation is already running", 3000)
         return True
 
+    def _append_diagnostics_log(self, text: str) -> None:
+        if not text:
+            return
+        page = self._page_widgets.get("diagnostics")
+        if isinstance(page, DiagnosticsPage):
+            page.append_log(text)
+            return
+        self._pending_diagnostics_log.extend(str(text).split("\n"))
+        overflow = (
+            len(self._pending_diagnostics_log)
+            - DiagnosticsPage._MAX_APPENDED_LINES
+        )
+        if overflow > 0:
+            del self._pending_diagnostics_log[:overflow]
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.home_page.set_busy(self._busy)
-        self.phone_page.set_busy(self._busy)
-        self.diagnostics_page.set_busy(self._busy)
+        for key in ("phone", "diagnostics"):
+            page = self._page_widgets.get(key)
+            if page is not None:
+                page.set_busy(self._busy)
         enabled = not self._busy
         for button in self.nav_buttons.values():
             if button.isEnabled() != enabled:
@@ -888,7 +952,7 @@ class MainWindow(QMainWindow):
             self._set_busy(False)
 
         if rms is not None:
-            self.diagnostics_page.append_log(
+            self._append_diagnostics_log(
                 f"Phone camera calibration saved ({rms:.2f} px RMS)"
             )
             self.statusBar().showMessage(
@@ -1162,7 +1226,7 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         removed = self.runtime.clear_paired_phones()
-        self.diagnostics_page.append_log(f"Forgot {removed} paired phone(s)")
+        self._append_diagnostics_log(f"Forgot {removed} paired phone(s)")
         self.statusBar().showMessage(f"Forgot {removed} paired phone(s)", 5000)
         self._refresh()
         self._refresh_setup(invalidate=True)
@@ -1216,7 +1280,7 @@ class MainWindow(QMainWindow):
 
     def _navigate_from_settings(self, target: str) -> None:
         """Open the canonical page, dialog or action requested from Settings."""
-        if target in self._page_widgets:
+        if target in self._PAGE_KEYS:
             self.select_page(target)
             return
         if target == "integration":
@@ -1302,10 +1366,14 @@ class MainWindow(QMainWindow):
                 pass
             else:
                 self.home_page.sync_tuning(prediction, smoothness)
-        if update_all_pages or current is self.phone_page:
-            self.phone_page.update_status(status, tracking, self.runtime)
-        if update_all_pages or current is self.diagnostics_page:
-            self.diagnostics_page.update_status(status, tracking, self.runtime)
+        if update_all_pages or current is self._page_widgets.get("phone"):
+            phone = self._page_widgets.get("phone")
+            if phone is not None:
+                phone.update_status(status, tracking, self.runtime)
+        if update_all_pages or current is self._page_widgets.get("diagnostics"):
+            diagnostics = self._page_widgets.get("diagnostics")
+            if diagnostics is not None:
+                diagnostics.update_status(status, tracking, self.runtime)
 
         if not self._busy:
             self._set_top_buttons_enabled(True)
