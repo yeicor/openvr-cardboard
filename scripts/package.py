@@ -212,6 +212,11 @@ def prepare_folder(
     # Launch other OpenXR applications with the capture shim preloaded. The
     # desktop app starts the service and receives the per-eye JPEG stream.
     if openxr is not None and sys.platform.startswith("linux"):
+        openxr_env_helper = (
+            ROOT / "scripts" / "openxr-runtime-env.sh"
+        ).read_text(encoding="utf-8")
+        if not openxr_env_helper.endswith("\n"):
+            openxr_env_helper += "\n"
         launcher = folder / f"{name}-openxr"
         launcher.write_text(
             "#!/bin/sh\n"
@@ -278,6 +283,20 @@ def prepare_folder(
             "fi\n"
             ': "${XR_RUNTIME_JSON:=$HERE/openxr/share/openxr/1/openxr_monado.json}"\n'
             "export XR_RUNTIME_JSON\n"
+            + openxr_env_helper
+            + "ovrc_apply_openxr_vulkan_environment\n"
+            'SHIM="$HERE/openxr/lib/libovrc_xr_capture.so"\n'
+            'if [ -f "$SHIM" ]; then\n'
+            '  export LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}"\n'
+            "fi\n"
+            ': "${OVRC_CAPTURE_HOST:=127.0.0.1}"\n'
+            ': "${OVRC_CAPTURE_PORT:=39102}"\n'
+            ': "${OVRC_CAPTURE_FPS:=120}"\n'
+            ': "${OVRC_CAPTURE_QUALITY:=65}"\n'
+            ': "${OVRC_CAPTURE_EYE_WIDTH:=1200}"\n'
+            ': "${OVRC_CAPTURE_EYE_HEIGHT:=1080}"\n'
+            "export OVRC_CAPTURE_HOST OVRC_CAPTURE_PORT OVRC_CAPTURE_FPS\n"
+            "export OVRC_CAPTURE_QUALITY OVRC_CAPTURE_EYE_WIDTH OVRC_CAPTURE_EYE_HEIGHT\n"
             'exec "$DEMO" "$@"\n',
             encoding="utf-8",
         )

@@ -81,3 +81,12 @@ def test_prepare_folder_openxr_launcher_sets_matching_icd(tmp_path):
     assert "VK_ICD_FILENAMES" not in openxr_text
     assert "__NV_PRIME_RENDER_OFFLOAD" in openxr_text
     assert "__GLX_VENDOR_LIBRARY_NAME" in openxr_text
+
+    demo_text = (folder / "openvrcardboard-demo").read_text(encoding="utf-8")
+    assert "openxr/bin/openxr-example" in demo_text
+    assert "XR_RUNTIME_JSON" in demo_text
+    assert "ovrc_apply_openxr_vulkan_environment" in demo_text
+    assert "VK_DRIVER_FILES" in demo_text
+    assert "__NV_PRIME_RENDER_OFFLOAD" in demo_text
+    assert "__GLX_VENDOR_LIBRARY_NAME" in demo_text
+    assert "libovrc_xr_capture.so" in demo_text

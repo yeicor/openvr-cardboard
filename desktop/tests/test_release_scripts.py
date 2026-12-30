@@ -156,6 +156,11 @@ def test_package_demo_linux_script_creates_standalone_bundle(tmp_path):
         text = wrapper.read().decode("utf-8")
         assert "XR_RUNTIME_JSON" in text
         assert "bin/openxr-example" in text
+        assert "ovrc_apply_openxr_vulkan_environment" in text
+        assert "VK_DRIVER_FILES" in text
+        assert "__NV_PRIME_RENDER_OFFLOAD" in text
+        assert "__GLX_VENDOR_LIBRARY_NAME" in text
+        assert "libovrc_xr_capture.so" in text
 
 
 def test_prepare_release_reports_missing_windows_installer(tmp_path):

@@ -88,8 +88,10 @@ inputs and raw HEVC frame limiting. `test_phone_link.py` covers
 the clock-offset estimate, one-sample reorder buffer and stale/duplicate
 rejection. `test_installer.py` covers the CLI install/uninstall/status paths,
 `test_mediapipe_models.py` covers model lookup, cache verification and atomic
-downloads, `test_netutil.py` covers the per-source UDP rate limiter, and
-`test_release_scripts.py` covers release asset collection and SBOM generation.
+downloads, `test_netutil.py` covers the per-source UDP rate limiter,
+`test_openxr_launcher_env.py` checks the shell demo launchers against the
+Python OpenXR Vulkan/PRIME selection policy, and `test_release_scripts.py`
+covers release asset collection and SBOM generation.
 
 ## Desktop container suite
 

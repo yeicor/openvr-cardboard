@@ -5,6 +5,18 @@ follows semantic versioning for the desktop package and the release tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux OpenXR demo launchers (`openxr-simple-example` in the standalone
+  archive and `openvrcardboard-demo` in the portable package/AppImage) now
+  select the same Vulkan driver and OpenGL vendor as the Monado service,
+  including NVIDIA PRIME offload and NVIDIA GLX on hybrid laptops. This avoids
+  cross-GPU texture imports that produced
+  `GL_INVALID_FRAMEBUFFER_OPERATION`, `FBO incomplete: depth attachment
+  incomplete` and a blank demo window when the service shared textures from a
+  different GPU vendor. The launchers also preload the bundled capture shim
+  when present and set the standard capture defaults.
+
 ### Changed
 
 - Desktop configuration loading, validation and saving now cache per-dataclass

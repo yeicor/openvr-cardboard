@@ -111,6 +111,22 @@ if [ ! -x "$DEMO" ]; then
 fi
 : "${XR_RUNTIME_JSON:=$HERE/share/openxr/1/openxr_monado.json}"
 export XR_RUNTIME_JSON
+EOF
+cat "${REPO_ROOT}/scripts/openxr-runtime-env.sh" >> "${DEMO_ROOT}/openxr-example"
+cat >> "${DEMO_ROOT}/openxr-example" <<'EOF'
+ovrc_apply_openxr_vulkan_environment
+SHIM="$HERE/lib/libovrc_xr_capture.so"
+if [ -f "$SHIM" ]; then
+    export LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+: "${OVRC_CAPTURE_HOST:=127.0.0.1}"
+: "${OVRC_CAPTURE_PORT:=39102}"
+: "${OVRC_CAPTURE_FPS:=120}"
+: "${OVRC_CAPTURE_QUALITY:=65}"
+: "${OVRC_CAPTURE_EYE_WIDTH:=1200}"
+: "${OVRC_CAPTURE_EYE_HEIGHT:=1080}"
+export OVRC_CAPTURE_HOST OVRC_CAPTURE_PORT OVRC_CAPTURE_FPS
+export OVRC_CAPTURE_QUALITY OVRC_CAPTURE_EYE_WIDTH OVRC_CAPTURE_EYE_HEIGHT
 exec "$DEMO" "$@"
 EOF
 chmod 755 "${DEMO_ROOT}/openxr-example"
@@ -128,7 +144,9 @@ reachable, then run:
     ./openxr-example
 
 The launcher points XR_RUNTIME_JSON at the bundled runtime manifest unless you
-already set it. The demo is also bundled in the Linux portable package
+already set it, selects a Vulkan driver matching the OpenGL client (including
+NVIDIA PRIME offload on hybrid laptops), and preloads the capture shim when it
+is present. The demo is also bundled in the Linux portable package
 (openvrcardboard-demo) and AppImage (demo); this archive is for running it
 standalone.
 EOF

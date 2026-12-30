@@ -551,7 +551,11 @@ OpenXR runtime and writes a Monado `remote` configuration. When
 stops it on exit. Other OpenXR applications then see the same tracked head and
 controllers. `./openvrcardboard-demo` (or
 `./openvrcardboard-*.AppImage demo`) runs the bundled `openxr-simple-example`
-against that runtime.
+against that runtime. The Linux demo launchers, including the standalone
+archive's `./openxr-example`, select the same Vulkan driver and OpenGL vendor as
+the Monado service (with NVIDIA PRIME offload and NVIDIA GLX on hybrid laptops)
+and preload the capture shim when present, so Monado's texture sharing does not
+mix GPU vendors.
 
 On Windows there is no bundled runtime: install SteamVR, set it as the active
 OpenXR runtime, and the native driver supplies the devices to both OpenXR and
@@ -780,6 +784,7 @@ OpenXR demo archives. Each successful run also publishes one consolidated
 | SteamVR crashes after install | Remove `drivers/openvrcardboard`, restore the backup, and check that the driver architecture matches SteamVR (64-bit). |
 | Portable app fails at startup | Run `openvrcardboard --self-test`; it reports which bundled stack failed to import. |
 | OpenXR app sees no tracking | Is the desktop app running with `openxr.enabled`? Check `openvrcardboard-install status` and `monado-service.log`. |
+| Linux demo window is blank or logs `GL_INVALID_FRAMEBUFFER_OPERATION` / `FBO incomplete: depth attachment incomplete` | Use the current `openvrcardboard-demo` or standalone `./openxr-example` launcher, which aligns the Vulkan ICD and OpenGL vendor with the service (NVIDIA PRIME on hybrid laptops); an explicit `VK_DRIVER_FILES` must point at OpenGL's GPU. |
 | OpenXR app plays but the phone stays black | Launch it through `openvrcardboard-openxr`, set `phone.capture_source` to `openxr`, and check port `39102`. |
 
 Logs:
