@@ -28,6 +28,22 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Vector overlay recording for the preview now constructs recorded
+  NamedTuple primitives directly, preserves the tuple/scalar `_color` fast
+  paths, flattens four-point NumPy polylines in one conversion (including
+  non-contiguous arrays, NumPy subclasses and signed zero), and places label
+  blocks without rebuilding per-frame dedup sets or computing distances for
+  retained slots. Marker overlay recording also uses cached float64 dtype
+  checks, fast corner/outline paths that skip work for outlier-free frames,
+  and a direct `SceneCv2` axis-triad recording path. Six alternating paired
+  runs of the new deterministic `scripts/benchmark_overlay_recording.py`
+  (`--iterations 500 --repeats 7`, pinned to one core per run, medians across
+  the six runs) lowered 1280x720 three-board `BoardTracker.draw` recording
+  from 297.675 µs to 270.123 µs (**-9.3%**), with all six pairs faster
+  (-8.0% to -14.2%) and identical 52 recorded ops. Regression tests cover
+  direct primitive construction, color normalization edge cases,
+  non-contiguous/signed-zero/subclass polylines, non-finite `put_text`
+  clamping, axis-triad fast-path parity and full scene draw recording parity.
 - Live chessboard calibration detection now caps the symmetric pattern search
   at 640 px on the long side, maps the corners back and refines them with
   `cornerSubPix` on the full-resolution frame, falling back to full-resolution

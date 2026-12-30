@@ -56,11 +56,14 @@ from .mathutil import (
     to_matrix,
 )
 from .overlay import (
+    CircleOp,
     LabelLayout,
     LabelLine,
+    LineOp,
     OverlayScene,
     OverlayStyle,
     SceneCv2,
+    _color,
     put_text,
     text_size,
 )
@@ -89,6 +92,8 @@ LEGEND_BG_COLOR = (24, 24, 24)
 STRONG_DIFF_POSITION_M = 0.012
 STRONG_DIFF_ANGLE_RAD = math.radians(2.0)
 _LABEL_SORT_KEY = itemgetter(0, 1)
+_TUPLE_NEW = tuple.__new__
+_FLOAT64 = np.dtype(np.float64)
 
 
 def _device_name(device_id: int) -> str:
@@ -118,7 +123,7 @@ def _debug_projection_failure(axis_count: int, extra_count: int):
 def _normalized_quaternion_tuple(q) -> tuple[float, float, float, float]:
     if (
         type(q) is np.ndarray
-        and q.dtype == np.float64
+        and q.dtype is _FLOAT64
         and q.ndim == 1
         and q.shape[0] == 4
     ):
@@ -823,7 +828,7 @@ class BoardTracker:
                     continue
                 if (
                     isinstance(marker_corners, np.ndarray)
-                    and marker_corners.dtype == np.float64
+                    and marker_corners.dtype is _FLOAT64
                     and marker_corners.shape == (4, 2)
                 ):
                     points = marker_corners
@@ -1737,18 +1742,32 @@ class BoardTracker:
             # one, which used to draw the newer frame's marker quads over the
             # older image.
             if detection.corners.size:
-                flat = np.asarray(detection.corners, dtype=np.int32).reshape(-1, 2)
+                corners = detection.corners
+                if type(corners) is np.ndarray:
+                    flat = corners.astype(np.int32)
+                else:
+                    flat = np.asarray(corners, dtype=np.int32)
+                if flat.ndim != 2 or flat.shape[1] != 2:
+                    flat = flat.reshape(-1, 2)
                 marker_ids = tuple(detection.marker_ids)
                 if marker_ids and flat.shape[0] == 4 * len(marker_ids):
-                    for index, marker_id in enumerate(marker_ids):
-                        quad = flat[index * 4 : index * 4 + 4]
-                        if int(marker_id) in outlier_ids:
-                            corner_outliers.append(quad)
-                        else:
-                            corner_inliers.append(quad)
+                    if outlier_ids:
+                        inlier_append = corner_inliers.append
+                        outlier_append = corner_outliers.append
+                        for index, marker_id in enumerate(marker_ids):
+                            quad = flat[index * 4 : index * 4 + 4]
+                            if int(marker_id) in outlier_ids:
+                                outlier_append(quad)
+                            else:
+                                inlier_append(quad)
+                    else:
+                        inlier_append = corner_inliers.append
+                        for index in range(len(marker_ids)):
+                            inlier_append(flat[index * 4 : index * 4 + 4])
                 else:
+                    inlier_append = corner_inliers.append
                     for start in range(0, len(flat) - 3, 4):
-                        corner_inliers.append(flat[start : start + 4])
+                        inlier_append(flat[start : start + 4])
         if corner_inliers:
             cv2.polylines(
                 frame_bgr, corner_inliers, True, CORNER_INLIER_COLOR, medium
@@ -1765,14 +1784,14 @@ class BoardTracker:
             raw_position = detection.raw_position
             if not (
                 type(raw_position) is np.ndarray
-                and raw_position.dtype == np.float64
+                and raw_position.dtype is _FLOAT64
                 and raw_position.shape == (3,)
             ):
                 raw_position = np.asarray(raw_position, dtype=np.float64).reshape(3)
             raw_rotation_raw = detection.raw_rotation
             if not (
                 type(raw_rotation_raw) is np.ndarray
-                and raw_rotation_raw.dtype == np.float64
+                and raw_rotation_raw.dtype is _FLOAT64
                 and raw_rotation_raw.shape == (4,)
             ):
                 raw_rotation_raw = np.asarray(
@@ -1922,7 +1941,7 @@ class BoardTracker:
             if has_outline:
                 cv2.polylines(
                     frame_bgr,
-                    [outline.astype(np.int32).reshape(-1, 2)],
+                    [outline.astype(np.int32)],
                     True,
                     BOARD_OUTLINE_COLOR,
                     thin,
@@ -1988,7 +2007,7 @@ class BoardTracker:
             if centre_points is not None:
                 if (
                     type(centre_points) is np.ndarray
-                    and centre_points.dtype == np.float64
+                    and centre_points.dtype is _FLOAT64
                     and centre_points.ndim == 2
                     and centre_points.shape[1] == 2
                 ):
@@ -2639,6 +2658,62 @@ class BoardTracker:
         style: OverlayStyle,
     ) -> None:
         origin, x_tip, y_tip, z_tip = points
+        if type(cv2) is SceneCv2:
+            # Recording a triad is the hottest primitive group in the marker
+            # overlay: reuse the converted origin and resolved colour for all
+            # three segments instead of replaying three proxy calls.
+            ops = cv2.scene.ops
+            origin_point = (float(origin[0]), float(origin[1]))
+            stroke = int(thickness)
+            append = ops.append
+            if color is None:
+                # RGB axes: X red, Y green, Z blue.
+                for tip, rgb in (
+                    (x_tip, (40, 40, 240)),
+                    (y_tip, (40, 220, 40)),
+                    (z_tip, (240, 160, 40)),
+                ):
+                    append(
+                        _TUPLE_NEW(
+                            LineOp,
+                            (
+                                origin_point,
+                                (float(tip[0]), float(tip[1])),
+                                rgb,
+                                stroke,
+                                False,
+                                0.1,
+                            ),
+                        )
+                    )
+                append(
+                    _TUPLE_NEW(
+                        CircleOp,
+                        (
+                            origin_point,
+                            float(max(2, style.px(thickness + 1))),
+                            (255, 255, 255),
+                            -1,
+                        ),
+                    )
+                )
+            else:
+                color_value = _color(color)
+                for tip in (x_tip, y_tip, z_tip):
+                    append(
+                        _TUPLE_NEW(
+                            LineOp,
+                            (
+                                origin_point,
+                                (float(tip[0]), float(tip[1])),
+                                color_value,
+                                stroke,
+                                False,
+                                0.1,
+                            ),
+                        )
+                    )
+            return
         line = cv2.line
         line_type = cv2.LINE_AA
         if color is None:

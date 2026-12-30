@@ -24,6 +24,12 @@ BASE_SHORT_SIDE = 720.0
 MIN_OVERLAY_SCALE = 1.0
 MAX_OVERLAY_SCALE = 3.0
 
+# Overlay recording constructs many small NamedTuple ops per preview frame.
+# Bypassing the generic namedtuple constructor and filling the tuple directly
+# keeps the NamedTuple API intact while avoiding argument/default dispatch.
+_TUPLE_NEW = tuple.__new__
+_NDARRAY = np.ndarray
+
 # Candidate ring offsets searched around a label anchor, in the original
 # ring-by-ring order so placement decisions stay deterministic.
 _LABEL_RING_OFFSETS: tuple[tuple[int, int], ...] = tuple(
@@ -166,11 +172,21 @@ def put_text(
     # OverlayStyle.px always enforces a minimum of one pixel.
     if margin is None:
         margin = style.px(1)
-    max_x = max(margin, style.width - width - margin)
-    min_y = min(style.height - margin, height + margin)
-    max_y = max(min_y, style.height - baseline - margin)
-    x = min(max(margin, x), max_x)
-    y = min(max(min_y, y), max_y)
+    # Inline Python's built-in min/max comparison order so NaN inputs clamp
+    # exactly like the original bounds expressions without builtin calls.
+    style_width = style.width
+    style_height = style.height
+    bound = style_width - width - margin
+    max_x = bound if bound > margin else margin
+    bound = style_height - margin
+    upper = height + margin
+    min_y = upper if upper < bound else bound
+    bound = style_height - baseline - margin
+    max_y = bound if bound > min_y else min_y
+    clamped = x if x > margin else margin
+    x = max_x if max_x < clamped else clamped
+    clamped = y if y > min_y else min_y
+    y = max_y if max_y < clamped else clamped
     ix, iy = round(x), round(y)
     if isinstance(cv2, SceneCv2):
         # Recording only needs the already measured width; skip a second
@@ -179,13 +195,16 @@ def put_text(
         if type(text) is not str:
             text = str(text)
         cv2.scene.ops.append(
-            TextOp(
-                text,
-                (float(ix), float(iy)),
-                float(font_scale),
-                _color(color),
-                int(thickness),
-                int(width),
+            _TUPLE_NEW(
+                TextOp,
+                (
+                    text,
+                    (float(ix), float(iy)),
+                    float(font_scale),
+                    _color(color),
+                    int(thickness),
+                    int(width),
+                ),
             )
         )
         return ix, iy
@@ -445,10 +464,13 @@ class LabelLayout:
                 bottom if bottom < occ_bottom_edge else occ_bottom_edge
             ) - (top if top > occ_top_edge else occ_top_edge)
             overlap += ix * iy
-        best_score = (
-            overlap * 1_000_000.0
-            + math.hypot(left - base_left, top - base_top)
-        )
+        if left == base_left and top == base_top:
+            best_score = overlap * 1_000_000.0
+        else:
+            best_score = (
+                overlap * 1_000_000.0
+                + math.hypot(left - base_left, top - base_top)
+            )
         best_offset = previous_offset
         best_left = left
         best_top = top
@@ -469,31 +491,80 @@ class LabelLayout:
             # chosen slot is stable from frame to frame instead of drifting
             # continuously.
             small_step = max(spacing * 2.0, box_height * 0.5)
-            candidates = [(0.0, 0.0)]
+            # Ring offsets form a 5x5 grid around (0, 0), so the quantised
+            # duplicate key is separable into one rounded x key per step_i and
+            # one y key per step_j.  Precomputing those five keys avoids
+            # rounding every candidate pair and building a seen set per frame.
+            x_offsets = (
+                -2.0 * horizontal,
+                -horizontal,
+                0.0,
+                horizontal,
+                2.0 * horizontal,
+            )
+            y_offsets = (
+                -2.0 * vertical,
+                -vertical,
+                0.0,
+                vertical,
+                2.0 * vertical,
+            )
+            x_keys = (
+                round(x_offsets[0] * 4.0),
+                round(x_offsets[1] * 4.0),
+                0,
+                round(x_offsets[3] * 4.0),
+                round(x_offsets[4] * 4.0),
+            )
+            y_keys = (
+                round(y_offsets[0] * 4.0),
+                round(y_offsets[1] * 4.0),
+                0,
+                round(y_offsets[3] * 4.0),
+                round(y_offsets[4] * 4.0),
+            )
+            previous_key_x = round(previous_x * 4.0)
+            previous_key_y = round(previous_y * 4.0)
+            candidates: list[tuple[float, float]] = []
+            if previous_key_x != 0 or previous_key_y != 0:
+                candidates.append((0.0, 0.0))
             for step_i, step_j in _LABEL_RING_OFFSETS:
-                candidates.append((step_i * horizontal, step_j * vertical))
+                index = step_i + 2
+                y_index = step_j + 2
+                if (
+                    x_keys[index] == previous_key_x
+                    and y_keys[y_index] == previous_key_y
+                ):
+                    continue
+                candidates.append((x_offsets[index], y_offsets[y_index]))
             # Extra half-height nudges help when two blocks of different
             # heights overlap vertically without being a whole box apart.
-            candidates.extend(
-                (
-                    (0.0, small_step),
-                    (0.0, -small_step),
-                    (0.0, 2.0 * small_step),
-                    (0.0, -2.0 * small_step),
-                )
+            # Nudges all lie on x = 0, so only they can collide with the
+            # centre column of the ring (or (0, 0)) under the quantised key.
+            centre_column_y_keys = (
+                0,
+                y_keys[0],
+                y_keys[1],
+                y_keys[3],
+                y_keys[4],
             )
-            offsets: list[tuple[float, float]] = []
-            seen: set[tuple[int, int]] = {
-                (round(previous_x * 4.0), round(previous_y * 4.0))
-            }
-            for ox, oy in candidates:
-                # Quantise only for duplicate removal; positions stay float.
-                marker_key = (round(ox * 4.0), round(oy * 4.0))
-                if marker_key not in seen:
-                    seen.add(marker_key)
-                    offsets.append((ox, oy))
+            for oy in (
+                small_step,
+                -small_step,
+                2.0 * small_step,
+                -2.0 * small_step,
+            ):
+                oy_key = round(oy * 4.0)
+                if (
+                    previous_key_x == 0
+                    and oy_key == previous_key_y
+                ) or oy_key in centre_column_y_keys:
+                    continue
+                candidates.append((0.0, oy))
 
-            for ox, oy in offsets:
+            hypot = math.hypot
+            best_score_epsilon = best_score - 1e-6
+            for ox, oy in candidates:
                 left = base_left + ox
                 if left < margin:
                     left = margin
@@ -516,7 +587,7 @@ class LabelLayout:
                 # distance plus any switch penalty is already below the
                 # current best.  Most candidates fail this lower-bound check,
                 # so skip the occupied-rectangle loop and hypot entirely.
-                margin_score = best_score - 1e-6
+                margin_score = best_score_epsilon
                 if switched:
                     margin_score -= switch_penalty
                 if margin_score <= 0.0:
@@ -544,19 +615,19 @@ class LabelLayout:
                     # Any overlap already worth more than the current best
                     # score cannot improve it; stop scanning the remaining
                     # rectangles.
-                    if overlap * 1_000_000.0 > best_score - 1e-6:
+                    if overlap * 1_000_000.0 > best_score_epsilon:
                         overlap = -1.0
                         break
                 if overlap < 0.0:
                     continue
-                distance = math.hypot(dx, dy)
                 score = (
                     overlap * 1_000_000.0
-                    + distance
+                    + hypot(dx, dy)
                     + (switch_penalty if switched else 0.0)
                 )
-                if score < best_score - 1e-6:
+                if score < best_score_epsilon:
                     best_score = score
+                    best_score_epsilon = score - 1e-6
                     best_offset = (ox, oy)
                     best_left = left
                     best_top = top
@@ -772,19 +843,18 @@ def _point(value) -> tuple[float, float]:
 
 
 def _color(value) -> tuple[int, int, int]:
-    if type(value) is tuple:
-        if len(value) == 3:
-            first, second, third = value
-            if (
-                type(first) is int
-                and type(second) is int
-                and type(third) is int
-            ):
-                return value
-            return (int(first), int(second), int(third))
-        if len(value) == 1:
-            channel = int(value[0])
-            return (channel, channel, channel)
+    if type(value) is tuple and len(value) == 3:
+        first, second, third = value
+        if (
+            type(first) is int
+            and type(second) is int
+            and type(third) is int
+        ):
+            return value
+        return (int(first), int(second), int(third))
+    if type(value) is tuple and len(value) == 1:
+        channel = int(value[0])
+        return (channel, channel, channel)
     if isinstance(value, (int, float)):
         channel = int(value)
         return (channel, channel, channel)
@@ -796,25 +866,33 @@ def _color(value) -> tuple[int, int, int]:
 
 
 def _polyline_points(group) -> tuple[tuple[float, float], ...]:
-    if isinstance(group, np.ndarray):
+    if isinstance(group, _NDARRAY):
         # Tracker overlays hand corner quads here as small NumPy arrays; the
         # generic nested-sequence walk below spent a measurable share of the
-        # marker recording path on hasattr checks and list conversion.  A list
-        # comprehension plus unpaired tuple unpacking avoids the generator
-        # frame and indexed row lookups for each four-point corner quad.  The
-        # tracker already passes 2D corner arrays, so avoid the reshape view.
-        if group.ndim == 2 and group.shape[1] == 2:
-            if group.shape == (4, 2):
-                # Corner quads and board outlines dominate the recording path;
-                # unpacking the four rows avoids a comprehension loop and
-                # temporary list for the common case.
-                r0, r1, r2, r3 = group.tolist()
-                return (
-                    (float(r0[0]), float(r0[1])),
-                    (float(r1[0]), float(r1[1])),
-                    (float(r2[0]), float(r2[1])),
-                    (float(r3[0]), float(r3[1])),
-                )
+        # marker recording path on hasattr checks and list conversion.  Four
+        # point quads dominate, so flatten them in one C-level conversion and
+        # build the tuples directly; float() keeps exact values (including
+        # signed zero) for every NumPy dtype.
+        shape = group.shape
+        if shape == (4, 2):
+            (
+                x0,
+                y0,
+                x1,
+                y1,
+                x2,
+                y2,
+                x3,
+                y3,
+            ) = group.ravel().tolist()
+            to_float = float
+            return (
+                (to_float(x0), to_float(y0)),
+                (to_float(x1), to_float(y1)),
+                (to_float(x2), to_float(y2)),
+                (to_float(x3), to_float(y3)),
+            )
+        if len(shape) == 2 and shape[1] == 2:
             rows = group.tolist()
         else:
             # Preserve flattening for odd-shaped arrays (and always for 3D
@@ -904,11 +982,16 @@ class SceneCv2:
     ) -> None:
         del image, line_type, shift
         self.scene.ops.append(
-            LineOp(
-                (float(pt1[0]), float(pt1[1])),
-                (float(pt2[0]), float(pt2[1])),
-                _color(color),
-                int(thickness),
+            _TUPLE_NEW(
+                LineOp,
+                (
+                    (float(pt1[0]), float(pt1[1])),
+                    (float(pt2[0]), float(pt2[1])),
+                    _color(color),
+                    int(thickness),
+                    False,
+                    0.1,
+                ),
             )
         )
 
@@ -925,13 +1008,16 @@ class SceneCv2:
     ) -> None:
         del image, line_type, shift
         self.scene.ops.append(
-            LineOp(
-                (float(pt1[0]), float(pt1[1])),
-                (float(pt2[0]), float(pt2[1])),
-                _color(color),
-                int(thickness),
-                arrow=True,
-                tip_length=float(tipLength),
+            _TUPLE_NEW(
+                LineOp,
+                (
+                    (float(pt1[0]), float(pt1[1])),
+                    (float(pt2[0]), float(pt2[1])),
+                    _color(color),
+                    int(thickness),
+                    True,
+                    float(tipLength),
+                ),
             )
         )
 
@@ -947,11 +1033,14 @@ class SceneCv2:
     ) -> None:
         del image, line_type, shift
         self.scene.ops.append(
-            CircleOp(
-                (float(center[0]), float(center[1])),
-                float(radius),
-                _color(color),
-                int(thickness),
+            _TUPLE_NEW(
+                CircleOp,
+                (
+                    (float(center[0]), float(center[1])),
+                    float(radius),
+                    _color(color),
+                    int(thickness),
+                ),
             )
         )
 
@@ -967,11 +1056,14 @@ class SceneCv2:
     ) -> None:
         del image, line_type, shift
         self.scene.ops.append(
-            RectOp(
-                (float(pt1[0]), float(pt1[1])),
-                (float(pt2[0]), float(pt2[1])),
-                _color(color),
-                int(thickness),
+            _TUPLE_NEW(
+                RectOp,
+                (
+                    (float(pt1[0]), float(pt1[1])),
+                    (float(pt2[0]), float(pt2[1])),
+                    _color(color),
+                    int(thickness),
+                ),
             )
         )
 
@@ -992,10 +1084,16 @@ class SceneCv2:
         stroke = int(thickness)
         closed = bool(isClosed)
         ops = self.scene.ops
+        append = ops.append
         for group in pts:
             points = _polyline_points(group)
             if len(points) >= 2:
-                ops.append(PolylineOp(points, color_value, stroke, closed))
+                append(
+                    _TUPLE_NEW(
+                        PolylineOp,
+                        (points, color_value, stroke, closed),
+                    )
+                )
 
     def putText(  # noqa: N802 - OpenCV API name
         self,
@@ -1017,13 +1115,16 @@ class SceneCv2:
             self, text_value, scale, stroke
         )
         self.scene.ops.append(
-            TextOp(
-                text_value,
-                (float(org[0]), float(org[1])),
-                scale,
-                _color(color),
-                stroke,
-                int(width),
+            _TUPLE_NEW(
+                TextOp,
+                (
+                    text_value,
+                    (float(org[0]), float(org[1])),
+                    scale,
+                    _color(color),
+                    stroke,
+                    int(width),
+                ),
             )
         )
 

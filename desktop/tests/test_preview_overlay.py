@@ -610,6 +610,48 @@ def test_scene_draw_groups_outlier_corner_quads_separately():
     assert all(len(op.points) == 4 for op in inlier_ops)
 
 
+def test_scene_draw_ops_match_subclass_recording_fallback():
+    class _FallbackScene(SceneCv2):
+        pass
+
+    scene, tracker, _boards, _config, marker_devices = _setup()
+    frame = scene.render(0.0).copy()
+    detections = tracker.detect(frame, timestamp=0.0)
+    previews = {
+        marker_devices[marker_id]: _preview(
+            detections[marker_id].raw_position,
+            detections[marker_id].raw_rotation,
+            device_id=device_id,
+        )
+        for marker_id, device_id in marker_devices.items()
+    }
+
+    def record(proxy_type):
+        tracker._legend_recording_cache.clear()
+        layout = LabelLayout()
+        layout.begin_frame(0.0, 1280, 720)
+        overlay = OverlayScene(1280, 720)
+        tracker.draw(
+            frame,
+            detections,
+            now=0.0,
+            driver_poses=previews,
+            marker_devices=marker_devices,
+            cv2_module=proxy_type(overlay, cv2),
+            model=scene.model,
+            label_layout=layout,
+        )
+        return overlay.ops
+
+    exact_ops = record(SceneCv2)
+    fallback_ops = record(_FallbackScene)
+    assert exact_ops
+    assert exact_ops == fallback_ops
+    assert any(isinstance(op, LineOp) for op in exact_ops)
+    assert any(isinstance(op, PolylineOp) for op in exact_ops)
+    assert any(isinstance(op, TextOp) for op in exact_ops)
+
+
 def test_put_text_scene_fast_path_matches_scene_cv2_put_text():
     style = OverlayStyle(1.0, 320, 240)
     text = "near the edge of the frame"
@@ -1426,6 +1468,9 @@ def test_scene_cv2_polyline_fast_paths_match_flattened_reference():
         ),
         np.array([[1.25, 2.5], [3.75, 5.0]], dtype=np.float32),
         np.arange(12, dtype=np.float64).reshape(3, 4),
+        np.arange(16, dtype=np.float64).reshape(4, 4)[:, ::2],
+        np.arange(8, dtype=np.float64),
+        np.arange(8, dtype=np.float64).reshape(2, 2, 2),
     )
     for array in cases:
         scene = OverlayScene(100, 100)
@@ -1440,6 +1485,40 @@ def test_scene_cv2_polyline_fast_paths_match_flattened_reference():
             for point in scene.ops[0].points
             for value in point
         )
+
+
+def test_scene_cv2_polyline_noncontiguous_signed_zero_and_subclass():
+    class QuadArray(np.ndarray):
+        pass
+
+    base = np.arange(64, dtype=np.float64).reshape(8, 8)
+    noncontiguous = base[::2, ::2][:4, :2]
+    assert noncontiguous.shape == (4, 2)
+    assert not noncontiguous.flags.c_contiguous
+    subclass = np.array(
+        [[1, 2], [3, 4], [5, 6], [7, 8]], dtype=np.float64
+    ).view(QuadArray)
+    for array in (noncontiguous, subclass):
+        scene = OverlayScene(100, 100)
+        SceneCv2(scene).polylines(None, array, True, (1, 2, 3), 2)
+        expected = tuple(
+            (float(x), float(y))
+            for x, y in np.asarray(array).reshape(-1, 2).tolist()
+        )
+        assert scene.ops == [PolylineOp(expected, (1, 2, 3), 2, True)]
+
+    signed = np.array(
+        [[-0.0, 0.0], [1.0, -0.0], [2.0, 3.0], [4.0, 5.0]],
+        dtype=np.float64,
+    )
+    scene = OverlayScene(100, 100)
+    SceneCv2(scene).polylines(None, signed, True, (1, 2, 3), 2)
+    points = scene.ops[0].points
+    assert all(type(value) is float for point in points for value in point)
+    assert math.copysign(1.0, points[0][0]) == -1.0
+    assert math.copysign(1.0, points[0][1]) == 1.0
+    assert math.copysign(1.0, points[1][1]) == -1.0
+    assert points[1][0] == 1.0
 
 
 def test_normalized_quaternion_tuple_fast_paths_match_scalar_reference():
@@ -1603,6 +1682,135 @@ def test_put_text_explicit_margin_and_rounding_match_reference():
                     width,
                 )
             ]
+
+
+def test_put_text_clamps_nonfinite_origins_like_builtin_bounds():
+    style = OverlayStyle(1.5, 640, 360)
+    text = "edge label"
+    scale = 0.72
+    thickness = 2
+    color = (255, 220, 0)
+    metrics = text_size(cv2, text, scale, thickness)
+    width, height, baseline = metrics
+    margin = style.px(1)
+    max_x = max(margin, style.width - width - margin)
+    min_y = min(style.height - margin, height + margin)
+    max_y = max(min_y, style.height - baseline - margin)
+    for origin in (
+        (float("nan"), float("nan")),
+        (float("inf"), float("inf")),
+        (float("-inf"), float("-inf")),
+        (float("nan"), float("inf")),
+        (float("inf"), float("-inf")),
+    ):
+        scene = OverlayScene(640, 360)
+        returned = put_text(
+            SceneCv2(scene, cv2),
+            None,
+            text,
+            origin,
+            color,
+            font_scale=scale,
+            thickness=thickness,
+            style=style,
+            size=metrics,
+            margin=margin,
+        )
+        x = min(max(margin, origin[0]), max_x)
+        y = min(max(min_y, origin[1]), max_y)
+        assert returned == (round(x), round(y))
+        assert scene.ops == [
+            TextOp(
+                text,
+                (float(round(x)), float(round(y))),
+                float(scale),
+                color,
+                thickness,
+                width,
+            )
+        ]
+
+
+def test_color_normalization_handles_tuple_fast_paths_and_fallbacks():
+    color = (1, 2, 3)
+    assert overlay_module._color(color) is color
+    assert overlay_module._color((1.9, 2.1, -3.9)) == (1, 2, -3)
+    assert overlay_module._color((True, 2.0, 3)) == (1, 2, 3)
+    assert overlay_module._color((7,)) == (7, 7, 7)
+    assert overlay_module._color(5) == (5, 5, 5)
+    assert overlay_module._color(5.9) == (5, 5, 5)
+    assert overlay_module._color([4, 5, 6]) == (4, 5, 6)
+    assert overlay_module._color((4, 5)) == (4, 4, 4)
+    assert overlay_module._color(()) == (0, 0, 0)
+    assert overlay_module._color(np.array([2, 3, 4])) == (2, 3, 4)
+    assert overlay_module._color((x for x in (8, 9, 10))) == (8, 9, 10)
+
+
+def test_scene_cv2_direct_op_construction_matches_namedtuple_constructors():
+    scene = OverlayScene(320, 240)
+    proxy = SceneCv2(scene, cv2)
+    proxy.line(None, (1, 2), (3, 4), (5, 6, 7), 2)
+    proxy.arrowedLine(None, (1, 2), (3, 4), (5, 6, 7), 3, tipLength=0.25)
+    proxy.circle(None, (5, 6), 7, (8, 9, 10), -1)
+    proxy.rectangle(None, (1, 2), (3, 4), (5, 6, 7), 1)
+    proxy.polylines(
+        None, [np.array([[1, 2], [3, 4]], dtype=np.int32)], True, (5, 6, 7), 2
+    )
+    proxy.putText(
+        None, "hi", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (1, 2, 3), 2
+    )
+    width, _height, _baseline = text_size(proxy, "hi", 0.5, 2)
+    assert scene.ops == [
+        LineOp((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 2, False, 0.1),
+        LineOp((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 3, True, 0.25),
+        CircleOp((5.0, 6.0), 7.0, (8, 9, 10), -1),
+        RectOp((1.0, 2.0), (3.0, 4.0), (5, 6, 7), 1),
+        PolylineOp(((1.0, 2.0), (3.0, 4.0)), (5, 6, 7), 2, True),
+        TextOp("hi", (10.0, 20.0), 0.5, (1, 2, 3), 2, width),
+    ]
+
+
+def test_axis_triad_scene_fast_path_matches_generic_recording_fallback():
+    class _FallbackScene(SceneCv2):
+        pass
+
+    style = OverlayStyle(1.5, 1280, 720)
+    points = [(100, 200), (150, 210), (110, 250), (90, 160)]
+    for color in (None, (12, 34, 56)):
+        fast_scene = OverlayScene(1280, 720)
+        markers_module.BoardTracker._paint_axis_triad(
+            None, SceneCv2(fast_scene, cv2), None, points, color, 3, style
+        )
+        fallback_scene = OverlayScene(1280, 720)
+        markers_module.BoardTracker._paint_axis_triad(
+            None,
+            _FallbackScene(fallback_scene, cv2),
+            None,
+            points,
+            color,
+            3,
+            style,
+        )
+        assert fast_scene.ops == fallback_scene.ops
+        if color is None:
+            assert [op.color for op in fast_scene.ops[:3]] == list(
+                RGB_FALLBACK_COLORS
+            )
+            circle = fast_scene.ops[3]
+            assert isinstance(circle, CircleOp)
+            assert circle.radius == float(max(2, style.px(4)))
+            assert circle.color == (255, 255, 255)
+            assert circle.thickness == -1
+        else:
+            assert len(fast_scene.ops) == 3
+            assert all(op.color == color for op in fast_scene.ops)
+        assert all(
+            isinstance(op, LineOp)
+            and op.arrow is False
+            and op.tip_length == 0.1
+            and type(op.start[0]) is float
+            for op in fast_scene.ops[:3]
+        )
 
 
 def test_overlay_primitives_and_label_lines_keep_namedtuple_semantics():
