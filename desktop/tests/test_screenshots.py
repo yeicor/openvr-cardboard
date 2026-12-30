@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import struct
 import subprocess
@@ -68,3 +69,31 @@ def test_generate_screenshots_offscreen(tmp_path):
         assert path.stat().st_mode & 0o777 == 0o644
     assert not (tmp_path / "config" / "openvrcardboard").exists()
     assert not (tmp_path / "home" / ".config" / "openvrcardboard").exists()
+
+
+def test_synthetic_preview_tracks_hands_and_body(tmp_path):
+    spec = importlib.util.spec_from_file_location("generate_screenshots", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    state = module._synthetic_preview_state()
+    status = state.status()
+    assert status.hands_visible
+    assert status.body_visible
+    _, _, scene, _, _ = state.preview_bundle()
+    colors = {op.color for op in scene.ops if hasattr(op, "color")}
+    assert (80, 200, 255) in colors  # left hand skeleton
+    assert (255, 170, 80) in colors  # right hand skeleton
+    assert (90, 230, 140) in colors  # body skeleton
+    texts = [op.text for op in scene.ops if hasattr(op, "text")]
+    assert any(text.startswith("left pin ") for text in texts)
+    assert any(text.startswith("right pin ") for text in texts)
+    assert any(text.startswith("body depth ") for text in texts)
+
+    runtime = module._ScreenshotRuntime(state, tmp_path)
+    runtime_status = runtime.status()
+    assert runtime_status.hands_visible and runtime_status.body_visible
+    tracking = runtime.tracking_status()
+    assert tracking["hands"] is True
+    assert tracking["body"] is True

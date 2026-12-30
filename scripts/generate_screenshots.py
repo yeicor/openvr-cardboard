@@ -32,9 +32,20 @@ DESKTOP_ROOT = REPO_ROOT / "desktop"
 if str(DESKTOP_ROOT) not in sys.path:
     sys.path.insert(0, str(DESKTOP_ROOT))
 
+import numpy as np  # noqa: E402
+
 from openvrcardboard.config import AppConfig  # noqa: E402
 from openvrcardboard.markers import BoardTracker, LabelLayout  # noqa: E402
 from openvrcardboard.overlay import OverlayScene, SceneCv2  # noqa: E402
+from openvrcardboard.pose_tracking import (  # noqa: E402
+    BodyObservation,
+    BodyTracker,
+    HandObservation,
+    HandTracker,
+    body_pose_from_landmarks,
+    hand_model_points,
+    hand_pose_from_landmarks,
+)
 from openvrcardboard.setup_guide import SetupItem, SetupReport  # noqa: E402
 from openvrcardboard.state import SharedState  # noqa: E402
 from openvrcardboard.synthetic import SyntheticScene  # noqa: E402
@@ -71,6 +82,7 @@ LOG_NOTES = (
     "Loaded configuration (defaults)",
     "Synthetic camera ready (1280×720 at 60 fps)",
     "Marker dictionary DICT_3X3_15 loaded",
+    "MediaPipe hand and body trackers ready",
     "SteamVR driver link connected",
     "OpenXR service started (managed)",
 )
@@ -106,6 +118,8 @@ class _ScreenshotRuntime:
         config.camera.width = 1280
         config.camera.height = 720
         config.camera.fps = 60
+        config.tracking.hands_enabled = True
+        config.tracking.body_enabled = True
         config.ui.preview_width = 1280
         config.ui.dark_theme = True
         self.config = config
@@ -131,7 +145,7 @@ class _ScreenshotRuntime:
             capture_age_ms=21.4,
             prediction_ms=33.3,
             marker_count=3,
-            hands_visible=False,
+            hands_visible=True,
             body_visible=True,
             phone_rate_hz=250.0,
             phone_address=PHONE_ADDRESS,
@@ -204,7 +218,7 @@ class _ScreenshotRuntime:
                 "cuda": True,
             },
             "markers": True,
-            "hands": False,
+            "hands": True,
             "body": True,
             "marker_status": {
                 "backend": "opencv-cpu",
@@ -219,8 +233,23 @@ class _ScreenshotRuntime:
                     {"name": "right", "state": "TRACKING"},
                 ],
             },
-            "hand_status": {"delegate": "cpu", "inference_ms": 6.8},
-            "body_status": {"delegate": "gpu", "model": "full", "inference_ms": 11.2},
+            "hand_status": {
+                "ready": True,
+                "model": "hand_landmarker.task",
+                "delegate": "cpu",
+                "inference_ms": 6.8,
+                "inferences": 4210,
+                "error": "",
+            },
+            "body_status": {
+                "ready": True,
+                "model": "pose_landmarker_full.task",
+                "variant": "full",
+                "delegate": "gpu",
+                "inference_ms": 11.2,
+                "inferences": 4210,
+                "error": "",
+            },
             "gamepads": {"error": ""},
             "phone": {
                 "rate_hz": 250.0,
@@ -272,9 +301,7 @@ class _ScreenshotRuntime:
     def motion_tuning(self) -> tuple[int, int]:
         return (100, 50)
 
-    def set_motion_tuning(
-        self, *, prediction_strength=None, smoothness=None
-    ) -> tuple[int, int]:
+    def set_motion_tuning(self, *, prediction_strength=None, smoothness=None) -> tuple[int, int]:
         return self.motion_tuning()
 
     def apply_config(self, _config) -> list[str]:
@@ -288,6 +315,139 @@ class _ScreenshotRuntime:
 
     def start_video(self) -> None:
         pass
+
+
+def _project_scene_point(scene: SyntheticScene, point) -> np.ndarray:
+    projected = scene._project(point)
+    if projected is None:
+        raise RuntimeError("synthetic scene point is behind the camera")
+    return np.asarray(projected[0], dtype=np.float64)
+
+
+def _synthetic_hand_landmarks(
+    scene: SyntheticScene, elapsed: float, side: str
+) -> tuple[HandObservation, np.ndarray]:
+    joints = scene.body_joints(elapsed)
+    wrist_play = np.asarray(joints[f"{side}_wrist"], dtype=np.float64)
+    wrist_pixel = _project_scene_point(scene, wrist_play)
+    depth = float(scene._play_to_optical(wrist_play)[2])
+    focal = 0.5 * (scene.model.fx + scene.model.fy)
+    pixels_per_metre = focal / max(depth, 1e-6)
+    grip = 0.55 if side == "left" else 0.12
+    pinch = 0.42 if side == "left" else 0.05
+    local = hand_model_points(0.085, grip, pinch, side)
+    # Anchor the template wrist at the synthetic figure's projected wrist and
+    # flip the finger-depth axis into the image's upward direction.
+    centre = wrist_pixel - np.array(
+        [local[0, 0] * pixels_per_metre, local[0, 2] * pixels_per_metre]
+    )
+    landmarks = np.empty((21, 2), dtype=np.float64)
+    landmarks[:, 0] = centre[0] + local[:, 0] * pixels_per_metre
+    landmarks[:, 1] = centre[1] + local[:, 2] * pixels_per_metre
+    observation = hand_pose_from_landmarks(
+        landmarks,
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        side=side,
+    )
+    if observation is None:
+        raise RuntimeError(f"could not build synthetic {side} hand observation")
+    # Preserve the expressive finger pose from the template rather than the
+    # neutral projections recovered from the 2D landmark distances.
+    observation.pinch = pinch
+    observation.grip = grip
+    observation.timestamp = float(elapsed)
+    return observation, landmarks
+
+
+def _synthetic_hands_and_body(
+    scene: SyntheticScene, elapsed: float
+) -> tuple[dict[str, HandObservation], BodyObservation]:
+    hands: dict[str, HandObservation] = {}
+    hand_landmarks: dict[str, np.ndarray] = {}
+    for side in ("left", "right"):
+        observation, landmarks = _synthetic_hand_landmarks(scene, elapsed, side)
+        hands[side] = observation
+        hand_landmarks[side] = landmarks
+
+    joints = scene.body_joints(elapsed)
+    points = np.zeros((33, 2), dtype=np.float64)
+    for index, name in {
+        11: "left_shoulder",
+        12: "right_shoulder",
+        13: "left_elbow",
+        14: "right_elbow",
+        15: "left_wrist",
+        16: "right_wrist",
+        23: "left_hip",
+        24: "right_hip",
+        25: "left_knee",
+        26: "right_knee",
+        27: "left_ankle",
+        28: "right_ankle",
+    }.items():
+        points[index] = _project_scene_point(scene, joints[name])
+
+    head = np.asarray(joints["head"], dtype=np.float64)
+
+    def head_point(dx: float, dy: float, dz: float) -> np.ndarray:
+        return _project_scene_point(scene, head + np.array([dx, dy, dz], dtype=np.float64))
+
+    for index, point in {
+        0: head_point(0.0, -0.005, -0.08),
+        1: head_point(-0.022, 0.025, -0.06),
+        2: head_point(-0.012, 0.030, -0.065),
+        3: head_point(-0.032, 0.030, -0.05),
+        4: head_point(0.022, 0.025, -0.06),
+        5: head_point(0.012, 0.030, -0.065),
+        6: head_point(0.032, 0.030, -0.05),
+        7: head_point(-0.055, 0.025, -0.03),
+        8: head_point(0.055, 0.025, -0.03),
+        9: head_point(-0.018, -0.032, -0.07),
+        10: head_point(0.018, -0.032, -0.07),
+    }.items():
+        points[index] = point
+
+    left_hand = hand_landmarks["left"]
+    right_hand = hand_landmarks["right"]
+    points[17] = left_hand[17]
+    points[19] = left_hand[5]
+    points[21] = left_hand[1]
+    points[18] = right_hand[17]
+    points[20] = right_hand[5]
+    points[22] = right_hand[1]
+
+    for ankle_name, heel_index, toe_index in (
+        ("left_ankle", 29, 31),
+        ("right_ankle", 30, 32),
+    ):
+        ankle = np.asarray(joints[ankle_name], dtype=np.float64)
+        points[heel_index] = _project_scene_point(scene, ankle + np.array([0.0, -0.02, 0.04]))
+        points[toe_index] = _project_scene_point(scene, ankle + np.array([0.0, -0.035, -0.12]))
+
+    depths = [
+        float(scene._play_to_optical(joints[name])[2])
+        for name in (
+            "head",
+            "left_shoulder",
+            "right_shoulder",
+            "left_hip",
+            "right_hip",
+        )
+    ]
+    body = body_pose_from_landmarks(
+        points,
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        visibility=np.ones(33, dtype=np.float64),
+        depth=float(np.mean(depths)),
+    )
+    if body is None:
+        raise RuntimeError("could not build synthetic body observation")
+    body.timestamp = float(elapsed)
+    return hands, body
 
 
 def _synthetic_preview_state() -> SharedState:
@@ -308,27 +468,62 @@ def _synthetic_preview_state() -> SharedState:
         frame = scene.render(base_time + index * 0.033)
         detections = tracker.detect(frame, timestamp)
     assert frame is not None
+    frame_time = base_time + 4 * 0.033
+    draw_time = frame_time + 0.016
+    hands, body = _synthetic_hands_and_body(scene, frame_time)
 
     overlay = OverlayScene(width=1280, height=720)
     import cv2
 
     canvas = SceneCv2(overlay, cv2)
+    label_layout = LabelLayout()
+    label_layout.begin_frame(draw_time, scene.width, scene.height)
     tracker.draw(
         frame,
         detections,
-        now=base_time + 4 * 0.033 + 0.016,
+        now=draw_time,
         driver_poses=None,
         marker_devices={0: 0, 5: 1, 10: 2},
         cv2_module=canvas,
         model=scene.model,
-        label_layout=LabelLayout(),
+        label_layout=label_layout,
+    )
+    hand_tracker = HandTracker(
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        delegate="cpu",
+    )
+    hand_tracker.draw(
+        frame,
+        hands,
+        cv2_module=canvas,
+        model=scene.model,
+        now=draw_time,
+        label_layout=label_layout,
+    )
+    body_tracker = BodyTracker(
+        scene.model,
+        scene.camera_position,
+        scene.camera_rotation,
+        delegate="cpu",
+    )
+    body_tracker.draw(
+        frame,
+        body,
+        cv2_module=canvas,
+        model=scene.model,
+        now=draw_time,
+        label_layout=label_layout,
     )
     state = SharedState()
-    state.set_markers(detections, base_time + 4 * 0.033)
+    state.set_markers(detections, frame_time)
     state.set_marker_tracker(tracker)
+    state.set_hands(hands, frame_time)
+    state.set_body(body, frame_time)
     state.set_preview(
         frame,
-        base_time + 4 * 0.033,
+        frame_time,
         scene=overlay,
         display_image=frame,
     )

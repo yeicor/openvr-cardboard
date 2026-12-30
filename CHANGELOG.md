@@ -44,7 +44,9 @@ follows semantic versioning for the desktop package and the release tags.
   Deterministic offscreen fixture screenshots under `screenshots/` are rendered
   by `scripts/generate_screenshots.py`, covered by `desktop/tests/test_screenshots.py`,
   and refreshed and committed by CI on `main` pushes after the quality job
-  passes.
+  passes. The synthetic preview includes tracked marker boards, both hand
+  skeletons and the body skeleton, and the diagnostics fixture reports hands
+  and body as visible.
 - Camera calibration is now more accurate, more informative and more
   responsive. Multi-view solves iteratively exclude a grossly inconsistent view
   (reprojection error above `max(2 px, 4 × median)`) while retaining at least
