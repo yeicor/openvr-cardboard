@@ -31,6 +31,7 @@ _COS = math.cos
 _ATAN2 = math.atan2
 _ACOS = math.acos
 _PI = math.pi
+_DEFAULT_YAW_FORWARD = (0.0, 0.0, -1.0)
 
 
 def _default_unproject(model: CameraModel) -> bool:
@@ -149,6 +150,22 @@ BODY_ROLE_JOINTS = {
     "right_knee": ("right_knee",),
     "head": ("head",),
 }
+
+# (joint role, landmark index or None for a midpoint, visibility indices).
+# Kept at module scope so every frame reuses the immutable tuples.
+_BODY_CANDIDATE_SPECS = (
+    ("hips", None, (POSE_LEFT_HIP, POSE_RIGHT_HIP)),
+    ("chest", None, (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)),
+    ("left_foot", POSE_LEFT_ANKLE, (POSE_LEFT_ANKLE,)),
+    ("right_foot", POSE_RIGHT_ANKLE, (POSE_RIGHT_ANKLE,)),
+    ("left_shoulder", POSE_LEFT_SHOULDER, (POSE_LEFT_SHOULDER,)),
+    ("right_shoulder", POSE_RIGHT_SHOULDER, (POSE_RIGHT_SHOULDER,)),
+    ("left_hand", POSE_LEFT_WRIST, (POSE_LEFT_WRIST,)),
+    ("right_hand", POSE_RIGHT_WRIST, (POSE_RIGHT_WRIST,)),
+    ("left_knee", POSE_LEFT_KNEE, (POSE_LEFT_KNEE,)),
+    ("right_knee", POSE_RIGHT_KNEE, (POSE_RIGHT_KNEE,)),
+    ("head", 0, (0,)),
+)
 
 
 def body_joint_names(roles: Optional[Iterable[str]]) -> Optional[set[str]]:
@@ -721,6 +738,12 @@ def _body_depth(
     calibrated_geometry = model._has_distortion or model.fx != model.fy
     estimates: list[float] = []
     weights: list[float] = []
+    torso_indices = (
+        POSE_LEFT_SHOULDER,
+        POSE_RIGHT_SHOULDER,
+        POSE_LEFT_HIP,
+        POSE_RIGHT_HIP,
+    )
     two_columns = pixels.ndim == 2 and pixels.shape[1] == 2
     if two_columns:
         shoulder_left = (
@@ -740,11 +763,41 @@ def _body_depth(
             float(pixels[POSE_RIGHT_HIP, 1]),
         )
 
+    fast_visibility = (
+        type(visibility) is np.ndarray
+        and visibility.ndim == 1
+        and visibility.dtype == _FLOAT64_DTYPE
+        and visibility.shape[0] > POSE_RIGHT_HIP
+    )
     if visibility is None:
         shoulder_left_vis = 1.0
         shoulder_right_vis = 1.0
         hip_left_vis = 1.0
         hip_right_vis = 1.0
+        torso_visibility_ok = True
+    elif fast_visibility:
+        raw_shoulder_left = float(visibility[POSE_LEFT_SHOULDER])
+        raw_shoulder_right = float(visibility[POSE_RIGHT_SHOULDER])
+        raw_hip_left = float(visibility[POSE_LEFT_HIP])
+        raw_hip_right = float(visibility[POSE_RIGHT_HIP])
+        shoulder_left_vis = (
+            raw_shoulder_left if isfinite(raw_shoulder_left) else 0.0
+        )
+        shoulder_right_vis = (
+            raw_shoulder_right if isfinite(raw_shoulder_right) else 0.0
+        )
+        hip_left_vis = raw_hip_left if isfinite(raw_hip_left) else 0.0
+        hip_right_vis = raw_hip_right if isfinite(raw_hip_right) else 0.0
+        torso_visibility_ok = (
+            isfinite(raw_shoulder_left)
+            and raw_shoulder_left >= min_visibility
+            and isfinite(raw_shoulder_right)
+            and raw_shoulder_right >= min_visibility
+            and isfinite(raw_hip_left)
+            and raw_hip_left >= min_visibility
+            and isfinite(raw_hip_right)
+            and raw_hip_right >= min_visibility
+        )
     else:
         shoulder_left_vis = _visibility_score(
             visibility, POSE_LEFT_SHOULDER
@@ -754,6 +807,9 @@ def _body_depth(
         )
         hip_left_vis = _visibility_score(visibility, POSE_LEFT_HIP)
         hip_right_vis = _visibility_score(visibility, POSE_RIGHT_HIP)
+        torso_visibility_ok = _visibility_ok(
+            visibility, torso_indices, min_visibility
+        )
 
     pair_visibilities = (
         (shoulder_left_vis, shoulder_right_vis),
@@ -843,12 +899,6 @@ def _body_depth(
 
     # Torso height: shoulders to hips. This estimate is stable when the body
     # is rotated away from the camera, where width-based estimates collapse.
-    torso_indices = (
-        POSE_LEFT_SHOULDER,
-        POSE_RIGHT_SHOULDER,
-        POSE_LEFT_HIP,
-        POSE_RIGHT_HIP,
-    )
     if two_columns:
         torso_finite = True
         for point in (shoulder_left, shoulder_right, hip_left, hip_right):
@@ -858,9 +908,7 @@ def _body_depth(
     else:
         torso_points = pixels[list(torso_indices)]
         torso_finite = bool(np.all(np.isfinite(torso_points)))
-    if torso_finite and _visibility_ok(
-        visibility, torso_indices, min_visibility
-    ):
+    if torso_finite and torso_visibility_ok:
         if two_columns:
             shoulder_x = 0.5 * (shoulder_left[0] + shoulder_right[0])
             shoulder_y = 0.5 * (shoulder_left[1] + shoulder_right[1])
@@ -956,7 +1004,9 @@ def _axis_angle_quaternion_components(
     return (ax * s, ay * s, az * s, _COS(half))
 
 
-def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
+def _yaw_from_direction(
+    direction, forward=_DEFAULT_YAW_FORWARD
+) -> np.ndarray:
     isfinite = _ISFINITE
     sqrt = _SQRT
     cross = _cross_components
@@ -971,31 +1021,38 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
         nx = x / horizontal_length
         nz = z / horizontal_length
 
-    if (
-        isinstance(forward, np.ndarray)
-        and forward.ndim == 1
-        and forward.shape[0] == 3
-        and forward.dtype.kind in "fiu"
-    ):
-        fx = float(forward[0])
-        fy = float(forward[1])
-        fz = float(forward[2])
-    elif isinstance(forward, (tuple, list)) and len(forward) == 3:
-        fx = float(forward[0])
-        fy = float(forward[1])
-        fz = float(forward[2])
+    default_forward = forward is _DEFAULT_YAW_FORWARD
+    if default_forward:
+        # The default (-Z) forward vector is already unit length. Skipping
+        # parsing and re-normalizing it preserves the exact arithmetic while
+        # keeping the common body/foot yaw path fast.
+        fx, fy, fz = 0.0, 0.0, -1.0
     else:
-        raw = np.asarray(forward, dtype=np.float64).reshape(3)
-        fx = float(raw[0])
-        fy = float(raw[1])
-        fz = float(raw[2])
-    forward_length = sqrt(fx * fx + fy * fy + fz * fz)
-    if not isfinite(forward_length) or forward_length <= 1e-12:
-        fx, fy, fz = 0.0, 0.0, 1.0
-    else:
-        fx = fx / forward_length
-        fy = fy / forward_length
-        fz = fz / forward_length
+        if (
+            isinstance(forward, np.ndarray)
+            and forward.ndim == 1
+            and forward.shape[0] == 3
+            and forward.dtype.kind in "fiu"
+        ):
+            fx = float(forward[0])
+            fy = float(forward[1])
+            fz = float(forward[2])
+        elif isinstance(forward, (tuple, list)) and len(forward) == 3:
+            fx = float(forward[0])
+            fy = float(forward[1])
+            fz = float(forward[2])
+        else:
+            raw = np.asarray(forward, dtype=np.float64).reshape(3)
+            fx = float(raw[0])
+            fy = float(raw[1])
+            fz = float(raw[2])
+        forward_length = sqrt(fx * fx + fy * fy + fz * fz)
+        if not isfinite(forward_length) or forward_length <= 1e-12:
+            fx, fy, fz = 0.0, 0.0, 1.0
+        else:
+            fx = fx / forward_length
+            fy = fy / forward_length
+            fz = fz / forward_length
 
     bx = nx
     by = 0.0
@@ -1040,6 +1097,12 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
     yaw = _ATAN2(
         2.0 * (qw * qy + qx * qz), 1.0 - 2.0 * (qy * qy + qx * qx)
     )
+    if default_forward:
+        # Equivalent to axis_angle(0, 1, 0, yaw) with the unit-axis
+        # normalization and divisions folded away bit-for-bit.
+        half = yaw * 0.5
+        s = _SIN(half)
+        return np.array((0.0 * s, s, 0.0 * s, _COS(half)), dtype=np.float64)
     rx, ry, rz, rw = axis_angle(0.0, 1.0, 0.0, yaw)
     return np.array((rx, ry, rz, rw), dtype=np.float64)
 
@@ -1141,6 +1204,7 @@ def body_pose_from_landmarks(
     optical_to_play = _optical_components_to_play
     yaw_from_direction = _yaw_from_direction
     play_cache: list[Optional[tuple[float, float, float]]] = [None] * 33
+    play_finite = [False] * 33
 
     def play(index: int) -> tuple[float, float, float]:
         cached = play_cache[index]
@@ -1158,6 +1222,11 @@ def body_pose_from_landmarks(
                 transform, optical_x, optical_y, optical_z
             )
             play_cache[index] = cached
+            play_finite[index] = (
+                isfinite(cached[0])
+                and isfinite(cached[1])
+                and isfinite(cached[2])
+            )
         return cached
 
     if (
@@ -1216,10 +1285,14 @@ def body_pose_from_landmarks(
     def safe_midpoint(
         left: int, right: int
     ) -> Optional[tuple[float, float, float]]:
-        left_point = play(left)
-        right_point = play(right)
-        left_ok = finite_point(left_point)
-        right_ok = finite_point(right_point)
+        left_point = play_cache[left]
+        if left_point is None:
+            left_point = play(left)
+        right_point = play_cache[right]
+        if right_point is None:
+            right_point = play(right)
+        left_ok = play_finite[left]
+        right_ok = play_finite[right]
         if left_ok and right_ok:
             return (
                 0.5 * (left_point[0] + right_point[0]),
@@ -1251,81 +1324,80 @@ def body_pose_from_landmarks(
     offset_z = float(offset[2])
     anchor_x, anchor_y, anchor_z = anchor
 
-    def scaled(point: tuple[float, float, float]) -> np.ndarray:
-        return np.array(
-            (
-                anchor_x + (point[0] - anchor_x) * scale + offset_x,
-                anchor_y + (point[1] - anchor_y) * scale + offset_y,
-                anchor_z + (point[2] - anchor_z) * scale + offset_z,
-            ),
-            dtype=np.float64,
-        )
-
-    candidate_specs = (
-        ("hips", None, (POSE_LEFT_HIP, POSE_RIGHT_HIP)),
-        ("chest", None, (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER)),
-        ("left_foot", POSE_LEFT_ANKLE, (POSE_LEFT_ANKLE,)),
-        ("right_foot", POSE_RIGHT_ANKLE, (POSE_RIGHT_ANKLE,)),
-        ("left_shoulder", POSE_LEFT_SHOULDER, (POSE_LEFT_SHOULDER,)),
-        ("right_shoulder", POSE_RIGHT_SHOULDER, (POSE_RIGHT_SHOULDER,)),
-        ("left_hand", POSE_LEFT_WRIST, (POSE_LEFT_WRIST,)),
-        ("right_hand", POSE_RIGHT_WRIST, (POSE_RIGHT_WRIST,)),
-        ("left_knee", POSE_LEFT_KNEE, (POSE_LEFT_KNEE,)),
-        ("right_knee", POSE_RIGHT_KNEE, (POSE_RIGHT_KNEE,)),
-        ("head", 0, (0,)),
-    )
     accepted = body_joint_names(roles)
     joints: dict[str, np.ndarray] = {}
-    for role, index, required in candidate_specs:
+    for role, index, required in _BODY_CANDIDATE_SPECS:
         if accepted is not None and role not in accepted:
             continue
         if index is None:
             point = hips_mid if role == "hips" else shoulder_mid
+            if point is None or not finite_point(point):
+                continue
         else:
-            point = play(index)
-        if point is None or not finite_point(point):
+            point = play_cache[index]
+            if point is None:
+                point = play(index)
+            if not play_finite[index]:
+                continue
+        if role == "hips":
+            visible_ok = hips_visible
+        elif role == "chest":
+            visible_ok = shoulders_visible
+        else:
+            visible_ok = visible(required)
+        if not visible_ok:
             continue
-        if not visible(required):
-            continue
-        joints[role] = scaled(point)
+        point_x, point_y, point_z = point
+        joints[role] = np.array(
+            (
+                anchor_x + (point_x - anchor_x) * scale + offset_x,
+                anchor_y + (point_y - anchor_y) * scale + offset_y,
+                anchor_z + (point_z - anchor_z) * scale + offset_z,
+            ),
+            dtype=np.float64,
+        )
 
-    # Yaw from the hip line, falling back to the shoulder line when the hips
-    # are not visible or half-turned.
-    left_hip = play(POSE_LEFT_HIP)
-    right_hip = play(POSE_RIGHT_HIP)
-    left_shoulder = play(POSE_LEFT_SHOULDER)
-    right_shoulder = play(POSE_RIGHT_SHOULDER)
+    # The hip/shoulder line runs across the body, from its right side to its
+    # left side in play space. Yaw turns the reference forward (-Z) to face
+    # perpendicular to that line: for a body facing -Z with right at +X, the
+    # across vector is +X and the forward vector is -Z.
+    left_hip = play_cache[POSE_LEFT_HIP]
+    right_hip = play_cache[POSE_RIGHT_HIP]
+    left_shoulder = play_cache[POSE_LEFT_SHOULDER]
+    right_shoulder = play_cache[POSE_RIGHT_SHOULDER]
     body_yaw: Optional[np.ndarray] = None
     if (
         hips_visible
-        and finite_point(left_hip)
-        and finite_point(right_hip)
+        and left_hip is not None
+        and right_hip is not None
+        and play_finite[POSE_LEFT_HIP]
+        and play_finite[POSE_RIGHT_HIP]
     ):
         hip_dx = right_hip[0] - left_hip[0]
-        hip_dy = right_hip[1] - left_hip[1]
         hip_dz = right_hip[2] - left_hip[2]
-        body_yaw = yaw_from_direction((hip_dx, hip_dy, hip_dz))
+        body_yaw = yaw_from_direction((hip_dz, 0.0, -hip_dx))
         if sqrt(hip_dx * hip_dx + hip_dz * hip_dz) < 0.05:
-            if finite_point(left_shoulder) and finite_point(right_shoulder):
+            if (
+                left_shoulder is not None
+                and right_shoulder is not None
+                and play_finite[POSE_LEFT_SHOULDER]
+                and play_finite[POSE_RIGHT_SHOULDER]
+            ):
+                shoulder_dx = right_shoulder[0] - left_shoulder[0]
+                shoulder_dz = right_shoulder[2] - left_shoulder[2]
                 body_yaw = yaw_from_direction(
-                    (
-                        right_shoulder[0] - left_shoulder[0],
-                        right_shoulder[1] - left_shoulder[1],
-                        right_shoulder[2] - left_shoulder[2],
-                    )
+                    (shoulder_dz, 0.0, -shoulder_dx)
                 )
     elif (
         shoulders_visible
-        and finite_point(left_shoulder)
-        and finite_point(right_shoulder)
+        and left_shoulder is not None
+        and right_shoulder is not None
+        and play_finite[POSE_LEFT_SHOULDER]
+        and play_finite[POSE_RIGHT_SHOULDER]
     ):
-        body_yaw = yaw_from_direction(
-            (
-                right_shoulder[0] - left_shoulder[0],
-                right_shoulder[1] - left_shoulder[1],
-                right_shoulder[2] - left_shoulder[2],
-            )
-        )
+        shoulder_dx = right_shoulder[0] - left_shoulder[0]
+        shoulder_dz = right_shoulder[2] - left_shoulder[2]
+        body_yaw = yaw_from_direction((shoulder_dz, 0.0, -shoulder_dx))
 
     if body_yaw is None:
         body_yaw = np.array((0.0, 0.0, 0.0, 1.0), dtype=np.float64)
@@ -1335,9 +1407,13 @@ def body_pose_from_landmarks(
             heel = POSE_LEFT_HEEL if role == "left_foot" else POSE_RIGHT_HEEL
             toe = POSE_LEFT_FOOT if role == "left_foot" else POSE_RIGHT_FOOT
             if visible((heel, toe)):
-                heel_point = play(heel)
-                toe_point = play(toe)
-                if finite_point(heel_point) and finite_point(toe_point):
+                heel_point = play_cache[heel]
+                if heel_point is None:
+                    heel_point = play(heel)
+                toe_point = play_cache[toe]
+                if toe_point is None:
+                    toe_point = play(toe)
+                if play_finite[heel] and play_finite[toe]:
                     rotations[role] = yaw_from_direction(
                         (
                             toe_point[0] - heel_point[0],

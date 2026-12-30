@@ -754,6 +754,39 @@ def test_settings_camera_mode_probe_and_custom(app, monkeypatch):
         dialog.close()
 
 
+def test_settings_rows_propagate_accessible_metadata_to_nested_controls(app):
+    dialog = _dialog(app)
+    try:
+        cols = dialog.field("camera.calibration_board_cols")
+        rows = dialog.field("camera.calibration_board_rows")
+        assert cols.accessibleName() == "Board inner corners"
+        assert rows.accessibleName() == "Board inner corners"
+        assert "inner corners" in cols.accessibleDescription().lower()
+        assert "inner corners" in rows.accessibleDescription().lower()
+
+        dialog.show_advanced.setChecked(True)
+        app.processEvents()
+        view_width = dialog.field("openxr.view_width")
+        view_height = dialog.field("openxr.view_height")
+        assert view_width.accessibleName() == "Stereo view size"
+        assert view_height.accessibleName() == "Stereo view size"
+
+        assert (
+            dialog.calibrate_camera_button.accessibleName()
+            == "Camera calibration"
+        )
+        assert (
+            "lens distortion"
+            in dialog.calibrate_camera_button.accessibleDescription().lower()
+        )
+        assert (
+            dialog.print_calibration_board_button.accessibleName()
+            == "Camera calibration"
+        )
+    finally:
+        dialog.close()
+
+
 def test_settings_presets_and_advanced_disclosure(app):
     dialog = _dialog(app)
     try:
@@ -1157,10 +1190,31 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.phone_page.recenter_button.accessibleName() == "Recenter view"
         assert "Ctrl+R" in window.phone_page.recenter_button.accessibleDescription()
         assert (
+            window.phone_page.video_button.accessibleName()
+            == "Start or stop phone video"
+        )
+        assert (
             "streaming phone video"
             in window.phone_page.video_button.accessibleDescription()
         )
+        assert window.phone_page.guide_button.accessibleName() == "Open pairing guide"
+        assert (
+            window.phone_page.settings_button.accessibleName()
+            == "Open phone settings"
+        )
+        assert (
+            window.phone_page.forget_button.accessibleName()
+            == "Forget paired phones"
+        )
         assert window.diagnostics_page.log_view.accessibleName() == "Activity log"
+        assert (
+            window.diagnostics_page.video_button.accessibleName()
+            == "Start or stop phone video"
+        )
+        assert (
+            window.diagnostics_page.copy_button.accessibleName()
+            == "Copy diagnostics"
+        )
         assert (
             "clipboard"
             in window.diagnostics_page.copy_button.accessibleDescription()
@@ -4830,10 +4884,24 @@ def test_calibration_dialog_c_key_captures_current_view(app, tmp_path):
         assert len(dialog.views) == 1
         assert dialog.board_cols.value() == config.calibration_board_cols
         assert "C" in dialog.capture_button.toolTip()
+        assert dialog.capture_button.accessibleName() == "Capture view"
         assert "C" in dialog.capture_button.accessibleDescription()
+        assert dialog.reset_button.accessibleName() == "Reset views"
         assert dialog.board_cols.accessibleName() == "Board inner corner columns"
         assert dialog.board_rows.accessibleName() == "Board inner corner rows"
+        assert (
+            "inner corners"
+            in dialog.board_cols.accessibleDescription().lower()
+        )
+        assert (
+            "inner corners"
+            in dialog.board_rows.accessibleDescription().lower()
+        )
         assert dialog.square_mm.accessibleName() == "Chessboard square edge length"
+        assert (
+            "ruler"
+            in dialog.square_mm.accessibleDescription().lower()
+        )
         assert dialog.min_views.accessibleName() == "Minimum calibration views"
         assert (
             dialog.preview.accessibleName() == "Chessboard calibration preview"

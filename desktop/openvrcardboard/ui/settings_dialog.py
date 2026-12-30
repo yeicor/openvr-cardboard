@@ -126,6 +126,27 @@ class _Binding:
     label: str = ""
 
 
+def _accessible_targets(widget: QWidget) -> list[QWidget]:
+    """Return the controls that should inherit a row's accessibility metadata.
+
+    Rows often wrap paired spin boxes or action buttons in a plain container so
+    they align on one line. Screen readers focus the inner controls, not the
+    layout container, so propagate metadata to them without overriding any
+    explicit per-control names or descriptions.
+    """
+    layout = widget.layout()
+    if type(widget) is QWidget and layout is not None:
+        targets: list[QWidget] = []
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            child = item.widget() if item is not None else None
+            if child is not None:
+                targets.extend(_accessible_targets(child))
+        if targets:
+            return targets
+    return [widget]
+
+
 class _Section:
     """A titled card with consistently aligned setting rows."""
 
@@ -168,10 +189,11 @@ class _Section:
             column.addWidget(hint)
         layout.addLayout(column, 1)
         layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
-        if label and not widget.accessibleName():
-            widget.setAccessibleName(label)
-        if description and not widget.accessibleDescription():
-            widget.setAccessibleDescription(description)
+        for target in _accessible_targets(widget):
+            if label and not target.accessibleName():
+                target.setAccessibleName(label)
+            if description and not target.accessibleDescription():
+                target.setAccessibleDescription(description)
         self.card.body.addWidget(frame)
         if advanced:
             self.dialog._register_advanced(frame)

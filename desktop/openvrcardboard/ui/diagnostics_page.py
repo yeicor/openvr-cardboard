@@ -132,6 +132,7 @@ class DiagnosticsPage(QWidget):
         )
         self.video_button = CachedButton("Start phone video")
         self.video_button.setProperty("compact", "true")
+        self.video_button.setAccessibleName("Start or stop phone video")
         self.video_button.setAccessibleDescription(
             "Start or stop streaming phone video over the local network"
         )
@@ -162,6 +163,7 @@ class DiagnosticsPage(QWidget):
         self.copy_button = CachedButton("Copy diagnostics")
         self.copy_button.setProperty("variant", "ghost")
         self.copy_button.setProperty("compact", "true")
+        self.copy_button.setAccessibleName("Copy diagnostics")
         self.copy_button.setToolTip(
             "Copy the runtime, tracking and setup snapshot to the clipboard."
         )

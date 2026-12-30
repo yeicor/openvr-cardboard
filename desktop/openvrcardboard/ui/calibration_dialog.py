@@ -330,6 +330,7 @@ class CalibrationDialog(QDialog):
         self.capture_button.setToolTip(
             "Capture the current view at full resolution (C)"
         )
+        self.capture_button.setAccessibleName("Capture view")
         self.capture_button.setAccessibleDescription(
             "Capture the current chessboard view at full resolution (C)"
         )
@@ -340,6 +341,7 @@ class CalibrationDialog(QDialog):
         self.capture_shortcut.activated.connect(self._capture_clicked)
         self.reset_button = QPushButton("Reset views")
         self.reset_button.setProperty("variant", "ghost")
+        self.reset_button.setAccessibleName("Reset views")
         self.reset_button.setAccessibleDescription(
             "Discard all captured chessboard views"
         )
@@ -499,6 +501,20 @@ class CalibrationDialog(QDialog):
                 "Cover corners and tilt the board."
             )
 
+    def _accessible_targets(self, widget: QWidget) -> list[QWidget]:
+        """Return inner controls when a row wraps fields in a plain container."""
+        layout = widget.layout()
+        if type(widget) is QWidget and layout is not None:
+            targets: list[QWidget] = []
+            for index in range(layout.count()):
+                item = layout.itemAt(index)
+                child = item.widget() if item is not None else None
+                if child is not None:
+                    targets.extend(self._accessible_targets(child))
+            if targets:
+                return targets
+        return [widget]
+
     def _field_row(self, label: str, description: str, widget: QWidget) -> QFrame:
         frame = QFrame()
         frame.setObjectName("settingRow")
@@ -517,6 +533,11 @@ class CalibrationDialog(QDialog):
         column.addWidget(hint)
         layout.addLayout(column, 1)
         layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        for target in self._accessible_targets(widget):
+            if label and not target.accessibleName():
+                target.setAccessibleName(label)
+            if description and not target.accessibleDescription():
+                target.setAccessibleDescription(description)
         return frame
 
     def _pair(self, left: QWidget, right: QWidget) -> QWidget:

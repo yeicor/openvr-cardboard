@@ -254,13 +254,23 @@ def test_pose_geometry_rejects_overflowing_numeric_inputs(camera):
     assert body_pose_from_landmarks(body, model, position, rotation) is None
 
 
-def test_body_yaw_follows_shoulder_line(camera):
+def test_body_yaw_faces_perpendicular_to_shoulder_line(camera):
     model, position, rotation = camera
     observation = body_pose_from_landmarks(make_body(), model, position, rotation)
     assert observation is not None
     forward = rotate(observation.rotations["hips"], np.array([0.0, 0.0, -1.0]))
-    assert abs(forward[1]) < 1e-6 or abs(forward[1]) < 1e-9
+    right = rotate(observation.rotations["hips"], np.array([1.0, 0.0, 0.0]))
+    assert forward[1] == pytest.approx(0.0, abs=1e-9)
     assert np.linalg.norm(forward) == pytest.approx(1.0)
+    # Facing the camera in front of the player means facing play-space -Z,
+    # perpendicular to the left/right shoulder line.
+    assert np.allclose(forward, (0.0, 0.0, -1.0), atol=1e-9)
+    assert np.allclose(right, (1.0, 0.0, 0.0), atol=1e-9)
+    shoulder_line = (
+        observation.joints["right_shoulder"]
+        - observation.joints["left_shoulder"]
+    )
+    assert float(np.dot(forward, shoulder_line)) == pytest.approx(0.0, abs=1e-9)
 
 
 def test_yaw_from_direction_does_not_mutate_or_require_writeable_input():
@@ -1164,6 +1174,24 @@ def test_cached_unproject_matches_fallback_for_hand_and_body(
         assert value.tobytes() == body_fallback.rotations[role].tobytes()
 
 
+def test_yaw_from_direction_default_forward_matches_explicit_path():
+    explicit_forward = tuple([0.0, 0.0, -1.0])
+    for direction in (
+        (0.0, 0.0, -1.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (1.0, 2.0, -3.0),
+        (-0.4, 100.0, 0.9),
+        (1e-9, 2.0, -1e-9),
+        (float("nan"), 1.0, 0.0),
+        (float("inf"), 0.0, 1.0),
+    ):
+        assert (
+            _yaw_from_direction(direction).tobytes()
+            == _yaw_from_direction(direction, explicit_forward).tobytes()
+        )
+
+
 def test_yaw_from_direction_matches_rotation_reference():
     from openvrcardboard.mathutil import from_two_vectors, yaw_only
 
@@ -1494,6 +1522,46 @@ def test_visibility_helpers_preserve_malformed_input_semantics():
     assert _visibility_score(values, 99) == 1.0
     assert _visibility_score([1.0], 5) == 1.0
     assert _visibility_score([1.0], "x") == 1.0
+
+
+def test_body_depth_fast_visibility_matches_generic_path(camera):
+    model, _, _ = camera
+    pixels = make_body()
+    for visibility, minimum in (
+        (np.ones(33, dtype=np.float64), 0.45),
+        (np.zeros(33, dtype=np.float64), 0.45),
+    ):
+        fast = _body_depth(
+            pixels,
+            model,
+            0.40,
+            0.32,
+            visibility=visibility,
+            min_visibility=minimum,
+        )
+        generic = _body_depth(
+            pixels,
+            model,
+            0.40,
+            0.32,
+            visibility=visibility.tolist(),
+            min_visibility=minimum,
+        )
+        assert fast == generic
+    visibility = np.ones(33, dtype=np.float64)
+    visibility[11] = np.nan
+    fast = _body_depth(
+        pixels, model, 0.40, 0.32, visibility=visibility, min_visibility=-1.0
+    )
+    generic = _body_depth(
+        pixels,
+        model,
+        0.40,
+        0.32,
+        visibility=visibility.tolist(),
+        min_visibility=-1.0,
+    )
+    assert fast == generic
 
 
 def test_body_pose_drops_nonfinite_visible_joint(camera):
