@@ -196,7 +196,10 @@ def _encode_bgr_jpeg(array: np.ndarray, quality: int) -> Optional[bytes]:
         return None
     quality = max(20, min(95, int(quality)))
     try:
-        contiguous = np.ascontiguousarray(array)
+        if isinstance(array, np.ndarray) and array.flags.c_contiguous:
+            contiguous = array
+        else:
+            contiguous = np.ascontiguousarray(array)
         ok, buffer = cv2.imencode(
             ".jpg",
             contiguous,
@@ -263,6 +266,92 @@ def _duplicate_bgr_layout(
     return frame
 
 
+def _compose_bgr_frame(
+    image: Image.Image,
+    layout: str,
+    width: int,
+    height: int,
+) -> Optional[np.ndarray]:
+    """Compose an RGB image into the requested layout as BGR bytes.
+
+    Matches Pillow's ``compose_image`` pixel-for-pixel (including aspect-fit
+    resizing and centered black padding) while avoiding the RGB to BGR
+    conversion after composition. Returns ``None`` for layouts or degenerate
+    sizes so callers can fall back to the Pillow path.
+    """
+    if image.mode != "RGB" or image.width <= 0 or image.height <= 0:
+        return None
+    if layout not in ("mono", "sbs", "top_bottom"):
+        return None
+    target_width = max(16, int(width))
+    target_height = max(16, int(height))
+    if image.size == (target_width, target_height):
+        resized = image
+        resized_width, resized_height = target_width, target_height
+        pad_left = pad_top = 0
+    else:
+        image_ratio = image.width / image.height
+        target_ratio = target_width / target_height
+        resized_width, resized_height = target_width, target_height
+        if image_ratio != target_ratio:
+            if image_ratio > target_ratio:
+                new_height = round(image.height / image.width * target_width)
+                if new_height != target_height:
+                    resized_height = new_height
+            else:
+                new_width = round(image.width / image.height * target_height)
+                if new_width != target_width:
+                    resized_width = new_width
+        if resized_width <= 0 or resized_height <= 0:
+            return None
+        if image.size == (resized_width, resized_height):
+            resized = image
+        else:
+            resized = image.resize(
+                (resized_width, resized_height),
+                resample=Image.Resampling.BILINEAR,
+            )
+        if (resized_width, resized_height) == (target_width, target_height):
+            pad_left = pad_top = 0
+        elif resized_width != target_width:
+            pad_left = round((target_width - resized_width) * 0.5)
+            pad_top = 0
+        else:
+            pad_left = 0
+            pad_top = round((target_height - resized_height) * 0.5)
+    resized_bgr = np.frombuffer(
+        resized.tobytes("raw", "BGR"), dtype=np.uint8
+    ).reshape(resized_height, resized_width, 3)
+    row_slice = slice(pad_top, pad_top + resized_height)
+    column_slice = slice(pad_left, pad_left + resized_width)
+    if layout == "sbs":
+        output = np.zeros(
+            (target_height, target_width * 2, 3), dtype=np.uint8
+        )
+        output[row_slice, column_slice] = resized_bgr
+        right = target_width + pad_left
+        output[row_slice, right : right + resized_width] = resized_bgr
+        return output
+    if layout == "top_bottom":
+        output = np.zeros(
+            (target_height * 2, target_width, 3), dtype=np.uint8
+        )
+        output[row_slice, column_slice] = resized_bgr
+        bottom = target_height + pad_top
+        output[bottom : bottom + resized_height, column_slice] = resized_bgr
+        return output
+    if (
+        pad_top == 0
+        and pad_left == 0
+        and resized_width == target_width
+        and resized_height == target_height
+    ):
+        return resized_bgr
+    output = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    output[row_slice, column_slice] = resized_bgr
+    return output
+
+
 def _encode_pil_frame(
     image: Image.Image,
     layout: str,
@@ -271,6 +360,24 @@ def _encode_pil_frame(
     quality: int,
     annotate_eyes: bool = False,
 ) -> "EncodedFrame":
+    if (
+        not annotate_eyes
+        and layout in ("mono", "sbs", "top_bottom")
+        and image.mode == "RGB"
+        and _cv2_encoder() is not None
+    ):
+        bgr = _compose_bgr_frame(image, layout, eye_width, eye_height)
+        if bgr is not None:
+            encoded = _encode_bgr_jpeg(bgr, quality)
+            if encoded is not None:
+                target_width, target_height = frame_dimensions(
+                    layout, eye_width, eye_height
+                )
+                return EncodedFrame(
+                    jpeg=encoded,
+                    width=target_width,
+                    height=target_height,
+                )
     output = compose_image(
         image,
         layout,
@@ -289,15 +396,27 @@ def encode_jpeg(image: Image.Image, quality: int = 70) -> bytes:
     quality = max(20, min(95, int(quality)))
     cv2 = _cv2_encoder()
     if cv2 is not None:
-        array = np.asarray(image)
-        if array.ndim == 3 and array.shape[2] == 3:
-            try:
-                bgr = cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
-            except Exception:
-                bgr = np.ascontiguousarray(array[:, :, ::-1])
+        if (
+            image.mode == "RGB"
+            and image.width > 0
+            and image.height > 0
+        ):
+            bgr = np.frombuffer(
+                image.tobytes("raw", "BGR"), dtype=np.uint8
+            ).reshape(image.height, image.width, 3)
             encoded = _encode_bgr_jpeg(bgr, quality)
             if encoded is not None:
                 return encoded
+        else:
+            array = np.asarray(image)
+            if array.ndim == 3 and array.shape[2] == 3:
+                try:
+                    bgr = cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
+                except Exception:
+                    bgr = np.ascontiguousarray(array[:, :, ::-1])
+                encoded = _encode_bgr_jpeg(bgr, quality)
+                if encoded is not None:
+                    return encoded
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality, optimize=False)
     return buffer.getvalue()
@@ -375,6 +494,15 @@ class VideoSource:
         Sources that already produce a suitable JPEG (the OpenXR shim) override
         this to pass the compressed bytes through untouched.
         """
+        if not self.stereo:
+            return _encode_pil_frame(
+                self.read(),
+                layout,
+                eye_width,
+                eye_height,
+                quality,
+                annotate_eyes,
+            )
         output = self.read_frame(layout, eye_width, eye_height, annotate_eyes)
         return EncodedFrame(
             jpeg=encode_jpeg(output, quality),
@@ -927,7 +1055,24 @@ class ScreenSource(VideoSource):
                 width=image.width,
                 height=image.height,
             )
-        image = Image.fromarray(_rgb_from_bgra(array), mode="RGB")
+        if (
+            isinstance(array, np.ndarray)
+            and array.ndim == 3
+            and array.shape[2] == 4
+            and array.dtype == np.uint8
+            and array.flags.c_contiguous
+        ):
+            image = Image.frombuffer(
+                "RGB",
+                (int(array.shape[1]), int(array.shape[0])),
+                array,
+                "raw",
+                "BGRX",
+                0,
+                1,
+            )
+        else:
+            image = Image.fromarray(_rgb_from_bgra(array), mode="RGB")
         return _encode_pil_frame(
             image,
             layout,

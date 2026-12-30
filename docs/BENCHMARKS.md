@@ -1813,6 +1813,54 @@ pixel parity for fractional positions, cache hits and unsupported fallback
 cases, cache eviction, static HUD panel parity and stereo layout/eye
 separation.
 
+## Phone video composition and BGR encoding refinement
+
+`scripts/benchmark_video_stream.py` again measures the deterministic phone
+video capture/composition/JPEG path on synthetic frames without sockets or
+hardware.
+
+```bash
+cd desktop
+python ../scripts/benchmark_video_stream.py --iterations 3 --repeats 3
+```
+
+Six alternating paired runs against `893262f` on the same machine (base and
+optimized checkouts interleaved, medians across the six runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| `encode_jpeg` 1280x720 RGB | 3.768 ms | **3.009 ms** |
+| `encode_jpeg` 2400x1080 RGB | 9.239 ms | **8.302 ms** |
+| Screen SBS `read_encoded()` 1200x1080 | 29.147 ms | **23.771 ms** |
+| Test-pattern SBS `read_encoded()` 1200x1080 | 12.579 ms | **9.477 ms** |
+
+The paired median reductions were 0.759 ms (-20.1%) for 720p JPEG encoding,
+0.937 ms (-10.1%) for 2400x1080 JPEG encoding, 5.375 ms (-18.4%) for the
+mismatched screen SBS capture path and 3.101 ms (-24.7%) for the animated
+test-pattern SBS path; matched-size camera/screen paths and `compose_image`
+stayed within run-to-run noise.
+
+`_compose_bgr_frame` reproduces `compose_image`'s aspect-fit `BILINEAR`
+resize, rounding and centered black padding while writing directly into a
+contiguous BGR NumPy array, avoiding both the intermediate composed Pillow
+image and the subsequent RGB-to-BGR conversion. `_encode_pil_frame` uses it
+for unannotated RGB frames when OpenCV is available, and non-stereo
+`VideoSource.read_encoded` sources now call `_encode_pil_frame` directly
+instead of composing and re-encoding through `read_frame`. `encode_jpeg`
+extracts BGR bytes from RGB Pillow images with `tobytes("raw", "BGR")` rather
+than NumPy plus OpenCV channel conversion, and `_encode_bgr_jpeg` skips its
+contiguous copy when the input array is already C-contiguous (including Pillow
+raw byte views). `ScreenSource` decodes mismatched-size BGRA captures through
+Pillow's `BGRX` raw mode without an extra channel-conversion array. Annotated
+frames, unsupported layouts, non-RGB images, non-contiguous arrays and missing
+OpenCV still use the original Pillow composition/encoding path.
+
+New regression tests assert exact `_compose_bgr_frame` pixel equality with
+`compose_image` in BGR channel order across mono/SBS/top-bottom layouts,
+matched sizes and both vertical and horizontal letterbox padding. Additional
+tests assert exact JPEG byte parity for mismatched camera and screen captures
+across layouts, source/eye sizes, qualities and the no-OpenCV fallback.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

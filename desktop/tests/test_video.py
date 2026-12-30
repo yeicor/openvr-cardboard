@@ -697,6 +697,92 @@ def test_screen_source_read_and_encoded_match_pil_reference():
         )
 
 
+def test_compose_bgr_frame_matches_compose_image_pixels():
+    from openvrcardboard.video import _compose_bgr_frame
+
+    rng = np.random.default_rng(706)
+    cases = (
+        ((96, 54), (64, 64)),
+        ((48, 64), (64, 48)),
+        ((64, 36), (64, 36)),
+        ((40, 30), (17, 19)),
+    )
+    for (source_width, source_height), (eye_width, eye_height) in cases:
+        array = rng.integers(
+            0, 256, size=(source_height, source_width, 3), dtype=np.uint8
+        )
+        image = Image.fromarray(array, mode="RGB")
+        for layout in ("mono", "sbs", "top_bottom"):
+            expected = compose_image(
+                image, layout, eye_width, eye_height
+            )
+            expected_bgr = np.ascontiguousarray(
+                np.asarray(expected)[:, :, ::-1]
+            )
+            actual = _compose_bgr_frame(
+                image, layout, eye_width, eye_height
+            )
+            assert actual is not None
+            assert actual.flags.c_contiguous
+            assert np.array_equal(actual, expected_bgr)
+
+
+@pytest.mark.parametrize("source_kind", ["camera", "screen"])
+@pytest.mark.parametrize("layout", ["mono", "sbs", "top_bottom"])
+def test_fast_encoded_mismatched_sources_match_pil_reference(
+    monkeypatch, source_kind, layout
+):
+    from openvrcardboard import video as video_module
+
+    rng = np.random.default_rng(707)
+    for (source_width, source_height), (eye_width, eye_height) in (
+        ((96, 54), (64, 64)),
+        ((48, 64), (64, 48)),
+        ((64, 36), (40, 30)),
+    ):
+        if source_kind == "camera":
+            frame = rng.integers(
+                0,
+                256,
+                size=(source_height, source_width, 3),
+                dtype=np.uint8,
+            )
+            source = CameraSource(index=1, width=64, height=48, fps=30)
+            source._capture = _StillCapture(frame)
+        else:
+            frame = rng.integers(
+                0,
+                256,
+                size=(source_height, source_width, 4),
+                dtype=np.uint8,
+            )
+            source = ScreenSource(monitor=1)
+            source._mss = _StillMSS(frame)
+            source._capture = object()
+        for quality in (20, 65, 95):
+            expected = encode_jpeg(
+                compose_image(
+                    source.read(), layout, eye_width, eye_height
+                ),
+                quality,
+            )
+            encoded = source.read_encoded(
+                layout, eye_width, eye_height, quality
+            )
+            assert encoded.jpeg == expected
+            assert (encoded.width, encoded.height) == frame_dimensions(
+                layout, eye_width, eye_height
+            )
+        monkeypatch.setattr(video_module, "_CV2", False)
+        expected = encode_jpeg(
+            compose_image(source.read(), layout, eye_width, eye_height),
+            65,
+        )
+        encoded = source.read_encoded(layout, eye_width, eye_height, 65)
+        assert encoded.jpeg == expected
+        monkeypatch.setattr(video_module, "_CV2", None)
+
+
 @pytest.mark.parametrize("source_kind", ["camera", "screen"])
 def test_fast_encoded_sources_clamp_quality_and_fall_back_without_opencv(
     monkeypatch, source_kind

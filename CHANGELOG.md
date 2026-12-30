@@ -7,6 +7,28 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop phone-video JPEG encoding now composes unannotated frames directly
+  into a BGR NumPy buffer while preserving Pillow's exact resize, rounding and
+  centered letterbox pixels. `_compose_bgr_frame` mirrors `compose_image`'s
+  aspect-fit `BILINEAR` resize and black padding in one pass, avoiding the
+  intermediate composed Pillow image and the later RGB-to-BGR conversion;
+  `encode_jpeg` extracts BGR bytes directly from RGB Pillow images with
+  `tobytes("raw", "BGR")`, and `_encode_bgr_jpeg` skips its redundant copy for
+  already contiguous arrays. `ScreenSource` builds mismatched-size captures
+  through Pillow's `BGRX` raw decoder instead of a separate NumPy/cv2 channel
+  pass, and non-stereo `VideoSource.read_encoded` sources (including the test
+  pattern) use `_encode_pil_frame` directly. Annotated frames, unsupported
+  layouts, non-RGB images and systems without OpenCV keep the original Pillow
+  path. Six alternating paired runs of `scripts/benchmark_video_stream.py` on
+  the same machine (`--iterations 3 --repeats 3`, medians across the runs)
+  lowered screen SBS `read_encoded()` (1920x1080 to 1200x1080) from 29.147 ms
+  to 23.771 ms (-18.4%), test-pattern SBS `read_encoded()` from 12.579 ms to
+  9.477 ms (-24.7%), `encode_jpeg` 1280x720 RGB from 3.768 ms to 3.009 ms
+  (-20.1%) and `encode_jpeg` 2400x1080 RGB from 9.239 ms to 8.302 ms (-10.1%).
+  Regression tests verify `_compose_bgr_frame` BGR pixel equality with
+  `compose_image` (including vertical/horizontal padding), plus exact JPEG
+  byte parity for mismatched camera/screen captures across layouts, sizes,
+  qualities and the no-OpenCV fallback.
 - Fusion worker and phone pose hot paths now avoid redundant validation,
   allocations and prediction passes while preserving every output bit and
   isolation guarantee. `PhonePoseEstimator.pose` fuses interpolation,
