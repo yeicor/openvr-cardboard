@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QFileDialog,
     QLabel,
     QMessageBox,
+    QPushButton,
     QScrollArea,
 )
 
@@ -3895,6 +3896,103 @@ def integration_env(tmp_path, monkeypatch):
         active_runtime=xdg / "openxr" / "1" / "active_runtime.json",
         xdg=xdg,
     )
+
+
+def test_integration_dialog_exposes_accessible_names_and_descriptions(
+    app, integration_env
+):
+    dialog = IntegrationDialog(
+        AppConfig(), integration_env.base_dir, platform="linux"
+    )
+    dialog.show()
+    _wait_for_integration_dialog(app, dialog)
+    try:
+        assert dialog.xr_app_combo.accessibleName() == "OpenXR application"
+        assert "desktop entries" in dialog.xr_app_combo.accessibleDescription()
+        assert (
+            dialog.xr_refresh_button.accessibleName()
+            == "Scan XR applications"
+        )
+        assert (
+            "desktop entries"
+            in dialog.xr_refresh_button.accessibleDescription()
+        )
+        assert (
+            dialog.xr_launch_button.accessibleName()
+            == "Launch XR application"
+        )
+        assert "runtime" in dialog.xr_launch_button.accessibleDescription()
+        assert dialog.steamvr_path.accessibleName() == "SteamVR folder"
+        assert (
+            "bin/ and drivers/"
+            in dialog.steamvr_path.accessibleDescription()
+        )
+        assert (
+            dialog.browse_button.accessibleName()
+            == "Browse for SteamVR folder"
+        )
+        assert (
+            "SteamVR folder"
+            in dialog.browse_button.accessibleDescription()
+        )
+        assert (
+            dialog.force_checkbox.accessibleName()
+            == "Replace conflicting files"
+        )
+        assert (
+            "back up and replace"
+            in dialog.force_checkbox.accessibleDescription().lower()
+        )
+        assert (
+            dialog.install_button.accessibleName()
+            == "Install or repair integration"
+        )
+        assert "SteamVR driver" in dialog.install_button.accessibleDescription()
+        assert dialog.uninstall_button.accessibleName() == "Remove integration"
+        assert (
+            "Full clean uninstall"
+            in dialog.uninstall_button.accessibleDescription()
+        )
+        assert (
+            dialog.refresh_button.accessibleName()
+            == "Refresh integration status"
+        )
+        assert (
+            "SteamVR detection"
+            in dialog.refresh_button.accessibleDescription()
+        )
+        assert (
+            dialog.close_button.accessibleName()
+            == "Close integration window"
+        )
+        assert (
+            "integration operation"
+            in dialog.close_button.accessibleDescription()
+        )
+
+        probe = QPushButton("Probe")
+        probe_row = dialog._labelled_row(
+            "Probe label", "Probe description", probe
+        )
+        assert probe.accessibleName() == "Probe label"
+        assert probe.accessibleDescription() == "Probe description"
+        probe_row.deleteLater()
+
+        dialog._set_openxr_guidance(
+            "Register it so OpenXR applications can use it.",
+            "register",
+            "Register OpenXR runtime",
+        )
+        assert (
+            dialog.openxr_button.accessibleName()
+            == "Register OpenXR runtime"
+        )
+        assert (
+            dialog.openxr_button.accessibleDescription()
+            == "Register it so OpenXR applications can use it."
+        )
+    finally:
+        dialog.close()
 
 
 def test_integration_dialog_clears_refresh_warning_after_recovery(

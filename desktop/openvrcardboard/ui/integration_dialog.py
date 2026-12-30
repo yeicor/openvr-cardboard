@@ -157,6 +157,7 @@ class IntegrationDialog(QDialog):
         status_card.add_widget(self.openxr_hint)
         self.openxr_button = QPushButton("")
         self.openxr_button.hide()
+        self.openxr_button.setAccessibleName("OpenXR runtime action")
         self.openxr_button.clicked.connect(self._openxr_action_clicked)
         status_card.add_widget(self.openxr_button)
         layout.addWidget(status_card)
@@ -178,12 +179,28 @@ class IntegrationDialog(QDialog):
             "capture shim and Vulkan setup. Applications that declare "
             "X-XR-Plugin=true in a desktop entry appear here automatically.",
         )
+        xr_description = (
+            "Discovered from installed desktop entries, or launch any "
+            "command with: openvrcardboard --launch-xr <command>."
+        )
         self.xr_app_combo = QComboBox()
         self.xr_app_combo.setMinimumWidth(260)
+        self.xr_app_combo.setAccessibleName("OpenXR application")
+        self.xr_app_combo.setAccessibleDescription(xr_description)
         self.xr_refresh_button = QPushButton("Scan")
+        self.xr_refresh_button.setAccessibleName("Scan XR applications")
+        self.xr_refresh_button.setAccessibleDescription(
+            "Refresh the list of installed OpenXR applications from desktop "
+            "entries."
+        )
         self.xr_refresh_button.clicked.connect(self._refresh_xr_apps)
         self.xr_launch_button = QPushButton("Launch")
         self.xr_launch_button.setProperty("variant", "primary")
+        self.xr_launch_button.setAccessibleName("Launch XR application")
+        self.xr_launch_button.setAccessibleDescription(
+            "Launch the selected OpenXR application with the same runtime, "
+            "capture shim and Vulkan setup."
+        )
         self.xr_launch_button.clicked.connect(self._launch_xr_app)
         xr_row = QHBoxLayout()
         xr_row.setContentsMargins(0, 0, 0, 0)
@@ -194,8 +211,7 @@ class IntegrationDialog(QDialog):
         xr_card.add_widget(
             self._labelled_row(
                 "OpenXR application",
-                "Discovered from installed desktop entries, or launch any "
-                "command with: openvrcardboard --launch-xr <command>.",
+                xr_description,
                 xr_row,
             )
         )
@@ -209,6 +225,10 @@ class IntegrationDialog(QDialog):
             "SteamVR is auto-detected across usual library folders. Only enter "
             "a path when yours lives in a custom location.",
         )
+        steamvr_description = (
+            "Leave empty to auto-detect, or choose the folder containing "
+            "bin/ and drivers/."
+        )
         self.steamvr_path = QLineEdit()
         self.steamvr_path.setPlaceholderText(
             "Auto-detected — paste a custom SteamVR folder only if needed"
@@ -217,7 +237,13 @@ class IntegrationDialog(QDialog):
             "Optional. Leave empty to search the usual Steam library folders, "
             "or point at the folder containing bin/ and drivers/."
         )
+        self.steamvr_path.setAccessibleName("SteamVR folder")
+        self.steamvr_path.setAccessibleDescription(steamvr_description)
         self.browse_button = QPushButton("Browse…")
+        self.browse_button.setAccessibleName("Browse for SteamVR folder")
+        self.browse_button.setAccessibleDescription(
+            "Choose the SteamVR folder containing bin/ and drivers/."
+        )
         self.browse_button.clicked.connect(self._browse_steamvr)
         path_row = QHBoxLayout()
         path_row.setContentsMargins(0, 0, 0, 0)
@@ -227,8 +253,7 @@ class IntegrationDialog(QDialog):
         location_card.add_widget(
             self._labelled_row(
                 "SteamVR folder",
-                "Leave empty to auto-detect, or choose the folder containing "
-                "bin/ and drivers/.",
+                steamvr_description,
                 path_row,
             )
         )
@@ -260,18 +285,35 @@ class IntegrationDialog(QDialog):
         buttons.setSpacing(8)
         self.install_button = QPushButton("Install / repair integration")
         self.install_button.setProperty("variant", "primary")
+        self.install_button.setAccessibleName("Install or repair integration")
+        self.install_button.setAccessibleDescription(
+            "Install the bundled SteamVR driver and, on Linux, register the "
+            "bundled OpenXR runtime. Existing files are backed up first."
+        )
         self.install_button.clicked.connect(self._install_clicked)
         self.uninstall_button = QPushButton("Remove integration")
         self.uninstall_button.setProperty("variant", "danger")
-        self.uninstall_button.setToolTip(
+        uninstall_tooltip = (
             "Full clean uninstall: removes everything this app added, restores "
             "original files from backups and deletes the backup folders."
         )
+        self.uninstall_button.setToolTip(uninstall_tooltip)
+        self.uninstall_button.setAccessibleName("Remove integration")
+        self.uninstall_button.setAccessibleDescription(uninstall_tooltip)
         self.uninstall_button.clicked.connect(self._uninstall_clicked)
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.setProperty("variant", "ghost")
+        self.refresh_button.setAccessibleName("Refresh integration status")
+        self.refresh_button.setAccessibleDescription(
+            "Re-check installed files, SteamVR detection and the live driver "
+            "link."
+        )
         self.refresh_button.clicked.connect(self._refresh)
         self.close_button = QPushButton("Close")
+        self.close_button.setAccessibleName("Close integration window")
+        self.close_button.setAccessibleDescription(
+            "Close this window once no integration operation is running."
+        )
         self.close_button.clicked.connect(self.accept)
         buttons.addWidget(self.install_button)
         buttons.addWidget(self.uninstall_button)
@@ -322,12 +364,26 @@ class IntegrationDialog(QDialog):
         column.addWidget(title_label)
         column.addWidget(hint)
         layout.addLayout(column, 1)
+        targets = []
         if isinstance(widget, QHBoxLayout):
             container = QWidget()
             container.setLayout(widget)
             layout.addWidget(container, 1, Qt.AlignmentFlag.AlignVCenter)
+            for index in range(widget.count()):
+                item = widget.itemAt(index)
+                child = item.widget() if item is not None else None
+                if child is not None:
+                    targets.append(child)
         else:
             layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+            targets.append(widget)
+        # Mirror settings rows: promote the visible label and hint to
+        # accessibility metadata without overriding explicit control names.
+        for target in targets:
+            if title and not target.accessibleName():
+                target.setAccessibleName(title)
+            if description and not target.accessibleDescription():
+                target.setAccessibleDescription(description)
         return frame
 
     def _show_result(self, message: str, tone: str = "info") -> None:
@@ -630,6 +686,10 @@ class IntegrationDialog(QDialog):
         self.openxr_hint.setText(text)
         self.openxr_hint.setVisible(bool(text))
         self.openxr_button.setText(label)
+        if label:
+            self.openxr_button.setAccessibleName(label)
+        if text:
+            self.openxr_button.setAccessibleDescription(text)
         self.openxr_button.setVisible(bool(mode and label))
 
     def _refresh_connectivity(self, runtime=None) -> None:

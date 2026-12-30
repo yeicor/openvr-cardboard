@@ -118,28 +118,72 @@ def _undistort_normalized(xd: float, yd: float, coefficients):
     """
     x = float(xd)
     y = float(yd)
-    if not (math.isfinite(x) and math.isfinite(y)):
+    isfinite = math.isfinite
+    if not (isfinite(x) and isfinite(y)):
         return xd, yd
+    k1, k2, p1, p2, k3, k4, k5, k6, rational = coefficients
     best_x, best_y = x, y
     best_error = float("inf")
 
-    def residual(px: float, py: float) -> tuple[float, float]:
-        fx, fy = _distort_normalized(px, py, coefficients)
-        if not (math.isfinite(fx) and math.isfinite(fy)):
-            return float("inf"), float("inf")
-        return fx - xd, fy - yd
-
-    error_x, error_y = residual(x, y)
-    if math.isfinite(error_x) and math.isfinite(error_y):
-        best_error = max(abs(error_x), abs(error_y))
-        if best_error <= 1e-12:
-            return best_x, best_y
+    # Inline the distortion and Jacobian evaluation: this runs for every
+    # unprojected landmark on distorted cameras, where the Python call and
+    # tuple allocations of the generic helpers dominated the Newton loop.
+    # Arithmetic order is kept identical to ``_distort_normalized`` and
+    # ``_distort_normalized_jacobian`` so results remain bit-for-bit equal.
+    r2 = x * x + y * y
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    finite_residual = True
+    if rational:
+        denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+        if abs(denominator) < 1e-15 or not isfinite(denominator):
+            finite_residual = False
+        else:
+            radial /= denominator
+    if finite_residual:
+        fx = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        fy = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        if isfinite(fx) and isfinite(fy):
+            error_x = fx - xd
+            error_y = fy - yd
+            if isfinite(error_x) and isfinite(error_y):
+                best_error = max(abs(error_x), abs(error_y))
+                if best_error <= 1e-12:
+                    return best_x, best_y
 
     for _ in range(16):
-        fx, fy, j00, j01, j10, j11 = _distort_normalized_jacobian(
-            x, y, coefficients
-        )
-        if not all(math.isfinite(value) for value in (fx, fy, j00, j01, j10, j11)):
+        r2 = x * x + y * y
+        r4 = r2 * r2
+        r6 = r4 * r2
+        numerator = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+        d_numerator = k1 + 2.0 * k2 * r2 + 3.0 * k3 * r4
+        if rational:
+            denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+            if abs(denominator) < 1e-15 or not isfinite(denominator):
+                break
+            d_denominator = k4 + 2.0 * k5 * r2 + 3.0 * k6 * r4
+            radial = numerator / denominator
+            d_radial = (
+                d_numerator * denominator - numerator * d_denominator
+            ) / (denominator * denominator)
+        else:
+            radial = numerator
+            d_radial = d_numerator
+        fx = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        fy = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        j00 = radial + 2.0 * x * x * d_radial + 2.0 * p1 * y + 6.0 * p2 * x
+        j01 = 2.0 * x * y * d_radial + 2.0 * p1 * x + 2.0 * p2 * y
+        j10 = j01
+        j11 = radial + 2.0 * y * y * d_radial + 6.0 * p1 * y + 2.0 * p2 * x
+        if not (
+            isfinite(fx)
+            and isfinite(fy)
+            and isfinite(j00)
+            and isfinite(j01)
+            and isfinite(j10)
+            and isfinite(j11)
+        ):
             break
         error_x = fx - xd
         error_y = fy - yd
@@ -149,21 +193,37 @@ def _undistort_normalized(xd: float, yd: float, coefficients):
         if error <= 1e-12:
             return best_x, best_y
         determinant = j00 * j11 - j01 * j10
-        if not math.isfinite(determinant) or abs(determinant) < 1e-15:
+        if not isfinite(determinant) or abs(determinant) < 1e-15:
             break
         step_x = (j11 * error_x - j01 * error_y) / determinant
         step_y = (-j10 * error_x + j00 * error_y) / determinant
         next_x = x - step_x
         next_y = y - step_y
-        if not (math.isfinite(next_x) and math.isfinite(next_y)):
+        if not (isfinite(next_x) and isfinite(next_y)):
             break
         x, y = next_x, next_y
 
-    error_x, error_y = residual(x, y)
-    if math.isfinite(error_x) and math.isfinite(error_y):
-        error = max(abs(error_x), abs(error_y))
-        if error < best_error:
-            return x, y
+    r2 = x * x + y * y
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    finite_residual = True
+    if rational:
+        denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+        if abs(denominator) < 1e-15 or not isfinite(denominator):
+            finite_residual = False
+        else:
+            radial /= denominator
+    if finite_residual:
+        fx = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        fy = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        if isfinite(fx) and isfinite(fy):
+            error_x = fx - xd
+            error_y = fy - yd
+            if isfinite(error_x) and isfinite(error_y):
+                error = max(abs(error_x), abs(error_y))
+                if error < best_error:
+                    return x, y
     return best_x, best_y
 
 

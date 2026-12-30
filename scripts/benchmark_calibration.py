@@ -32,6 +32,8 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from openvrcardboard.calibration import (  # noqa: E402
+    _distortion_coefficients,
+    _undistort_normalized,
     calibrate_camera_views,
     checkerboard_object_points,
     detect_chessboard,
@@ -41,6 +43,14 @@ from openvrcardboard.ui import calibration_dialog  # noqa: E402
 _COLS = 9
 _ROWS = 6
 _SQUARE_MM = 25.0
+_UNDISTORT_COEFFICIENTS = _distortion_coefficients(
+    [-0.18, 0.04, 0.001, -0.002, 0.01]
+)
+_UNDISTORT_POINTS = tuple(
+    ((column - 3.5) / 5.0, (row - 3.5) / 5.0)
+    for row in range(8)
+    for column in range(8)
+)
 
 
 def _chessboard_frame() -> np.ndarray:
@@ -125,6 +135,15 @@ def run_benchmark(iterations: int = 3, repeats: int = 3) -> dict:
         )
     finally:
         calibration_dialog.detect_chessboard = original_detector
+
+    def undistort_all() -> float:
+        total = 0.0
+        for x, y in _UNDISTORT_POINTS:
+            total += _undistort_normalized(
+                x, y, _UNDISTORT_COEFFICIENTS
+            )[0]
+        return total
+
     return {
         "iterations": iterations,
         "repeats": repeats,
@@ -160,6 +179,16 @@ def run_benchmark(iterations: int = 3, repeats: int = 3) -> dict:
             )
             / 1000.0,
             3,
+        ),
+        "undistort_normalized_us": round(
+            _measure_us(
+                undistort_all,
+                max(10, iterations * 10),
+                max(3, repeats),
+                warmups=2,
+            )
+            / len(_UNDISTORT_POINTS),
+            4,
         ),
         "detect_frame_no_board_1080p_ms": round(preview_us / 1000.0, 4),
     }

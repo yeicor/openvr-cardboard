@@ -12,6 +12,7 @@ from openvrcardboard.filters import LandmarkSmoother, OneEuroFilter
 from openvrcardboard.mathutil import rotate
 from openvrcardboard.pose_geometry import (
     _body_depth,
+    _hand_inputs_from_points,
     _pixels,
     _visibility_ok,
     _visibility_score,
@@ -728,6 +729,83 @@ def test_hand_depth_is_distortion_and_anisotropy_aware(camera):
     )
     assert observation is not None
     assert observation.depth == pytest.approx(true_depth, rel=2e-3)
+
+
+def test_hand_inputs_use_undistorted_normalized_geometry(camera):
+    _, position, rotation = camera
+    model = CameraModel(
+        1280,
+        720,
+        900.0,
+        1150.0,
+        640.0,
+        360.0,
+        [0.25, -0.18, 0.02, -0.01, 0.08, -0.05, 0.0, 0.0],
+    )
+    centre = np.array([0.35, 0.18], dtype=np.float64)
+    normalized = np.tile(centre, (21, 1))
+    normalized[0] = centre + [0.0, 0.16]
+    normalized[5] = centre + [0.045, 0.05]
+    normalized[9] = centre + [0.0, 0.04]
+    normalized[13] = centre + [-0.022, 0.05]
+    normalized[17] = centre + [-0.045, 0.05]
+    for base, tip in ((5, 8), (9, 12), (13, 16), (17, 20)):
+        normalized[tip] = [normalized[base, 0], centre[1] + 0.02]
+    normalized[8] = [centre[0] + 0.03, centre[1] + 0.02]
+    normalized[4] = [centre[0] + 0.055, centre[1] + 0.045]
+    normalized[1:4] = normalized[4]
+    depth = 1.8
+    pixels = np.array(
+        [
+            model.project([x * depth, y * depth, depth])
+            for x, y in normalized
+        ]
+    )
+    expected_pinch, expected_grip = _hand_inputs_from_points(
+        normalized.tolist()
+    )
+    raw_pinch, _raw_grip = hand_inputs_from_landmarks(pixels)
+    observation = hand_pose_from_landmarks(
+        pixels, model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    assert observation.pinch == pytest.approx(expected_pinch, abs=1e-6)
+    assert observation.grip == pytest.approx(expected_grip, abs=1e-6)
+    assert abs(raw_pinch - observation.pinch) > 0.05
+
+
+def test_square_pixel_hand_inputs_stay_pixel_based(camera):
+    model, position, rotation = camera
+    pixels = make_hand(open_hand=False)
+    pixels[4] = pixels[8] + np.array([3.0, 3.0])
+    expected = hand_inputs_from_landmarks(pixels)
+    observation = hand_pose_from_landmarks(
+        pixels, model, position, rotation, side="right"
+    )
+    assert observation is not None
+    assert (observation.pinch, observation.grip) == expected
+
+
+def test_calibrated_hand_pose_skips_nonfinite_fingertips(camera):
+    _, position, rotation = camera
+    model = CameraModel(
+        1280,
+        720,
+        900.0,
+        1150.0,
+        640.0,
+        360.0,
+        [0.2, -0.1, 0.01, -0.01, 0.03],
+    )
+    pixels = make_hand()
+    pixels[8] = np.nan
+    observation = hand_pose_from_landmarks(
+        pixels, model, position, rotation, side="right"
+    )
+    assert observation is not None
+    assert np.isfinite([observation.pinch, observation.grip]).all()
+    assert 0.0 <= observation.pinch <= 1.0
+    assert 0.0 <= observation.grip <= 1.0
 
 
 def test_body_depth_is_distortion_and_anisotropy_aware(camera):

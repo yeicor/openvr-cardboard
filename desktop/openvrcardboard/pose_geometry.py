@@ -517,6 +517,7 @@ def hand_pose_from_landmarks(
     if not math.isfinite(palm_width_px) or palm_width_px < 2.0:
         return None
     default_unproject = _default_unproject(model)
+    calibrated_geometry = model._has_distortion or model.fx != model.fy
 
     def optical(
         x: float, y: float, point_depth: float
@@ -542,7 +543,16 @@ def hand_pose_from_landmarks(
     depth = max(0.01, float(palm_width_m)) / palm_width_normalized
     depth = clamp(depth, min_depth_m, max_depth_m)
 
-    wrist = optical(wrist_x, wrist_y, depth)
+    middle_x, middle_y = rows[HAND_MIDDLE_MCP]
+    ring_x, ring_y = rows[HAND_RING_MCP]
+    wrist_ray = optical(wrist_x, wrist_y, 1.0)
+    middle_ray = optical(middle_x, middle_y, 1.0)
+    ring_ray = optical(ring_x, ring_y, 1.0)
+    wrist = (
+        wrist_ray[0] * depth,
+        wrist_ray[1] * depth,
+        depth,
+    )
     index_mcp = (
         index_ray[0] * depth,
         index_ray[1] * depth,
@@ -553,10 +563,16 @@ def hand_pose_from_landmarks(
         pinky_ray[1] * depth,
         depth,
     )
-    middle_x, middle_y = rows[HAND_MIDDLE_MCP]
-    ring_x, ring_y = rows[HAND_RING_MCP]
-    middle_mcp = optical(middle_x, middle_y, depth)
-    ring_mcp = optical(ring_x, ring_y, depth)
+    middle_mcp = (
+        middle_ray[0] * depth,
+        middle_ray[1] * depth,
+        depth,
+    )
+    ring_mcp = (
+        ring_ray[0] * depth,
+        ring_ray[1] * depth,
+        depth,
+    )
     cx = (
         ((((wrist[0] + index_mcp[0]) + middle_mcp[0]) + ring_mcp[0])
         + pinky_mcp[0]) / 5.0
@@ -610,7 +626,29 @@ def hand_pose_from_landmarks(
     ):
         if not math.isfinite(value):
             return None
-    pinch, grip = _hand_inputs_from_points(rows)
+    if not calibrated_geometry:
+        pinch, grip = _hand_inputs_from_points(rows)
+    else:
+        # Pinch and grip are length ratios.  On a distorted or anisotropic
+        # camera raw pixel lengths are biased across the image (and between
+        # horizontal and vertical features), so measure the ratio in the same
+        # undistorted normalized coordinates used for depth.  The square-pixel
+        # path below stays pixel-based and bit-for-bit unchanged.
+        normalized_rows = list(rows)
+        normalized_rows[HAND_WRIST] = (wrist_ray[0], wrist_ray[1])
+        normalized_rows[HAND_INDEX_MCP] = (index_ray[0], index_ray[1])
+        normalized_rows[HAND_MIDDLE_MCP] = (middle_ray[0], middle_ray[1])
+        normalized_rows[HAND_RING_MCP] = (ring_ray[0], ring_ray[1])
+        normalized_rows[HAND_PINKY_MCP] = (pinky_ray[0], pinky_ray[1])
+        for index in (HAND_THUMB_TIP, *HAND_FINGERTIPS):
+            tip_x, tip_y = rows[index]
+            if math.isfinite(tip_x) and math.isfinite(tip_y):
+                normalized_rows[index] = _normalized_ray_2d(
+                    model, tip_x, tip_y
+                )
+            else:
+                normalized_rows[index] = (tip_x, tip_y)
+        pinch, grip = _hand_inputs_from_points(normalized_rows)
     return HandObservation(
         side=side,
         position=position,
