@@ -28,7 +28,7 @@ Install the latest tagged build from [GitHub Releases](https://github.com/yeicor
 
 - **Windows** — `OpenVR-Cardboard-*-windows-x64-Setup.exe`
 - **Linux** — `OpenVR-Cardboard-*-linux-x86_64.tar.gz` or `OpenVR-Cardboard-*-linux-x86_64.AppImage`
-- **Android (optional)** — `OpenVR-Cardboard-*-android.apk`
+- **Android** — `OpenVR-Cardboard-*-android.apk`
 
 No Python installation is needed for the packaged builds. Every push to `main` also produces untagged CI build artifacts under the **Actions** tab.
 
