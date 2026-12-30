@@ -2014,6 +2014,10 @@ def test_main_window_preview_publication_wakes_ui_without_poll_wait(
 ):
     runtime, window = make_window()
     window.select_page("preview")
+    # Stop the periodic refresh timer so only publication wake-ups are tested;
+    # a timer tick arriving during the joins below would refresh a second time.
+    window._preview_timer.stop()
+    app.processEvents()
     calls: list[int] = []
     original = window.home_page.update_preview
 
