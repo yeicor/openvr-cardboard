@@ -51,7 +51,13 @@ from openvrcardboard.state import SharedState  # noqa: E402
 from openvrcardboard.synthetic import SyntheticScene  # noqa: E402
 from openvrcardboard.types import RuntimeStatus  # noqa: E402
 
-SCREENSHOT_NAMES = ("preview.png", "phone.png", "diagnostics.png", "settings.png")
+SCREENSHOT_NAMES = (
+    "preview.png",
+    "phone.png",
+    "diagnostics.png",
+    "camera_settings.png",
+    "settings.png",
+)
 WINDOW_SIZE = (1240, 820)
 SETTINGS_SIZE = (1020, 740)
 
@@ -576,21 +582,26 @@ def generate_screenshots(output_dir: Path) -> list[Path]:
         _save_png(window, target)
         paths.append(target)
 
-    dialog = SettingsDialog(
-        runtime.config,
-        runtime=runtime,
-        base_dir=base_dir,
-        initial_section="tracking",
-    )
-    dialog.resize(*SETTINGS_SIZE)
-    dialog.show()
-    app.processEvents()
-    target = output_dir / "settings.png"
-    _save_png(dialog, target)
-    paths.append(target)
+    for section, filename in (
+        ("camera", "camera_settings.png"),
+        ("tracking", "settings.png"),
+    ):
+        dialog = SettingsDialog(
+            runtime.config,
+            runtime=runtime,
+            base_dir=base_dir,
+            initial_section=section,
+        )
+        dialog.resize(*SETTINGS_SIZE)
+        dialog.show()
+        app.processEvents()
+        target = output_dir / filename
+        _save_png(dialog, target)
+        paths.append(target)
+        dialog.hide()
+        dialog.deleteLater()
+        app.processEvents()
 
-    dialog.hide()
-    dialog.deleteLater()
     window.hide()
     window.deleteLater()
     app.processEvents()

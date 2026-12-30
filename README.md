@@ -7,8 +7,8 @@ Turn a webcam, a phone and ordinary gamepads into a PC VR setup for SteamVR and 
 | Phone | Diagnostics |
 | --- | --- |
 | ![Phone page](screenshots/phone.png) | ![Diagnostics page](screenshots/diagnostics.png) |
-| **Settings** | |
-| ![Settings dialog](screenshots/settings.png) | |
+| **Camera settings** | **Tracking settings** |
+| ![Camera settings](screenshots/camera_settings.png) | ![Tracking settings](screenshots/settings.png) |
 
 A hobby project, written mostly with AI coding agents and tested through automated CI. It is not a commercial product; expect rough edges and treat the MIT license as the only warranty.
 

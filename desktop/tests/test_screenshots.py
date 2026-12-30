@@ -11,7 +11,13 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "generate_screenshots.py"
-EXPECTED = {"preview.png", "phone.png", "diagnostics.png", "settings.png"}
+EXPECTED = {
+    "preview.png",
+    "phone.png",
+    "diagnostics.png",
+    "camera_settings.png",
+    "settings.png",
+}
 
 
 def _png_size(path: Path) -> tuple[int, int]:
@@ -67,6 +73,9 @@ def test_generate_screenshots_offscreen(tmp_path):
         assert height >= 700
         assert path.stat().st_size > 20_000
         assert path.stat().st_mode & 0o777 == 0o644
+    assert (output / "camera_settings.png").read_bytes() != (
+        output / "settings.png"
+    ).read_bytes()
     assert not (tmp_path / "config" / "openvrcardboard").exists()
     assert not (tmp_path / "home" / ".config" / "openvrcardboard").exists()
 
