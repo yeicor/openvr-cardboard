@@ -34,7 +34,7 @@ No Python installation is needed for the packaged builds. Every push to `main` a
 
 ## Quickstart
 
-### 1. Install
+### 1. Install the desktop app
 
 - **Windows:** run the setup executable, keep **Install the SteamVR driver** selected, and finish the wizard. Install and start SteamVR once; set **SteamVR as the OpenXR runtime** in SteamVR's developer settings. Start **OpenVR Cardboard** from the Start menu.
 - **Linux portable:** extract the archive, run `./openvrcardboard-install`, then run `./openvrcardboard`.
@@ -42,7 +42,13 @@ No Python installation is needed for the packaged builds. Every push to `main` a
 
 The integration installer backs up existing files and can be undone later. The same driver/OpenXR install, repair and uninstall actions are available under **Settings → Driver** or **Settings → OpenXR → Open integration manager…**.
 
-### 2. Print the marker boards
+### 2. Install the phone app
+
+Install the Android APK from the releases. The phone acting as the **viewer** is required for the phone-headset setup: put it in a Cardboard-style holder with the headset board facing the tracking camera, then pair it with the desktop app on the same network (USB with `adb reverse` is recommended). The **Phone** page shows pairing, connected phones and video settings.
+
+Using a phone as the tracking camera is **optional** and replaces the webcam. Phone cameras usually capture at much higher framerates than webcams, so if you have a secondary phone with a better camera, using it in **Camera** mode is recommended for a smoother tracking experience.
+
+### 2. Print the marker boards and get your gamepad(s)
 
 In the app, open **Settings → Boards → Print marker boards…**, or run `python scripts/generate_markers.py` from a source checkout. Print `boards.pdf` at **100% / actual size** (never “fit to page”), check the printed ruler, and mount each board flat and rigidly on its device.
 
@@ -52,7 +58,7 @@ In the app, open **Settings → Boards → Print marker boards…**, or run `pyt
 | 5–9 | Left hand controller |
 | 10–14 | Right hand controller |
 
-Packaged builds also include printable sheets in the `markers/` folder. If a board is not at the device origin, set its offset and rotation in **Settings → Boards**.
+If you connect gamepads, they will emulate the buttons and joysticks of the VR controllers.
 
 ### 3. Calibrate the camera (recommended)
 
@@ -64,7 +70,7 @@ Place the camera near eye height, with the whole play area in view and without s
 
 On Linux, enable **Run the bundled OpenXR runtime (Monado)** in **Settings → OpenXR** if you want OpenXR apps without SteamVR. On Windows, keep SteamVR running.
 
-### 5. Try the bundled OpenXR demo
+### 5. Try the bundled OpenXR demo (optional)
 
 Linux packages include a small OpenXR demo with colourful cubes and tracked controller blocks:
 
@@ -74,12 +80,6 @@ Linux packages include a small OpenXR demo with colourful cubes and tracked cont
 ```
 
 On Windows, use `openxr-simple-example-*-windows-x64.zip` from the releases or CI artifacts with SteamVR. Any SteamVR title works once the driver badge is green.
-
-### 6. Add your viewer phone (required for phone-based VR)
-
-Install the Android APK from the releases. The phone acting as the **viewer** is required for the phone-headset setup: put it in a Cardboard-style holder with the headset board facing the tracking camera, then pair it with the desktop app on the same network (USB with `adb reverse` is recommended). The **Phone** page shows pairing, connected phones and video settings.
-
-Using a phone as the tracking camera is **optional** and replaces the webcam. Phone cameras usually capture at much higher framerates than webcams, so if you have a secondary phone with a better camera, using it in **Camera** mode is recommended for a smoother tracking experience.
 
 ## Build from source
 
