@@ -314,6 +314,58 @@ class ObjectMeasurement:
         return _safe_sigma(self.orientation_covariance)
 
 
+def _trusted_measurement(
+    position: np.ndarray,
+    rotation: np.ndarray,
+    position_covariance: np.ndarray,
+    orientation_covariance: np.ndarray,
+    confidence: float,
+    capture_time: float,
+    detection_time: float,
+    pose_time: float,
+    reprojection_error: float,
+    marker_count: int,
+    distance: float,
+    incidence_rad: float,
+    image_sigma_px: float,
+    board_area_fraction: float,
+    marker_ids: tuple[int, ...],
+    primary_marker_side_px: float,
+    primary_marker_fraction: float,
+) -> ObjectMeasurement:
+    """Build a measurement from already-validated board-tracker values.
+
+    The public dataclass constructor performs defensive coercion, finite
+    checks and normalization for external callers.  The board tracker already
+    produces finite float64 arrays, a unit clamped confidence and integer
+    marker IDs, so the hot tracking loop sets those fields directly while
+    preserving the same normalization and raw-field aliasing contract.
+    """
+    normalized_rotation = normalize(rotation)
+    measurement = object.__new__(ObjectMeasurement)
+    measurement.position = position
+    measurement.rotation = normalized_rotation
+    measurement.position_covariance = position_covariance
+    measurement.orientation_covariance = orientation_covariance
+    measurement.confidence = confidence
+    measurement.capture_time = capture_time
+    measurement.detection_time = detection_time
+    measurement.pose_time = pose_time
+    measurement.reprojection_error = reprojection_error
+    measurement.marker_count = marker_count
+    measurement.distance = distance
+    measurement.incidence_rad = incidence_rad
+    measurement.image_sigma_px = image_sigma_px
+    measurement.board_area_fraction = board_area_fraction
+    measurement.marker_ids = marker_ids
+    measurement.primary_marker_side_px = primary_marker_side_px
+    measurement.primary_marker_fraction = primary_marker_fraction
+    measurement.raw_position = position
+    measurement.raw_rotation = normalized_rotation
+    measurement.valid = True
+    return measurement
+
+
 @dataclass(slots=True)
 class ObjectPose:
     """Predicted/filtered object pose at a requested output timestamp."""

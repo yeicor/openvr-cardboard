@@ -22,6 +22,7 @@ from openvrcardboard.config import AppConfig
 from openvrcardboard.mathutil import (
     OPTICAL_TO_VIEW,
     conjugate,
+    from_rotvec,
     multiply,
     to_rotvec,
 )
@@ -188,6 +189,71 @@ def test_board_pnp_solves_from_the_central_marker_alone():
     # A single square has a planar ambiguity, but the chosen solution must be
     # geometrically consistent with the observed square.
     assert np.linalg.norm(solved_position - position) < 0.03
+
+
+def test_usable_prior_refines_only_the_continuity_branch(monkeypatch):
+    scene, boards = make_scene()
+    board = boards["hmd"]
+    position, rotation = scene.object_poses(0.0)["hmd"]
+    corners = exact_corners(scene, board, position, rotation)
+    marker_ids = board.marker_ids
+    object_points = board.object_points_for(marker_ids)
+    image_points = np.concatenate(
+        [corners[marker_id] for marker_id in marker_ids], axis=0
+    )
+    estimator = BoardPoseEstimator(max_reprojection_error=2.0)
+    solutions = estimator._solve(
+        cv2,
+        object_points,
+        image_points,
+        scene.model.matrix,
+        scene.model.distortion,
+        len(marker_ids),
+    )
+    assert len(solutions) >= 2
+    refine_calls = []
+    original = estimator._refine
+
+    def recording_refine(*args, **kwargs):
+        refine_calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(estimator, "_refine", recording_refine)
+    chosen_branches = []
+    for source_index in (0, 1):
+        refine_calls.clear()
+        prior = from_rotvec(solutions[source_index][0])
+        sink = []
+        result = estimator._choose_solution(
+            cv2,
+            [tuple(part.copy() for part in item) for item in solutions],
+            object_points,
+            image_points,
+            scene.model.matrix,
+            scene.model.distortion,
+            board,
+            corners,
+            prior,
+            1.0,
+            1.01,
+            marker_ids=marker_ids,
+            diagnostics_sink=sink,
+        )
+        assert result is not None
+        assert refine_calls == [1]
+        chosen = from_rotvec(result[0])
+        best_source = max(
+            range(len(solutions)),
+            key=lambda index: abs(
+                float(np.dot(chosen, from_rotvec(solutions[index][0])))
+            ),
+        )
+        chosen_branches.append(best_source)
+        assert len(sink) == 1
+        _, _, per_marker, _ = sink[0]
+        assert tuple(per_marker) == marker_ids
+        assert all(isinstance(value, float) for value in per_marker.values())
+    assert chosen_branches == [0, 1]
 
 
 def test_board_covariance_is_positive_definite_and_range_aware():

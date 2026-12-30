@@ -28,6 +28,22 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Board pose finishing now uses a single-refinement fast path when a valid
+  continuity prior is available, tracking the best scored candidate directly
+  instead of materialising and sorting all candidate tuples and recomputing
+  unused post-refinement continuity angles. `_finalize` computes the quaternion
+  incidence scalar directly and reuses the diagnostic error pass,
+  `_quaternion_from_rvec` returns a normalized quaternion without a second
+  normalization allocation, and the board tracker builds already-validated
+  measurements through an internal trusted helper that preserves rotation
+  normalization and raw-field aliasing. Six alternating paired runs of the new
+  deterministic `scripts/benchmark_board_finish.py` (`--iterations 400
+  --repeats 7`, pinned to one core per run, medians across the six runs)
+  lowered 1280x720 three-board `_finish_detection` from 982.459 µs to
+  885.841 µs (**-9.8%**), with all six pairs faster (-4.5% to -18.3%).
+  Regression tests cover usable-prior branch selection with a single
+  refinement and diagnostics parity, plus the trusted measurement builder's
+  normalization and raw-field aliasing contract.
 - Vector overlay recording for the preview now constructs recorded
   NamedTuple primitives directly, preserves the tuple/scalar `_color` fast
   paths, flattens four-point NumPy polylines in one conversion (including

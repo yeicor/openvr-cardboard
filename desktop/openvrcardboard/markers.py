@@ -68,7 +68,12 @@ from .overlay import (
     text_size,
 )
 from .protocol import DeviceId
-from .tracking_state import ObjectMeasurement, ObjectPose, TrackedObject, TrackingState
+from .tracking_state import (
+    ObjectPose,
+    TrackedObject,
+    TrackingState,
+    _trusted_measurement,
+)
 
 if TYPE_CHECKING:
     from .fusion import DriverPosePreview
@@ -928,9 +933,10 @@ class BoardTracker:
             confidence = self._measurement_confidence(
                 estimate, board, model, speed, angular_speed
             )
-            # Positional dataclass construction avoids building the keyword
-            # arguments dictionary for every board on every frame.
-            measurement = ObjectMeasurement(
+            # These finite pose, covariance and confidence values were just
+            # produced by the estimator and board transforms, so the trusted
+            # builder skips the public constructor's defensive coercion.
+            measurement = _trusted_measurement(
                 raw_position,
                 raw_rotation,
                 position_covariance,
@@ -948,8 +954,6 @@ class BoardTracker:
                 estimate.marker_ids,
                 primary_side_px,
                 primary_fraction,
-                raw_position,
-                raw_rotation,
             )
             update_time = time.monotonic()
             # The filter advances on capture time, never on processing time:

@@ -20,6 +20,7 @@ from openvrcardboard.tracking_state import (
     TrackedObject,
     TrackingState,
     _ErrorStateEkf,
+    _trusted_measurement,
 )
 from openvrcardboard.types import TrackingSnapshot
 
@@ -118,6 +119,67 @@ def test_object_pose_copy_preserves_fields_and_isolates_arrays():
     assert copied.marker_count == source.marker_count
     assert copied.distance == source.distance
     assert copied.valid is source.valid
+
+
+def test_trusted_measurement_matches_public_constructor_contract():
+    position = np.array([0.25, 1.5, -0.4], dtype=np.float64)
+    rotation = np.array([0.1, -0.2, 0.3, 0.9], dtype=np.float64)
+    position_covariance = np.eye(3, dtype=np.float64) * 0.002**2
+    orientation_covariance = np.eye(3, dtype=np.float64) * 0.01**2
+    values = (
+        position,
+        rotation,
+        position_covariance,
+        orientation_covariance,
+        0.8,
+        12.5,
+        12.502,
+        12.503,
+        0.35,
+        5,
+        1.4,
+        0.2,
+        0.4,
+        0.02,
+        (0, 1, 2, 3, 4),
+        0.15,
+        0.01,
+    )
+    expected = ObjectMeasurement(
+        *values,
+        raw_position=position,
+        raw_rotation=rotation,
+    )
+    actual = _trusted_measurement(*values)
+    assert expected.valid is actual.valid is True
+    np.testing.assert_array_equal(expected.position, actual.position)
+    np.testing.assert_allclose(expected.rotation, actual.rotation, rtol=0.0, atol=1e-15)
+    np.testing.assert_array_equal(
+        expected.position_covariance, actual.position_covariance
+    )
+    np.testing.assert_array_equal(
+        expected.orientation_covariance, actual.orientation_covariance
+    )
+    for field in (
+        "confidence",
+        "capture_time",
+        "detection_time",
+        "pose_time",
+        "reprojection_error",
+        "marker_count",
+        "distance",
+        "incidence_rad",
+        "image_sigma_px",
+        "board_area_fraction",
+        "marker_ids",
+        "primary_marker_side_px",
+        "primary_marker_fraction",
+    ):
+        assert getattr(actual, field) == getattr(expected, field), field
+    assert actual.position is position
+    assert actual.raw_position is actual.position
+    assert actual.raw_rotation is actual.rotation
+    assert not np.shares_memory(actual.rotation, rotation)
 
 
 def test_first_measurement_acquires_tracking():
