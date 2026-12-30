@@ -57,19 +57,43 @@ follows semantic versioning for the desktop package and the release tags.
   coverage, tilt-direction and close/far distance guidance, reports ignored
   outlier views in the saved-calibration summary, and uses the fast exhaustive
   chessboard search for live aiming while requesting OpenCV's accuracy pass for
-  auto-captured views. Annotated preview packaging no longer copies a
-  full-resolution frame when no board is found or mirrors it, and shares an
-  owned buffer with Qt instead of copying twice. Six alternating paired runs of
-  the new deterministic `scripts/benchmark_calibration.py` on the same machine
-  (`--iterations 2 --repeats 3`, pinned to one core per run, medians across the
-  six runs) lowered 1280x720 chessboard detection from 677.915 ms to
-  216.731 ms (**-68.0%, 3.13× faster**) and 1080p no-board preview packaging
-  from 2.950 ms to 2.046 ms (**-30.6%**), while clean multi-view solving stayed
-  within noise (16.910 ms vs 16.954 ms, +0.3%). Regression tests verify
-  synthetic outlier rejection (naive all-view solve RMS 3.87 px / fx 508.3 vs
-  robust RMS < 0.1 px / fx ≈ 600), the three-view floor, fast/accurate detector
-  flag and corner parity, coverage zones/tilt/scale, auto-capture accuracy mode,
-  outlier reporting and preview copy/qimage lifetime behavior.
+  auto-captured and manually captured views. Manual Capture view now re-detects
+  the displayed frame asynchronously with a visible busy state, safe failure
+  feedback, reset/solve cancellation and a fallback for injected corner
+  adapters, so stored manual views match auto-captured corner precision instead
+  of reusing the fast preview coordinates. Annotated preview packaging no
+  longer copies a full-resolution frame when no board is found or mirrors it,
+  and shares an owned buffer with Qt instead of copying twice. Six alternating
+  paired runs of the new deterministic `scripts/benchmark_calibration.py` on
+  the same machine (`--iterations 2 --repeats 3`, pinned to one core per run,
+  medians across the six runs) lowered 1280x720 chessboard detection from
+  677.915 ms to 216.731 ms (**-68.0%, 3.13× faster**) and 1080p no-board preview
+  packaging from 2.950 ms to 2.046 ms (**-30.6%**), while clean multi-view
+  solving stayed within noise (16.910 ms vs 16.954 ms, +0.3%). Regression tests
+  verify synthetic outlier rejection (naive all-view solve RMS 3.87 px / fx
+  508.3 vs robust RMS < 0.1 px / fx ≈ 600), the three-view floor, fast/accurate
+  detector flag and corner parity, coverage zones/tilt/scale, auto-capture and
+  manual-capture accuracy modes, outlier reporting and preview copy/qimage
+  lifetime behavior.
+- The standalone `scripts/calibrate_camera.py` helper now uses the same
+  chessboard detector and robust multi-view solver as the desktop wizard.
+  Pressing SPACE re-detects the current frame with the accuracy pass before
+  storing it, reports when the board moved during refinement, prints per-view
+  error and ignored outlier indices, and stops automatically once the requested
+  sample count is captured. Regression tests cover refined captures, the
+  moved-board retry path and outlier reporting.
+- The Settings dialog now builds every page on first use instead of eagerly
+  constructing the Driver and OpenXR pages (and the Camera page on other entry
+  points) while the dialog opens. Six alternating paired runs of
+  `scripts/benchmark_settings_ui.py` (`--repeats 5`, pinned to one core per
+  run, medians across the six runs) lowered median dialog open time from
+  139.7 ms to 111.3 ms (**-20.3%**) for the default entry point, 196.7 ms to
+  166.8 ms (-15.2%) for Phone and 233.6 ms to 201.2 ms (-13.9%) for Tracking,
+  while widgets created at open fell from 377 to 288, 535 to 446 and 656 to
+  567 respectively. Full first-visit work was unchanged within noise
+  (611.7 ms vs 608.2 ms, -0.6%), as deferred page construction moved into the
+  first visit of those sections. Regression tests assert that Driver and
+  OpenXR stay unbuilt until selected and still render their integration copy.
 - Desktop configuration loading, validation and saving now cache per-dataclass
   field specs and coercion kinds while preserving exact warnings/messages/order,
   clamping, malformed-field handling, unknown-key removal, copy isolation and

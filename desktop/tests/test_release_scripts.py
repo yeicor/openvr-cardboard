@@ -286,6 +286,105 @@ def test_calibrate_camera_writes_calibration_atomically(tmp_path, monkeypatch):
     assert list(target.parent.iterdir()) == [target]
 
 
+def test_calibrate_camera_refines_capture_and_reports_outliers(
+    tmp_path, monkeypatch, capsys
+):
+    import numpy as np
+
+    from openvrcardboard.calibration import CalibrationResult, CameraModel
+
+    calibrate_camera = _load("calibrate_camera")
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    keys = iter([32] * 9)
+    calls: list[bool] = []
+    fast = np.zeros((54, 1, 2), dtype=np.float32)
+    refined = np.ones((54, 1, 2), dtype=np.float32) * 7.5
+    calibrate_calls: list[tuple] = []
+    refine_failed = False
+
+    class FakeCapture:
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            return True
+
+        def read(self):
+            return True, frame
+
+        def release(self):
+            return None
+
+    fake_cv2 = type(
+        "FakeCV2",
+        (),
+        {
+            "COLOR_BGR2GRAY": 6,
+            "FONT_HERSHEY_SIMPLEX": 0,
+            "LINE_AA": 16,
+            "CAP_PROP_FRAME_WIDTH": 3,
+            "CAP_PROP_FRAME_HEIGHT": 4,
+            "CAP_PROP_FPS": 5,
+            "error": RuntimeError,
+            "VideoCapture": staticmethod(lambda index: FakeCapture()),
+            "cvtColor": staticmethod(lambda image, code: image[:, :, 0]),
+            "drawChessboardCorners": staticmethod(lambda *args: None),
+            "putText": staticmethod(lambda *args: None),
+            "imshow": staticmethod(lambda *args: None),
+            "destroyAllWindows": staticmethod(lambda: None),
+            "waitKey": staticmethod(lambda delay: next(keys)),
+        },
+    )
+
+    def detect(gray, cols, rows, *, accurate=False):
+        nonlocal refine_failed
+        calls.append(bool(accurate))
+        if accurate and not refine_failed:
+            refine_failed = True
+            return None
+        return refined if accurate else fast
+
+    def solve(views, image_size, cols, rows, square_mm):
+        calibrate_calls.append((len(views), image_size, cols, rows, square_mm))
+        assert all(np.array_equal(view, refined) for view in views)
+        model = CameraModel(160, 120, 130.0, 130.0, 80.0, 60.0)
+        return CalibrationResult(
+            model,
+            0.42,
+            np.full(len(views), 0.42),
+            rejected_indices=(1,),
+        )
+
+    output = tmp_path / "camera_calibration.json"
+    monkeypatch.setattr(calibrate_camera, "load_cv2", lambda: fake_cv2)
+    monkeypatch.setattr(calibrate_camera, "detect_chessboard", detect)
+    monkeypatch.setattr(calibrate_camera, "calibrate_camera_views", solve)
+    assert calibrate_camera.main(
+        [
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--cols",
+            "9",
+            "--rows",
+            "6",
+            "--samples",
+            "8",
+            "--output",
+            str(output),
+        ]
+    ) == 0
+    assert calls == [False, True] + [False, True] * 8
+    assert calibrate_calls == [(8, (160, 120), 9, 6, 25.0)]
+    assert output.is_file()
+    text = capsys.readouterr().out
+    assert "board moved while refining corners" in text
+    assert "wrote " in text
+    assert "reprojection RMS error: 0.420 px" in text
+    assert "ignored 1 outlier view from the solve (2)" in text
+
+
 def test_sbom_main_writes_json_and_rejects_a_missing_lock(tmp_path, capsys):
     lock = tmp_path / "uv.lock"
     lock.write_text(

@@ -139,6 +139,16 @@ def run_benchmark(iterations: int = 3, repeats: int = 3) -> dict:
             / 1000.0,
             3,
         ),
+        "detect_chessboard_accurate_1280x720_ms": round(
+            _measure_us(
+                lambda: detect_chessboard(board, _COLS, _ROWS, accurate=True),
+                iterations,
+                repeats,
+                warmups=1,
+            )
+            / 1000.0,
+            3,
+        ),
         "calibrate_clean_views_ms": round(
             _measure_us(
                 lambda: calibrate_camera_views(

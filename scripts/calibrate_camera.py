@@ -28,6 +28,16 @@ from pathlib import Path
 
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_ROOT = REPO_ROOT / "desktop"
+if str(DESKTOP_ROOT) not in sys.path:
+    sys.path.insert(0, str(DESKTOP_ROOT))
+
+from openvrcardboard.calibration import (  # noqa: E402
+    calibrate_camera_views,
+    detect_chessboard,
+)
+
 
 def load_cv2():
     try:
@@ -40,19 +50,20 @@ def load_cv2():
     return cv2
 
 
-def find_corners(cv2, gray, pattern: tuple[int, int]):
-    if hasattr(cv2, "findChessboardCornersSB"):
-        flags = cv2.CALIB_CB_NORMALIZE_IMAGE
-        flags |= getattr(cv2, "CALIB_CB_EXHAUSTIVE", 0)
-        flags |= getattr(cv2, "CALIB_CB_ACCURACY", 0)
-        found, corners = cv2.findChessboardCornersSB(gray, pattern, flags=flags)
-        return found, corners
-    flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
-    found, corners = cv2.findChessboardCorners(gray, pattern, flags=flags)
-    if found:
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
-        corners = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
-    return found, corners
+def find_corners(
+    cv2, gray, pattern: tuple[int, int], *, accurate: bool = False
+):
+    """Detect chessboard corners with the same detector as the desktop app.
+
+    Live preview frames use the fast pass; pressing SPACE re-detects the
+    displayed frame with OpenCV's accuracy pass before storing the view, so
+    aiming stays responsive without sacrificing calibration precision.
+    """
+    del cv2  # kept in the signature for callers of the historical helper
+    corners = detect_chessboard(
+        gray, pattern[0], pattern[1], accurate=accurate
+    )
+    return corners is not None, corners
 
 
 def write_calibration(path: Path, width: int, height: int, matrix, distortion) -> Path:
@@ -123,13 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     capture.set(cv2.CAP_PROP_FPS, args.fps)
 
     pattern = (args.cols, args.rows)
-    square_m = args.square_mm / 1000.0
-    object_template = np.zeros((args.cols * args.rows, 3), dtype=np.float32)
-    grid = np.mgrid[0 : args.cols, 0 : args.rows].T.reshape(-1, 2)
-    object_template[:, :2] = grid * square_m
-
-    object_points: list[np.ndarray] = []
-    image_points: list[np.ndarray] = []
+    views: list[np.ndarray] = []
     frame_size = (0, 0)
     window = "OpenVR Cardboard camera calibration"
     print("SPACE: capture a view | q/Esc: finish | need at least 8 views")
@@ -149,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
                 cv2.drawChessboardCorners(preview, pattern, corners, found)
             cv2.putText(
                 preview,
-                f"views {len(object_points)}/{args.samples}  SPACE capture  q finish",
+                f"views {len(views)}/{args.samples}  SPACE capture  q finish",
                 (12, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.65,
@@ -161,37 +166,64 @@ def main(argv: list[str] | None = None) -> int:
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 break
-            if key == 32 and found and len(object_points) < args.samples:
-                object_points.append(object_template.copy())
-                image_points.append(np.asarray(corners, dtype=np.float32).reshape(-1, 2))
-                print(f"captured view {len(object_points)} at {width}x{height}")
+            if key == 32 and found and len(views) < args.samples:
+                refined, refined_corners = find_corners(
+                    cv2, gray, pattern, accurate=True
+                )
+                if not refined or refined_corners is None:
+                    print(
+                        "board moved while refining corners; hold still and "
+                        "press SPACE again"
+                    )
+                    continue
+                views.append(
+                    np.asarray(refined_corners, dtype=np.float32).reshape(-1, 1, 2)
+                )
+                print(f"captured view {len(views)} at {width}x{height}")
+                if len(views) >= args.samples:
+                    break
     finally:
         capture.release()
         cv2.destroyAllWindows()
 
-    if len(object_points) < 8:
+    if len(views) < 8:
         raise SystemExit(
-            f"only {len(object_points)} views captured; at least 8 are needed "
+            f"only {len(views)} views captured; at least 8 are needed "
             "(15–20 well-spread views are better)"
         )
 
     try:
-        rms, matrix, distortion, _, _ = cv2.calibrateCamera(
-            object_points, image_points, frame_size, None, None
+        result = calibrate_camera_views(
+            views,
+            frame_size,
+            args.cols,
+            args.rows,
+            args.square_mm,
         )
-    except cv2.error as exc:
+    except (cv2.error, ValueError, RuntimeError) as exc:
         raise SystemExit(
             f"camera calibration failed: {exc}; capture more varied views"
         ) from exc
+    model, rms, errors = result
+    rejected = tuple(getattr(result, "rejected_indices", ()))
     path = write_calibration(
         Path(args.output).expanduser(),
         frame_size[0],
         frame_size[1],
-        matrix,
-        distortion,
+        model.matrix,
+        model.distortion,
     )
     print(f"wrote {path}")
     print(f"reprojection RMS error: {rms:.3f} px")
+    if errors.size:
+        print(
+            f"per-view error: mean {errors.mean():.2f} px, "
+            f"worst {errors.max():.2f} px"
+        )
+    if rejected:
+        noun = "view" if len(rejected) == 1 else "views"
+        indices = ", ".join(str(index + 1) for index in rejected)
+        print(f"ignored {len(rejected)} outlier {noun} from the solve ({indices})")
     if rms > 1.0:
         print("warning: RMS above 1 px; recapture with less blur and more varied views")
     print(

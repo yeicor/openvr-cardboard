@@ -897,13 +897,21 @@ def test_settings_navigation_links_to_canonical_pages(
 def test_settings_driver_and_openxr_copy_points_to_integration(app):
     dialog = _dialog(app)
     try:
+        assert "driver" not in dialog._built_pages
+        assert "openxr" not in dialog._built_pages
+        assert dialog.select_section("Driver") is True
+        driver_labels = " ".join(
+            label.text() for label in dialog.findChildren(QLabel)
+        )
+        assert dialog.select_section("OpenXR") is True
         labels = " ".join(
             label.text() for label in dialog.findChildren(QLabel)
         )
-        assert "Integration page" not in labels
-        assert "Setup & integration" not in labels
-        assert "Setup hub" not in labels
-        assert "with the integration manager." in labels
+        for text in (driver_labels, labels):
+            assert "Integration page" not in text
+            assert "Setup & integration" not in text
+            assert "Setup hub" not in text
+            assert "with the integration manager." in text
         assert (
             "Install, repair or fully remove it with the integration manager."
             in labels
@@ -923,6 +931,8 @@ def test_settings_opens_lazily_and_keeps_edits_and_baseline(app):
     dialog = _dialog(app, config)
     try:
         assert "camera" in dialog._built_pages
+        assert "driver" not in dialog._built_pages
+        assert "openxr" not in dialog._built_pages
         assert "tracking" not in dialog._built_pages
         assert "boards" not in dialog._built_pages
         assert "interface" not in dialog._built_pages
@@ -5158,6 +5168,188 @@ def test_calibration_dialog_uses_accurate_detection_for_auto_capture(
             _wait_for_ui(app, lambda: dialog._detect_future is None)
         assert calls == [False, False, False, True]
         assert len(dialog.views) == 1
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_manual_capture_refines_with_accurate_detection(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    frame = SimpleNamespace(
+        image=np.zeros((120, 160, 3), dtype=np.uint8),
+        width=160,
+        height=120,
+        timestamp=0.0,
+        sequence=1,
+        source="phone",
+    )
+    source = _FakeCalibrationSource(frame=frame)
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    calls: list[bool] = []
+    fast = _corners(0.0)
+    refined = _corners(37.5)
+
+    def detect(gray, cols, rows, **kwargs):
+        accurate = bool(kwargs.get("accurate", False))
+        calls.append(accurate)
+        return refined if accurate else fast
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detect)
+    try:
+        dialog.auto_capture.setChecked(False)
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert calls == [False]
+        assert dialog._last_corners is not None
+        assert dialog.views == []
+
+        dialog.capture_button.click()
+        assert not dialog.capture_button.isEnabled()
+        assert "Refining" in dialog.status.text()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert calls == [False, True]
+        assert len(dialog.views) == 1
+        assert np.array_equal(dialog.views[0], refined)
+        assert dialog.capture_button.isEnabled()
+        assert dialog.views_label.text() == "1"
+        assert "1 view(s) captured" in dialog.status.text()
+    finally:
+        dialog.close()
+
+
+def test_calibration_dialog_manual_capture_waits_for_inflight_preview(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    frame = SimpleNamespace(
+        image=np.zeros((120, 160, 3), dtype=np.uint8),
+        width=160,
+        height=120,
+        timestamp=0.0,
+        sequence=1,
+        source="phone",
+    )
+    source = _FakeCalibrationSource(frame=frame)
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    preview_started = threading.Event()
+    release_preview = threading.Event()
+    calls: list[bool] = []
+    fast = _corners(0.0)
+    refined = _corners(19.0)
+
+    def detect(gray, cols, rows, **kwargs):
+        accurate = bool(kwargs.get("accurate", False))
+        calls.append(accurate)
+        if len(calls) == 2:
+            preview_started.set()
+            assert release_preview.wait(2.0)
+        return refined if accurate else fast
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detect)
+    try:
+        dialog.auto_capture.setChecked(False)
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert dialog._last_corners is not None
+        # Start another live preview and click Capture while it is in flight.
+        dialog._tick()
+        assert preview_started.wait(2.0)
+        dialog.capture_button.click()
+        assert dialog._manual_capture_pending is True
+        assert not dialog.capture_button.isEnabled()
+        # The in-flight fast preview must not add a view; the pending manual
+        # request starts a refined detection once that preview finishes.
+        release_preview.set()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert calls == [False, False, True]
+        assert len(dialog.views) == 1
+        assert np.array_equal(dialog.views[0], refined)
+    finally:
+        release_preview.set()
+        dialog.close()
+
+
+def test_calibration_dialog_manual_capture_failure_and_reset_are_safe(
+    app, tmp_path, monkeypatch
+):
+    config = CameraConfig(
+        source="webcam",
+        width=160,
+        height=120,
+        calibration_min_views=3,
+    )
+    frame = SimpleNamespace(
+        image=np.zeros((120, 160, 3), dtype=np.uint8),
+        width=160,
+        height=120,
+        timestamp=0.0,
+        sequence=1,
+        source="phone",
+    )
+    source = _FakeCalibrationSource(frame=frame)
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    refined = {"found": False}
+
+    def detect(gray, cols, rows, **kwargs):
+        if kwargs.get("accurate", False):
+            return _corners(11.0) if refined["found"] else None
+        return _corners(0.0)
+
+    monkeypatch.setattr(calibration_dialog_module, "detect_chessboard", detect)
+    try:
+        dialog.auto_capture.setChecked(False)
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        dialog.capture_button.click()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        assert dialog.views == []
+        assert dialog.capture_button.isEnabled()
+        assert dialog._manual_capture_pending is False
+        assert "No chessboard detected while refining" in dialog.status.text()
+
+        # A reset while a refined capture is still running must drop it.
+        first_started = threading.Event()
+        release = threading.Event()
+        calls = {"count": 0}
+
+        def blocking_detect(gray, cols, rows, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return _corners(0.0)
+            first_started.set()
+            assert release.wait(2.0)
+            return _corners(22.0)
+
+        monkeypatch.setattr(
+            calibration_dialog_module, "detect_chessboard", blocking_detect
+        )
+        dialog._tick()
+        _wait_for_ui(app, lambda: dialog._detect_future is None)
+        dialog.capture_button.click()
+        assert first_started.wait(2.0)
+        dialog.reset_button.click()
+        assert dialog._manual_capture_pending is False
+        assert dialog.capture_button.isEnabled()
+        release.set()
+        app.processEvents()
+        time.sleep(0.02)
+        app.processEvents()
+        assert dialog.views == []
+        assert dialog._detect_future is None
     finally:
         dialog.close()
 

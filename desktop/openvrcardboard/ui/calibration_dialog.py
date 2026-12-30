@@ -212,6 +212,9 @@ class CalibrationDialog(QDialog):
         self._last_corners: Optional[np.ndarray] = None
         self._stable_frames = 0
         self._last_capture_time = 0.0
+        self._latest_image: Optional[np.ndarray] = None
+        self._manual_capture_pending = False
+        self._manual_capture_inflight = False
         self._capture = None
         self._frame_size = (
             int(self.config.width),
@@ -542,10 +545,18 @@ class CalibrationDialog(QDialog):
                 self._consume_detection(self._detect_future)
             if self._detect_future is not None:
                 return
+        if self._manual_capture_pending:
+            image = self._latest_image
+            if image is not None:
+                self._start_detection(image, accurate=True, manual=True)
+                return
+            self._manual_capture_pending = False
+            self.capture_button.setEnabled(True)
         frame = self._capture.latest_copy()
         if frame is None:
             self._last_corners = None
             self._stable_frames = 0
+            self._latest_image = None
             try:
                 stats = self._capture.stats()
             except Exception:
@@ -562,8 +573,6 @@ class CalibrationDialog(QDialog):
         if image is None:
             return
         self._frame_size = (int(frame.width), int(frame.height))
-        self._generation += 1
-        generation = self._generation
         # Preview detections use the fast exhaustive search. Once the board
         # has been still for two frames the third detection (the one that
         # auto-captures) enables OpenCV's accuracy pass so stored corners have
@@ -571,6 +580,20 @@ class CalibrationDialog(QDialog):
         accurate = bool(
             self.auto_capture.isChecked() and self._stable_frames == 2
         )
+        self._start_detection(image, accurate=accurate)
+
+    def _start_detection(
+        self,
+        image: np.ndarray,
+        *,
+        accurate: bool,
+        manual: bool = False,
+    ) -> None:
+        if not manual:
+            self._latest_image = image
+        self._generation += 1
+        generation = self._generation
+        self._manual_capture_inflight = bool(manual)
         future = self._executor.submit(
             _detect_frame,
             image,
@@ -610,18 +633,75 @@ class CalibrationDialog(QDialog):
         if future is not self._detect_future:
             return
         self._detect_future = None
+        manual_inflight = self._manual_capture_inflight
+        self._manual_capture_inflight = False
         if self._shutdown_done or self._busy_solving:
+            self._manual_capture_pending = False
             return
         try:
             result = future.result()
         except Exception as exc:  # pragma: no cover - defensive worker guard
             self._last_corners = None
             self._stable_frames = 0
+            self._manual_capture_pending = False
+            self.capture_button.setEnabled(True)
             self.status.setText(f"Calibration frame failed: {exc}")
             self.status_pill.set_status("Error", "bad")
             self.preview.set_badge("ERROR", "bad")
             return
         corners, preview = result
+        if manual_inflight:
+            # Manual captures re-detect the displayed frame with OpenCV's
+            # accuracy pass so their stored corners match auto-captured ones
+            # instead of the fast preview detection.
+            self._manual_capture_pending = False
+            self.capture_button.setEnabled(True)
+            if corners is None:
+                self._last_corners = None
+                self._stable_frames = 0
+                self.preview.set_badge("SEARCHING", "warn")
+                self.status_pill.set_status("Searching", "warn")
+                self.preview.set_info("")
+                self.status.setText(
+                    "No chessboard detected while refining corners. Hold the "
+                    "board still and capture again."
+                )
+            else:
+                self._add_view(corners)
+                self.preview.set_badge("BOARD FOUND", "ok")
+                self.status_pill.set_status("Board detected", "ok")
+                self.preview.set_info(f"{len(self.views)} view(s)")
+            self._show(preview)
+            return
+        if self._manual_capture_pending:
+            # A manual capture was requested while this fast preview was in
+            # flight. Discard it for capture purposes and refine the same
+            # displayed frame accurately instead of auto-capturing it.
+            if corners is None:
+                self._last_corners = None
+                self._stable_frames = 0
+                self._manual_capture_pending = False
+                self.capture_button.setEnabled(True)
+                self.preview.set_badge("SEARCHING", "warn")
+                self.status_pill.set_status("Searching", "warn")
+                self.preview.set_info("")
+                self.status.setText(
+                    "No chessboard detected in the current frame."
+                )
+                self._show(preview)
+                return
+            self.preview.set_badge("BOARD FOUND", "ok")
+            self.status_pill.set_status("Board detected", "ok")
+            self.preview.set_info(f"{len(self.views)} view(s)")
+            self._show(preview)
+            image = self._latest_image
+            if image is not None:
+                self._start_detection(image, accurate=True, manual=True)
+            else:
+                self._manual_capture_pending = False
+                self.capture_button.setEnabled(True)
+                self._add_view(corners)
+            return
         if corners is not None:
             self._consider_capture(corners)
             self.preview.set_badge("BOARD FOUND", "ok")
@@ -756,10 +836,22 @@ class CalibrationDialog(QDialog):
     # Buttons
     # ------------------------------------------------------------------
     def _capture_clicked(self) -> None:
+        if self._shutdown_done or self._busy_solving or self._manual_capture_pending:
+            return
         if self._last_corners is None:
             self.status.setText("No chessboard detected in the current frame.")
             return
-        self._add_view(self._last_corners)
+        image = self._latest_image
+        if image is None:
+            # Tests and adapters without a frame buffer can still add the
+            # exact corners that were detected for the current view.
+            self._add_view(self._last_corners)
+            return
+        self._manual_capture_pending = True
+        self.capture_button.setEnabled(False)
+        self.status.setText("Refining chessboard corners…")
+        if self._detect_future is None:
+            self._start_detection(image, accurate=True, manual=True)
 
     def _board_dimensions_changed(self, *_args) -> None:
         if self._shutdown_done or self._busy_solving:
@@ -774,6 +866,7 @@ class CalibrationDialog(QDialog):
         self._update_progress()
 
     def _reset_clicked(self) -> None:
+        self._discard_detection()
         self.views.clear()
         self._last_corners = None
         self._stable_frames = 0
@@ -859,8 +952,12 @@ class CalibrationDialog(QDialog):
         """Drop any in-flight frame detection from before a solve/resume."""
         future = self._detect_future
         self._detect_future = None
+        self._manual_capture_pending = False
+        self._manual_capture_inflight = False
         if future is not None:
             future.cancel()
+        if not self._shutdown_done and not self._busy_solving:
+            self.capture_button.setEnabled(True)
 
     def _resume_capture(self) -> None:
         """Restore the live preview after solving is cancelled or fails."""
@@ -967,6 +1064,9 @@ class CalibrationDialog(QDialog):
             return
         self._shutdown_done = True
         self._generation += 1
+        self._manual_capture_pending = False
+        self._manual_capture_inflight = False
+        self._latest_image = None
         timer = getattr(self, "_timer", None)
         if timer is not None:
             timer.stop()

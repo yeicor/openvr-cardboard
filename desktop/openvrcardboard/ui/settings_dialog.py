@@ -74,11 +74,6 @@ SECTION_DEFINITIONS: tuple[tuple[str, str], ...] = (
 # revealed by the single Advanced toggle so the dialog stays approachable.
 BASIC_SECTION_KEYS = frozenset({"camera", "tracking", "phone"})
 
-# The small integration-link pages stay eager so global label discovery sees
-# their navigation copy; everything else is built on first use.
-_EAGER_SECTION_KEYS = frozenset({"camera", "driver", "openxr"})
-
-
 def _vector_text(values) -> str:
     return ", ".join(f"{float(value):g}" for value in values)
 
@@ -253,9 +248,6 @@ class SettingsDialog(QDialog):
         outer.addLayout(self._build_footer())
         configure_dialog_default(self, self.apply_button)
 
-        for key, _title in SECTION_DEFINITIONS:
-            if key in _EAGER_SECTION_KEYS:
-                self._ensure_page(key)
         self._apply_advanced_visibility(self.show_advanced.isChecked())
         self._loading = False
 
