@@ -1261,6 +1261,43 @@ def test_preview_status_skips_unchanged_badge_info_and_placeholder_layouts(
         window.close()
 
 
+def test_preview_surfaces_accessible_status_description(app):
+    preview = PreviewWidget()
+    try:
+        assert preview._image.accessibleName() == "Camera preview"
+        assert preview._image.accessibleDescription() == ""
+        preview.set_placeholder("Tracking paused", "Press Start tracking")
+        preview.set_badge("PAUSED", "muted")
+        assert (
+            preview._image.accessibleDescription()
+            == "PAUSED. Tracking paused. Press Start tracking"
+        )
+        preview.set_info("1280×720 · 30 fps")
+        assert (
+            preview._image.accessibleDescription()
+            == "PAUSED. 1280×720 · 30 fps. Tracking paused. Press Start tracking"
+        )
+        image = QImage(6, 4, QImage.Format.Format_RGB32)
+        image.fill(QColor("black"))
+        preview.set_frame(image)
+        assert (
+            preview._image.accessibleDescription()
+            == "PAUSED. 1280×720 · 30 fps"
+        )
+        preview.set_badge("LIVE", "ok")
+        assert (
+            preview._image.accessibleDescription()
+            == "LIVE. 1280×720 · 30 fps"
+        )
+        preview.clear_frame()
+        assert (
+            preview._image.accessibleDescription()
+            == "LIVE. 1280×720 · 30 fps"
+        )
+    finally:
+        preview.close()
+
+
 def test_preview_overlays_reposition_while_widget_is_hidden(app):
     preview = PreviewWidget()
     preview.resize(420, 300)
@@ -2340,6 +2377,11 @@ def test_preview_issue_overlay_minimizes_to_compact_summary(
     assert home._issue_body.isVisibleTo(window)
     assert home.issue_bad_count.text() == "✕ 1"
     assert home.issue_warn_count.text() == "⚠ 1"
+    assert home.issue_overlay.accessibleName() == "Setup warnings and errors"
+    assert home.issue_bad_count.accessibleName() == "1 error"
+    assert home.issue_warn_count.accessibleName() == "1 warning"
+    assert home.issue_bad_count.toolTip() == "1 error"
+    assert home.issue_warn_count.toolTip() == "1 warning"
     assert home.minimize_button.text() == "−"
 
     home.minimize_button.click()
@@ -2381,6 +2423,10 @@ def test_preview_issue_overlay_minimizes_to_compact_summary(
     assert home.is_issue_overlay_minimized()
     assert home.issue_bad_count.isHidden()
     assert home.issue_warn_count.text() == "⚠ 1"
+    assert home.issue_bad_count.accessibleName() == ""
+    assert home.issue_bad_count.toolTip() == ""
+    assert home.issue_warn_count.accessibleName() == "1 warning"
+    assert home.issue_warn_count.toolTip() == "1 warning"
 
     home.minimize_button.click()
     app.processEvents()
@@ -3244,6 +3290,8 @@ def test_issue_row_updates_only_changed_fields_and_tone_style(app, monkeypatch):
             ("button_enabled", False),
         ]
         assert row._action == ""
+        assert row.button.accessibleName() == "Retry: Camera"
+        assert row.button.accessibleDescription() == "Still missing"
     finally:
         row.close()
 

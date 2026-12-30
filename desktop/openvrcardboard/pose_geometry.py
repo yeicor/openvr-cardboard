@@ -18,13 +18,19 @@ from .calibration import CameraModel, _undistort_normalized, camera_optical_to_p
 from .mathutil import (
     _camera_play_transform,
     _quaternion_from_matrix_components,
-    _rotate_normalized,
     clamp,
     normalize,
 )
 
 _FLOAT64_DTYPE = np.dtype(np.float64)
 _ORIGINAL_UNPROJECT = CameraModel.unproject
+_ISFINITE = math.isfinite
+_SQRT = math.sqrt
+_SIN = math.sin
+_COS = math.cos
+_ATAN2 = math.atan2
+_ACOS = math.acos
+_PI = math.pi
 
 
 def _default_unproject(model: CameraModel) -> bool:
@@ -38,7 +44,7 @@ def _unproject_components_cached(
     model: CameraModel, u: float, v: float, depth: float
 ) -> tuple[float, float, float]:
     depth = float(depth)
-    if not math.isfinite(depth) or depth < 1e-4:
+    if not _ISFINITE(depth) or depth < 1e-4:
         depth = 1e-4
     xd = (float(u) - model.cx) / model.fx
     yd = (float(v) - model.cy) / model.fy
@@ -64,8 +70,24 @@ def _optical_components_to_play(
     transform, vx: float, vy: float, vz: float
 ) -> tuple[float, float, float]:
     px, py, pz, qx, qy, qz, qw, ox, oy, oz, ow = transform
-    vx, vy, vz = _rotate_normalized(ox, oy, oz, ow, vx, vy, vz)
-    vx, vy, vz = _rotate_normalized(qx, qy, qz, qw, vx, vy, vz)
+    # Inline the two vector rotations (same arithmetic order as
+    # _rotate_normalized) because this runs for every unprojected landmark.
+    tx = 2.0 * (oy * vz - oz * vy)
+    ty = 2.0 * (oz * vx - ox * vz)
+    tz = 2.0 * (ox * vy - oy * vx)
+    vx, vy, vz = (
+        vx + ow * tx + (oy * tz - oz * ty),
+        vy + ow * ty + (oz * tx - ox * tz),
+        vz + ow * tz + (ox * ty - oy * tx),
+    )
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    vx, vy, vz = (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
     return px + vx, py + vy, pz + vz
 
 HAND_WRIST = 0
@@ -217,7 +239,7 @@ def _pixels(landmarks: np.ndarray, width: int, height: int) -> np.ndarray:
     # common all-visible frame.
     low = float(points.min())
     high = float(points.max())
-    if math.isfinite(low) and math.isfinite(high):
+    if _ISFINITE(low) and _ISFINITE(high):
         scale = high <= 1.5 and low >= -0.5
     else:
         # MediaPipe normalised landmarks. Missing (NaN) points must not hide
@@ -251,8 +273,8 @@ def _components3(value) -> tuple[float, float, float]:
 def _normalize_components(
     x: float, y: float, z: float
 ) -> tuple[float, float, float]:
-    length = math.sqrt(x * x + y * y + z * z)
-    if not math.isfinite(length) or length < 1e-12:
+    length = _SQRT(x * x + y * y + z * z)
+    if not _ISFINITE(length) or length < 1e-12:
         return (0.0, 0.0, 1.0)
     return (x / length, y / length, z / length)
 
@@ -282,7 +304,7 @@ def _orthonormal_components(fx, fy, fz, ax, ay, az):
     ax = ax - fx * dot
     ay = ay - fy * dot
     az = az - fz * dot
-    length = math.sqrt(ax * ax + ay * ay + az * az)
+    length = _SQRT(ax * ax + ay * ay + az * az)
     if length < 1e-8:
         ax, ay, az = _cross_components(fx, fy, fz, 0.0, 1.0, 0.0)
     ax, ay, az = _normalize_components(ax, ay, az)
@@ -355,9 +377,9 @@ def hand_model_points(
         ):
             angle = grip * curl
             dx = fan
-            dy = -math.sin(angle)
-            dz = -math.cos(angle)
-            denominator = max(1e-9, math.sqrt(dx * dx + dy * dy + dz * dz))
+            dy = -_SIN(angle)
+            dz = -_COS(angle)
+            denominator = max(1e-9, _SQRT(dx * dx + dy * dy + dz * dz))
             step = length * scale
             cx = cx + (dx / denominator) * step
             cy = cy + (dy / denominator) * step
@@ -383,7 +405,7 @@ def hand_model_points(
 def _distance2(x1: float, y1: float, x2: float, y2: float) -> float:
     dx = x1 - x2
     dy = y1 - y2
-    return math.sqrt(dx * dx + dy * dy)
+    return _SQRT(dx * dx + dy * dy)
 
 
 def _hand_inputs_from_points(rows) -> tuple[float, float]:
@@ -608,7 +630,7 @@ def _visibility_ok(visibility, indices, minimum: float) -> bool:
         values = [float(visibility[index]) for index in indices]
     except (TypeError, ValueError, IndexError, OverflowError):
         return True
-    return all(math.isfinite(value) and value >= minimum for value in values)
+    return all(_ISFINITE(value) and value >= minimum for value in values)
 
 
 def _visibility_score(visibility, index: int) -> float:
@@ -619,7 +641,7 @@ def _visibility_score(visibility, index: int) -> float:
         value = float(visibility[index])
     except (TypeError, ValueError, IndexError, OverflowError):
         return 1.0
-    return value if math.isfinite(value) else 0.0
+    return value if _ISFINITE(value) else 0.0
 
 
 def _normalized_ray_2d(model: CameraModel, u: float, v: float) -> tuple[float, float]:
@@ -648,8 +670,11 @@ def _body_depth(
     Returns ``None`` when no finite, visible width or torso estimate exists
     instead of fabricating a fixed depth pose.
     """
+    isfinite = _ISFINITE
+    sqrt = _SQRT
+    normalized_ray = _normalized_ray_2d
     focal = max(1.0, 0.5 * (model.fx + model.fy))
-    if not math.isfinite(focal):
+    if not isfinite(focal):
         return None
     # A plain square-pixel pinhole camera is exactly modelled by the legacy
     # focal approximation below.  Distortion or unequal fx/fy biases pixel
@@ -706,31 +731,31 @@ def _body_depth(
         ):
             dx = left[0] - right[0]
             dy = left[1] - right[1]
-            if not (math.isfinite(dx) and math.isfinite(dy)):
+            if not (isfinite(dx) and isfinite(dy)):
                 continue
-            pixel_width = math.sqrt(dx * dx + dy * dy)
-            if not math.isfinite(pixel_width) or pixel_width <= 4.0:
+            pixel_width = sqrt(dx * dx + dy * dy)
+            if not isfinite(pixel_width) or pixel_width <= 4.0:
                 continue
             pair_visibility = min(pair_scores)
             if pair_visibility < min_visibility:
                 continue
             if calibrated_geometry:
-                left_x, left_y = _normalized_ray_2d(model, left[0], left[1])
-                right_x, right_y = _normalized_ray_2d(
+                left_x, left_y = normalized_ray(model, left[0], left[1])
+                right_x, right_y = normalized_ray(
                     model, right[0], right[1]
                 )
                 ndx = left_x - right_x
                 ndy = left_y - right_y
-                normalized_width = math.sqrt(ndx * ndx + ndy * ndy)
+                normalized_width = sqrt(ndx * ndx + ndy * ndy)
                 if (
-                    not math.isfinite(normalized_width)
+                    not isfinite(normalized_width)
                     or normalized_width <= 1e-9
                 ):
                     continue
                 estimate = float(real_width) / normalized_width
             else:
                 estimate = focal * float(real_width) / pixel_width
-            if not math.isfinite(estimate) or estimate <= 0.0:
+            if not isfinite(estimate) or estimate <= 0.0:
                 continue
             estimates.append(estimate)
             weights.append(max(0.05, pair_visibility))
@@ -746,18 +771,18 @@ def _body_depth(
             if not np.all(np.isfinite(pair)):
                 continue
             pixel_width = float(np.linalg.norm(pair))
-            if not math.isfinite(pixel_width) or pixel_width <= 4.0:
+            if not isfinite(pixel_width) or pixel_width <= 4.0:
                 continue
             pair_visibility = min(pair_scores)
             if pair_visibility < min_visibility:
                 continue
             if calibrated_geometry:
-                left_x, left_y = _normalized_ray_2d(
+                left_x, left_y = normalized_ray(
                     model,
                     float(pixels[left_index, 0]),
                     float(pixels[left_index, 1]),
                 )
-                right_x, right_y = _normalized_ray_2d(
+                right_x, right_y = normalized_ray(
                     model,
                     float(pixels[right_index, 0]),
                     float(pixels[right_index, 1]),
@@ -768,12 +793,12 @@ def _body_depth(
                 if pixels.shape[1] > 2:
                     extra = pixels[left_index, 2:] - pixels[right_index, 2:]
                     norm_squared += float(np.dot(extra, extra)) / (focal * focal)
-                if not math.isfinite(norm_squared) or norm_squared <= 1e-18:
+                if not isfinite(norm_squared) or norm_squared <= 1e-18:
                     continue
-                estimate = float(real_width) / math.sqrt(norm_squared)
+                estimate = float(real_width) / sqrt(norm_squared)
             else:
                 estimate = focal * float(real_width) / pixel_width
-            if not math.isfinite(estimate) or estimate <= 0.0:
+            if not isfinite(estimate) or estimate <= 0.0:
                 continue
             estimates.append(estimate)
             weights.append(max(0.05, pair_visibility))
@@ -789,7 +814,7 @@ def _body_depth(
     if two_columns:
         torso_finite = True
         for point in (shoulder_left, shoulder_right, hip_left, hip_right):
-            if not (math.isfinite(point[0]) and math.isfinite(point[1])):
+            if not (isfinite(point[0]) and isfinite(point[1])):
                 torso_finite = False
                 break
     else:
@@ -805,14 +830,14 @@ def _body_depth(
             hip_y = 0.5 * (hip_left[1] + hip_right[1])
             dx = shoulder_x - hip_x
             dy = shoulder_y - hip_y
-            torso_height = math.sqrt(dx * dx + dy * dy)
+            torso_height = sqrt(dx * dx + dy * dy)
         else:
             shoulder_mid = 0.5 * (
                 pixels[POSE_LEFT_SHOULDER] + pixels[POSE_RIGHT_SHOULDER]
             )
             hip_mid = 0.5 * (pixels[POSE_LEFT_HIP] + pixels[POSE_RIGHT_HIP])
             torso_height = float(np.linalg.norm(shoulder_mid - hip_mid))
-        if math.isfinite(torso_height) and torso_height > 4.0:
+        if isfinite(torso_height) and torso_height > 4.0:
             torso_visibility = min(
                 shoulder_left_vis,
                 shoulder_right_vis,
@@ -826,7 +851,7 @@ def _body_depth(
                     (float(pixels[POSE_LEFT_HIP, 0]), float(pixels[POSE_LEFT_HIP, 1])),
                     (float(pixels[POSE_RIGHT_HIP, 0]), float(pixels[POSE_RIGHT_HIP, 1])),
                 )
-                rays = [_normalized_ray_2d(model, x, y) for x, y in points_2d]
+                rays = [normalized_ray(model, x, y) for x, y in points_2d]
                 shoulder_nx = 0.5 * (rays[0][0] + rays[1][0])
                 shoulder_ny = 0.5 * (rays[0][1] + rays[1][1])
                 hip_nx = 0.5 * (rays[2][0] + rays[3][0])
@@ -848,13 +873,13 @@ def _body_depth(
                         focal * focal
                     )
                 estimate = (
-                    0.50 / math.sqrt(norm_squared)
-                    if math.isfinite(norm_squared) and norm_squared > 1e-18
+                    0.50 / sqrt(norm_squared)
+                    if isfinite(norm_squared) and norm_squared > 1e-18
                     else float("nan")
                 )
             else:
                 estimate = focal * 0.50 / torso_height
-            if math.isfinite(estimate) and estimate > 0.0:
+            if isfinite(estimate) and estimate > 0.0:
                 estimates.append(estimate)
                 weights.append(max(0.05, torso_visibility))
 
@@ -881,24 +906,28 @@ def _body_depth(
 def _axis_angle_quaternion_components(
     ax: float, ay: float, az: float, angle_rad: float
 ) -> tuple[float, float, float, float]:
-    length = math.sqrt(ax * ax + ay * ay + az * az)
+    length = _SQRT(ax * ax + ay * ay + az * az)
     if (
-        not math.isfinite(length)
+        not _ISFINITE(length)
         or length < 1e-12
-        or not math.isfinite(angle_rad)
+        or not _ISFINITE(angle_rad)
     ):
         return (0.0, 0.0, 0.0, 1.0)
     half = float(angle_rad) * 0.5
-    s = math.sin(half) / length
-    return (ax * s, ay * s, az * s, math.cos(half))
+    s = _SIN(half) / length
+    return (ax * s, ay * s, az * s, _COS(half))
 
 
 def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
+    isfinite = _ISFINITE
+    sqrt = _SQRT
+    cross = _cross_components
+    axis_angle = _axis_angle_quaternion_components
     x, _, z = _components3(direction)
-    horizontal_length = math.sqrt(x * x + z * z)
+    horizontal_length = sqrt(x * x + z * z)
     if horizontal_length < 1e-8:
         return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-    if not math.isfinite(horizontal_length):
+    if not isfinite(horizontal_length):
         nx, nz = 0.0, 1.0
     else:
         nx = x / horizontal_length
@@ -922,8 +951,8 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
         fx = float(raw[0])
         fy = float(raw[1])
         fz = float(raw[2])
-    forward_length = math.sqrt(fx * fx + fy * fy + fz * fz)
-    if not math.isfinite(forward_length) or forward_length <= 1e-12:
+    forward_length = sqrt(fx * fx + fy * fy + fz * fz)
+    if not isfinite(forward_length) or forward_length <= 1e-12:
         fx, fy, fz = 0.0, 0.0, 1.0
     else:
         fx = fx / forward_length
@@ -933,8 +962,8 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
     bx = nx
     by = 0.0
     bz = nz
-    across_length = math.sqrt(bx * bx + by * by + bz * bz)
-    if not math.isfinite(across_length) or across_length <= 1e-12:
+    across_length = sqrt(bx * bx + by * by + bz * bz)
+    if not isfinite(across_length) or across_length <= 1e-12:
         bx, by, bz = 0.0, 0.0, 1.0
     else:
         bx = bx / across_length
@@ -949,20 +978,20 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
     if dot > 0.999999:
         qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
     elif dot < -0.999999:
-        cx, cy, cz = _cross_components(fx, fy, fz, 1.0, 0.0, 0.0)
-        if math.sqrt(cx * cx + cy * cy + cz * cz) < 1e-6:
-            cx, cy, cz = _cross_components(fx, fy, fz, 0.0, 1.0, 0.0)
-        qx, qy, qz, qw = _axis_angle_quaternion_components(
-            cx, cy, cz, math.pi
+        cx, cy, cz = cross(fx, fy, fz, 1.0, 0.0, 0.0)
+        if sqrt(cx * cx + cy * cy + cz * cz) < 1e-6:
+            cx, cy, cz = cross(fx, fy, fz, 0.0, 1.0, 0.0)
+        qx, qy, qz, qw = axis_angle(
+            cx, cy, cz, _PI
         )
     else:
-        cx, cy, cz = _cross_components(fx, fy, fz, bx, by, bz)
-        qx, qy, qz, qw = _axis_angle_quaternion_components(
-            cx, cy, cz, math.acos(dot)
+        cx, cy, cz = cross(fx, fy, fz, bx, by, bz)
+        qx, qy, qz, qw = axis_angle(
+            cx, cy, cz, _ACOS(dot)
         )
 
-    q_length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if not math.isfinite(q_length) or q_length < 1e-12:
+    q_length = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not isfinite(q_length) or q_length < 1e-12:
         qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
     else:
         inv = 1.0 / q_length
@@ -970,10 +999,10 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
         qy *= inv
         qz *= inv
         qw *= inv
-    yaw = math.atan2(
+    yaw = _ATAN2(
         2.0 * (qw * qy + qx * qz), 1.0 - 2.0 * (qy * qy + qx * qx)
     )
-    rx, ry, rz, rw = _axis_angle_quaternion_components(0.0, 1.0, 0.0, yaw)
+    rx, ry, rz, rw = axis_angle(0.0, 1.0, 0.0, yaw)
     return np.array((rx, ry, rz, rw), dtype=np.float64)
 
 def sanitize_body_scale(value) -> float:
@@ -982,13 +1011,23 @@ def sanitize_body_scale(value) -> float:
         scale = float(value)
     except (TypeError, ValueError, OverflowError):
         return 1.0
-    if not math.isfinite(scale):
+    if not _ISFINITE(scale):
         return 1.0
     return clamp(scale, 0.2, 3.0)
 
 
 def sanitize_position_offset(value) -> np.ndarray:
     """Return a finite three-component play-space offset."""
+    if type(value) in (tuple, list) and len(value) == 3:
+        try:
+            x = float(value[0])
+            y = float(value[1])
+            z = float(value[2])
+        except (TypeError, ValueError, OverflowError):
+            return np.zeros(3, dtype=np.float64)
+        if _ISFINITE(x) and _ISFINITE(y) and _ISFINITE(z):
+            return np.array((x, y, z), dtype=np.float64)
+        return np.zeros(3, dtype=np.float64)
     try:
         offset = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
@@ -1018,6 +1057,8 @@ def body_pose_from_landmarks(
     tracker from snapping to a hallucinated occluded limb, which MediaPipe
     sometimes reports with a confident-looking but impossible position.
     """
+    isfinite = _ISFINITE
+    sqrt = _SQRT
     try:
         pixels = _pixels(
             np.asarray(landmarks, dtype=np.float64), model.width, model.height
@@ -1051,12 +1092,16 @@ def body_pose_from_landmarks(
         depth = float(depth)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(depth) or depth <= 0.0:
+    if not isfinite(depth) or depth <= 0.0:
         return None
 
     transform = _camera_play_transform(camera_position, camera_rotation)
     points = pixels[:33].tolist()
     default_unproject = _default_unproject(model)
+    unproject_cached = _unproject_components_cached
+    point_components = _point_components
+    optical_to_play = _optical_components_to_play
+    yaw_from_direction = _yaw_from_direction
     play_cache: list[Optional[tuple[float, float, float]]] = [None] * 33
 
     def play(index: int) -> tuple[float, float, float]:
@@ -1064,14 +1109,14 @@ def body_pose_from_landmarks(
         if cached is None:
             u, v = points[index]
             if default_unproject:
-                optical_x, optical_y, optical_z = _unproject_components_cached(
+                optical_x, optical_y, optical_z = unproject_cached(
                     model, u, v, depth
                 )
             else:
-                optical_x, optical_y, optical_z = _point_components(
+                optical_x, optical_y, optical_z = point_components(
                     model.unproject(u, v, depth)
                 )
-            cached = _optical_components_to_play(
+            cached = optical_to_play(
                 transform, optical_x, optical_y, optical_z
             )
             play_cache[index] = cached
@@ -1086,37 +1131,48 @@ def body_pose_from_landmarks(
         visibility_values = visibility.tolist()
     else:
         visibility_values = None
-    visible_cache: dict[tuple[int, ...], bool] = {}
 
-    def visible(indices: tuple[int, ...]) -> bool:
-        cached = visible_cache.get(indices)
-        if cached is not None:
-            return cached
-        if visibility is None:
-            result = True
-        elif visibility_values is not None:
-            result = True
-            for index in indices:
-                value = visibility_values[index]
-                if not (math.isfinite(value) and value >= min_visibility):
-                    result = False
-                    break
-        else:
-            result = _visibility_ok(visibility, indices, min_visibility)
-        if result:
+    if visibility is None or visibility_values is not None:
+        # Common path: avoid tuple-keyed cache hashing and per-call closure
+        # dispatch; the visibility and pixel checks are cheap and the list is
+        # already materialised.
+        def visible(indices: tuple[int, ...]) -> bool:
+            if visibility_values is not None:
+                for index in indices:
+                    px, py = points[index]
+                    if not (isfinite(px) and isfinite(py)):
+                        return False
+                    value = visibility_values[index]
+                    if not (isfinite(value) and value >= min_visibility):
+                        return False
+                return True
             for index in indices:
                 px, py = points[index]
-                if not (math.isfinite(px) and math.isfinite(py)):
-                    result = False
-                    break
-        visible_cache[indices] = result
-        return result
+                if not (isfinite(px) and isfinite(py)):
+                    return False
+            return True
+    else:
+        visible_cache: dict[tuple[int, ...], bool] = {}
+
+        def visible(indices: tuple[int, ...]) -> bool:
+            cached = visible_cache.get(indices)
+            if cached is not None:
+                return cached
+            result = _visibility_ok(visibility, indices, min_visibility)
+            if result:
+                for index in indices:
+                    px, py = points[index]
+                    if not (isfinite(px) and isfinite(py)):
+                        result = False
+                        break
+            visible_cache[indices] = result
+            return result
 
     def finite_point(point: tuple[float, float, float]) -> bool:
         return (
-            math.isfinite(point[0])
-            and math.isfinite(point[1])
-            and math.isfinite(point[2])
+            isfinite(point[0])
+            and isfinite(point[1])
+            and isfinite(point[2])
         )
 
     def safe_midpoint(
@@ -1201,7 +1257,7 @@ def body_pose_from_landmarks(
     right_hip = play(POSE_RIGHT_HIP)
     left_shoulder = play(POSE_LEFT_SHOULDER)
     right_shoulder = play(POSE_RIGHT_SHOULDER)
-    body_yaw = normalize(np.array([0.0, 0.0, 0.0, 1.0]))
+    body_yaw: Optional[np.ndarray] = None
     if (
         hips_visible
         and finite_point(left_hip)
@@ -1210,10 +1266,10 @@ def body_pose_from_landmarks(
         hip_dx = right_hip[0] - left_hip[0]
         hip_dy = right_hip[1] - left_hip[1]
         hip_dz = right_hip[2] - left_hip[2]
-        body_yaw = _yaw_from_direction((hip_dx, hip_dy, hip_dz))
-        if math.sqrt(hip_dx * hip_dx + hip_dz * hip_dz) < 0.05:
+        body_yaw = yaw_from_direction((hip_dx, hip_dy, hip_dz))
+        if sqrt(hip_dx * hip_dx + hip_dz * hip_dz) < 0.05:
             if finite_point(left_shoulder) and finite_point(right_shoulder):
-                body_yaw = _yaw_from_direction(
+                body_yaw = yaw_from_direction(
                     (
                         right_shoulder[0] - left_shoulder[0],
                         right_shoulder[1] - left_shoulder[1],
@@ -1225,7 +1281,7 @@ def body_pose_from_landmarks(
         and finite_point(left_shoulder)
         and finite_point(right_shoulder)
     ):
-        body_yaw = _yaw_from_direction(
+        body_yaw = yaw_from_direction(
             (
                 right_shoulder[0] - left_shoulder[0],
                 right_shoulder[1] - left_shoulder[1],
@@ -1233,6 +1289,8 @@ def body_pose_from_landmarks(
             )
         )
 
+    if body_yaw is None:
+        body_yaw = np.array((0.0, 0.0, 0.0, 1.0), dtype=np.float64)
     rotations: dict[str, np.ndarray] = {}
     for role in joints:
         if role in ("left_foot", "right_foot"):
@@ -1242,7 +1300,7 @@ def body_pose_from_landmarks(
                 heel_point = play(heel)
                 toe_point = play(toe)
                 if finite_point(heel_point) and finite_point(toe_point):
-                    rotations[role] = _yaw_from_direction(
+                    rotations[role] = yaw_from_direction(
                         (
                             toe_point[0] - heel_point[0],
                             toe_point[1] - heel_point[1],

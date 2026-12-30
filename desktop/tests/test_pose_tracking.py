@@ -934,6 +934,56 @@ def test_normalize_vector_rejects_non_finite_vectors():
         assert np.linalg.norm(vector) == pytest.approx(1.0)
 
 
+def test_optical_components_to_play_matches_sequential_rotation_bit_exactly():
+    from openvrcardboard.mathutil import _rotate_normalized
+    from openvrcardboard.pose_geometry import _optical_components_to_play
+
+    transform = (
+        1.25,
+        -0.5,
+        2.75,
+        0.18257418583505536,
+        -0.3651483716701107,
+        0.5477225575051661,
+        0.7302967433402214,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    )
+    for vector in (
+        (0.0, 0.0, 0.0),
+        (1.0, -2.0, 3.0),
+        (-0.3, 0.7, 1.9),
+        (float("nan"), 1.0, 2.0),
+    ):
+        vx, vy, vz = _rotate_normalized(*transform[7:], *vector)
+        vx, vy, vz = _rotate_normalized(*transform[3:7], vx, vy, vz)
+        expected = (transform[0] + vx, transform[1] + vy, transform[2] + vz)
+        actual = _optical_components_to_play(transform, *vector)
+        assert (
+            np.array(actual, dtype=np.float64).tobytes()
+            == np.array(expected, dtype=np.float64).tobytes()
+        )
+
+
+def test_sanitize_position_offset_tuple_and_list_fast_paths():
+    assert sanitize_position_offset([1, 2, 3]).tobytes() == np.array(
+        [1.0, 2.0, 3.0], dtype=np.float64
+    ).tobytes()
+    assert sanitize_position_offset((1.5, -2.5, 0.25)).tobytes() == np.array(
+        [1.5, -2.5, 0.25], dtype=np.float64
+    ).tobytes()
+    for bad in (
+        (float("nan"), 0.0, 0.0),
+        [0.0, float("inf"), 0.0],
+        (1.0, 2.0),
+        ["x", 0.0, 0.0],
+        (10**400, 0.0, 0.0),
+    ):
+        assert np.array_equal(sanitize_position_offset(bad), np.zeros(3))
+
+
 def test_body_pose_unprojects_each_needed_landmark_once(camera, monkeypatch):
     model, position, rotation = camera
     original = CameraModel.unproject

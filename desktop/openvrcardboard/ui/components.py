@@ -576,6 +576,7 @@ class PreviewWidget(QFrame):
         self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image.setMinimumSize(200, 112)
         self._image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._image.setAccessibleName("Camera preview")
         self._image.installEventFilter(self)
         layout.addWidget(self._image, 1)
 
@@ -604,6 +605,7 @@ class PreviewWidget(QFrame):
         self._badge_key: Optional[tuple[str, str]] = None
         self._info_key: Optional[str] = None
         self._placeholder_key: Optional[tuple[str, str]] = None
+        self._accessible_description = ""
         self._custom_overlays: list[tuple[QWidget, Qt.AlignmentFlag, int]] = []
 
     # -- API -----------------------------------------------------------
@@ -621,6 +623,24 @@ class PreviewWidget(QFrame):
 
     def layout_overlays(self) -> None:
         self._layout_overlays()
+
+    def _update_accessible_description(self) -> None:
+        parts: list[str] = []
+        if self._badge_key is not None and self._badge_key[0]:
+            parts.append(self._badge_key[0])
+        if self._info_key:
+            parts.append(self._info_key)
+        if self._source_pixmap is None and self._placeholder_key is not None:
+            title, subtitle = self._placeholder_key
+            if title:
+                parts.append(title)
+            if subtitle:
+                parts.append(subtitle)
+        description = ". ".join(parts)
+        if description == self._accessible_description:
+            return
+        self._accessible_description = description
+        self._image.setAccessibleDescription(description)
 
     def set_frame(
         self,
@@ -655,6 +675,7 @@ class PreviewWidget(QFrame):
         self._placeholder_title.hide()
         self._placeholder_subtitle.hide()
         self._placeholder_key = None
+        self._update_accessible_description()
         self._rescale()
 
     def clear_frame(self) -> None:
@@ -672,6 +693,7 @@ class PreviewWidget(QFrame):
         self._source_size = (0, 0)
         self._source_opaque = False
         self._placeholder_key = None
+        self._update_accessible_description()
         self._image.clear_surface()
 
     def set_placeholder(self, title: str, subtitle: str = "") -> None:
@@ -683,6 +705,7 @@ class PreviewWidget(QFrame):
                 self._placeholder_title.setText(title)
             if self._placeholder_subtitle.text() != subtitle:
                 self._placeholder_subtitle.setText(subtitle)
+            self._update_accessible_description()
         if self._source_pixmap is None:
             title_hidden = self._placeholder_title.isHidden()
             subtitle_hidden = self._placeholder_subtitle.isHidden()
@@ -707,6 +730,7 @@ class PreviewWidget(QFrame):
             self._badge.setProperty("tone", normalized)
             repolish(self._badge)
         self._badge.setVisible(bool(text))
+        self._update_accessible_description()
         self._layout_overlays()
 
     def set_info(self, text: str) -> None:
@@ -716,6 +740,7 @@ class PreviewWidget(QFrame):
         if self._info.text() != text:
             self._info.setText(text)
         self._info.setVisible(bool(text))
+        self._update_accessible_description()
         self._layout_overlays()
 
     def has_frame(self) -> bool:
@@ -975,6 +1000,13 @@ class IssueRow(QFrame):
         self._action = action
         if self.button.text() != action_label:
             self.button.setText(action_label)
+        accessible_name = (
+            f"{action_label}: {title}" if title else action_label
+        )
+        if self.button.accessibleName() != accessible_name:
+            self.button.setAccessibleName(accessible_name)
+        if self.button.accessibleDescription() != tip:
+            self.button.setAccessibleDescription(tip)
         enabled = bool(action)
         if self.button.isHidden() == enabled:
             self.button.setVisible(enabled)

@@ -225,6 +225,7 @@ class HomePage(QWidget):
         summary_layout = QHBoxLayout(self.issue_summary_bar)
         summary_layout.setContentsMargins(4, 1, 0, 1)
         summary_layout.setSpacing(8)
+        self.issue_overlay.setAccessibleName("Setup warnings and errors")
         self.issue_title = QLabel("Needs attention", self.issue_summary_bar)
         self.issue_title.setObjectName("issueSummaryTitle")
         summary_layout.addWidget(self.issue_title)
@@ -404,10 +405,24 @@ class HomePage(QWidget):
         if self.issue_bad_count.text() != bad_text:
             self.issue_bad_count.setText(bad_text)
         _set_visible(self.issue_bad_count, bad > 0)
+        bad_description = (
+            f"{bad} {'error' if bad == 1 else 'errors'}" if bad else ""
+        )
+        if self.issue_bad_count.accessibleName() != bad_description:
+            self.issue_bad_count.setAccessibleName(bad_description)
+        if self.issue_bad_count.toolTip() != bad_description:
+            self.issue_bad_count.setToolTip(bad_description)
         warn_text = f"⚠ {warn}" if warn else ""
         if self.issue_warn_count.text() != warn_text:
             self.issue_warn_count.setText(warn_text)
         _set_visible(self.issue_warn_count, warn > 0)
+        warn_description = (
+            f"{warn} {'warning' if warn == 1 else 'warnings'}" if warn else ""
+        )
+        if self.issue_warn_count.accessibleName() != warn_description:
+            self.issue_warn_count.setAccessibleName(warn_description)
+        if self.issue_warn_count.toolTip() != warn_description:
+            self.issue_warn_count.setToolTip(warn_description)
         _set_visible(self.issue_title, not self._issues_minimized)
         _set_visible(self._issue_body, not self._issues_minimized)
         minimize_text = "+" if self._issues_minimized else "−"
