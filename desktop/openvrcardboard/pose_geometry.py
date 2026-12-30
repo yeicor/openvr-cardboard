@@ -14,16 +14,59 @@ from typing import Iterable, Optional
 
 import numpy as np
 
-from .calibration import CameraModel, camera_optical_to_play
+from .calibration import CameraModel, _undistort_normalized, camera_optical_to_play
 from .mathutil import (
     _camera_play_transform,
-    _optical_point_to_play_transformed,
     _quaternion_from_matrix_components,
+    _rotate_normalized,
     clamp,
-    from_two_vectors,
     normalize,
-    yaw_only,
 )
+
+_FLOAT64_DTYPE = np.dtype(np.float64)
+_ORIGINAL_UNPROJECT = CameraModel.unproject
+
+
+def _default_unproject(model: CameraModel) -> bool:
+    return (
+        type(model) is CameraModel
+        and CameraModel.unproject is _ORIGINAL_UNPROJECT
+    )
+
+
+def _unproject_components_cached(
+    model: CameraModel, u: float, v: float, depth: float
+) -> tuple[float, float, float]:
+    depth = float(depth)
+    if not math.isfinite(depth) or depth < 1e-4:
+        depth = 1e-4
+    xd = (float(u) - model.cx) / model.fx
+    yd = (float(v) - model.cy) / model.fy
+    if model._has_distortion:
+        x, y = _undistort_normalized(xd, yd, model._coefficients)
+    else:
+        x, y = xd, yd
+    return x * depth, y * depth, depth
+
+
+def _point_components(point) -> tuple[float, float, float]:
+    if (
+        isinstance(point, np.ndarray)
+        and point.ndim == 1
+        and point.shape[0] == 3
+    ):
+        return float(point[0]), float(point[1]), float(point[2])
+    raw = np.asarray(point, dtype=np.float64).reshape(3)
+    return float(raw[0]), float(raw[1]), float(raw[2])
+
+
+def _optical_components_to_play(
+    transform, vx: float, vy: float, vz: float
+) -> tuple[float, float, float]:
+    px, py, pz, qx, qy, qz, qw, ox, oy, oz, ow = transform
+    vx, vy, vz = _rotate_normalized(ox, oy, oz, ow, vx, vy, vz)
+    vx, vy, vz = _rotate_normalized(qx, qy, qz, qw, vx, vy, vz)
+    return px + vx, py + vy, pz + vz
 
 HAND_WRIST = 0
 HAND_INDEX_MCP = 5
@@ -221,10 +264,8 @@ def _basis_rotation(x_axis, y_axis, z_axis) -> np.ndarray:
     )
 
 
-def _orthonormal(forward, across):
-    fx, fy, fz = _components3(forward)
+def _orthonormal_components(fx, fy, fz, ax, ay, az):
     fx, fy, fz = _normalize_components(fx, fy, fz)
-    ax, ay, az = _components3(across)
     dot = ax * fx + ay * fy + az * fz
     ax = ax - fx * dot
     ay = ay - fy * dot
@@ -239,10 +280,19 @@ def _orthonormal(forward, across):
     nx, ny, nz = _normalize_components(
         *_cross_components(ux, uy, uz, fx, fy, fz)
     )
+    return (fx, fy, fz), (nx, ny, nz), (ux, uy, uz)
+
+
+def _orthonormal(forward, across):
+    fx, fy, fz = _components3(forward)
+    ax, ay, az = _components3(across)
+    forward_components, across_components, up_components = (
+        _orthonormal_components(fx, fy, fz, ax, ay, az)
+    )
     return (
-        np.array([fx, fy, fz], dtype=np.float64),
-        np.array([nx, ny, nz], dtype=np.float64),
-        np.array([ux, uy, uz], dtype=np.float64),
+        np.array(forward_components, dtype=np.float64),
+        np.array(across_components, dtype=np.float64),
+        np.array(up_components, dtype=np.float64),
     )
 
 
@@ -324,21 +374,17 @@ def _distance2(x1: float, y1: float, x2: float, y2: float) -> float:
     return math.sqrt(dx * dx + dy * dy)
 
 
-def _hand_inputs_from_pixels(pixels: np.ndarray) -> tuple[float, float]:
-    wrist_x = float(pixels[HAND_WRIST, 0])
-    wrist_y = float(pixels[HAND_WRIST, 1])
-    palm_width = _distance2(
-        float(pixels[HAND_INDEX_MCP, 0]),
-        float(pixels[HAND_INDEX_MCP, 1]),
-        float(pixels[HAND_PINKY_MCP, 0]),
-        float(pixels[HAND_PINKY_MCP, 1]),
-    )
-    palm_length = _distance2(
-        float(pixels[HAND_MIDDLE_MCP, 0]),
-        float(pixels[HAND_MIDDLE_MCP, 1]),
-        wrist_x,
-        wrist_y,
-    )
+def _hand_inputs_from_points(rows) -> tuple[float, float]:
+    wrist_x, wrist_y = rows[HAND_WRIST]
+    index_x, index_y = rows[HAND_INDEX_MCP]
+    pinky_x, pinky_y = rows[HAND_PINKY_MCP]
+    dx = index_x - pinky_x
+    dy = index_y - pinky_y
+    palm_width = math.sqrt(dx * dx + dy * dy)
+    middle_x, middle_y = rows[HAND_MIDDLE_MCP]
+    dx = middle_x - wrist_x
+    dy = middle_y - wrist_y
+    palm_length = math.sqrt(dx * dx + dy * dy)
     if (
         not math.isfinite(palm_width)
         or not math.isfinite(palm_length)
@@ -347,12 +393,11 @@ def _hand_inputs_from_pixels(pixels: np.ndarray) -> tuple[float, float]:
     ):
         return 0.0, 0.0
 
-    pinch_distance = _distance2(
-        float(pixels[HAND_THUMB_TIP, 0]),
-        float(pixels[HAND_THUMB_TIP, 1]),
-        float(pixels[HAND_INDEX_TIP, 0]),
-        float(pixels[HAND_INDEX_TIP, 1]),
-    )
+    thumb_x, thumb_y = rows[HAND_THUMB_TIP]
+    index_tip_x, index_tip_y = rows[HAND_INDEX_TIP]
+    dx = thumb_x - index_tip_x
+    dy = thumb_y - index_tip_y
+    pinch_distance = math.sqrt(dx * dx + dy * dy)
     pinch = (
         clamp(1.0 - (pinch_distance / palm_width - 0.15) / 0.85, 0.0, 1.0)
         if math.isfinite(pinch_distance)
@@ -362,12 +407,10 @@ def _hand_inputs_from_pixels(pixels: np.ndarray) -> tuple[float, float]:
     openness = 0.0
     fingertips = 0
     for tip in HAND_FINGERTIPS:
-        distance = _distance2(
-            float(pixels[tip, 0]),
-            float(pixels[tip, 1]),
-            wrist_x,
-            wrist_y,
-        )
+        tip_x, tip_y = rows[tip]
+        dx = tip_x - wrist_x
+        dy = tip_y - wrist_y
+        distance = math.sqrt(dx * dx + dy * dy)
         if not math.isfinite(distance):
             continue
         fingertips += 1
@@ -379,6 +422,9 @@ def _hand_inputs_from_pixels(pixels: np.ndarray) -> tuple[float, float]:
     )
     return pinch, grip
 
+
+def _hand_inputs_from_pixels(pixels: np.ndarray) -> tuple[float, float]:
+    return _hand_inputs_from_points(pixels[:21, :2].tolist())
 
 def hand_inputs_from_landmarks(pixels: np.ndarray) -> tuple[float, float]:
     """Return ``(pinch, grip)`` in 0..1 from 21 hand pixels.
@@ -415,62 +461,81 @@ def hand_pose_from_landmarks(
         return None
     if pixels.shape[0] < 21:
         return None
+    rows = pixels.tolist()
     # The palm frame needs the wrist and all four knuckles.  Fingertips may be
     # missing (NaN) on occluded hands and are handled by the input helper.
-    palm_indices = (
-        HAND_WRIST,
-        HAND_INDEX_MCP,
-        HAND_MIDDLE_MCP,
-        HAND_RING_MCP,
-        HAND_PINKY_MCP,
+    palm_points = (
+        rows[HAND_WRIST],
+        rows[HAND_INDEX_MCP],
+        rows[HAND_MIDDLE_MCP],
+        rows[HAND_RING_MCP],
+        rows[HAND_PINKY_MCP],
     )
-    for index in palm_indices:
-        if not (
-            math.isfinite(float(pixels[index, 0]))
-            and math.isfinite(float(pixels[index, 1]))
-        ):
+    for point in palm_points:
+        if not (math.isfinite(point[0]) and math.isfinite(point[1])):
             return None
-    palm_width_px = _distance2(
-        float(pixels[HAND_INDEX_MCP, 0]),
-        float(pixels[HAND_INDEX_MCP, 1]),
-        float(pixels[HAND_PINKY_MCP, 0]),
-        float(pixels[HAND_PINKY_MCP, 1]),
-    )
+    wrist_x, wrist_y = rows[HAND_WRIST]
+    index_x, index_y = rows[HAND_INDEX_MCP]
+    pinky_x, pinky_y = rows[HAND_PINKY_MCP]
+    dx = index_x - pinky_x
+    dy = index_y - pinky_y
+    palm_width_px = math.sqrt(dx * dx + dy * dy)
     if not math.isfinite(palm_width_px) or palm_width_px < 2.0:
         return None
     focal = max(1.0, 0.5 * (model.fx + model.fy))
     depth = focal * max(0.01, float(palm_width_m)) / palm_width_px
     depth = clamp(depth, min_depth_m, max_depth_m)
 
-    def optical(index: int) -> np.ndarray:
-        return model.unproject(float(pixels[index, 0]), float(pixels[index, 1]), depth)
+    default_unproject = _default_unproject(model)
 
-    wrist = optical(HAND_WRIST)
-    index_mcp = optical(HAND_INDEX_MCP)
-    pinky_mcp = optical(HAND_PINKY_MCP)
-    middle_mcp = optical(HAND_MIDDLE_MCP)
-    ring_mcp = optical(HAND_RING_MCP)
-    centre = (wrist + index_mcp + middle_mcp + ring_mcp + pinky_mcp) / 5.0
-    forward_optical, across_optical, _ = _orthonormal(
-        index_mcp - wrist, index_mcp - pinky_mcp
+    def optical(x: float, y: float) -> tuple[float, float, float]:
+        if default_unproject:
+            return _unproject_components_cached(model, x, y, depth)
+        return _point_components(model.unproject(x, y, depth))
+
+    wrist = optical(wrist_x, wrist_y)
+    index_mcp = optical(index_x, index_y)
+    pinky_mcp = optical(pinky_x, pinky_y)
+    middle_mcp = optical(*rows[HAND_MIDDLE_MCP])
+    ring_mcp = optical(*rows[HAND_RING_MCP])
+    cx = (
+        ((((wrist[0] + index_mcp[0]) + middle_mcp[0]) + ring_mcp[0])
+        + pinky_mcp[0]) / 5.0
+    )
+    cy = (
+        ((((wrist[1] + index_mcp[1]) + middle_mcp[1]) + ring_mcp[1])
+        + pinky_mcp[1]) / 5.0
+    )
+    cz = (
+        ((((wrist[2] + index_mcp[2]) + middle_mcp[2]) + ring_mcp[2])
+        + pinky_mcp[2]) / 5.0
+    )
+    forward_components, across_components, _ = _orthonormal_components(
+        index_mcp[0] - wrist[0],
+        index_mcp[1] - wrist[1],
+        index_mcp[2] - wrist[2],
+        index_mcp[0] - pinky_mcp[0],
+        index_mcp[1] - pinky_mcp[1],
+        index_mcp[2] - pinky_mcp[2],
     )
     # Device frame: -Z along the fingers, +X to the anatomical right of the
     # hand. For a right hand the index is on the pinky side of +X and for a
     # left hand it is the other way around.
     sign = 1.0 if side == "left" else -1.0
-    x_axis = across_optical * sign
-    z_axis = -forward_optical
-    fx, fy, fz = _components3(z_axis)
-    xx, xy, xz = _components3(x_axis)
+    fx, fy, fz = forward_components
+    ax, ay, az = across_components
+    zx, zy, zz = -fx, -fy, -fz
+    xx, xy, xz = ax * sign, ay * sign, az * sign
     yx, yy, yz = _normalize_components(
-        *_cross_components(fx, fy, fz, xx, xy, xz)
+        *_cross_components(zx, zy, zz, xx, xy, xz)
     )
-    y_axis = np.array([yx, yy, yz], dtype=np.float64)
     xx, xy, xz = _normalize_components(
-        *_cross_components(yx, yy, yz, fx, fy, fz)
+        *_cross_components(yx, yy, yz, zx, zy, zz)
     )
-    x_axis = np.array([xx, xy, xz], dtype=np.float64)
-    optical_rotation = _basis_rotation(x_axis, y_axis, z_axis)
+    optical_rotation = _quaternion_from_matrix_components(
+        xx, yx, zx, xy, yy, zy, xz, yz, zz
+    )
+    centre = np.array((cx, cy, cz), dtype=np.float64)
 
     position, rotation = camera_optical_to_play(
         camera_position, camera_rotation, centre, optical_rotation
@@ -486,7 +551,7 @@ def hand_pose_from_landmarks(
     ):
         if not math.isfinite(value):
             return None
-    pinch, grip = _hand_inputs_from_pixels(pixels)
+    pinch, grip = _hand_inputs_from_points(rows)
     return HandObservation(
         side=side,
         position=position,
@@ -542,36 +607,89 @@ def _body_depth(
         return None
     estimates: list[float] = []
     weights: list[float] = []
-    pairs = (
-        (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER, shoulder_width_m),
-        (POSE_LEFT_HIP, POSE_RIGHT_HIP, hip_width_m),
-    )
     two_columns = pixels.ndim == 2 and pixels.shape[1] == 2
-    for left, right, real_width in pairs:
-        if two_columns:
-            dx = float(pixels[left, 0]) - float(pixels[right, 0])
-            dy = float(pixels[left, 1]) - float(pixels[right, 1])
+    if two_columns:
+        shoulder_left = (
+            float(pixels[POSE_LEFT_SHOULDER, 0]),
+            float(pixels[POSE_LEFT_SHOULDER, 1]),
+        )
+        shoulder_right = (
+            float(pixels[POSE_RIGHT_SHOULDER, 0]),
+            float(pixels[POSE_RIGHT_SHOULDER, 1]),
+        )
+        hip_left = (
+            float(pixels[POSE_LEFT_HIP, 0]),
+            float(pixels[POSE_LEFT_HIP, 1]),
+        )
+        hip_right = (
+            float(pixels[POSE_RIGHT_HIP, 0]),
+            float(pixels[POSE_RIGHT_HIP, 1]),
+        )
+
+    if visibility is None:
+        shoulder_left_vis = 1.0
+        shoulder_right_vis = 1.0
+        hip_left_vis = 1.0
+        hip_right_vis = 1.0
+    else:
+        shoulder_left_vis = _visibility_score(
+            visibility, POSE_LEFT_SHOULDER
+        )
+        shoulder_right_vis = _visibility_score(
+            visibility, POSE_RIGHT_SHOULDER
+        )
+        hip_left_vis = _visibility_score(visibility, POSE_LEFT_HIP)
+        hip_right_vis = _visibility_score(visibility, POSE_RIGHT_HIP)
+
+    pair_visibilities = (
+        (shoulder_left_vis, shoulder_right_vis),
+        (hip_left_vis, hip_right_vis),
+    )
+    if two_columns:
+        width_pairs = (
+            (shoulder_left, shoulder_right, shoulder_width_m),
+            (hip_left, hip_right, hip_width_m),
+        )
+        for (left, right, real_width), pair_scores in zip(
+            width_pairs, pair_visibilities
+        ):
+            dx = left[0] - right[0]
+            dy = left[1] - right[1]
             if not (math.isfinite(dx) and math.isfinite(dy)):
                 continue
             pixel_width = math.sqrt(dx * dx + dy * dy)
-        else:
-            pair = pixels[left] - pixels[right]
+            if not math.isfinite(pixel_width) or pixel_width <= 4.0:
+                continue
+            pair_visibility = min(pair_scores)
+            if pair_visibility < min_visibility:
+                continue
+            estimate = focal * float(real_width) / pixel_width
+            if not math.isfinite(estimate) or estimate <= 0.0:
+                continue
+            estimates.append(estimate)
+            weights.append(max(0.05, pair_visibility))
+    else:
+        row_pairs = (
+            (POSE_LEFT_SHOULDER, POSE_RIGHT_SHOULDER, shoulder_width_m),
+            (POSE_LEFT_HIP, POSE_RIGHT_HIP, hip_width_m),
+        )
+        for (left_index, right_index, real_width), pair_scores in zip(
+            row_pairs, pair_visibilities
+        ):
+            pair = pixels[left_index] - pixels[right_index]
             if not np.all(np.isfinite(pair)):
                 continue
             pixel_width = float(np.linalg.norm(pair))
-        if not math.isfinite(pixel_width) or pixel_width <= 4.0:
-            continue
-        pair_visibility = min(
-            _visibility_score(visibility, left),
-            _visibility_score(visibility, right),
-        )
-        if pair_visibility < min_visibility:
-            continue
-        estimate = focal * float(real_width) / pixel_width
-        if not math.isfinite(estimate) or estimate <= 0.0:
-            continue
-        estimates.append(estimate)
-        weights.append(max(0.05, pair_visibility))
+            if not math.isfinite(pixel_width) or pixel_width <= 4.0:
+                continue
+            pair_visibility = min(pair_scores)
+            if pair_visibility < min_visibility:
+                continue
+            estimate = focal * float(real_width) / pixel_width
+            if not math.isfinite(estimate) or estimate <= 0.0:
+                continue
+            estimates.append(estimate)
+            weights.append(max(0.05, pair_visibility))
 
     # Torso height: shoulders to hips. This estimate is stable when the body
     # is rotated away from the camera, where width-based estimates collapse.
@@ -583,11 +701,8 @@ def _body_depth(
     )
     if two_columns:
         torso_finite = True
-        for index in torso_indices:
-            if not (
-                math.isfinite(float(pixels[index, 0]))
-                and math.isfinite(float(pixels[index, 1]))
-            ):
+        for point in (shoulder_left, shoulder_right, hip_left, hip_right):
+            if not (math.isfinite(point[0]) and math.isfinite(point[1])):
                 torso_finite = False
                 break
     else:
@@ -597,22 +712,10 @@ def _body_depth(
         visibility, torso_indices, min_visibility
     ):
         if two_columns:
-            shoulder_x = 0.5 * (
-                float(pixels[POSE_LEFT_SHOULDER, 0])
-                + float(pixels[POSE_RIGHT_SHOULDER, 0])
-            )
-            shoulder_y = 0.5 * (
-                float(pixels[POSE_LEFT_SHOULDER, 1])
-                + float(pixels[POSE_RIGHT_SHOULDER, 1])
-            )
-            hip_x = 0.5 * (
-                float(pixels[POSE_LEFT_HIP, 0])
-                + float(pixels[POSE_RIGHT_HIP, 0])
-            )
-            hip_y = 0.5 * (
-                float(pixels[POSE_LEFT_HIP, 1])
-                + float(pixels[POSE_RIGHT_HIP, 1])
-            )
+            shoulder_x = 0.5 * (shoulder_left[0] + shoulder_right[0])
+            shoulder_y = 0.5 * (shoulder_left[1] + shoulder_right[1])
+            hip_x = 0.5 * (hip_left[0] + hip_right[0])
+            hip_y = 0.5 * (hip_left[1] + hip_right[1])
             dx = shoulder_x - hip_x
             dy = shoulder_y - hip_y
             torso_height = math.sqrt(dx * dx + dy * dy)
@@ -624,8 +727,10 @@ def _body_depth(
             torso_height = float(np.linalg.norm(shoulder_mid - hip_mid))
         if math.isfinite(torso_height) and torso_height > 4.0:
             torso_visibility = min(
-                _visibility_score(visibility, index)
-                for index in torso_indices
+                shoulder_left_vis,
+                shoulder_right_vis,
+                hip_left_vis,
+                hip_right_vis,
             )
             estimate = focal * 0.50 / torso_height
             if math.isfinite(estimate) and estimate > 0.0:
@@ -634,15 +739,37 @@ def _body_depth(
 
     if not estimates:
         return None
-    order = np.argsort(np.asarray(estimates, dtype=np.float64))
-    ordered_estimates = np.asarray(estimates, dtype=np.float64)[order]
-    ordered_weights = np.asarray(weights, dtype=np.float64)[order]
-    cumulative = np.cumsum(ordered_weights)
-    median_index = int(
-        np.searchsorted(cumulative, 0.5 * float(cumulative[-1]))
-    )
-    median_index = min(median_index, len(ordered_estimates) - 1)
-    return clamp(float(ordered_estimates[median_index]), 0.4, 8.0)
+    if len(estimates) == 1:
+        selected = estimates[0]
+    else:
+        order = sorted(range(len(estimates)), key=estimates.__getitem__)
+        ordered_weights = [weights[index] for index in order]
+        total = 0.0
+        for weight in ordered_weights:
+            total += weight
+        threshold = 0.5 * total
+        cumulative = 0.0
+        selected = estimates[order[-1]]
+        for position, index in enumerate(order):
+            cumulative += ordered_weights[position]
+            if cumulative >= threshold:
+                selected = estimates[index]
+                break
+    return clamp(selected, 0.4, 8.0)
+
+def _axis_angle_quaternion_components(
+    ax: float, ay: float, az: float, angle_rad: float
+) -> tuple[float, float, float, float]:
+    length = math.sqrt(ax * ax + ay * ay + az * az)
+    if (
+        not math.isfinite(length)
+        or length < 1e-12
+        or not math.isfinite(angle_rad)
+    ):
+        return (0.0, 0.0, 0.0, 1.0)
+    half = float(angle_rad) * 0.5
+    s = math.sin(half) / length
+    return (ax * s, ay * s, az * s, math.cos(half))
 
 
 def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
@@ -650,13 +777,83 @@ def _yaw_from_direction(direction, forward=(0.0, 0.0, -1.0)) -> np.ndarray:
     horizontal_length = math.sqrt(x * x + z * z)
     if horizontal_length < 1e-8:
         return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-    nx, _, nz = _normalize_components(x, 0.0, z)
-    return yaw_only(
-        from_two_vectors(
-            forward, np.array([nx, 0.0, nz], dtype=np.float64)
-        )
-    )
+    if not math.isfinite(horizontal_length):
+        nx, nz = 0.0, 1.0
+    else:
+        nx = x / horizontal_length
+        nz = z / horizontal_length
 
+    if (
+        isinstance(forward, np.ndarray)
+        and forward.ndim == 1
+        and forward.shape[0] == 3
+        and forward.dtype.kind in "fiu"
+    ):
+        fx = float(forward[0])
+        fy = float(forward[1])
+        fz = float(forward[2])
+    elif isinstance(forward, (tuple, list)) and len(forward) == 3:
+        fx = float(forward[0])
+        fy = float(forward[1])
+        fz = float(forward[2])
+    else:
+        raw = np.asarray(forward, dtype=np.float64).reshape(3)
+        fx = float(raw[0])
+        fy = float(raw[1])
+        fz = float(raw[2])
+    forward_length = math.sqrt(fx * fx + fy * fy + fz * fz)
+    if not math.isfinite(forward_length) or forward_length <= 1e-12:
+        fx, fy, fz = 0.0, 0.0, 1.0
+    else:
+        fx = fx / forward_length
+        fy = fy / forward_length
+        fz = fz / forward_length
+
+    bx = nx
+    by = 0.0
+    bz = nz
+    across_length = math.sqrt(bx * bx + by * by + bz * bz)
+    if not math.isfinite(across_length) or across_length <= 1e-12:
+        bx, by, bz = 0.0, 0.0, 1.0
+    else:
+        bx = bx / across_length
+        by = by / across_length
+        bz = bz / across_length
+
+    dot = fx * bx + fy * by + fz * bz
+    if dot < -1.0:
+        dot = -1.0
+    elif dot > 1.0:
+        dot = 1.0
+    if dot > 0.999999:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    elif dot < -0.999999:
+        cx, cy, cz = _cross_components(fx, fy, fz, 1.0, 0.0, 0.0)
+        if math.sqrt(cx * cx + cy * cy + cz * cz) < 1e-6:
+            cx, cy, cz = _cross_components(fx, fy, fz, 0.0, 1.0, 0.0)
+        qx, qy, qz, qw = _axis_angle_quaternion_components(
+            cx, cy, cz, math.pi
+        )
+    else:
+        cx, cy, cz = _cross_components(fx, fy, fz, bx, by, bz)
+        qx, qy, qz, qw = _axis_angle_quaternion_components(
+            cx, cy, cz, math.acos(dot)
+        )
+
+    q_length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isfinite(q_length) or q_length < 1e-12:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    else:
+        inv = 1.0 / q_length
+        qx *= inv
+        qy *= inv
+        qz *= inv
+        qw *= inv
+    yaw = math.atan2(
+        2.0 * (qw * qy + qx * qz), 1.0 - 2.0 * (qy * qy + qx * qx)
+    )
+    rx, ry, rz, rw = _axis_angle_quaternion_components(0.0, 1.0, 0.0, yaw)
+    return np.array((rx, ry, rz, rw), dtype=np.float64)
 
 def sanitize_body_scale(value) -> float:
     """Return a finite body scale, using the neutral value for bad input."""
@@ -737,50 +934,83 @@ def body_pose_from_landmarks(
         return None
 
     transform = _camera_play_transform(camera_position, camera_rotation)
-    play_cache: dict[int, np.ndarray] = {}
+    points = pixels[:33].tolist()
+    default_unproject = _default_unproject(model)
+    play_cache: list[Optional[tuple[float, float, float]]] = [None] * 33
 
-    def play(index: int) -> np.ndarray:
-        cached = play_cache.get(index)
+    def play(index: int) -> tuple[float, float, float]:
+        cached = play_cache[index]
         if cached is None:
-            optical = model.unproject(
-                float(pixels[index, 0]), float(pixels[index, 1]), depth
+            u, v = points[index]
+            if default_unproject:
+                optical_x, optical_y, optical_z = _unproject_components_cached(
+                    model, u, v, depth
+                )
+            else:
+                optical_x, optical_y, optical_z = _point_components(
+                    model.unproject(u, v, depth)
+                )
+            cached = _optical_components_to_play(
+                transform, optical_x, optical_y, optical_z
             )
-            cached = _optical_point_to_play_transformed(transform, optical)
             play_cache[index] = cached
         return cached
 
+    if (
+        type(visibility) is np.ndarray
+        and visibility.dtype == _FLOAT64_DTYPE
+        and visibility.ndim == 1
+        and visibility.shape[0] >= 33
+    ):
+        visibility_values = visibility.tolist()
+    else:
+        visibility_values = None
     visible_cache: dict[tuple[int, ...], bool] = {}
 
     def visible(indices: tuple[int, ...]) -> bool:
         cached = visible_cache.get(indices)
         if cached is not None:
             return cached
-        result = _visibility_ok(visibility, indices, min_visibility)
+        if visibility is None:
+            result = True
+        elif visibility_values is not None:
+            result = True
+            for index in indices:
+                value = visibility_values[index]
+                if not (math.isfinite(value) and value >= min_visibility):
+                    result = False
+                    break
+        else:
+            result = _visibility_ok(visibility, indices, min_visibility)
         if result:
             for index in indices:
-                if not (
-                    math.isfinite(float(pixels[index, 0]))
-                    and math.isfinite(float(pixels[index, 1]))
-                ):
+                px, py = points[index]
+                if not (math.isfinite(px) and math.isfinite(py)):
                     result = False
                     break
         visible_cache[indices] = result
         return result
 
-    def finite_point(point: np.ndarray) -> bool:
+    def finite_point(point: tuple[float, float, float]) -> bool:
         return (
-            math.isfinite(float(point[0]))
-            and math.isfinite(float(point[1]))
-            and math.isfinite(float(point[2]))
+            math.isfinite(point[0])
+            and math.isfinite(point[1])
+            and math.isfinite(point[2])
         )
 
-    def safe_midpoint(left: int, right: int) -> Optional[np.ndarray]:
+    def safe_midpoint(
+        left: int, right: int
+    ) -> Optional[tuple[float, float, float]]:
         left_point = play(left)
         right_point = play(right)
         left_ok = finite_point(left_point)
         right_ok = finite_point(right_point)
         if left_ok and right_ok:
-            return 0.5 * (left_point + right_point)
+            return (
+                0.5 * (left_point[0] + right_point[0]),
+                0.5 * (left_point[1] + right_point[1]),
+                0.5 * (left_point[2] + right_point[2]),
+            )
         if left_ok:
             return left_point
         if right_ok:
@@ -798,12 +1028,23 @@ def body_pose_from_landmarks(
     elif hips_mid is not None:
         anchor = hips_mid
     else:
-        anchor = np.zeros(3, dtype=np.float64)
+        anchor = (0.0, 0.0, 0.0)
     scale = sanitize_body_scale(body_scale)
     offset = sanitize_position_offset(position_offset)
+    offset_x = float(offset[0])
+    offset_y = float(offset[1])
+    offset_z = float(offset[2])
+    anchor_x, anchor_y, anchor_z = anchor
 
-    def scaled(point: np.ndarray) -> np.ndarray:
-        return anchor + (point - anchor) * scale + offset
+    def scaled(point: tuple[float, float, float]) -> np.ndarray:
+        return np.array(
+            (
+                anchor_x + (point[0] - anchor_x) * scale + offset_x,
+                anchor_y + (point[1] - anchor_y) * scale + offset_y,
+                anchor_z + (point[2] - anchor_z) * scale + offset_z,
+            ),
+            dtype=np.float64,
+        )
 
     candidate_specs = (
         ("hips", None, (POSE_LEFT_HIP, POSE_RIGHT_HIP)),
@@ -845,16 +1086,31 @@ def body_pose_from_landmarks(
         and finite_point(left_hip)
         and finite_point(right_hip)
     ):
-        body_yaw = _yaw_from_direction(right_hip - left_hip)
-        if np.linalg.norm(_horizontal(right_hip - left_hip)) < 0.05:
+        hip_dx = right_hip[0] - left_hip[0]
+        hip_dy = right_hip[1] - left_hip[1]
+        hip_dz = right_hip[2] - left_hip[2]
+        body_yaw = _yaw_from_direction((hip_dx, hip_dy, hip_dz))
+        if math.sqrt(hip_dx * hip_dx + hip_dz * hip_dz) < 0.05:
             if finite_point(left_shoulder) and finite_point(right_shoulder):
-                body_yaw = _yaw_from_direction(right_shoulder - left_shoulder)
+                body_yaw = _yaw_from_direction(
+                    (
+                        right_shoulder[0] - left_shoulder[0],
+                        right_shoulder[1] - left_shoulder[1],
+                        right_shoulder[2] - left_shoulder[2],
+                    )
+                )
     elif (
         shoulders_visible
         and finite_point(left_shoulder)
         and finite_point(right_shoulder)
     ):
-        body_yaw = _yaw_from_direction(right_shoulder - left_shoulder)
+        body_yaw = _yaw_from_direction(
+            (
+                right_shoulder[0] - left_shoulder[0],
+                right_shoulder[1] - left_shoulder[1],
+                right_shoulder[2] - left_shoulder[2],
+            )
+        )
 
     rotations: dict[str, np.ndarray] = {}
     for role in joints:
@@ -865,7 +1121,13 @@ def body_pose_from_landmarks(
                 heel_point = play(heel)
                 toe_point = play(toe)
                 if finite_point(heel_point) and finite_point(toe_point):
-                    rotations[role] = _yaw_from_direction(toe_point - heel_point)
+                    rotations[role] = _yaw_from_direction(
+                        (
+                            toe_point[0] - heel_point[0],
+                            toe_point[1] - heel_point[1],
+                            toe_point[2] - heel_point[2],
+                        )
+                    )
                 else:
                     rotations[role] = body_yaw
             else:
@@ -880,7 +1142,6 @@ def body_pose_from_landmarks(
         depth=float(depth),
         confidence=1.0,
     )
-
 
 def _horizontal(vector: np.ndarray) -> np.ndarray:
     result = np.asarray(vector, dtype=np.float64).reshape(3).copy()

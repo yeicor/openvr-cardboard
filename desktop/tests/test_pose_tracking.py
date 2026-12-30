@@ -819,6 +819,118 @@ def test_body_pose_unprojects_each_needed_landmark_once(camera, monkeypatch):
     assert len(calls) == 15
 
 
+def test_cached_unproject_matches_camera_model_unproject():
+    from openvrcardboard.pose_geometry import _unproject_components_cached
+
+    models = (
+        CameraModel.estimate(1280, 720),
+        CameraModel(
+            1280,
+            720,
+            900.0,
+            910.0,
+            640.0,
+            360.0,
+            [0.12, -0.03, 0.001, 0.002, 0.01, 0.02, 0.0, 0.0],
+        ),
+    )
+    cases = (
+        (0.0, 0.0, 1.5),
+        (1279.0, 719.0, 0.2),
+        (640.0, 360.0, 1e-6),
+        (float("nan"), 10.0, 2.0),
+        (10.0, 20.0, float("nan")),
+    )
+    for model in models:
+        for u, v, depth in cases:
+            expected = model.unproject(u, v, depth)
+            actual = np.asarray(
+                _unproject_components_cached(model, u, v, depth),
+                dtype=np.float64,
+            )
+            assert actual.tobytes() == expected.tobytes()
+
+
+def test_cached_unproject_matches_fallback_for_hand_and_body(
+    camera, monkeypatch
+):
+    model, position, rotation = camera
+    distorted = CameraModel(
+        1280,
+        720,
+        900.0,
+        910.0,
+        640.0,
+        360.0,
+        [0.12, -0.03, 0.001, 0.002, 0.01, 0.02, 0.0, 0.0],
+    )
+    hand_fast = hand_pose_from_landmarks(
+        make_hand(), distorted, position, rotation
+    )
+    body_fast = body_pose_from_landmarks(
+        make_body(), distorted, position, rotation
+    )
+    assert hand_fast is not None and body_fast is not None
+
+    original = CameraModel.unproject
+    calls = []
+
+    def counted(self, u, v, depth):
+        calls.append((u, v, depth))
+        return original(self, u, v, depth)
+
+    monkeypatch.setattr(CameraModel, "unproject", counted)
+    hand_fallback = hand_pose_from_landmarks(
+        make_hand(), distorted, position, rotation
+    )
+    body_fallback = body_pose_from_landmarks(
+        make_body(), distorted, position, rotation
+    )
+    assert hand_fallback is not None and body_fallback is not None
+    assert len(calls) == 20
+    assert hand_fast.position.tobytes() == hand_fallback.position.tobytes()
+    assert hand_fast.rotation.tobytes() == hand_fallback.rotation.tobytes()
+    assert hand_fast.landmarks.tobytes() == hand_fallback.landmarks.tobytes()
+    assert (hand_fast.pinch, hand_fast.grip, hand_fast.depth) == (
+        hand_fallback.pinch,
+        hand_fallback.grip,
+        hand_fallback.depth,
+    )
+    assert body_fast.depth == body_fallback.depth
+    assert body_fast.landmarks.tobytes() == body_fallback.landmarks.tobytes()
+    assert list(body_fast.joints) == list(body_fallback.joints)
+    for role, value in body_fast.joints.items():
+        assert value.tobytes() == body_fallback.joints[role].tobytes()
+    assert list(body_fast.rotations) == list(body_fallback.rotations)
+    for role, value in body_fast.rotations.items():
+        assert value.tobytes() == body_fallback.rotations[role].tobytes()
+
+
+def test_yaw_from_direction_matches_rotation_reference():
+    from openvrcardboard.mathutil import from_two_vectors, yaw_only
+
+    for direction in (
+        (1.0, 2.0, -3.0),
+        (0.4, 100.0, 0.9),
+        (-1.0, 0.0, 0.0),
+        (0.0, 0.0, -2.0),
+        (0.0, 0.0, 2.0),
+    ):
+        x = float(direction[0])
+        z = float(direction[2])
+        length = math.sqrt(x * x + z * z)
+        nx, nz = x / length, z / length
+        expected = yaw_only(
+            from_two_vectors(
+                (0.0, 0.0, -1.0),
+                np.array([nx, 0.0, nz], dtype=np.float64),
+            )
+        )
+        assert (
+            _yaw_from_direction(direction).tobytes() == expected.tobytes()
+        )
+
+
 def test_hand_pose_converts_camera_frame_once(camera, monkeypatch):
     import openvrcardboard.calibration as calibration
     import openvrcardboard.pose_geometry as pose_geometry
