@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import signal
@@ -11,20 +10,36 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from . import __version__
-from .config import (
-    AppConfig,
-    config_dir_for,
-    load_config,
-    save_config,
-    validate_config,
-)
-from .fsutil import atomic_write_text
-from .runtime import Runtime
+
+if TYPE_CHECKING:
+    from .config import AppConfig
+    from .runtime import Runtime
 
 LOGGER = logging.getLogger(__name__)
+
+_LAZY_CONFIG_NAMES = {
+    "AppConfig",
+    "config_dir_for",
+    "load_config",
+    "save_config",
+    "validate_config",
+}
+
+
+def __getattr__(name: str):
+    """Keep historical module attributes available without eager imports."""
+    if name == "Runtime":
+        from .runtime import Runtime
+
+        return Runtime
+    if name in _LAZY_CONFIG_NAMES:
+        from . import config as config_module
+
+        return getattr(config_module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -138,6 +153,8 @@ def configure_logging(level: str) -> None:
 
 
 def apply_overrides(config: AppConfig, args: argparse.Namespace) -> list[str]:
+    from .config import validate_config
+
     if args.video:
         config.phone.video_enabled = True
     if args.no_video:
@@ -240,6 +257,8 @@ def run_self_test() -> int:
     check("video", video_codec)
     check("cuda", cuda_pipeline)
     check("qt", qt_version)
+    import json
+
     print(json.dumps({"version": __version__, "checks": checks, "failures": failures}, indent=2))
     return 0 if not failures else 1
 
@@ -321,6 +340,10 @@ class StatusJsonWriter:
 
     def _write(self) -> None:
         try:
+            import json
+
+            from .fsutil import atomic_write_text
+
             payload = self.runtime.diagnostics()
             atomic_write_text(
                 self.path, json.dumps(payload, separators=(",", ":")) + "\n"
@@ -403,6 +426,8 @@ def run_list_xr_apps(as_json: bool = False) -> int:
 
     apps = xr_apps.discover_xr_applications()
     if as_json:
+        import json
+
         print(
             json.dumps(
                 {"applications": [item.to_dict() for item in apps]}, indent=2
@@ -465,6 +490,7 @@ def run_xr_launch(
 ) -> int:
     from . import openxr as openxr_module
     from . import xr_apps
+    from .config import config_dir_for
 
     command = _resolve_cli_xr_command(tokens)
     if not config.openxr.enabled:
@@ -497,6 +523,8 @@ def run_xr_launch(
         except xr_apps.XRLaunchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+    from .runtime import Runtime
+
     runtime = Runtime(config, config_path)
     for warning in runtime.warnings:
         LOGGER.info("%s", warning)
@@ -558,6 +586,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
+    from .config import load_config, save_config
+
     config_path = Path(args.config).expanduser() if args.config else None
     config, warnings = load_config(config_path)
     warnings.extend(apply_overrides(config, args))
@@ -574,6 +604,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.print_config:
             print_config(config, config_path or None)
         return 0
+
+    from .runtime import Runtime
 
     runtime = Runtime(config, config_path)
     for warning in runtime.warnings:

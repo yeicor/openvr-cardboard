@@ -1,7 +1,7 @@
 #pragma once
 
 // Wire protocol shared with desktop/openvrcardboard/protocol.py and the Android app.
-// See docs/PROTOCOL.md. All fields are little-endian.
+// Keep the struct layouts in sync with those modules. All fields are little-endian.
 
 #include <array>
 #include <cmath>

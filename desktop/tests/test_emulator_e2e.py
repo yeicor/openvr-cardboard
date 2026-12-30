@@ -13,7 +13,7 @@ MediaCodec decode path is covered without a GPU; the OpenXR capture itself
 stays at 2400x1080. Override the geometry/codec with ``OVRC_E2E_PHONE_*``
 environment variables.
 
-See ``docs/TESTING.md`` and ``scripts/run-e2e.sh emulator``.
+Run it with ``scripts/run-e2e.sh emulator``.
 """
 
 from __future__ import annotations

@@ -1,7 +1,8 @@
 """Wire protocol shared by the desktop app, the OpenVR driver and the phone.
 
-See docs/PROTOCOL.md for the byte-level specification. This module deliberately
-uses only the standard library so it can be tested without OpenCV or Qt.
+The struct layouts below are the byte-level specification. This module
+deliberately uses only the standard library so it can be tested without OpenCV
+or Qt.
 """
 
 from __future__ import annotations

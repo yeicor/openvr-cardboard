@@ -200,7 +200,7 @@ class CameraConfig:
     max_reprojection_error: float = 4.0
     mirror_preview: bool = False
     # Camera calibration board. The defaults match the 9x6-inner-corner
-    # chessboard described by the calibration wizard and docs/SETUP.md.
+    # chessboard used by the calibration wizard.
     calibration_board_cols: int = 9
     calibration_board_rows: int = 6
     calibration_square_mm: float = 25.0

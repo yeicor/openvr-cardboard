@@ -28,6 +28,23 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Quick desktop CLI commands no longer import the runtime, UI or configuration
+  modules eagerly. Historical `openvrcardboard.app` attributes remain available
+  through lazy module lookup, and new subprocess tests assert that `--version`,
+  `--help`, `--print-config`, `--save-config` and `--list-xr-apps --json` leave
+  `openvrcardboard.runtime` unimported. Six alternating paired runs of the new
+  `scripts/benchmark_startup.py` (isolated `HOME`/XDG paths, one fresh process
+  per command) lowered median cold startup from 315.50 ms to 64.05 ms for
+  `--version` (-79.7%), 316.19 ms to 64.09 ms for `--help` (-79.7%),
+  315.17 ms to 89.11 ms for `--print-config` (-71.7%), 316.43 ms to 114.16 ms
+  for `--save-config` (-63.9%) and 316.57 ms to 114.21 ms for
+  `--list-xr-apps --json` (-63.9%).
+- The documentation is now a concise public `README.md` with quickstart,
+  features and screenshots, without the old `docs/` pages or `SECURITY.md`.
+  Deterministic offscreen fixture screenshots under `screenshots/` are rendered
+  by `scripts/generate_screenshots.py`, covered by `desktop/tests/test_screenshots.py`,
+  and refreshed and committed by CI on `main` pushes after the quality job
+  passes.
 - Camera calibration is now more accurate, more informative and more
   responsive. Multi-view solves iteratively exclude a grossly inconsistent view
   (reprojection error above `max(2 px, 4 × median)`) while retaining at least

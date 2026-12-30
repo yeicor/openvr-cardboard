@@ -1,10 +1,9 @@
 """Performance headroom checks for 720p120/720p240 and 1080p60 tracking.
 
-The exact multi-second proof and measured numbers live in
-``scripts/benchmark_high_fps.py`` and ``docs/BENCHMARKS.md``.  These tests are
-fast regression guards: they catch a return of per-frame Python overhead or a
-blocking preview path without imposing a strict machine-specific timing gate on
-every CI runner.
+The multi-second benchmark harness is ``scripts/benchmark_high_fps.py``. These
+tests are fast regression guards: they catch a return of per-frame Python
+overhead or a blocking preview path without imposing a strict machine-specific
+timing gate on every CI runner.
 """
 
 from __future__ import annotations

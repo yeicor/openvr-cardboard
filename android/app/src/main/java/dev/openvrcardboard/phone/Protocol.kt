@@ -6,7 +6,8 @@ import java.nio.ByteOrder
 /**
  * Wire formats shared with `desktop/openvrcardboard/protocol.py`.
  *
- * All fields are little-endian. See docs/PROTOCOL.md for the byte layout.
+ * All fields are little-endian. Keep the byte layout in sync with
+ * `desktop/openvrcardboard/protocol.py` and `driver/src/protocol.h`.
  */
 object Protocol {
     const val MAGIC_0 = 'O'.code.toByte()

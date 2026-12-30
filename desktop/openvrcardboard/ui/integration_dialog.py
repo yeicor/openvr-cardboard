@@ -800,7 +800,8 @@ class IntegrationDialog(QDialog):
                     "the complete portable package (openvrcardboard-install) "
                     "that includes both components."
                 )
-                + " See docs/SETUP.md for instructions.",
+                + " Install the complete release package that includes the "
+                "missing component, then reopen the integration manager.",
             )
             return
         force = self.force_checkbox.isChecked() if not openxr_only else False

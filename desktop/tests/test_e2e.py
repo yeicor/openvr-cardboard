@@ -7,7 +7,7 @@ SteamVR, camera, phone or gamepad, so they can run headless in CI/Docker:
     scripts/run-e2e.sh desktop
 
 Hardware-dependent checks (a real SteamVR session, webcam and phone) remain a
-manual step; see docs/SETUP.md.
+manual step.
 """
 
 from __future__ import annotations

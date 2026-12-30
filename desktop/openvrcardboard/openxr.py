@@ -12,7 +12,7 @@ by the recorded end-to-end test. Two independent local links are involved:
   values and haptic feedback of the real OpenXR application.
 
 The wire layouts are deliberately self-contained; see ``shim/`` for the C side
-and ``docs/PROTOCOL.md`` for the documented packet layout.
+and :mod:`openvrcardboard.protocol` for the shared packet layout.
 """
 
 from __future__ import annotations

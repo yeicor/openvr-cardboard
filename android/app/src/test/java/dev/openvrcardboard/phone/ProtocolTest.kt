@@ -9,9 +9,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Checks the Kotlin wire encoder against the layouts in docs/PROTOCOL.md and
- * `desktop/openvrcardboard/protocol.py`. These are plain JVM tests: no Android
- * device or emulator is required.
+ * Checks the Kotlin wire encoder against the layouts in
+ * `desktop/openvrcardboard/protocol.py` and `driver/src/protocol.h`. These are
+ * plain JVM tests: no Android device or emulator is required.
  */
 class ProtocolTest {
     private fun wrap(data: ByteArray): ByteBuffer =
