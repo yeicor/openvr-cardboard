@@ -420,7 +420,8 @@ class SettingsDialog(QDialog):
             self.nav_list.setRowHidden(
                 row, not visible and key not in BASIC_SECTION_KEYS
             )
-        if not visible and self.current_section not in BASIC_SECTION_KEYS:
+        current = self.current_section
+        if not visible and current and current not in BASIC_SECTION_KEYS:
             for row, key in enumerate(self.section_keys):
                 if key in BASIC_SECTION_KEYS:
                     self.nav_list.setCurrentRow(row)

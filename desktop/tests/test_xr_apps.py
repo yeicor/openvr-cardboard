@@ -206,6 +206,26 @@ def test_discover_prefilter_matches_parser_edge_cases(tmp_path):
     assert "localized.desktop" not in {item.id for item in apps}
 
 
+def test_discover_keeps_sorted_path_precedence_for_same_root_ids(tmp_path):
+    data = tmp_path / "data"
+    applications = data / "applications"
+    nested = applications / "vendor"
+    nested.mkdir(parents=True)
+    (applications / "vendor-shadow.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Top-level XR\n"
+        "Exec=top-xr\nX-XR-Plugin=true\n",
+        encoding="utf-8",
+    )
+    (nested / "shadow.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Nested XR\n"
+        "Exec=nested-xr\nX-XR-Plugin=true\n",
+        encoding="utf-8",
+    )
+
+    apps = xr_apps.discover_xr_applications([data])
+    assert [item.name for item in apps] == ["Nested XR"]
+
+
 def test_find_and_resolve_launch_targets(tmp_path):
     app = xr_apps.XRApplication(
         id="com.example.xr.desktop",

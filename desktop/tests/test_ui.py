@@ -973,6 +973,21 @@ def test_settings_opens_lazily_and_keeps_edits_and_baseline(app):
         dialog.close()
 
 
+def test_settings_direct_entry_point_only_builds_requested_page(app):
+    for entry, expected in (
+        ("tracking", "tracking"),
+        ("Phone", "phone"),
+        ("interface", "interface"),
+        ("no such section", "camera"),
+    ):
+        dialog = _dialog(app, initial_section=entry)
+        try:
+            assert dialog.current_section == expected
+            assert dialog._built_pages == {expected}
+        finally:
+            dialog.close()
+
+
 def test_settings_lazy_pages_follow_advanced_visibility_and_reset(app):
     config = AppConfig()
     config.tracking.markers_enabled = False

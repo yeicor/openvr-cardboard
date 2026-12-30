@@ -244,21 +244,37 @@ def discover_xr_applications(
         applications = root / "applications"
         if not applications.is_dir():
             continue
+        entries: list[tuple[tuple[str, ...], str, str, str]] = []
         try:
-            files = sorted(applications.rglob("*.desktop"))
+            for directory, _dirnames, filenames in os.walk(applications):
+                relative_dir = os.path.relpath(directory, applications)
+                for filename in filenames:
+                    if not filename.endswith(".desktop"):
+                        continue
+                    relative = (
+                        filename
+                        if relative_dir == "."
+                        else os.path.join(relative_dir, filename)
+                    )
+                    # Preserve Path.rglob ordering (including case-folded
+                    # comparison on Windows) without constructing Path objects
+                    # for every unrelated desktop entry.
+                    key = tuple(
+                        os.path.normcase(part) for part in relative.split(os.sep)
+                    )
+                    entries.append((key, directory, filename, relative))
         except OSError:
             continue
-        for path in files:
-            try:
-                relative = path.relative_to(applications)
-            except ValueError:
-                continue
-            desktop_id = relative.as_posix().replace("/", "-")
+        entries.sort(key=lambda item: item[0])
+        for _key, directory, filename, relative in entries:
+            desktop_id = relative.replace(os.sep, "/").replace("/", "-")
             if desktop_id in seen:
                 continue
             seen.add(desktop_id)
+            path_text = os.path.join(directory, filename)
             try:
-                raw = path.read_bytes()
+                with open(path_text, "rb") as handle:
+                    raw = handle.read()
             except OSError:
                 continue
             prefilter = raw
@@ -270,7 +286,7 @@ def discover_xr_applications(
             if not _XR_CANDIDATE_RE.search(lowered):
                 continue
             app = _entry_to_application(
-                path,
+                Path(path_text),
                 desktop_id,
                 _parse_desktop_text(raw.decode("utf-8", errors="replace")),
             )

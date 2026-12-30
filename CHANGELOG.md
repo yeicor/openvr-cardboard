@@ -28,6 +28,27 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- The Settings dialog now honors a direct `initial_section` entry point
+  without first selecting and constructing the Camera page while applying the
+  initial advanced-visibility state; unknown sections still fall back to
+  Camera. Six alternating paired runs of `scripts/benchmark_settings_ui.py`
+  (`--repeats 7`, pinned to one core per run, medians across the six runs)
+  lowered Phone entry construction from 93.120 ms to 50.513 ms (**-45.8%**),
+  open from 162.887 ms to 97.714 ms (-40.0%) and widgets created at open from
+  446 to 235 (-47.3%), and Tracking entry construction from 116.128 ms to
+  71.126 ms (-38.8%), open from 201.799 ms to 133.666 ms (-33.8%) and widgets
+  from 567 to 356 (-37.2%). The default entry point and a full visit through
+  every section stayed within noise (110.435 vs 110.870 ms and 602.300 vs
+  603.041 ms). Regression tests cover direct entries building only the
+  requested page and unknown-section fallback.
+- Generic XR application discovery now traverses XDG application directories
+  with `os.walk` and string paths instead of constructing a `Path` object for
+  every unrelated desktop entry, while preserving sorted path precedence and
+  Windows case-folded ordering. Six alternating paired runs of
+  `scripts/benchmark_xr_discovery.py` (`--iterations 10 --repeats 5`, pinned to
+  one core per run, medians across the six runs) lowered scanning the
+  241-entry fixture from 14.823 ms to 7.761 ms (**-47.6%**, 1.91× faster).
+  Regression tests cover sorted same-root desktop-ID shadowing precedence.
 - The desktop main window now builds the Phone and Diagnostics pages on first
   use instead of eagerly constructing them at launch, applying pending busy,
   status and activity-log state when a page is materialized and preserving the
