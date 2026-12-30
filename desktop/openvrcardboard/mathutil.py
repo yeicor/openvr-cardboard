@@ -561,17 +561,69 @@ def apply_deadzone(value: float, deadzone: float) -> float:
 # (x right, y up, z backward, i.e. OpenVR/HMD convention).
 OPTICAL_TO_VIEW = from_axis_angle((1.0, 0.0, 0.0), math.pi)
 _OPTICAL_TO_VIEW_ROTATION = _rotation_components(OPTICAL_TO_VIEW)
+_OPTICAL_TO_VIEW_QUATERNION = _quaternion_components(OPTICAL_TO_VIEW)
+
+
+def _normalized_quaternion_components(q) -> tuple[float, float, float, float]:
+    """Return normalized quaternion components with :func:`normalize` semantics."""
+    if isinstance(q, np.ndarray):
+        if q.ndim == 1 and q.shape[0] == 4:
+            x = float(q[0])
+            y = float(q[1])
+            z = float(q[2])
+            w = float(q[3])
+        else:
+            raw = q.reshape(-1)
+            x = float(raw[0])
+            y = float(raw[1])
+            z = float(raw[2])
+            w = float(raw[3])
+    else:
+        raw = np.asarray(q, dtype=np.float64).reshape(-1)
+        x = float(raw[0])
+        y = float(raw[1])
+        z = float(raw[2])
+        w = float(raw[3])
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < _EPS:
+        return (0.0, 0.0, 0.0, 1.0)
+    inv = 1.0 / length
+    return (x * inv, y * inv, z * inv, w * inv)
+
+
+def _normalize_components(
+    x: float, y: float, z: float, w: float
+) -> tuple[float, float, float, float]:
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(length) or length < _EPS:
+        return (0.0, 0.0, 0.0, 1.0)
+    inv = 1.0 / length
+    return (x * inv, y * inv, z * inv, w * inv)
+
+
+def _vector3_components(value) -> tuple[float, float, float]:
+    if (
+        isinstance(value, np.ndarray)
+        and value.ndim == 1
+        and value.shape[0] == 3
+        and value.dtype.kind in "fiub"
+    ):
+        return (float(value[0]), float(value[1]), float(value[2]))
+    raw = np.asarray(value, dtype=np.float64).reshape(3)
+    return (float(raw[0]), float(raw[1]), float(raw[2]))
 
 
 def _camera_play_transform(camera_position, camera_rotation):
     """Precompute scalar camera-to-play rotation terms for many points."""
-    position = np.asarray(camera_position, dtype=np.float64).reshape(3)
-    camera_q = normalize(camera_rotation)
-    qx, qy, qz, qw = _rotation_components(camera_q)
+    px, py, pz = _vector3_components(camera_position)
+    # Match normalize(camera_rotation) followed by _rotation_components():
+    # the historical path normalized the rounded quaternion a second time.
+    camera_components = _normalized_quaternion_components(camera_rotation)
+    qx, qy, qz, qw = _normalize_components(*camera_components)
     return (
-        float(position[0]),
-        float(position[1]),
-        float(position[2]),
+        px,
+        py,
+        pz,
         qx,
         qy,
         qz,
@@ -607,24 +659,27 @@ def camera_optical_to_play(camera_position, camera_rotation, optical_position, o
     looking down -Z with +Y up. Pass the optical frame rotation (from solvePnP)
     and this function applies the one-time optical-to-view axis conversion.
     """
-    position = np.asarray(camera_position, dtype=np.float64).reshape(3)
-    camera_q = normalize(camera_rotation)
-    optical = np.asarray(optical_position, dtype=np.float64).reshape(3)
-    qx, qy, qz, qw = _rotation_components(camera_q)
-    vx, vy, vz = _rotate_normalized(*_OPTICAL_TO_VIEW_ROTATION, float(optical[0]), float(optical[1]), float(optical[2]))
+    px, py, pz = _vector3_components(camera_position)
+    cx, cy, cz, cw = _normalized_quaternion_components(camera_rotation)
+    qx, qy, qz, qw = _normalize_components(cx, cy, cz, cw)
+    vx, vy, vz = _vector3_components(optical_position)
+    vx, vy, vz = _rotate_normalized(*_OPTICAL_TO_VIEW_ROTATION, vx, vy, vz)
     vx, vy, vz = _rotate_normalized(qx, qy, qz, qw, vx, vy, vz)
     pose_position = np.array(
-        [float(position[0]) + vx, float(position[1]) + vy, float(position[2]) + vz],
+        [px + vx, py + vy, pz + vz],
         dtype=np.float64,
     )
     # multiply_many(camera_q, OPTICAL_TO_VIEW, optical_rotation)
-    qcx, qcy, qcz, qcw = _quaternion_components(camera_q)
-    ox, oy, oz, ow = _quaternion_components(OPTICAL_TO_VIEW)
+    ox, oy, oz, ow = _OPTICAL_TO_VIEW_QUATERNION
     rx, ry, rz, rw = _quaternion_components(optical_rotation)
-    sx, sy, sz, sw = _multiply_components(
-        qcx, qcy, qcz, qcw, ox, oy, oz, ow
-    )
-    tx, ty, tz, tw = _multiply_components(sx, sy, sz, sw, rx, ry, rz, rw)
+    sx = cw * ox + cx * ow + cy * oz - cz * oy
+    sy = cw * oy - cx * oz + cy * ow + cz * ox
+    sz = cw * oz + cx * oy - cy * ox + cz * ow
+    sw = cw * ow - cx * ox - cy * oy - cz * oz
+    tx = sw * rx + sx * rw + sy * rz - sz * ry
+    ty = sw * ry - sx * rz + sy * rw + sz * rx
+    tz = sw * rz + sx * ry - sy * rx + sz * rw
+    tw = sw * rw - sx * rx - sy * ry - sz * rz
     length = math.sqrt(tx * tx + ty * ty + tz * tz + tw * tw)
     if not math.isfinite(length) or length < _EPS:
         pose_rotation = IDENTITY.copy()

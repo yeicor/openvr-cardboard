@@ -208,15 +208,27 @@ def _pixels(landmarks: np.ndarray, width: int, height: int) -> np.ndarray:
     points = np.asarray(landmarks, dtype=np.float64)
     if points.ndim != 2 or points.shape[0] < 2 or points.shape[1] < 2:
         raise ValueError("landmarks must be an N x 2 array")
-    points = points[:, :2].copy()
-    finite = points[np.isfinite(points)]
-    if (
-        finite.size
-        and finite.max() <= 1.5
-        and finite.min() >= -0.5
-    ):
+    if points.shape[1] == 2:
+        points = points.copy()
+    else:
+        points = points[:, :2].copy()
+    # Fast path for complete finite landmarks: min/max are finite exactly when
+    # every coordinate is finite, avoiding the boolean mask allocation on the
+    # common all-visible frame.
+    low = float(points.min())
+    high = float(points.max())
+    if math.isfinite(low) and math.isfinite(high):
+        scale = high <= 1.5 and low >= -0.5
+    else:
         # MediaPipe normalised landmarks. Missing (NaN) points must not hide
         # the normalised range check from the remaining finite coordinates.
+        finite = points[np.isfinite(points)]
+        scale = bool(
+            finite.size
+            and finite.max() <= 1.5
+            and finite.min() >= -0.5
+        )
+    if scale:
         points[:, 0] *= max(1, width)
         points[:, 1] *= max(1, height)
     return points

@@ -4636,6 +4636,30 @@ def test_calibration_dialog_enter_does_not_cancel(app, tmp_path):
         dialog.close()
 
 
+def test_calibration_dialog_c_key_captures_current_view(app, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    config = CameraConfig(source="webcam", width=160, height=120)
+    source = _FakeCalibrationSource()
+    dialog = CalibrationDialog(config, base_dir=tmp_path, source=source)
+    dialog._timer.stop()
+    dialog.show()
+    dialog.activateWindow()
+    app.processEvents()
+    try:
+        dialog._last_corners = _corners()
+        dialog.board_cols.setFocus()
+        app.processEvents()
+        QTest.keyClick(dialog, Qt.Key.Key_C)
+        app.processEvents()
+        assert len(dialog.views) == 1
+        assert dialog.board_cols.value() == config.calibration_board_cols
+        assert "C" in dialog.capture_button.toolTip()
+    finally:
+        dialog.close()
+
+
 def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
     config = CameraConfig(
         source="webcam",

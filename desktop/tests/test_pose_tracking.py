@@ -12,6 +12,7 @@ from openvrcardboard.filters import LandmarkSmoother, OneEuroFilter
 from openvrcardboard.mathutil import rotate
 from openvrcardboard.pose_geometry import (
     _body_depth,
+    _pixels,
     _visibility_ok,
     _visibility_score,
     _yaw_from_direction,
@@ -791,6 +792,43 @@ def test_normalised_landmarks_with_missing_fingertip_still_scale(camera):
     assert normalised_observation.landmarks[0] == pytest.approx(
         pixel_observation.landmarks[0], abs=1e-9
     )
+
+
+def test_pixels_preserves_scaling_and_nonfinite_semantics():
+    normalised = np.array(
+        [[0.25, 0.5], [0.75, 0.1], [-0.5, 1.5], [1.5, -0.5]]
+    )
+    scaled = _pixels(normalised, 1280, 720)
+    expected = normalised.copy()
+    expected[:, 0] *= 1280
+    expected[:, 1] *= 720
+    assert scaled.tobytes() == expected.tobytes()
+
+    pixels = np.array([[640.0, 360.0], [700.0, 400.0]])
+    unscaled = _pixels(pixels, 1280, 720)
+    assert unscaled.tobytes() == pixels.tobytes()
+    unscaled[0, 0] = -1.0
+    assert pixels[0, 0] == 640.0
+
+    # Non-finite values are ignored when checking the finite range, and
+    # extra columns are sliced before that check.
+    with_nan = np.array([[0.25, 0.5], [np.nan, 0.25], [0.75, 1.25]])
+    assert _pixels(with_nan, 100, 50).tobytes() == (
+        np.array([[25.0, 25.0], [np.nan, 12.5], [75.0, 62.5]]).tobytes()
+    )
+    with_inf = np.array([[640.0, 360.0], [np.inf, 1.0]])
+    assert _pixels(with_inf, 1280, 720).tobytes() == with_inf.tobytes()
+    with_extra = np.column_stack((normalised, np.full(4, 99.0)))
+    assert _pixels(with_extra, 1280, 720).tobytes() == scaled.tobytes()
+
+    for bad in (
+        np.zeros(3),
+        np.zeros((1, 2)),
+        np.zeros((4, 1)),
+        np.zeros((2, 2, 2)),
+    ):
+        with pytest.raises(ValueError):
+            _pixels(bad, 1280, 720)
 
 
 def test_normalize_vector_rejects_non_finite_vectors():

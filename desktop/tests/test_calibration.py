@@ -725,6 +725,29 @@ def test_distorted_project_and_unproject_roundtrip(distortion):
     assert ray[:2] == pytest.approx(optical[:2] / optical[2], abs=1e-9)
 
 
+def test_direction_from_pixel_returns_unit_vector_for_extreme_and_bad_pixels():
+    _, rotation = camera_pose(CameraConfig())
+    model = CameraModel(
+        1280, 720, 900.0, 900.0, 640.0, 360.0,
+        [0.1, -0.2, 0.01, -0.02, 0.05],
+    )
+    for u, v in (
+        (1e308, 1e308),
+        (-1e308, 0.0),
+        (float("nan"), 360.0),
+        (640.0, float("inf")),
+    ):
+        direction = direction_from_pixel(model, rotation, u, v)
+        assert np.isfinite(direction).all()
+        assert np.linalg.norm(direction) == pytest.approx(1.0)
+    # A huge finite pixel still points toward its actual ray quadrant rather
+    # than collapsing to the zero vector or a NaN placeholder.
+    extreme = direction_from_pixel(model, rotation, 1e308, 1e308)
+    assert abs(extreme[0]) == pytest.approx(1.0 / np.sqrt(2.0), abs=1e-9)
+    assert abs(extreme[1]) == pytest.approx(1.0 / np.sqrt(2.0), abs=1e-9)
+    assert abs(extreme[2]) < 1e-12
+
+
 def test_direction_from_pixel_uses_calibrated_distortion():
     _, rotation = camera_pose(CameraConfig())
     model = CameraModel(

@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
@@ -325,7 +326,14 @@ class CalibrationDialog(QDialog):
         actions.addWidget(self.auto_capture)
         actions.addSpacing(8)
         self.capture_button = QPushButton("Capture view")
+        self.capture_button.setToolTip(
+            "Capture the current view at full resolution (C)"
+        )
         self.capture_button.clicked.connect(self._capture_clicked)
+        self.capture_shortcut = QShortcut(QKeySequence("C"), self)
+        self.capture_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.capture_shortcut.setAutoRepeat(False)
+        self.capture_shortcut.activated.connect(self._capture_clicked)
         self.reset_button = QPushButton("Reset views")
         self.reset_button.setProperty("variant", "ghost")
         self.reset_button.clicked.connect(self._reset_clicked)
@@ -447,7 +455,8 @@ class CalibrationDialog(QDialog):
             (
                 "4",
                 "Hold still",
-                "A view is captured when the board is still and has moved.",
+                "A view is captured when the board is still and has moved, "
+                "or press C to capture one now.",
             ),
         ):
             guide_card.add_widget(self._step(number, heading, text))

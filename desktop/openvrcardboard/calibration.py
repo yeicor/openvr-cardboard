@@ -1267,9 +1267,14 @@ def direction_from_pixel(
 ) -> np.ndarray:
     """Unit direction in play space for a pixel ray (distortion-aware)."""
     optical = model.unproject(u, v, 1.0)
-    length = float(np.linalg.norm(optical))
-    if length < 1e-12:
+    x = float(optical[0])
+    y = float(optical[1])
+    z = float(optical[2])
+    # math.hypot avoids the intermediate overflow of a dot-product norm for
+    # extreme out-of-frame pixels and keeps the result a real unit vector.
+    length = math.hypot(x, y, z)
+    if not math.isfinite(length) or length < 1e-12:
         return np.array([0.0, 0.0, -1.0], dtype=np.float64)
-    optical /= length
+    optical = np.array([x / length, y / length, z / length], dtype=np.float64)
     rotation = multiply_many(normalize(camera_rotation), OPTICAL_TO_VIEW)
     return rotate(rotation, optical)
