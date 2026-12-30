@@ -7,6 +7,26 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop configuration loading, validation and saving now cache per-dataclass
+  field specs and coercion kinds while preserving exact warnings/messages/order,
+  clamping, malformed-field handling, unknown-key removal, copy isolation and
+  saved JSON bytes. `_merge_dataclass` dispatches scalar/list/dict coercion
+  through cached scalar helpers with a generic union/`Any` fallback and avoids
+  constructing warning paths on valid fields; `_clamp`, `_float_list` and
+  `_vector_dict` keep identical clamping/normalization while avoiding
+  redundant conversion work, and `save_config` uses a spec-driven payload
+  builder instead of `dataclasses.asdict` while keeping copy semantics and
+  exact output bytes. Six alternating paired runs of the new deterministic
+  `scripts/benchmark_config.py` (`--iterations 50 --repeats 7`, medians across
+  the six runs) lowered default `load_config` from 573.793 µs to 320.169 µs
+  (-44.2%), complex multi-entry `load_config` from 996.853 µs to 450.570 µs
+  (-54.8%), malformed `load_config` from 591.020 µs to 330.520 µs (-44.1%),
+  `validate_config` from 62.680 µs to 53.791 µs (-14.2%) and `save_config` from
+  327.629 µs to 288.499 µs (-11.9%); the unchanged stdlib
+  `dataclasses.asdict` reference stayed within noise (80.121 µs vs 80.781 µs,
+  +0.8%). Regression tests cover exact coercion warnings/order, unknown-key
+  removal, list/vector/dict isolation, exact saved JSON bytes, generic
+  union/`Any` fallback and benchmark harness metrics.
 - Desktop setup-guide evaluation now discovers SteamVR once per report and
   avoids pathlib-heavy discovery and validation work while preserving
   identical checklist results, warnings and config isolation.

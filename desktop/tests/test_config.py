@@ -1,7 +1,14 @@
+import dataclasses
+import importlib.util
 import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
 
 import pytest
 
+from openvrcardboard import config as config_module
 from openvrcardboard.camera_modes import DEFAULT_CAMERA_MODE
 from openvrcardboard.config import (
     CONFIG_VERSION,
@@ -468,3 +475,203 @@ def test_steamvr_capture_source_keeps_stereo_layout():
     assert config.phone.capture_source == "steamvr"
     assert config.phone.layout == "top_bottom"
     assert not any("capture source" in warning for warning in warnings)
+
+
+def test_load_config_coercion_warnings_and_unknown_keys_are_exact(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "camera": {
+                    "width": "wide",
+                    "fourcc": 7,
+                    "position": [1.0, "bad", 3.0],
+                    "mirror_preview": "yes",
+                    "unknown_camera": 1,
+                },
+                "tracking": {
+                    "tracker_roles": "waist",
+                    "marker_offsets": {
+                        "hmd": "not-a-vector",
+                        "left": [1, 2, 3],
+                        "broken": [1, "x", 3],
+                        "short": [1, 2],
+                    },
+                    "hands_enabled": "yes",
+                    "marker_hold_s": "slow",
+                },
+                "phone": {
+                    "capture_region": "full",
+                    "fps": "fast",
+                    "lens": {"fov_deg": "wide"},
+                    "unknown_phone": 5,
+                },
+                "ui": "not-an-object",
+                "unknown_root": {"ignored": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config, warnings = load_config(path)
+    assert warnings == [
+        "ignoring invalid config value for camera.width: expected int",
+        "ignoring invalid config value for camera.fourcc: expected str",
+        "ignoring invalid config value for camera.position: expected list[float]",
+        "ignoring invalid config value for camera.mirror_preview: expected bool",
+        "ignoring invalid config value for tracking.hands_enabled: expected bool",
+        "ignoring invalid config value for tracking.tracker_roles: expected list[str]",
+        "ignoring invalid config entry tracking.marker_offsets['hmd']",
+        "ignoring invalid config entry tracking.marker_offsets['broken']",
+        "ignoring invalid config value for tracking.marker_hold_s: expected float",
+        "ignoring invalid config value for phone.capture_region: expected list[int]",
+        "ignoring invalid config value for phone.fps: expected int",
+        "ignoring invalid config value for phone.lens.fov_deg: expected float",
+        "ignoring invalid config value for ui: expected an object",
+    ]
+    assert config.camera.width == 1920
+    assert config.camera.fourcc == "MJPG"
+    assert config.camera.position == pytest.approx([0.0, 1.5, -1.5])
+    assert config.camera.mirror_preview is False
+    assert config.tracking.tracker_roles[:6] == AppConfig().tracking.tracker_roles
+    assert len(config.tracking.tracker_roles) == 16
+    assert config.tracking.marker_offsets == {"left": [1.0, 2.0, 3.0]}
+    assert config.tracking.hands_enabled is False
+    assert config.tracking.marker_hold_s == pytest.approx(0.22)
+    assert config.phone.capture_region == []
+    assert config.phone.fps == 120
+    assert config.phone.lens.fov_deg == pytest.approx(90.0)
+    assert not hasattr(config.camera, "unknown_camera")
+    assert not hasattr(config.phone, "unknown_phone")
+
+    saved = save_config(config, tmp_path / "saved.json")
+    saved_payload = json.loads(saved.read_text(encoding="utf-8"))
+    assert "unknown_root" not in saved_payload
+    assert "unknown_camera" not in saved_payload["camera"]
+    assert "unknown_phone" not in saved_payload["phone"]
+    reloaded, reload_warnings = load_config(saved)
+    assert reload_warnings == []
+    assert dataclasses.asdict(reloaded) == dataclasses.asdict(config)
+
+
+def test_load_config_returns_isolated_lists_and_vectors(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "camera": {"position": [0.1, 1.4, -1.8]},
+                "tracking": {
+                    "tracker_roles": ["waist", "chest"],
+                    "marker_offsets": {"left": [1, 2, 3]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    first, first_warnings = load_config(path)
+    second, second_warnings = load_config(path)
+    assert first_warnings == []
+    assert second_warnings == []
+    assert first.camera.position is not second.camera.position
+    assert first.tracking.marker_offsets is not second.tracking.marker_offsets
+    assert (
+        first.tracking.marker_offsets["left"]
+        is not second.tracking.marker_offsets["left"]
+    )
+    first.camera.position[0] = 99.0
+    first.tracking.marker_offsets["left"].append(4.0)
+    first.tracking.marker_offsets["new"] = [0.0, 0.0, 0.0]
+    first.tracking.tracker_roles.append("bad")
+    assert second.camera.position == pytest.approx([0.1, 1.4, -1.8])
+    assert second.tracking.marker_offsets == {"left": [1.0, 2.0, 3.0]}
+    assert "new" not in second.tracking.marker_offsets
+    assert len(second.tracking.tracker_roles) == 16
+    assert "bad" not in second.tracking.tracker_roles
+    assert AppConfig().camera.position == [0.0, 1.5, -1.5]
+
+
+def test_save_config_bytes_match_dataclasses_asdict(tmp_path):
+    config = AppConfig()
+    config.camera.position = [0.25, 1.75, -2.0]
+    config.tracking.marker_offsets = {"left": [1.0, 2.0, 3.0]}
+    config.phone.capture_region = [10, 20, 640, 480]
+    path = save_config(config, tmp_path / "config.json")
+    payload = dataclasses.asdict(config)
+    payload["config_version"] = CONFIG_VERSION
+    expected = json.dumps(payload, indent=2) + "\n"
+    assert path.read_text(encoding="utf-8") == expected
+    assert path.read_bytes() == expected.encode("utf-8")
+    loaded, warnings = load_config(path)
+    assert warnings == []
+    assert dataclasses.asdict(loaded) == payload
+
+
+def test_merge_dataclass_generic_annotations_keep_fallback_semantics():
+
+    @dataclass
+    class Inner:
+        value: int = 1
+
+    @dataclass
+    class Outer:
+        anything: Any = 0
+        maybe: Optional[int] = None
+        payload: list[Any] = field(default_factory=list)
+        nested: Inner = field(default_factory=Inner)
+
+    incoming_payload = [{"a": [1]}, "x"]
+    target = Outer()
+    warnings: list[str] = []
+    config_module._merge_dataclass(
+        target,
+        {
+            "anything": "7",
+            "maybe": "12",
+            "payload": incoming_payload,
+            "nested": {"value": "5"},
+        },
+        warnings,
+    )
+    assert warnings == []
+    assert target.anything == 7
+    assert type(target.anything) is int
+    assert target.maybe == 12
+    assert target.payload == [{"a": [1]}, "x"]
+    assert target.nested.value == 5
+    target.payload[0]["a"].append(2)
+    assert incoming_payload == [{"a": [1]}, "x"]
+
+    invalid = Outer()
+    invalid_warnings: list[str] = []
+    config_module._merge_dataclass(invalid, {"nested": 5}, invalid_warnings)
+    assert invalid_warnings == [
+        "ignoring invalid config value for nested: expected an object"
+    ]
+    assert invalid.nested.value == 1
+
+
+def test_config_benchmark_harness_reports_finite_metrics():
+    script = (
+        Path(__file__).resolve().parents[2] / "scripts" / "benchmark_config.py"
+    )
+    spec = importlib.util.spec_from_file_location("_benchmark_config", script)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    result = module.run_benchmark(iterations=1, repeats=1)
+    assert result["iterations"] == 1
+    assert result["repeats"] == 1
+    assert result["platform"]
+    for name in (
+        "validate_config_us",
+        "asdict_default_us",
+        "save_config_us",
+        "load_config_default_us",
+        "load_config_complex_us",
+        "load_config_malformed_us",
+    ):
+        assert isinstance(result[name], float)
+        assert math.isfinite(result[name])
+        assert result[name] > 0

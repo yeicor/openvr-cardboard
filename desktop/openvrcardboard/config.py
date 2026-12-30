@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import dataclasses
 import json
 import math
 import os
@@ -11,7 +10,7 @@ import sys
 import types
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Any, NamedTuple, Optional, Union, get_args, get_origin, get_type_hints
 
 from .camera_modes import DEFAULT_CAMERA_MODE
 
@@ -424,9 +423,29 @@ class AppConfig:
 
 
 _INVALID = object()
+_MISSING = object()
+
+_KIND_BOOL = 0
+_KIND_INT = 1
+_KIND_FLOAT = 2
+_KIND_STR = 3
+_KIND_LIST = 4
+_KIND_DICT_LIST = 5
+_KIND_DATACLASS = 6
+_KIND_GENERIC = 7
+
+
+class _FieldSpec(NamedTuple):
+    name: str
+    annotation: Any
+    kind: int
+    item_kind: int
+    annotation_name: str
+    dataclass_type: type[Any] | None
 
 
 _TYPE_HINTS_CACHE: dict[type[Any], dict[str, Any]] = {}
+_FIELD_SPECS_CACHE: dict[type[Any], tuple[_FieldSpec, ...]] = {}
 
 
 def _field_type_hints(cls: type[Any]) -> dict[str, Any]:
@@ -453,44 +472,133 @@ def _annotation_name(annotation: Any) -> str:
     return str(annotation)
 
 
+def _coerce_bool(incoming: Any) -> Any:
+    if isinstance(incoming, bool):
+        return incoming
+    if isinstance(incoming, int) and incoming in (0, 1):
+        return bool(incoming)
+    return _INVALID
+
+
+def _coerce_int(incoming: Any) -> Any:
+    if type(incoming) is int:
+        return incoming
+    if isinstance(incoming, bool):
+        return _INVALID
+    if isinstance(incoming, int):
+        return incoming
+    if isinstance(incoming, float):
+        if math.isfinite(incoming) and incoming.is_integer():
+            return int(incoming)
+        return _INVALID
+    if isinstance(incoming, str):
+        try:
+            return int(incoming.strip())
+        except ValueError:
+            return _INVALID
+    return _INVALID
+
+
+def _coerce_float(incoming: Any) -> Any:
+    if type(incoming) is float:
+        return incoming if math.isfinite(incoming) else _INVALID
+    if type(incoming) is int:
+        return float(incoming)
+    if isinstance(incoming, bool):
+        return _INVALID
+    if isinstance(incoming, (int, float)):
+        value = float(incoming)
+        return value if math.isfinite(value) else _INVALID
+    if isinstance(incoming, str):
+        try:
+            value = float(incoming.strip())
+        except ValueError:
+            return _INVALID
+        return value if math.isfinite(value) else _INVALID
+    return _INVALID
+
+
+def _coerce_str(incoming: Any) -> Any:
+    return incoming if isinstance(incoming, str) else _INVALID
+
+
+_SCALAR_COERCERS = (_coerce_bool, _coerce_int, _coerce_float, _coerce_str)
+
+
 def _coerce_scalar(annotation: Any, incoming: Any) -> Any:
     if annotation is bool:
-        if isinstance(incoming, bool):
-            return incoming
-        if isinstance(incoming, int) and incoming in (0, 1):
-            return bool(incoming)
-        return _INVALID
+        return _coerce_bool(incoming)
     if annotation is int:
-        if isinstance(incoming, bool):
-            return _INVALID
-        if isinstance(incoming, int):
-            return incoming
-        if isinstance(incoming, float):
-            if math.isfinite(incoming) and incoming.is_integer():
-                return int(incoming)
-            return _INVALID
-        if isinstance(incoming, str):
-            try:
-                return int(incoming.strip())
-            except ValueError:
-                return _INVALID
-        return _INVALID
+        return _coerce_int(incoming)
     if annotation is float:
-        if isinstance(incoming, bool):
-            return _INVALID
-        if isinstance(incoming, (int, float)):
-            value = float(incoming)
-            return value if math.isfinite(value) else _INVALID
-        if isinstance(incoming, str):
-            try:
-                value = float(incoming.strip())
-            except ValueError:
-                return _INVALID
-            return value if math.isfinite(value) else _INVALID
-        return _INVALID
+        return _coerce_float(incoming)
     if annotation is str:
-        return incoming if isinstance(incoming, str) else _INVALID
+        return _coerce_str(incoming)
     return _INVALID
+
+
+def _scalar_kind(annotation: Any) -> int:
+    if annotation is bool:
+        return _KIND_BOOL
+    if annotation is int:
+        return _KIND_INT
+    if annotation is float:
+        return _KIND_FLOAT
+    if annotation is str:
+        return _KIND_STR
+    return -1
+
+
+def _classify_annotation(annotation: Any) -> tuple[int, int, type[Any] | None]:
+    scalar = _scalar_kind(annotation)
+    if scalar >= 0:
+        return scalar, -1, None
+    origin = get_origin(annotation)
+    if origin is list:
+        args = get_args(annotation)
+        if len(args) == 1:
+            item_kind = _scalar_kind(args[0])
+            if item_kind >= 0:
+                return _KIND_LIST, item_kind, None
+        return _KIND_GENERIC, -1, None
+    if origin is dict:
+        args = get_args(annotation)
+        if len(args) == 2 and args[0] is str:
+            value_annotation = args[1]
+            if get_origin(value_annotation) is list:
+                value_args = get_args(value_annotation)
+                if len(value_args) == 1:
+                    item_kind = _scalar_kind(value_args[0])
+                    if item_kind >= 0:
+                        return _KIND_DICT_LIST, item_kind, None
+        return _KIND_GENERIC, -1, None
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        return _KIND_DATACLASS, -1, annotation
+    return _KIND_GENERIC, -1, None
+
+
+def _field_specs(cls: type[Any]) -> tuple[_FieldSpec, ...]:
+    cached = _FIELD_SPECS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    hints = _field_type_hints(cls)
+    specs: list[_FieldSpec] = []
+    for item in fields(cls):
+        annotation = hints.get(item.name, Any)
+        kind, item_kind, dataclass_type = _classify_annotation(annotation)
+        specs.append(
+            _FieldSpec(
+                item.name,
+                annotation,
+                kind,
+                item_kind,
+                _annotation_name(annotation),
+                dataclass_type,
+            )
+        )
+    result = tuple(specs)
+    _FIELD_SPECS_CACHE[cls] = result
+    return result
 
 
 def _coerce_value(
@@ -562,33 +670,100 @@ def _merge_dataclass(
 ) -> None:
     if not isinstance(values, dict):
         return
-    hints = _field_type_hints(type(target))
-    for item in fields(target):
-        if item.name not in values:
+    for spec in _field_specs(type(target)):
+        name = spec.name
+        incoming = values.get(name, _MISSING)
+        if incoming is _MISSING:
             continue
-        current = getattr(target, item.name)
-        incoming = values[item.name]
-        path = f"{prefix}{item.name}"
-        annotation = hints.get(item.name, Any)
-        if is_dataclass(current):
-            if isinstance(incoming, dict):
-                _merge_dataclass(current, incoming, warnings, f"{path}.")
-            elif warnings is not None:
+        kind = spec.kind
+        if kind == _KIND_DATACLASS or kind == _KIND_GENERIC:
+            current = getattr(target, name)
+            if is_dataclass(current):
+                if isinstance(incoming, dict):
+                    path = f"{prefix}{name}"
+                    _merge_dataclass(current, incoming, warnings, f"{path}.")
+                elif warnings is not None:
+                    warnings.append(
+                        f"ignoring invalid config value for {prefix}{name}: "
+                        "expected an object"
+                    )
+                continue
+            if kind == _KIND_GENERIC:
+                path = f"{prefix}{name}"
+                annotation = spec.annotation
+                if annotation is Any:
+                    annotation = _resolve_runtime_annotation(current)
+                coerced = _coerce_value(annotation, incoming, path, warnings)
+                if coerced is _INVALID:
+                    if warnings is not None:
+                        warnings.append(
+                            f"ignoring invalid config value for {path}: expected "
+                            f"{_annotation_name(annotation)}"
+                        )
+                    continue
+                setattr(target, name, coerced)
+                continue
+            if warnings is not None:
                 warnings.append(
-                    f"ignoring invalid config value for {path}: expected an object"
+                    f"ignoring invalid config value for {prefix}{name}: expected "
+                    f"{spec.annotation_name}"
                 )
             continue
-        if annotation is Any:
-            annotation = _resolve_runtime_annotation(current)
-        coerced = _coerce_value(annotation, incoming, path, warnings)
+        if kind < _KIND_LIST:
+            coerced = _SCALAR_COERCERS[kind](incoming)
+        elif kind == _KIND_LIST:
+            if not isinstance(incoming, list):
+                coerced = _INVALID
+            else:
+                coercer = _SCALAR_COERCERS[spec.item_kind]
+                converted = []
+                for item in incoming:
+                    value = coercer(item)
+                    if value is _INVALID:
+                        coerced = _INVALID
+                        break
+                    converted.append(value)
+                else:
+                    coerced = converted
+        else:
+            if not isinstance(incoming, dict):
+                coerced = _INVALID
+            else:
+                coercer = _SCALAR_COERCERS[spec.item_kind]
+                converted_dict: dict[str, list[Any]] = {}
+                for key, value in incoming.items():
+                    if not isinstance(key, str) or not isinstance(value, list):
+                        if warnings is not None:
+                            warnings.append(
+                                f"ignoring invalid config entry "
+                                f"{prefix}{name}[{key!r}]"
+                            )
+                        continue
+                    converted_items = []
+                    item_valid = True
+                    for item in value:
+                        converted_item = coercer(item)
+                        if converted_item is _INVALID:
+                            item_valid = False
+                            break
+                        converted_items.append(converted_item)
+                    if not item_valid:
+                        if warnings is not None:
+                            warnings.append(
+                                f"ignoring invalid config entry "
+                                f"{prefix}{name}[{key!r}]"
+                            )
+                        continue
+                    converted_dict[key] = converted_items
+                coerced = converted_dict
         if coerced is _INVALID:
             if warnings is not None:
                 warnings.append(
-                    f"ignoring invalid config value for {path}: expected "
-                    f"{_annotation_name(annotation)}"
+                    f"ignoring invalid config value for {prefix}{name}: expected "
+                    f"{spec.annotation_name}"
                 )
             continue
-        setattr(target, item.name, coerced)
+        setattr(target, name, coerced)
 
 
 def _resolve_runtime_annotation(current: Any) -> Any:
@@ -611,10 +786,13 @@ def _float_list(value: Any, length: int, fallback: list[float]) -> list[float]:
     if isinstance(value, (str, bytes, bytearray)) or not hasattr(value, "__iter__"):
         return list(fallback)
     try:
-        result = [float(v) for v in list(value)]
+        if isinstance(value, (list, tuple)):
+            result = [float(v) for v in value]
+        else:
+            result = [float(v) for v in list(value)]
     except (TypeError, ValueError):
         return list(fallback)
-    if len(result) != length or not all(math.isfinite(v) for v in result):
+    if len(result) != length or not all(map(math.isfinite, result)):
         return list(fallback)
     return result
 
@@ -628,23 +806,49 @@ def _vector_dict(value: Any, length: int) -> dict[str, list[float]]:
         if isinstance(vector, (str, bytes, bytearray)):
             continue
         try:
-            numbers = [float(v) for v in list(vector)]
+            if isinstance(vector, (list, tuple)):
+                numbers = [float(v) for v in vector]
+            else:
+                numbers = [float(v) for v in list(vector)]
         except (TypeError, ValueError):
             continue
-        if len(numbers) != length or not all(math.isfinite(v) for v in numbers):
+        if len(numbers) != length or not all(map(math.isfinite, numbers)):
             continue
         result[str(key)] = numbers
     return result
 
 
 def _clamp(value: int | float, low: int | float, high: int | float, cast=float):
-    try:
-        value = cast(value)
-    except (TypeError, ValueError):
-        value = cast(low)
-    if isinstance(value, float) and not math.isfinite(value):
-        value = cast(low)
-    return max(low, min(high, value))
+    if cast is float:
+        if type(value) is float:
+            pass
+        elif type(value) is int:
+            value = float(value)
+        else:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = float(low)
+        if not math.isfinite(value):
+            value = float(low)
+    elif cast is int:
+        if type(value) is not int:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = int(low)
+    else:
+        try:
+            value = cast(value)
+        except (TypeError, ValueError):
+            value = cast(low)
+        if isinstance(value, float) and not math.isfinite(value):
+            value = cast(low)
+    if value <= low:
+        return low
+    if value >= high:
+        return low if low > high else high
+    return value
 
 
 def _board_geometry_valid(board: BoardConfig) -> bool:
@@ -1185,11 +1389,44 @@ def load_config(path: str | Path | None = None) -> tuple[AppConfig, list[str]]:
     return config, warnings
 
 
+def _config_payload(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        result: dict[str, Any] = {}
+        for spec in _field_specs(type(value)):
+            field_value = getattr(value, spec.name)
+            kind = spec.kind
+            if kind < _KIND_LIST:
+                result[spec.name] = field_value
+            elif kind == _KIND_LIST:
+                result[spec.name] = list(field_value)
+            elif kind == _KIND_DICT_LIST:
+                result[spec.name] = {
+                    key: list(items) for key, items in field_value.items()
+                }
+            else:
+                result[spec.name] = _config_payload(field_value)
+        return result
+    if isinstance(value, list):
+        return [_config_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _config_payload(key): _config_payload(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        if hasattr(value, "_fields"):
+            return type(value)(*(_config_payload(item) for item in value))
+        return tuple(_config_payload(item) for item in value)
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    return copy.deepcopy(value)
+
+
 def save_config(config: AppConfig, path: str | Path | None = None) -> Path:
     validate_config(config)
     target = Path(path).expanduser() if path else default_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = dataclasses.asdict(config)
+    payload = _config_payload(config)
     payload["config_version"] = CONFIG_VERSION
     temporary = target.with_suffix(target.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

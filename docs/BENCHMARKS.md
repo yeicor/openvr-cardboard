@@ -1918,6 +1918,49 @@ Regression tests verify one-pass discovery, fallback to the public
 library VDF entries and symlinks, and validation-warning plus config-isolation
 parity with `validate_config(copy.deepcopy(config))`.
 
+## Configuration validation, serialization and loading
+
+`scripts/benchmark_config.py` measures configuration validation, stdlib
+`dataclasses.asdict`, saving and loading without touching the real user
+configuration. It writes default, complex multi-entry offset/dictionary and
+malformed fixtures inside a temporary directory, then times `validate_config`,
+`dataclasses.asdict(AppConfig())`, `save_config`, and `load_config` for the
+default, complex and malformed files.
+
+```bash
+cd desktop
+python ../scripts/benchmark_config.py --iterations 50 --repeats 7
+```
+
+Six alternating paired runs against `a0e2d42` on the same machine, with both
+checkouts pinned to one CPU core per run and medians across the six runs,
+measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| `validate_config()` | 62.680 µs | **53.791 µs** (-14.2%) |
+| `dataclasses.asdict(AppConfig())` reference | 80.121 µs | 80.781 µs (+0.8%) |
+| `save_config()` | 327.629 µs | **288.499 µs** (-11.9%) |
+| `load_config()` default | 573.793 µs | **320.169 µs** (-44.2%) |
+| `load_config()` complex offsets | 996.853 µs | **450.570 µs** (-54.8%) |
+| `load_config()` malformed values | 591.020 µs | **330.520 µs** (-44.1%) |
+
+The unchanged stdlib `dataclasses.asdict` reference stayed within noise,
+confirming the paired comparison tracked the machine's CPU frequency state.
+`_merge_dataclass` now caches per-dataclass field specs and coercion kinds
+(scalars, scalar lists, `dict[str, list[float]]` and nested dataclasses) instead
+of repeatedly calling `fields`, `is_dataclass`, `get_origin` and recursive
+`_coerce_value`, while retaining the generic union/`Any`/arbitrary-annotation
+fallback and exact warning text/order. Valid fields no longer build unused
+warning paths, and `_clamp`, `_float_list` and `_vector_dict` keep identical
+clamping and finite-vector normalization with faster common paths.
+`save_config` uses a spec-driven payload builder that copies lists/dicts like
+`dataclasses.asdict` and preserves exact indented JSON bytes and version
+handling. Regression tests assert exact warnings/order and coercion results for
+malformed fields, unknown-key removal on save, isolated list/vector results
+across loads, exact saved UTF-8 bytes against `dataclasses.asdict`, generic
+union/`Any` fallback behavior, and benchmark harness metrics.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling
