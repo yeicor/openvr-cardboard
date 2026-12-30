@@ -261,7 +261,9 @@ class HomePage(QWidget):
         self.recenter_button = CachedButton("Recenter view")
         self.recenter_button.setProperty("compact", "true")
         self.recenter_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.recenter_button.setToolTip("Re-zero the phone headset orientation")
+        self.recenter_button.setToolTip(
+            "Re-zero the phone headset orientation (Ctrl+R)"
+        )
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
         self.preview_widget.add_overlay(
             self.recenter_button,

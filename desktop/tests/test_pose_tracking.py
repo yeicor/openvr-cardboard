@@ -690,6 +690,57 @@ def test_hand_inputs_reject_malformed_landmark_arrays():
         assert hand_inputs_from_landmarks(pixels) == (0.0, 0.0)
 
 
+def test_hand_depth_is_distortion_and_anisotropy_aware(camera):
+    _, position, rotation = camera
+    model = CameraModel(
+        1280,
+        720,
+        900.0,
+        1150.0,
+        640.0,
+        360.0,
+        [0.25, -0.18, 0.02, -0.01, 0.08, -0.05, 0.0, 0.0],
+    )
+    true_depth = 1.8
+    half_width = 0.085 / 2.0
+    centre_x = 0.60
+    centre_y = 0.25
+    points = np.full((21, 2), np.nan, dtype=np.float64)
+    # Project a palm plane off-axis through the distorted camera so both the
+    # distortion and the unequal fx/fy affect the apparent pixel width.
+    points[0] = model.project(
+        np.array([centre_x, centre_y + 0.06, true_depth])
+    )
+    points[5] = model.project(
+        np.array([centre_x + half_width, centre_y, true_depth])
+    )
+    points[9] = model.project(
+        np.array([centre_x, centre_y - 0.01, true_depth])
+    )
+    points[13] = model.project(
+        np.array([centre_x - 0.02, centre_y - 0.005, true_depth])
+    )
+    points[17] = model.project(
+        np.array([centre_x - half_width, centre_y, true_depth])
+    )
+    observation = hand_pose_from_landmarks(
+        points, model, position, rotation, palm_width_m=0.085, side="right"
+    )
+    assert observation is not None
+    assert observation.depth == pytest.approx(true_depth, rel=2e-3)
+
+
+def test_one_euro_derivative_cutoff_updates_cached_tau():
+    for cutoff in (0.5, 0.0, float("nan"), -1.0):
+        filter_ = OneEuroFilter(1.0, 0.5, 1.0)
+        reference = OneEuroFilter(1.0, 0.5, cutoff)
+        filter_.derivative_cutoff = cutoff
+        for timestamp, value in ((0.0, 0.0), (0.1, 10.0), (0.2, 12.0), (0.3, 5.0)):
+            assert filter_.filter(value, timestamp) == reference.filter(
+                value, timestamp
+            )
+
+
 def test_hand_pose_normalises_side_name(camera):
     model, position, rotation = camera
     observation = hand_pose_from_landmarks(

@@ -86,6 +86,19 @@ class OneEuroFilter:
         self.derivative_cutoff = float(derivative_cutoff)
         self.reset()
 
+    @property
+    def derivative_cutoff(self) -> float:
+        return self._derivative_cutoff
+
+    @derivative_cutoff.setter
+    def derivative_cutoff(self, value: float) -> None:
+        cutoff = float(value)
+        self._derivative_cutoff = cutoff
+        if math.isfinite(cutoff) and cutoff > 0.0:
+            self._derivative_tau: Optional[float] = 1.0 / (_TWO_PI * cutoff)
+        else:
+            self._derivative_tau = None
+
     def reset(self) -> None:
         self._initialized = False
         self._last_time = 0.0
@@ -133,11 +146,10 @@ class OneEuroFilter:
             return self.filter(value, timestamp)
 
         raw_derivative = (value - self._last_raw) / dt
-        cutoff = self.derivative_cutoff
-        if not isfinite(cutoff) or cutoff <= 0.0:
+        tau = self._derivative_tau
+        if tau is None:
             alpha_d = 1.0
         else:
-            tau = 1.0 / (_TWO_PI * cutoff)
             alpha_d = dt / (dt + tau)
         self._derivative = alpha_d * raw_derivative + (1.0 - alpha_d) * self._derivative
 
@@ -441,7 +453,6 @@ class LandmarkSmoother:
         if values.shape[1] < dimensions:
             raise ValueError(f"expected at least {dimensions} coordinates")
 
-        rows = values[:, :dimensions].tolist()
         has_weights = weights is not None
         try:
             stamp = float(timestamp)
@@ -452,8 +463,130 @@ class LandmarkSmoother:
         isfinite = _ISFINITE
         two_pi = _TWO_PI
         filters = self.filters
+        count = self.count
 
-        for index in range(self.count):
+        if dimensions == 2:
+            rows = values[:, :2].tolist()
+            for index in range(count):
+                row = rows[index]
+                if has_weights:
+                    try:
+                        weight = float(weights[index])  # type: ignore[index]
+                    except (TypeError, ValueError, IndexError, OverflowError):
+                        weight = 0.0
+                    if (
+                        not isfinite(weight)
+                        or weight <= 0.0
+                        or weight < min_weight
+                    ):
+                        row[0] = nan
+                        row[1] = nan
+                        continue
+                items = filters[index]
+
+                item = items[0]
+                value = row[0]
+                if not isfinite(value):
+                    row[0] = nan
+                elif not finite_time:
+                    if item._initialized:
+                        row[0] = item._last_value
+                elif not item._initialized:
+                    item._initialized = True
+                    item._last_time = stamp
+                    item._last_raw = value
+                    item._last_value = value
+                    item._derivative = 0.0
+                else:
+                    dt = stamp - item._last_time
+                    if dt <= 0.0:
+                        row[0] = item._last_value
+                    elif dt > 1.0:
+                        item._initialized = True
+                        item._last_time = stamp
+                        item._last_raw = value
+                        item._last_value = value
+                        item._derivative = 0.0
+                    else:
+                        raw_derivative = (value - item._last_raw) / dt
+                        tau = item._derivative_tau
+                        if tau is None:
+                            alpha_d = 1.0
+                        else:
+                            alpha_d = dt / (dt + tau)
+                        derivative = (
+                            alpha_d * raw_derivative
+                            + (1.0 - alpha_d) * item._derivative
+                        )
+                        item._derivative = derivative
+                        cutoff = item.min_cutoff + item.beta * abs(derivative)
+                        if not isfinite(cutoff) or cutoff <= 0.0:
+                            alpha = 1.0
+                        else:
+                            tau = 1.0 / (two_pi * cutoff)
+                            alpha = dt / (dt + tau)
+                        filtered = (
+                            alpha * value
+                            + (1.0 - alpha) * item._last_value
+                        )
+                        item._last_value = filtered
+                        item._last_raw = value
+                        item._last_time = stamp
+                        row[0] = filtered
+
+                item = items[1]
+                value = row[1]
+                if not isfinite(value):
+                    row[1] = nan
+                elif not finite_time:
+                    if item._initialized:
+                        row[1] = item._last_value
+                elif not item._initialized:
+                    item._initialized = True
+                    item._last_time = stamp
+                    item._last_raw = value
+                    item._last_value = value
+                    item._derivative = 0.0
+                else:
+                    dt = stamp - item._last_time
+                    if dt <= 0.0:
+                        row[1] = item._last_value
+                    elif dt > 1.0:
+                        item._initialized = True
+                        item._last_time = stamp
+                        item._last_raw = value
+                        item._last_value = value
+                        item._derivative = 0.0
+                    else:
+                        raw_derivative = (value - item._last_raw) / dt
+                        tau = item._derivative_tau
+                        if tau is None:
+                            alpha_d = 1.0
+                        else:
+                            alpha_d = dt / (dt + tau)
+                        derivative = (
+                            alpha_d * raw_derivative
+                            + (1.0 - alpha_d) * item._derivative
+                        )
+                        item._derivative = derivative
+                        cutoff = item.min_cutoff + item.beta * abs(derivative)
+                        if not isfinite(cutoff) or cutoff <= 0.0:
+                            alpha = 1.0
+                        else:
+                            tau = 1.0 / (two_pi * cutoff)
+                            alpha = dt / (dt + tau)
+                        filtered = (
+                            alpha * value
+                            + (1.0 - alpha) * item._last_value
+                        )
+                        item._last_value = filtered
+                        item._last_raw = value
+                        item._last_time = stamp
+                        row[1] = filtered
+            return np.asarray(rows, dtype=np.float64)
+
+        rows = values[:, :dimensions].tolist()
+        for index in range(count):
             row = rows[index]
             if has_weights:
                 try:
@@ -501,11 +634,10 @@ class LandmarkSmoother:
                     item._derivative = 0.0
                     continue
                 raw_derivative = (value - item._last_raw) / dt
-                cutoff = item.derivative_cutoff
-                if not isfinite(cutoff) or cutoff <= 0.0:
+                tau = item._derivative_tau
+                if tau is None:
                     alpha_d = 1.0
                 else:
-                    tau = 1.0 / (two_pi * cutoff)
                     alpha_d = dt / (dt + tau)
                 derivative = (
                     alpha_d * raw_derivative

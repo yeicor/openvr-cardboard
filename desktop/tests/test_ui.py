@@ -1127,12 +1127,20 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.page_shortcut_actions["phone"].shortcut().toString() == "Ctrl+2"
         assert window.page_shortcut_actions["diagnostics"].shortcut().toString() == "Ctrl+3"
         assert window.tracking_shortcut_action.shortcut().toString() == "Ctrl+T"
+        assert window.recenter_shortcut_action.shortcut().toString() == "Ctrl+R"
         assert window.settings_shortcut_action.shortcut().toString() == "Ctrl+,"
         assert window.about_action.shortcut().toString() == "F1"
         assert window.about_action in window.actions()
         assert window.about_action.shortcutContext() == Qt.ShortcutContext.WindowShortcut
+        assert window.recenter_shortcut_action in window.actions()
+        assert (
+            window.recenter_shortcut_action.shortcutContext()
+            == Qt.ShortcutContext.WindowShortcut
+        )
         assert window.save_action in window.actions()
         assert window._quit_action in window.actions()
+        assert "(Ctrl+R)" in window.home_page.recenter_button.toolTip()
+        assert "(Ctrl+R)" in window.phone_page.recenter_button.toolTip()
 
         assert window.nav_buttons["preview"].toolTip() == "Show the preview page (Ctrl+1)"
         assert window.nav_buttons["phone"].accessibleName() == "Phone page"
@@ -1151,6 +1159,12 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
             app.processEvents()
             assert window.current_page == key
             assert window.nav_buttons[key].isChecked()
+
+        recenter_count = runtime.state.recenter_count
+        window.recenter_shortcut_action.trigger()
+        app.processEvents()
+        assert runtime.state.recenter_count == recenter_count + 1
+        assert "Recentered" in window.statusBar().currentMessage()
 
         window._set_busy(True)
         assert all(not action.isEnabled() for action in window._shortcut_actions)

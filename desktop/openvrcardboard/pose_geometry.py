@@ -494,22 +494,47 @@ def hand_pose_from_landmarks(
     palm_width_px = math.sqrt(dx * dx + dy * dy)
     if not math.isfinite(palm_width_px) or palm_width_px < 2.0:
         return None
-    focal = max(1.0, 0.5 * (model.fx + model.fy))
-    depth = focal * max(0.01, float(palm_width_m)) / palm_width_px
-    depth = clamp(depth, min_depth_m, max_depth_m)
-
     default_unproject = _default_unproject(model)
 
-    def optical(x: float, y: float) -> tuple[float, float, float]:
+    def optical(
+        x: float, y: float, point_depth: float
+    ) -> tuple[float, float, float]:
         if default_unproject:
-            return _unproject_components_cached(model, x, y, depth)
-        return _point_components(model.unproject(x, y, depth))
+            return _unproject_components_cached(model, x, y, point_depth)
+        return _point_components(model.unproject(x, y, point_depth))
 
-    wrist = optical(wrist_x, wrist_y)
-    index_mcp = optical(index_x, index_y)
-    pinky_mcp = optical(pinky_x, pinky_y)
-    middle_mcp = optical(*rows[HAND_MIDDLE_MCP])
-    ring_mcp = optical(*rows[HAND_RING_MCP])
+    # Estimate depth in undistorted normalised coordinates so lens distortion
+    # and unequal fx/fy do not bias the apparent palm width. Scale the unit-ray
+    # palm points by that depth below, which matches unprojecting directly at
+    # the final depth while keeping five unproject calls per hand.
+    index_ray = optical(index_x, index_y, 1.0)
+    pinky_ray = optical(pinky_x, pinky_y, 1.0)
+    ndx = index_ray[0] - pinky_ray[0]
+    ndy = index_ray[1] - pinky_ray[1]
+    palm_width_normalized = math.sqrt(ndx * ndx + ndy * ndy)
+    if (
+        not math.isfinite(palm_width_normalized)
+        or palm_width_normalized <= 1e-9
+    ):
+        return None
+    depth = max(0.01, float(palm_width_m)) / palm_width_normalized
+    depth = clamp(depth, min_depth_m, max_depth_m)
+
+    wrist = optical(wrist_x, wrist_y, depth)
+    index_mcp = (
+        index_ray[0] * depth,
+        index_ray[1] * depth,
+        depth,
+    )
+    pinky_mcp = (
+        pinky_ray[0] * depth,
+        pinky_ray[1] * depth,
+        depth,
+    )
+    middle_x, middle_y = rows[HAND_MIDDLE_MCP]
+    ring_x, ring_y = rows[HAND_RING_MCP]
+    middle_mcp = optical(middle_x, middle_y, depth)
+    ring_mcp = optical(ring_x, ring_y, depth)
     cx = (
         ((((wrist[0] + index_mcp[0]) + middle_mcp[0]) + ring_mcp[0])
         + pinky_mcp[0]) / 5.0

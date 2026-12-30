@@ -84,7 +84,8 @@ applications through Monado on Linux. SteamVR games use the native OpenVR \
 driver installed or removed from the integration manager in Settings.
 
 Shortcuts: Ctrl+1 Preview, Ctrl+2 Phone, Ctrl+3 Diagnostics, Ctrl+T start/stop \
-tracking, Ctrl+, Settings, Ctrl+S save configuration, F1 help, Ctrl+Q quit.
+tracking, Ctrl+R recenter view, Ctrl+, Settings, Ctrl+S save configuration, \
+F1 help, Ctrl+Q quit.
 """
 
 
@@ -95,6 +96,7 @@ NAV_SHORTCUTS = {
 }
 
 TRACKING_SHORTCUT = "Ctrl+T"
+RECENTER_SHORTCUT = "Ctrl+R"
 SETTINGS_SHORTCUT = "Ctrl+,"
 HELP_SHORTCUT = "F1"
 
@@ -502,8 +504,16 @@ class MainWindow(QMainWindow):
         tracking_action.triggered.connect(self._toggle_tracking_clicked)
         self.addAction(tracking_action)
         actions.append(tracking_action)
+        recenter_action = QAction("Recenter view", self)
+        recenter_action.setShortcut(RECENTER_SHORTCUT)
+        recenter_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        recenter_action.setToolTip("Re-zero the phone headset orientation")
+        recenter_action.triggered.connect(self._recenter_clicked)
+        self.addAction(recenter_action)
+        actions.append(recenter_action)
         self.settings_shortcut_action = settings_action
         self.tracking_shortcut_action = tracking_action
+        self.recenter_shortcut_action = recenter_action
         self._shortcut_actions = actions
 
     # ------------------------------------------------------------------

@@ -87,6 +87,9 @@ class PhonePage(QWidget):
         self.video_button.setProperty("variant", "primary")
         self.video_button.clicked.connect(self.video_toggle_requested.emit)
         self.recenter_button = CachedButton("Recenter view")
+        self.recenter_button.setToolTip(
+            "Re-zero the phone headset orientation (Ctrl+R)"
+        )
         self.recenter_button.clicked.connect(self.recenter_requested.emit)
         self.guide_button = CachedButton("Pairing guide…")
         self.guide_button.setProperty("variant", "ghost")
