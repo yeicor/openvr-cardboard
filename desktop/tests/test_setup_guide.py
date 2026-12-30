@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import sys
 import time
 import types
@@ -9,7 +11,7 @@ import types
 import pytest
 
 from openvrcardboard import integration
-from openvrcardboard.config import AppConfig
+from openvrcardboard.config import AppConfig, validate_config
 from openvrcardboard.runtime import Runtime
 from openvrcardboard.setup_guide import (
     SETUP_STATE_BAD,
@@ -814,3 +816,96 @@ def test_phone_camera_fov_rejects_overflowing_values():
     config.camera.horizontal_fov_deg = 10**400
     receiver = types.SimpleNamespace(horizontal_fov=lambda: 10**400)
     assert _phone_camera_fov(receiver, config) == pytest.approx(65.0)
+
+
+def test_evaluate_setup_discovers_steamvr_once_and_honors_status_override(
+    tmp_path, monkeypatch
+):
+    steamvr = tmp_path / "SteamVR"
+    (steamvr / "drivers").mkdir(parents=True)
+    (steamvr / "bin").mkdir()
+    config = _quiet_config()
+    config.openxr.enabled = True
+    config.phone.discovery_enabled = False
+    state_path = tmp_path / "integration.json"
+
+    calls = []
+    real_find = integration.find_steamvr
+
+    def counting_find(explicit=None):
+        calls.append(explicit)
+        return real_find(explicit)
+
+    monkeypatch.setattr(integration, "find_steamvr", counting_find)
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+        steamvr=steamvr,
+    )
+    driver = report.item("steamvr_driver")
+    assert driver is not None and driver.state == SETUP_STATE_WARN
+    assert f"SteamVR found at {steamvr}" in driver.summary
+    assert calls == [steamvr]
+
+    # A monkeypatched status wrapper keeps working; failures still fall back
+    # to discovery so the checklist reports SteamVR accurately.
+    status_calls = []
+
+    def failing_status(*args, **kwargs):
+        status_calls.append((args, kwargs))
+        raise RuntimeError("state unreadable")
+
+    monkeypatch.setattr(integration, "status", failing_status)
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        integration_state_path=state_path,
+        validation_warnings=[],
+        status=_Status(),
+        steamvr=steamvr,
+    )
+    assert len(status_calls) == 1
+    driver = report.item("steamvr_driver")
+    assert driver is not None and driver.state == SETUP_STATE_WARN
+    assert f"SteamVR found at {steamvr}" in driver.summary
+
+
+def test_evaluate_setup_validation_probe_matches_and_preserves_config(tmp_path):
+    config = _quiet_config()
+    config.camera.source = "hologram"
+    config.camera.position = [1.0, "bad", 3.0]
+    config.tracking.left_marker_id = 1
+    config.tracking.tracker_roles = "waist"
+    config.tracking.marker_offsets = {"hmd": "bad", "left": [1, 2, 3]}
+    config.phone.capture_region = "full"
+    config.openxr.enabled = True
+    config.openxr.remote_port = 40000
+    config.openxr.capture_port = 40000
+    config.driver.controller_profile = "odd"
+    original = copy.deepcopy(dataclasses.asdict(config))
+    expected_warnings = validate_config(copy.deepcopy(config))
+
+    report = evaluate_setup(
+        config,
+        base_dir=tmp_path,
+        check_integration=False,
+        status=_Status(),
+    )
+    assert list(report.warnings) == expected_warnings
+    assert dataclasses.asdict(config) == original
+    assert config.camera.source == "hologram"
+    assert config.camera.position == [1.0, "bad", 3.0]
+    assert config.tracking.left_marker_id == 1
+    assert config.tracking.tracker_roles == "waist"
+    assert config.tracking.marker_offsets == {"hmd": "bad", "left": [1, 2, 3]}
+    assert config.phone.capture_region == "full"
+    assert config.openxr.remote_port == 40000
+    assert config.openxr.capture_port == 40000
+    assert config.driver.controller_profile == "odd"
+    config_item = report.item("config")
+    assert config_item is not None
+    assert config_item.state == SETUP_STATE_WARN
+    assert "camera source" in config_item.summary

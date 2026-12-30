@@ -12,7 +12,6 @@ JSON and unit tests without a display server.
 
 from __future__ import annotations
 
-import copy
 import importlib.util
 import math
 import sys
@@ -213,6 +212,40 @@ def _missing_openxr_guidance() -> str:
     )
 
 
+def _shallow_dataclass_copy(value: Any) -> Any:
+    clone = object.__new__(type(value))
+    clone.__dict__.update(value.__dict__)
+    return clone
+
+
+def _clone_config_for_validation(config: AppConfig) -> AppConfig:
+    """Copy the dataclass tree without deep-copying untouched value lists."""
+    clone = _shallow_dataclass_copy(config)
+    clone.driver = _shallow_dataclass_copy(config.driver)
+    clone.camera = _shallow_dataclass_copy(config.camera)
+    clone.tracking = _shallow_dataclass_copy(config.tracking)
+    boards = config.tracking.boards
+    boards_clone = _shallow_dataclass_copy(boards)
+    boards_clone.hmd = _shallow_dataclass_copy(boards.hmd)
+    boards_clone.left = _shallow_dataclass_copy(boards.left)
+    boards_clone.right = _shallow_dataclass_copy(boards.right)
+    clone.tracking.boards = boards_clone
+    clone.phone = _shallow_dataclass_copy(config.phone)
+    clone.phone.lens = _shallow_dataclass_copy(config.phone.lens)
+    clone.gamepad = _shallow_dataclass_copy(config.gamepad)
+    clone.openxr = _shallow_dataclass_copy(config.openxr)
+    clone.ui = _shallow_dataclass_copy(config.ui)
+    return clone
+
+
+def _integration_status_is_default() -> bool:
+    status_fn = getattr(integration, "status", None)
+    return (
+        getattr(status_fn, "__module__", None) == integration.__name__
+        and getattr(status_fn, "__qualname__", None) == "status"
+    )
+
+
 def evaluate_setup(
     config: AppConfig,
     *,
@@ -233,7 +266,7 @@ def evaluate_setup(
         else Path(getattr(runtime, "base_dir", Path.cwd()))
     )
     if validation_warnings is None:
-        probe = copy.deepcopy(cfg)
+        probe = _clone_config_for_validation(cfg)
         try:
             validation_warnings = validate_config(probe)
         except Exception as exc:  # pragma: no cover - defensive
@@ -912,14 +945,28 @@ def evaluate_setup(
     steamvr_root: Optional[Path] = None
     if check_integration:
         state_file = _integration_state_path(base, integration_state_path)
-        try:
-            install_state = integration.status(state_file, steamvr=steamvr)
-        except Exception:
-            install_state = integration.InstallState()
-        try:
-            steamvr_root = integration.find_steamvr(steamvr)
-        except Exception:
-            steamvr_root = None
+        if _integration_status_is_default():
+            try:
+                install_state, steamvr_root = (
+                    integration.status_and_steamvr(
+                        state_file, steamvr=steamvr
+                    )
+                )
+            except Exception:
+                install_state = integration.InstallState()
+                try:
+                    steamvr_root = integration.find_steamvr(steamvr)
+                except Exception:
+                    steamvr_root = None
+        else:
+            try:
+                install_state = integration.status(state_file, steamvr=steamvr)
+            except Exception:
+                install_state = integration.InstallState()
+            try:
+                steamvr_root = integration.find_steamvr(steamvr)
+            except Exception:
+                steamvr_root = None
 
     if check_integration and install_state is not None and install_state.driver_present:
         driver_path = Path(install_state.driver)

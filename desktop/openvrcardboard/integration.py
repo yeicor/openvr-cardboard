@@ -24,7 +24,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 from .config import default_config_dir
 
@@ -374,15 +374,22 @@ class InstallState:
 # ---------------------------------------------------------------------------
 # SteamVR discovery
 # ---------------------------------------------------------------------------
+_VDF_PATH_PATTERN = re.compile(r'"path"\s+"([^"]+)"')
+
+
 def _steam_library_roots() -> list[Path]:
     """Read Steam library folders without depending on a full VDF parser."""
-    candidates: list[Path] = []
-    home = Path.home()
+    candidates: list[str] = []
+    home = str(Path.home())
     if sys.platform.startswith("win"):
         roots = [
-            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
-            / "Steam",
-            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Steam",
+            os.path.join(
+                os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                "Steam",
+            ),
+            os.path.join(
+                os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Steam"
+            ),
         ]
         try:
             import winreg
@@ -397,33 +404,44 @@ def _steam_library_roots() -> list[Path]:
                 try:
                     with winreg.OpenKey(hive, subkey) as key:
                         value, _ = winreg.QueryValueEx(key, "SteamPath")
-                        roots.append(Path(value))
+                        roots.append(str(Path(value)))
                 except OSError:
                     continue
         candidates.extend(roots)
     else:
         candidates.extend(
             [
-                home / ".steam" / "steam",
-                home / ".steam" / "root",
-                home / ".local" / "share" / "Steam",
-                home / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+                os.path.join(home, ".steam", "steam"),
+                os.path.join(home, ".steam", "root"),
+                os.path.join(home, ".local", "share", "Steam"),
+                os.path.join(
+                    home,
+                    ".var",
+                    "app",
+                    "com.valvesoftware.Steam",
+                    "data",
+                    "Steam",
+                ),
             ]
         )
 
     libraries: list[Path] = []
     for root in candidates:
-        if root not in libraries:
-            libraries.append(root)
+        root_path = Path(root)
+        if root_path not in libraries:
+            libraries.append(root_path)
+        if not os.path.isdir(root):
+            continue
         for vdf in (
-            root / "steamapps" / "libraryfolders.vdf",
-            root / "config" / "libraryfolders.vdf",
+            os.path.join(root, "steamapps", "libraryfolders.vdf"),
+            os.path.join(root, "config", "libraryfolders.vdf"),
         ):
             try:
-                text = vdf.read_text(encoding="utf-8", errors="replace")
+                with open(vdf, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
             except OSError:
                 continue
-            for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+            for match in _VDF_PATH_PATTERN.finditer(text):
                 path = Path(match.group(1).replace("\\\\", "\\"))
                 if path not in libraries:
                     libraries.append(path)
@@ -432,29 +450,33 @@ def _steam_library_roots() -> list[Path]:
 
 def find_steamvr(explicit: Optional[Path | str] = None) -> Optional[Path]:
     """Return a SteamVR root containing ``drivers`` and ``bin``."""
-    candidates: list[Path] = []
+    candidates: list[str] = []
     if explicit:
-        candidates.append(Path(explicit).expanduser())
+        candidates.append(str(Path(explicit).expanduser()))
     for variable in ("OPENVRCARDBOARD_STEAMVR", "STEAMVR_HOME"):
         value = os.environ.get(variable)
         if value:
-            candidates.append(Path(value).expanduser())
+            candidates.append(str(Path(value).expanduser()))
     for library in _steam_library_roots():
-        candidates.append(library / "steamapps" / "common" / "SteamVR")
+        candidates.append(
+            os.path.join(str(library), "steamapps", "common", "SteamVR")
+        )
 
-    checked: set[Path] = set()
+    checked: set[str] = set()
     for candidate in candidates:
         for variant in (
             candidate,
-            candidate / "SteamVR",
-            candidate / "steamapps" / "common" / "SteamVR",
+            os.path.join(candidate, "SteamVR"),
+            os.path.join(candidate, "steamapps", "common", "SteamVR"),
         ):
-            resolved = variant.resolve() if variant.exists() else variant
-            if resolved in checked:
+            key = os.path.normcase(variant)
+            if key in checked:
                 continue
-            checked.add(resolved)
-            if (variant / "drivers").is_dir() and (variant / "bin").is_dir():
-                return variant
+            checked.add(key)
+            if os.path.isdir(
+                os.path.join(variant, "drivers")
+            ) and os.path.isdir(os.path.join(variant, "bin")):
+                return Path(variant)
     return None
 
 
@@ -920,25 +942,31 @@ def _backup_entries(backup_root: Path, prefix: str) -> list[Path]:
     return sorted(entries, key=lambda entry: entry.name)
 
 
+_UNSET = object()
+
+
 def _steamvr_roots_for(
     state: InstallState,
     explicit: Optional[Path | str],
     *,
     allow_global: bool,
+    discovered: object = _UNSET,
 ) -> list[Path]:
     roots: list[Path] = []
     if state.steamvr:
         recorded = Path(state.steamvr).expanduser()
         if recorded.is_dir():
             roots.append(recorded)
-    if explicit is not None:
-        found = find_steamvr(explicit)
-        if found is not None and found not in roots:
-            roots.append(found)
-    elif allow_global:
-        found = find_steamvr(None)
-        if found is not None and found not in roots:
-            roots.append(found)
+    if discovered is _UNSET:
+        found: Optional[Path] = None
+        if explicit is not None:
+            found = find_steamvr(explicit)
+        elif allow_global:
+            found = find_steamvr(None)
+    else:
+        found = cast(Optional[Path], discovered)
+    if found is not None and found not in roots:
+        roots.append(found)
     return roots
 
 
@@ -967,6 +995,7 @@ def _detect_state(
     *,
     steamvr: Optional[Path | str] = None,
     config_home: Optional[Path] = None,
+    steamvr_root: object = _UNSET,
 ) -> InstallState:
     """Merge the recorded state with what is actually present on disk.
 
@@ -980,7 +1009,12 @@ def _detect_state(
     state.foreign_openxr_runtime = ""
     state.foreign_monado_config = ""
 
-    roots = _steamvr_roots_for(state, steamvr, allow_global=steamvr is None)
+    roots = _steamvr_roots_for(
+        state,
+        steamvr,
+        allow_global=steamvr is None,
+        discovered=steamvr_root,
+    )
     recorded_driver = Path(state.driver).expanduser() if state.driver else None
     if recorded_driver is not None and recorded_driver.parent.name == "drivers":
         candidate_root = recorded_driver.parent.parent
@@ -1562,6 +1596,26 @@ def status(
     return _detect_state(
         state, path, steamvr=steamvr, config_home=config_home
     )
+
+
+def status_and_steamvr(
+    state_path: Optional[Path] = None,
+    *,
+    steamvr: Optional[Path | str] = None,
+    config_home: Optional[Path] = None,
+) -> tuple[InstallState, Optional[Path]]:
+    """Return :func:`status` together with the SteamVR root it discovered."""
+    path = Path(state_path).expanduser() if state_path else default_state_path()
+    state = InstallState.load(path)
+    discovered = find_steamvr(steamvr)
+    detected = _detect_state(
+        state,
+        path,
+        steamvr=steamvr,
+        config_home=config_home,
+        steamvr_root=discovered,
+    )
+    return detected, discovered
 
 
 def bundled_paths() -> tuple[Optional[Path], Optional[Path]]:

@@ -1861,6 +1861,63 @@ matched sizes and both vertical and horizontal letterbox padding. Additional
 tests assert exact JPEG byte parity for mismatched camera and screen captures
 across layouts, source/eye sizes, qualities and the no-OpenCV fallback.
 
+## Setup guide and SteamVR discovery
+
+`scripts/benchmark_setup_guide.py` measures setup-guide evaluation and
+SteamVR integration discovery without touching the real user configuration or
+Steam installation. It isolates `HOME`, `XDG_CONFIG_HOME`, app config/state
+paths and SteamVR environment variables in temporary directories, comparing a
+machine without SteamVR against a fixture with a library-folder VDF and a
+SteamVR installation.
+
+```bash
+cd desktop
+python ../scripts/benchmark_setup_guide.py --iterations 30 --repeats 7
+```
+
+Six alternating paired runs against `a39c4e5` on the same machine (base and
+optimized checkouts interleaved, medians across the six runs) measured:
+
+| Metric (median per call) | Before | After |
+| --- | ---: | ---: |
+| Full `evaluate_setup()` missing SteamVR | 1330.837 µs | **404.647 µs** |
+| Full `evaluate_setup()` found SteamVR | 1237.333 µs | **496.169 µs** |
+| Validation-only live `evaluate_setup()` | 276.526 µs | **98.974 µs** |
+| Integration-only `evaluate_setup()` missing | 1065.323 µs | **291.821 µs** |
+| Integration-only `evaluate_setup()` found | 957.596 µs | **381.133 µs** |
+| `integration.status()` missing SteamVR | 584.891 µs | **255.596 µs** |
+| `integration.status()` found SteamVR | 540.927 µs | **342.377 µs** |
+| `find_steamvr()` missing SteamVR | 436.803 µs | **96.178 µs** |
+| `find_steamvr()` found SteamVR | 354.396 µs | **135.711 µs** |
+| Live-only `evaluate_setup()` | 11.884 µs | 11.743 µs |
+
+The median before/after reductions were 926.190 µs (-69.6%) for full missing
+SteamVR, 741.164 µs (-59.9%) for full found SteamVR, 177.552 µs (-64.2%) for
+live validation, 773.502 µs (-72.6%) for integration-only missing and
+576.463 µs (-60.2%) for integration-only found, 329.295 µs (-56.3%) and
+198.549 µs (-36.7%) for `integration.status()`, 340.625 µs (-78.0%) and
+218.685 µs (-61.7%) for `find_steamvr()`; the live-only checklist change
+(0.141 µs, -1.2%) was within run-to-run noise.
+
+`evaluate_setup` previously ran SteamVR discovery twice per full report: once
+inside `integration.status` and again for the SteamVR-found checklist row.
+`integration.status_and_steamvr` now shares a single discovery pass with
+`evaluate_setup` while `status`/`find_steamvr` monkeypatch overrides keep
+their previous behavior. `find_steamvr` and `_steam_library_roots` build and
+check candidate paths with string operations instead of constructing many
+short-lived `Path` objects, preserving candidate order, library/VDF ordering,
+returned `Path` objects and symlink candidates. The validation probe
+shallow-copies the nested config dataclasses rather than deep-copying the
+whole config, relying on `validate_config` replacing (never mutating in
+place) existing lists and dictionaries, so original config data stays
+untouched and warning output is unchanged.
+
+Regression tests verify one-pass discovery, fallback to the public
+`status`/`find_steamvr` path when `status` is monkeypatched,
+`status_and_steamvr` parity with `status`, SteamVR candidate order including
+library VDF entries and symlinks, and validation-warning plus config-isolation
+parity with `validate_config(copy.deepcopy(config))`.
+
 ## Limitations
 
 - The synthetic camera results model perspective, finite exposure, rolling

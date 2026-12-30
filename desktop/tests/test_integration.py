@@ -845,3 +845,86 @@ def test_refresh_openxr_runtime_handles_missing_runtime_and_same_path(tmp_path):
     runtime = Path(state.openxr_runtime)
     assert refresh_openxr_runtime(state_path, runtime) is False
     assert refresh_openxr_runtime(state_path, tmp_path / "missing") is False
+
+
+def test_status_and_steamvr_discovers_once_and_matches_status(tmp_path, monkeypatch):
+    from openvrcardboard import integration as integration_module
+
+    steamvr = _make_steamvr(tmp_path)
+    state_path = tmp_path / "state" / "integration.json"
+    calls = []
+    original = integration_module.find_steamvr
+
+    def counting_find(explicit=None):
+        calls.append(explicit)
+        return original(explicit)
+
+    monkeypatch.setattr(integration_module, "find_steamvr", counting_find)
+    state, root = integration_module.status_and_steamvr(
+        state_path, steamvr=steamvr
+    )
+    assert calls == [steamvr]
+    assert root == steamvr
+    assert state == status(state_path, steamvr=steamvr)
+
+    home = Path(os.environ["HOME"])
+    discovered = _make_steamvr(
+        home / ".steam" / "steam" / "steamapps" / "common"
+    )
+    calls.clear()
+    state, root = integration_module.status_and_steamvr(state_path)
+    assert calls == [None]
+    assert root == discovered
+    assert state == status(state_path)
+
+
+def test_find_steamvr_candidate_order_libraries_and_symlinks(tmp_path, monkeypatch):
+    from openvrcardboard import integration as integration_module
+
+    monkeypatch.delenv("OPENVRCARDBOARD_STEAMVR", raising=False)
+    monkeypatch.delenv("STEAMVR_HOME", raising=False)
+    home = Path(os.environ["HOME"])
+    home.mkdir(parents=True, exist_ok=True)
+    assert integration_module.find_steamvr(None) is None
+
+    explicit = _make_steamvr(tmp_path / "explicit")
+    env_root = _make_steamvr(tmp_path / "env")
+    other_root = _make_steamvr(tmp_path / "other")
+    monkeypatch.setenv("OPENVRCARDBOARD_STEAMVR", str(env_root))
+    monkeypatch.setenv("STEAMVR_HOME", str(other_root))
+    assert integration_module.find_steamvr(explicit) == explicit
+    assert integration_module.find_steamvr(tmp_path / "missing") == env_root
+
+    # Steam library folders append in VDF order after the current root.
+    monkeypatch.delenv("OPENVRCARDBOARD_STEAMVR")
+    monkeypatch.delenv("STEAMVR_HOME")
+    steam = home / ".steam" / "steam"
+    (steam / "steamapps").mkdir(parents=True)
+    (steam / "config").mkdir()
+    library = tmp_path / "SteamLibrary"
+    library_steamvr = _make_steamvr(library / "steamapps" / "common")
+    vdf_text = (
+        '"libraryfolders"\n{\n'
+        f'\t"0" {{ "path" "{steam}" }}\n'
+        f'\t"1" {{ "path" "{library}" }}\n'
+        "}\n"
+    )
+    for vdf in (
+        steam / "steamapps" / "libraryfolders.vdf",
+        steam / "config" / "libraryfolders.vdf",
+    ):
+        vdf.write_text(vdf_text, encoding="utf-8")
+    assert integration_module._steam_library_roots() == [
+        steam,
+        library,
+        home / ".steam" / "root",
+        home / ".local" / "share" / "Steam",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+    ]
+    assert integration_module.find_steamvr(None) == library_steamvr
+
+    # A symlinked SteamVR root is returned at its candidate path.
+    symlink = tmp_path / "linked_steamvr"
+    symlink.symlink_to(library_steamvr, target_is_directory=True)
+    assert integration_module.find_steamvr(symlink) == symlink
+    assert integration_module.find_steamvr(symlink).is_symlink()

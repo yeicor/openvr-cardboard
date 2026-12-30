@@ -7,6 +7,28 @@ follows semantic versioning for the desktop package and the release tags.
 
 ### Changed
 
+- Desktop setup-guide evaluation now discovers SteamVR once per report and
+  avoids pathlib-heavy discovery and validation work while preserving
+  identical checklist results, warnings and config isolation.
+  `integration.status_and_steamvr` shares one discovery pass with
+  `evaluate_setup` (falling back to the public `status`/`find_steamvr` calls
+  when status is monkeypatched), `find_steamvr` and `_steam_library_roots` use
+  string path operations while preserving candidate/library/VDF order,
+  returned `Path` objects and symlink candidates, and the validation probe
+  shallow-copies the config dataclass tree instead of `copy.deepcopy` while
+  leaving the live config untouched. Six alternating paired runs of the new
+  deterministic `scripts/benchmark_setup_guide.py` (`--iterations 30
+  --repeats 7`, medians across the six runs) lowered a full setup report with
+  missing SteamVR from 1330.837 µs to 404.647 µs (-69.6%) and with found
+  SteamVR from 1237.333 µs to 496.169 µs (-59.9%), `integration.status` from
+  584.891 µs to 255.596 µs (-56.3%, missing) and 540.927 µs to 342.377 µs
+  (-36.7%, found), `find_steamvr` from 436.803 µs to 96.178 µs (-78.0%,
+  missing) and 354.396 µs to 135.711 µs (-61.7%, found), and live validation
+  from 276.526 µs to 98.974 µs (-64.2%), while the live-only checklist stayed
+  within noise (11.884 µs vs 11.743 µs). Regression tests cover one-pass
+  discovery, monkeypatched `status`/`find_steamvr` compatibility, discovery
+  candidate/VDF/symlink order, `status_and_steamvr` parity and
+  validation-warning/config-isolation parity.
 - Desktop phone-video JPEG encoding now composes unannotated frames directly
   into a BGR NumPy buffer while preserving Pillow's exact resize, rounding and
   centered letterbox pixels. `_compose_bgr_frame` mirrors `compose_image`'s
