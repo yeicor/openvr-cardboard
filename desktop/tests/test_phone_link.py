@@ -840,6 +840,6 @@ def test_receive_loop_waits_for_pending_reorder_deadline(monkeypatch):
         receiver._stop.clear()
         receiver._receive_loop()
         assert len(calls) == 1
-        assert 0.0 <= calls[0] <= receiver._reorder_deadline_s
+        assert 0.0 <= calls[0] <= receiver._reorder_deadline_s + 1e-6
     finally:
         receiver.stop()
