@@ -93,6 +93,22 @@ def auth_proof(token: str, phone_id: str, desktop_id: str, nonce: str) -> str:
     ).hex()
 
 
+def seal_token_with_key(
+    key: bytes,
+    token: str,
+    nonce: str,
+    nonce2: str,
+    phone_id: str,
+    desktop_id: str,
+) -> tuple[str, str]:
+    """Encrypt ``token`` using an already-derived pairing key."""
+    raw = token.encode("utf-8")
+    stream = _keystream(key, nonce2, len(raw))
+    cipher_hex = bytes(a ^ b for a, b in zip(raw, stream)).hex()
+    proof = response_proof(key, phone_id, desktop_id, nonce, nonce2, cipher_hex)
+    return cipher_hex, proof
+
+
 def seal_token(
     token: str,
     code: str,
@@ -103,11 +119,7 @@ def seal_token(
 ) -> tuple[str, str]:
     """Encrypt ``token`` for the phone and return ``(cipher_hex, proof)``."""
     key = pairing_key(code, nonce)
-    raw = token.encode("utf-8")
-    stream = _keystream(key, nonce2, len(raw))
-    cipher_hex = bytes(a ^ b for a, b in zip(raw, stream)).hex()
-    proof = response_proof(key, phone_id, desktop_id, nonce, nonce2, cipher_hex)
-    return cipher_hex, proof
+    return seal_token_with_key(key, token, nonce, nonce2, phone_id, desktop_id)
 
 
 def unseal_token(

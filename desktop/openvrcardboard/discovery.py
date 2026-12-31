@@ -29,7 +29,7 @@ from .pairing import (
     auth_proof,
     confirm_proof,
     pairing_key,
-    seal_token,
+    seal_token_with_key,
     valid_hex,
 )
 
@@ -573,10 +573,12 @@ class PhoneDiscoveryServer:
 
             token = secrets.token_hex(32)
             nonce2 = secrets.token_hex(16)
-            cipher_hex, proof = seal_token(
+            nonce_text = str(nonce)
+            key = pairing_key(code, nonce_text)
+            cipher_hex, proof = seal_token_with_key(
+                key,
                 token,
-                code,
-                str(nonce),
+                nonce_text,
                 nonce2,
                 phone_id,
                 self.store.desktop_id,
@@ -598,10 +600,10 @@ class PhoneDiscoveryServer:
             else:
                 confirm = reader.read_line(12.0)
             expected = confirm_proof(
-                pairing_key(code, str(nonce)),
+                key,
                 phone_id,
                 self.store.desktop_id,
-                str(nonce),
+                nonce_text,
                 nonce2,
             )
             supplied = confirm.get("proof") if isinstance(confirm, dict) else None

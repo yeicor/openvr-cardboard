@@ -378,6 +378,58 @@ def test_tcp_discover_and_auth_pairing_flow(tmp_path):
         server.stop()
 
 
+def test_pairing_reuses_derived_key_for_confirmation(tmp_path, monkeypatch):
+    import openvrcardboard.pairing as pairing_module
+
+    original = pairing_module.hashlib.pbkdf2_hmac
+    derivations = []
+
+    def counting_pbkdf2(*args, **kwargs):
+        derivations.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        pairing_module.hashlib, "pbkdf2_hmac", counting_pbkdf2
+    )
+    store = PairingStore(tmp_path / "peers.json")
+    server = PhoneDiscoveryServer(
+        _config(), store, on_pair_request=lambda request: True
+    )
+    server.start()
+    try:
+        code = "123456"
+        nonce = "a1" * 16
+        with _connect(server.control_port) as connection:
+            _send_json(
+                connection,
+                {
+                    "type": "pair_request",
+                    "protocol": 2,
+                    "phone_id": "phone-key",
+                    "phone_name": "Phone",
+                    "desktop_id": store.desktop_id,
+                    "nonce": nonce,
+                    "code": code,
+                },
+            )
+            response = _read_json(connection)
+            assert response["type"] == "pair_response"
+            confirm = confirm_proof(
+                pairing_key(code, nonce),
+                "phone-key",
+                store.desktop_id,
+                nonce,
+                response["nonce"],
+            )
+            before_confirm = len(derivations)
+            _send_json(connection, {"type": "pair_confirm", "proof": confirm})
+            assert _read_json(connection)["type"] == "pair_ok"
+            assert len(derivations) == before_confirm
+        assert store.is_paired("phone-key")
+    finally:
+        server.stop()
+
+
 def test_pairing_refreshes_token_registry_from_store(tmp_path):
     store = PairingStore(tmp_path / "peers.json")
     store.add_peer("phone-old", "Old Phone", "old-token")
