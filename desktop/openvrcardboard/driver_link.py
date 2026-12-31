@@ -346,12 +346,6 @@ class DriverLink:
                     self._bump("rate_limited")
                     continue
                 self._handle_datagram(data, address)
-                try:
-                    readable, _, _ = select.select([self._socket], [], [], 0.0)
-                except (OSError, ValueError):
-                    break
-                if not readable:
-                    break
 
     def _handle_datagram(self, data: bytes, address) -> None:
         try:

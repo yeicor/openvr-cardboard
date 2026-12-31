@@ -330,9 +330,11 @@ class SettingsDialog(QDialog):
         advanced_label.setObjectName("settingTitle")
         self.show_advanced = ToggleSwitch()
         self.show_advanced.setAccessibleName("Advanced tuning")
-        self.show_advanced.setToolTip(
+        advanced_description = (
             "Reveal low-level timing, filtering, encoder and transport options."
         )
+        self.show_advanced.setToolTip(advanced_description)
+        self.show_advanced.setAccessibleDescription(advanced_description)
         self.show_advanced.toggled.connect(self._apply_advanced_visibility)
         header.addWidget(advanced_label, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.show_advanced, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -343,16 +345,24 @@ class SettingsDialog(QDialog):
         footer.setSpacing(8)
         self.reset_button = QPushButton("Reset to defaults")
         self.reset_button.setProperty("variant", "ghost")
-        self.reset_button.setToolTip(
+        reset_description = (
             "Restore every setting to its default. Nothing is saved until you apply."
         )
+        self.reset_button.setToolTip(reset_description)
+        self.reset_button.setAccessibleDescription(reset_description)
         self.reset_button.clicked.connect(self._reset_defaults)
         footer.addWidget(self.reset_button)
         footer.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setAccessibleDescription(
+            "Close settings without saving changes."
+        )
         self.cancel_button.clicked.connect(self._cancel_clicked)
         self.apply_button = QPushButton("Apply settings")
         self.apply_button.setProperty("variant", "primary")
+        self.apply_button.setAccessibleDescription(
+            "Validate and save the edited settings."
+        )
         self.apply_button.clicked.connect(self.accept)
         footer.addWidget(self.cancel_button)
         footer.addWidget(self.apply_button)

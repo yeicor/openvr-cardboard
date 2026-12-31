@@ -759,6 +759,10 @@ def test_settings_rows_propagate_accessible_metadata_to_nested_controls(app):
     try:
         assert dialog.nav_list.accessibleName() == "Settings sections"
         assert "category" in dialog.nav_list.accessibleDescription().lower()
+        assert "timing" in dialog.show_advanced.accessibleDescription().lower()
+        assert "default" in dialog.reset_button.accessibleDescription().lower()
+        assert "without saving" in dialog.cancel_button.accessibleDescription().lower()
+        assert "save" in dialog.apply_button.accessibleDescription().lower()
         assert (
             dialog.prediction_strength_slider.slider.accessibleName()
             == "Prediction strength"

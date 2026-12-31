@@ -4,6 +4,7 @@ import threading
 import numpy as np
 import pytest
 
+import openvrcardboard.driver_link as driver_link_module
 from openvrcardboard.driver_link import (
     DriverLink,
     _finite4,
@@ -211,6 +212,63 @@ def test_driver_link_receives_haptics_and_status():
     finally:
         link.stop()
         server.close()
+
+
+def test_driver_link_drains_queued_datagrams_without_inner_select(monkeypatch):
+    statuses = []
+    link = DriverLink(port=9, on_status=statuses.append)
+    packets = [
+        pack_status(
+            10,
+            device_count=2,
+            uptime_ms=20,
+            state_packets=5,
+            parse_errors=0,
+        ),
+        pack_status(
+            11,
+            device_count=2,
+            uptime_ms=30,
+            state_packets=6,
+            parse_errors=0,
+        ),
+    ]
+    timeouts = []
+
+    class FakeSocket:
+        def recvfrom(self, size):
+            if packets:
+                return packets.pop(0), ("127.0.0.1", 39100)
+            raise BlockingIOError
+
+    def fake_select(readable, writable, exceptional, timeout=None):
+        timeouts.append(timeout)
+        assert readable == [link._socket]
+        return [link._socket], [], []
+
+    original_select = driver_link_module.select.select
+    monkeypatch.setattr(driver_link_module.select, "select", fake_select)
+    original_socket = link._socket
+    link._socket = FakeSocket()
+    # Stop as soon as both queued datagrams are delivered so the loop drains
+    # them in one batch instead of blocking on the next select.
+    original_count = len(statuses)
+
+    def stop_after_two(payload):
+        statuses.append(payload)
+        if len(statuses) - original_count == 2:
+            link._stop.set()
+
+    link.on_status = stop_after_two
+    try:
+        link._receive_loop()
+        assert [status.sequence for status in statuses] == [10, 11]
+        assert timeouts == [0.1]
+    finally:
+        link._socket = original_socket
+        monkeypatch.setattr(driver_link_module.select, "select", original_select)
+        link.stop()
+    assert not packets
 
 
 def test_unpack_state_rejects_unknown_input_device_id():
