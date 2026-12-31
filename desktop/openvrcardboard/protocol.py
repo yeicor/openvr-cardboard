@@ -622,6 +622,16 @@ def pack_video_frame(
 ) -> bytes:
     if not 1 <= width <= 0xFFFF or not 1 <= height <= 0xFFFF:
         raise ValueError("invalid video dimensions")
+    layout_value = int(layout)
+    if layout_value not in (
+        int(VideoLayout.MONO),
+        int(VideoLayout.SBS),
+        int(VideoLayout.TOP_BOTTOM),
+    ):
+        raise ValueError(f"unknown video layout {layout}")
+    stamp = float(timestamp)
+    if not math.isfinite(stamp):
+        raise ValueError("non-finite video frame timestamp")
     flags = video_codec_value(codec) & 0x07
     if keyframe:
         flags |= 0x08
@@ -630,12 +640,12 @@ def pack_video_frame(
     return (
         VIDEO_FRAME.pack(
             0x01,
-            int(layout),
+            layout_value,
             width,
             height,
             flags,
             sequence & 0xFFFFFFFF,
-            float(timestamp),
+            stamp,
         )
         + payload
     )

@@ -10,6 +10,7 @@ permanently.
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -83,6 +84,8 @@ def _parse_vector(text: str, length: int) -> list[float]:
     values = [float(part) for part in parts]
     if len(values) != length:
         raise ValueError(f"expected {length} comma-separated numbers")
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("numbers must be finite")
     return values
 
 

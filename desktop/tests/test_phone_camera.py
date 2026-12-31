@@ -1,6 +1,7 @@
 """Phone-as-webcam protocol, receiver and camera routing tests."""
 
 import json
+import math
 import struct
 import threading
 import time
@@ -190,6 +191,21 @@ def test_camera_frame_rejects_non_finite_timestamp(bad_timestamp):
     struct.pack_into("<d", packet, 12, bad_timestamp)
     with pytest.raises(ValueError, match="timestamp"):
         parse_camera_frame(bytes(packet))
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(0, 720), (1280, 0), (-1, 720), (15, 16), (7681, 720), (1280, 4321)],
+)
+def test_pack_camera_frame_rejects_invalid_dimensions(width, height):
+    with pytest.raises(ValueError, match="camera dimensions"):
+        pack_camera_frame(1, 1.0, width, height, b"data")
+
+
+@pytest.mark.parametrize("bad_timestamp", [math.nan, math.inf, -math.inf])
+def test_pack_camera_frame_rejects_non_finite_timestamp(bad_timestamp):
+    with pytest.raises(ValueError, match="timestamp"):
+        pack_camera_frame(1, bad_timestamp, 1280, 720, b"data")
 
 
 def test_receiver_authenticates_and_decodes_camera_frames(monkeypatch):

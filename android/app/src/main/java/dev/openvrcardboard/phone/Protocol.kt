@@ -158,6 +158,12 @@ object Protocol {
         payload: ByteArray,
         keyframe: Boolean,
     ): ByteArray {
+        require(width in 16..7680 && height in 16..4320) {
+            "invalid camera dimensions ${width}x$height"
+        }
+        require(timestampSeconds.isFinite()) {
+            "non-finite camera frame timestamp"
+        }
         val buffer = ByteBuffer.allocate(CAMERA_HEADER_SIZE + payload.size)
             .order(ByteOrder.LITTLE_ENDIAN)
         writeHeader(buffer, TYPE_CAMERA_FRAME, sequence)

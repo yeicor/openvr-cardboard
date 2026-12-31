@@ -568,11 +568,18 @@ def test_settings_apply_validates_before_closing(app, monkeypatch):
         assert "expected 3 comma-separated numbers" in warnings[-1][2]
         assert dialog.isVisible()
 
+        dialog.field("camera.position").setText("nan, 0, 1")
+        dialog.apply_button.click()
+        app.processEvents()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert len(warnings) == 2
+        assert "numbers must be finite" in warnings[-1][2]
+
         dialog.field("camera.position").setText("0, 1.5, -1.5")
         dialog.apply_button.click()
         app.processEvents()
         assert dialog.result() == QDialog.DialogCode.Accepted
-        assert len(warnings) == 1
+        assert len(warnings) == 2
     finally:
         dialog.close()
 

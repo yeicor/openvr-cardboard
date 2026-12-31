@@ -184,6 +184,15 @@ def pack_camera_frame(
     keyframe: bool = False,
 ) -> bytes:
     """Build one binary WebSocket camera message."""
+    numeric_width = int(width)
+    numeric_height = int(height)
+    if not 16 <= numeric_width <= 7680 or not 16 <= numeric_height <= 4320:
+        raise ValueError(
+            f"invalid camera dimensions {numeric_width}x{numeric_height}"
+        )
+    stamp = float(timestamp)
+    if not math.isfinite(stamp):
+        raise ValueError("non-finite camera frame timestamp")
     flags = CAMERA_FLAG_KEYFRAME if keyframe else 0
     return (
         CAMERA_HEADER.pack(
@@ -192,9 +201,9 @@ def pack_camera_frame(
             CAMERA_TYPE,
             flags,
             int(sequence) & 0xFFFFFFFF,
-            float(timestamp),
-            max(0, int(width)),
-            max(0, int(height)),
+            stamp,
+            numeric_width,
+            numeric_height,
         )
         + bytes(payload)
     )

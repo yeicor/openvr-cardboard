@@ -3,6 +3,7 @@ package dev.openvrcardboard.phone
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
@@ -148,6 +149,21 @@ class ProtocolTest {
         assertEquals(1280, buffer.getInt(20))
         assertEquals(720, buffer.getInt(24))
         assertArrayEquals(payload, packet.copyOfRange(Protocol.CAMERA_HEADER_SIZE, packet.size))
+    }
+
+    @Test
+    fun cameraPacketRejectsInvalidDimensionsAndTimestamp() {
+        val payload = byteArrayOf(0, 0, 0, 1, 0x65)
+        for ((width, height) in listOf(0 to 720, 1280 to 0, 15 to 720, 7681 to 720, 1280 to 4321)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                Protocol.cameraPacket(1, 1.0, width, height, payload, true)
+            }
+        }
+        for (timestamp in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                Protocol.cameraPacket(1, timestamp, 1280, 720, payload, true)
+            }
+        }
     }
 
     @Test

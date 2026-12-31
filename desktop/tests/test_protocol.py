@@ -279,6 +279,20 @@ def test_pack_video_frame_rejects_invalid_dimensions():
         pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 0x10000, b"jpeg")
 
 
+@pytest.mark.parametrize("layout", [-1, 3, 99])
+def test_pack_video_frame_rejects_unknown_layout(layout):
+    with pytest.raises(ValueError, match="video layout"):
+        pack_video_frame(1, 2.0, layout, 320, 90, b"jpeg")
+
+
+@pytest.mark.parametrize("bad_timestamp", [math.nan, math.inf, -math.inf])
+def test_pack_video_frame_rejects_non_finite_timestamp(bad_timestamp):
+    with pytest.raises(ValueError, match="timestamp"):
+        pack_video_frame(
+            1, bad_timestamp, VideoLayout.SBS, 320, 90, b"jpeg"
+        )
+
+
 def test_unpack_video_frame_rejects_invalid_layout_and_dimensions():
     packet = pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 90, b"jpeg")
     malformed = bytearray(packet)
