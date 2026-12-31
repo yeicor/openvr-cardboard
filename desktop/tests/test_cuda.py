@@ -783,6 +783,32 @@ def test_cuda_wrapper_rejects_bad_module_and_offsets():
         _CudaH264Decoder(4, 4, lambda *_args: None, cuda_module=module)
 
 
+def test_cuda_wrapper_closes_native_decoder_when_thread_start_fails(monkeypatch):
+    native = _FakeNativeDecoder()
+    module, _created = _fake_cuda_module(native)
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("could not start decode thread")
+
+    monkeypatch.setattr(threading, "Thread", FailingThread)
+    with pytest.raises(RuntimeError, match="could not start decode thread"):
+        _CudaH264Decoder(
+            4,
+            4,
+            lambda *_args: None,
+            detection_width=2,
+            detection_height=2,
+            inference_width=2,
+            inference_height=2,
+            cuda_module=module,
+        )
+    assert native.closed
+
+
 def test_cuda_wrapper_cadence_change_applies_to_next_frame():
     native = _FakeNativeDecoder()
     module, _created = _fake_cuda_module(native)

@@ -330,9 +330,16 @@ class _H264Decoder:
         stderr = threading.Thread(
             target=self._stderr_loop, name="openvrcardboard-camera-h264-log", daemon=True
         )
-        self._threads = [writer, reader, stderr]
-        for thread in self._threads:
-            thread.start()
+        self._threads = []
+        try:
+            for thread in (writer, reader, stderr):
+                thread.start()
+                self._threads.append(thread)
+        except BaseException:
+            # A failed thread start must not leak the ffmpeg process or any
+            # threads that already started before the failure.
+            self.close()
+            raise
 
     @property
     def error(self) -> str:
@@ -547,7 +554,7 @@ class _H264Decoder:
                 except Exception:
                     pass
         for thread in self._threads:
-            if thread is not threading.current_thread():
+            if thread is not threading.current_thread() and thread.is_alive():
                 thread.join(timeout=1.0)
         self._threads = []
 
@@ -687,7 +694,12 @@ class _CudaH264Decoder:
             daemon=True,
         )
         self._thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._thread = None
+            self.close()
+            raise
 
     @property
     def error(self) -> str:

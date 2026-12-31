@@ -1027,6 +1027,69 @@ def test_h264_decoder_decodes_an_annex_b_stream():
         decoder.close()
 
 
+def test_h264_decoder_cleans_up_ffmpeg_when_thread_start_fails(monkeypatch):
+    class FakeStream:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = FakeStream()
+            self.stdout = FakeStream()
+            self.stderr = FakeStream()
+            self.killed = False
+            self.waited = False
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return 0
+
+    process = FakeProcess()
+    real_thread = threading.Thread
+    started: list[threading.Thread] = []
+    start_count = 0
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_thread(*args, **kwargs)
+
+        def start(self):
+            nonlocal start_count
+            start_count += 1
+            if start_count == 2:
+                raise RuntimeError("could not start thread")
+            self._inner.start()
+            started.append(self)
+
+        def is_alive(self):
+            return self._inner.is_alive()
+
+        def join(self, timeout=None):
+            self._inner.join(timeout)
+
+    monkeypatch.setattr(phone_camera, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(
+        phone_camera.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    monkeypatch.setattr(threading, "Thread", FailingThread)
+    with pytest.raises(RuntimeError, match="could not start thread"):
+        phone_camera._H264Decoder(4, 4, lambda *_args: None)
+
+    assert process.killed
+    assert process.waited
+    assert process.stdin.closed
+    assert process.stdout.closed
+    assert process.stderr.closed
+    assert len(started) == 1
+    assert not started[0].is_alive()
+
+
 def test_h264_decoder_survives_closed_ffmpeg_streams():
     import queue
     from types import SimpleNamespace
