@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 from pathlib import Path
 
 import pytest
@@ -215,6 +216,31 @@ def test_download_model_wraps_network_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(models.urllib.request, "urlopen", fail)
     with pytest.raises(models.ModelUnavailable, match="network down"):
         models.download_model(spec, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b"partial", 32),
+        http.client.RemoteDisconnected("remote closed"),
+    ],
+)
+def test_download_model_wraps_truncated_http_responses(monkeypatch, tmp_path, error):
+    spec = _spec(b"x" * 32)
+
+    class BrokenResponse(FakeResponse):
+        def read(self, size: int) -> bytes:
+            raise error
+
+    monkeypatch.setattr(
+        models.urllib.request,
+        "urlopen",
+        lambda request, timeout: BrokenResponse(b"x" * 32),
+    )
+    with pytest.raises(models.ModelUnavailable, match="could not download"):
+        models.download_model(spec, tmp_path)
+    assert not (tmp_path / spec.filename).exists()
+    assert not (tmp_path / (spec.filename + ".part")).exists()
 
 
 def test_download_model_removes_partial_when_oversized(monkeypatch, tmp_path):

@@ -14,6 +14,7 @@ corrupt model behind.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import os
 import ssl
@@ -304,7 +305,7 @@ def download_model(
                             raise ModelUnavailable(
                                 f"{spec.filename} is larger than the pinned size"
                             )
-        except (OSError, urllib.error.URLError) as exc:
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
             raise ModelUnavailable(
                 f"could not download {spec.filename}: {exc}. "
                 f"Place it in {directory} or set {MODEL_DIR_ENV}."
