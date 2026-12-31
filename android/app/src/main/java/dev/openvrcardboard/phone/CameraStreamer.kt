@@ -1293,20 +1293,19 @@ class CameraStreamer(
         val sent = sentFrames.get()
         val dropped = synchronized(queueLock) { sendQueue.dropped }
         listener.onCameraStatus(
-            "Camera %dx%d @ %d fps · rot %d° · sent %.0f fps · %d frames · %d dropped"
-                .format(
-                    selectedWidth,
-                    selectedHeight,
-                    selectedFps,
-                    sensorRotation,
-                    fps,
-                    sent,
-                    dropped,
-                ),
+            StatusFormat.cameraStatus(
+                selectedWidth,
+                selectedHeight,
+                selectedFps,
+                sensorRotation,
+                fps,
+                sent,
+                dropped,
+            ),
         )
         Log.i(
             TAG,
-            "camera stream %.1f fps, encoded=%d sent=%d dropped=%d".format(
+            StatusFormat.cameraLog(
                 fps,
                 encodedFrames.get(),
                 sent,

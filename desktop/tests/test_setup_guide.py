@@ -654,6 +654,30 @@ def test_runtime_setup_report_is_cached_and_invalidated(tmp_path, monkeypatch):
         runtime.stop()
 
 
+def test_runtime_diagnostics_refreshes_cached_setup_report(tmp_path):
+    config = _quiet_config()
+    config.phone.discovery_enabled = True
+    config.phone.usb_bridge = False
+    config.ui.start_tracking_on_launch = False
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    try:
+        first = runtime.setup_report(check_integration=False)
+        assert first.item("phone").summary == "No phone paired yet"
+
+        # The UI cache is still fresh, but diagnostics must describe the
+        # current configuration rather than returning the older report.
+        config.phone.discovery_enabled = False
+        diagnostics = runtime.diagnostics()
+        phone = next(
+            item
+            for item in diagnostics["setup"]["items"]
+            if item["id"] == "phone"
+        )
+        assert phone["summary"] == "Automatic phone discovery is disabled"
+    finally:
+        runtime.stop()
+
+
 def test_evaluate_setup_ignores_non_finite_status_values(tmp_path):
     config = _quiet_config()
     config.phone.video_enabled = True

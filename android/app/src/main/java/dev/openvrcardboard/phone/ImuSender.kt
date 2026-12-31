@@ -472,8 +472,11 @@ class ImuSender(
             if (now - lastStatusAt > 1000) {
                 lastStatusAt = now
                 listener.onImuStatus(
-                    "IMU ${sensorHz()} Hz · ${packetsSent} packets" +
-                        (if (clockOffsetMs != 0.0) " · clock ${"%.1f".format(clockOffsetMs)} ms" else "")
+                    StatusFormat.imuStatus(
+                        sensorHz(),
+                        packetsSent,
+                        clockOffsetMs,
+                    ),
                 )
             }
         } catch (error: Exception) {

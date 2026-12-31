@@ -846,7 +846,7 @@ class VideoClient(
         if (Log.isLoggable(TAG, android.util.Log.VERBOSE)) {
             Log.v(
                 TAG,
-                "decoded frame ${job.width}x${job.height} in %.2f ms".format(elapsedMs),
+                StatusFormat.decodedFrameLog(job.width, job.height, elapsedMs),
             )
         }
         if (!isCurrent(generation)) {
@@ -892,9 +892,9 @@ class VideoClient(
         }
         val codec = synchronized(decodeLock) { formatCodec.ifBlank { "jpeg" } }
         listener.onVideoStatus(
-            "Video %d frames · %s %s %dx%d · %.1f fps · dropped %d".format(
+            StatusFormat.videoStatus(
                 frames,
-                codec.uppercase(),
+                codec,
                 layoutName(layout),
                 width,
                 height,

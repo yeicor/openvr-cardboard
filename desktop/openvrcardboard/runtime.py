@@ -1100,6 +1100,12 @@ class Runtime:
             integration_payload = self.integration_state().to_dict()
         except Exception as exc:  # pragma: no cover - defensive
             integration_payload = {"error": str(exc)}
+        # Diagnostics can be requested right after a state change; a setup
+        # report cached for the UI preview may describe the previous snapshot.
+        self.invalidate_setup()
+        setup_payload = self.setup_report(
+            status=status, tracking=tracking
+        ).to_dict()
         return _json_safe(
             {
                 "time": time.time(),
@@ -1115,7 +1121,7 @@ class Runtime:
                 "composed": composed,
                 "integration": integration_payload,
                 "xr_applications": self.xr_process_status(),
-                "setup": self.setup_report(status=status, tracking=tracking).to_dict(),
+                "setup": setup_payload,
             }
         )
 

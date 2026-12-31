@@ -236,7 +236,7 @@ class MainActivity : AppCompatActivity() {
         if (displayElapsed >= 2000L) {
             Log.i(
                 TAG,
-                "display %.1f fps · %d frames · %dx%d layout=%d".format(
+                StatusFormat.displayLog(
                     displayStatsFrames * 1000.0 / displayElapsed,
                     videoFrames,
                     width,
@@ -2250,8 +2250,13 @@ class MainActivity : AppCompatActivity() {
         }
         Log.i(
             TAG,
-            "display mode ${best.modeId}: ${best.width}x${best.height} " +
-                "@ %.0f Hz (panel now %.0f Hz)".format(best.refreshRateHz, current),
+            StatusFormat.displayModeLog(
+                best.modeId,
+                best.width,
+                best.height,
+                best.refreshRateHz,
+                current,
+            ),
         )
     }
 
