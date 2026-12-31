@@ -362,17 +362,28 @@ class PhoneImuReceiver:
                     pass
                 LOGGER.debug("rejecting phone IMU TCP client: connection limit reached")
                 continue
-            connection.settimeout(0.5)
             try:
-                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            threading.Thread(
-                target=self._tcp_client_loop,
-                args=(connection,),
-                name="openvrcardboard-phone-imu-tcp-client",
-                daemon=True,
-            ).start()
+                connection.settimeout(0.5)
+                try:
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                threading.Thread(
+                    target=self._tcp_client_loop,
+                    args=(connection,),
+                    name="openvrcardboard-phone-imu-tcp-client",
+                    daemon=True,
+                ).start()
+            except Exception:
+                with self._tcp_clients_lock:
+                    self._tcp_clients.discard(connection)
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                LOGGER.exception(
+                    "could not start phone IMU TCP client handler for %s", _address
+                )
 
     def _tcp_client_loop(self, connection: socket.socket) -> None:
         try:

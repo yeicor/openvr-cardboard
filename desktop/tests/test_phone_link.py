@@ -644,6 +644,57 @@ def test_receiver_bounds_tcp_clients_and_accepts_after_disconnect():
         receiver.stop()
 
 
+def test_receiver_accept_loop_survives_client_thread_start_failure(monkeypatch):
+    import openvrcardboard.phone_link as phone_link_module
+
+    receiver = PhoneImuReceiver(port=0, tcp=True)
+    first = None
+    try:
+        receiver.start()
+        real_thread = threading.Thread
+        failed = threading.Event()
+
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self._thread = real_thread(*args, **kwargs)
+
+            def start(self):
+                failed.set()
+                raise RuntimeError("cannot start client")
+
+        monkeypatch.setattr(phone_link_module.threading, "Thread", FailingThread)
+        first = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        assert failed.wait(2.0)
+        deadline = time.monotonic() + 2.0
+        while receiver._tcp_clients and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not receiver._tcp_clients
+        first.settimeout(2.0)
+        try:
+            closed = first.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        assert closed
+
+        monkeypatch.setattr(phone_link_module.threading, "Thread", real_thread)
+        replacement = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        try:
+            replacement.settimeout(3.0)
+            _send_tcp_frame(replacement, pack_time_ping(11, 55.5))
+            pong = unpack_time_pong(_recv_tcp_frame(replacement))
+            assert pong.sequence == 11
+        finally:
+            replacement.close()
+    finally:
+        if first is not None:
+            first.close()
+        receiver.stop()
+
+
 def test_rejected_duplicate_packet_does_not_mutate_clock_window_or_state():
     receiver = PhoneImuReceiver(port=0)
     address = ("10.0.0.2", 1000)
