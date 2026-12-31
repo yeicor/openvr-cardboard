@@ -1876,7 +1876,15 @@ class PhoneCameraReceiver:
                 self._last_mapped_capture > 0.0
                 and mapped <= self._last_mapped_capture
             ):
-                mapped = min(arrival, self._last_mapped_capture + 0.0001)
+                # Keep timestamps strictly increasing even when arrival did
+                # not advance (or regressed) relative to the last mapped
+                # frame; clamping to arrival alone could return the previous
+                # timestamp unchanged.
+                bumped = self._last_mapped_capture + 0.0001
+                if arrival > self._last_mapped_capture:
+                    mapped = min(arrival, bumped)
+                else:
+                    mapped = bumped
             self._last_capture_pts = timestamp
             self._last_capture_arrival = arrival
             self._last_mapped_capture = mapped

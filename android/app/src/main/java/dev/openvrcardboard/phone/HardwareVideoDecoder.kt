@@ -277,7 +277,7 @@ class HardwareVideoDecoder(
             decoder.dequeueInputBuffer(8_000L)
         } catch (error: Exception) {
             onError("decoder input failed: ${error.message ?: "unknown"}")
-            waitingForKeyframe = true
+            release()
             return false
         }
         if (inputIndex < 0) {
@@ -290,7 +290,7 @@ class HardwareVideoDecoder(
                 decoder.dequeueInputBuffer(0L)
             } catch (error: Exception) {
                 onError("decoder input failed: ${error.message ?: "unknown"}")
-                waitingForKeyframe = true
+                release()
                 return false
             }
         }
@@ -303,10 +303,15 @@ class HardwareVideoDecoder(
             decoder.getInputBuffer(inputIndex)
         } catch (error: Exception) {
             onError("decoder buffer failed: ${error.message ?: "unknown"}")
+            release()
             return false
         }
         if (input == null) {
-            waitingForKeyframe = true
+            // The dequeued input buffer is owned by us and cannot be queued
+            // without a buffer object; release the codec to return all of
+            // its buffers cleanly before the caller reconfigures it.
+            onError("decoder input buffer unavailable")
+            release()
             return false
         }
         if (length > input.remaining()) {
@@ -329,7 +334,7 @@ class HardwareVideoDecoder(
             decoder.queueInputBuffer(inputIndex, 0, length, presentationUs, flags)
         } catch (error: Exception) {
             onError("decoder queue failed: ${error.message ?: "unknown"}")
-            waitingForKeyframe = true
+            release()
             return false
         }
         waitingForKeyframe = false

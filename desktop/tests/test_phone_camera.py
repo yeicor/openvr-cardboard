@@ -1195,6 +1195,22 @@ def test_capture_timestamp_mapping_removes_arrival_jitter_and_falls_back():
     assert reset == pytest.approx(500.05)
 
 
+def test_capture_timestamp_mapping_stays_strictly_monotonic_when_arrival_stalls():
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+    first = receiver._map_capture_timestamp(100.0, 500.0)
+    assert first == pytest.approx(500.0)
+    # A duplicate PTS with the same arrival would otherwise clamp back to the
+    # previous mapped timestamp (or earlier when arrival regresses).
+    same_arrival = receiver._map_capture_timestamp(100.0, 500.0)
+    assert same_arrival is not None
+    assert same_arrival > first
+    earlier_arrival = receiver._map_capture_timestamp(100.0, 499.99)
+    assert earlier_arrival is not None
+    assert earlier_arrival > same_arrival
+
+
 def test_receiver_threads_capture_timestamp_to_timestamped_decoder(monkeypatch):
     class TimestampedFakeDecoder(FakeDecoder):
         supports_capture_timestamps = True
