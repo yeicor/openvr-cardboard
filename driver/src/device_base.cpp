@@ -94,7 +94,8 @@ void DeviceBase::ApplyPose( const proto::DevicePose &state, double arrivalTime, 
 	pose.qRotation.w = 1.0;
 	pose.vecPosition[ 0 ] = pose.vecPosition[ 1 ] = pose.vecPosition[ 2 ] = 0.0f;
 
-	if ( proto::IsFinite3( state.position ) && proto::IsFinite4( state.rotation ) ) {
+	const bool finitePose = proto::IsFinite3( state.position ) && proto::IsFinite4( state.rotation );
+	if ( finitePose ) {
 		for ( int i = 0; i < 3; ++i ) {
 			pose.vecPosition[ i ] = state.position[ i ];
 			pose.vecVelocity[ i ] = proto::IsFinite3( state.velocity ) ? state.velocity[ i ] : 0.0f;
@@ -107,7 +108,7 @@ void DeviceBase::ApplyPose( const proto::DevicePose &state, double arrivalTime, 
 		NormalizeQuaternion( pose.qRotation );
 	}
 
-	const bool valid = ( state.flags & proto::DeviceFlags::PoseValid ) != 0;
+	const bool valid = finitePose && ( state.flags & proto::DeviceFlags::PoseValid ) != 0;
 	const bool connected = ( state.flags & proto::DeviceFlags::Connected ) != 0 || valid;
 	const bool orientationOnly = ( state.flags & proto::DeviceFlags::OrientationOnly ) != 0;
 	pose.poseIsValid = valid;

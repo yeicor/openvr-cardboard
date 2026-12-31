@@ -15,6 +15,7 @@ namespace ovrc::proto {
 
 constexpr std::array<char, 4> kMagic{ 'O', 'V', 'R', 'C' };
 constexpr uint8_t kVersion = 1;
+constexpr std::size_t kAuthSize = 16;
 
 enum class PacketType : uint8_t {
 	State = 0x01,
@@ -233,6 +234,11 @@ inline bool ParseState( const uint8_t *data, std::size_t size, State &out, std::
 	offset += 1 + 3; // count + reserved
 	std::memcpy( &out.predictionMs, data + offset, sizeof( float ) );
 	offset += sizeof( float );
+	if ( !std::isfinite( out.timestamp ) ) {
+		if ( error )
+			*error = "non-finite state timestamp";
+		return false;
+	}
 	if ( !std::isfinite( out.predictionMs ) || out.predictionMs < 0.0f )
 		out.predictionMs = 0.0f;
 	if ( out.predictionMs > 1000.0f )
@@ -251,6 +257,13 @@ inline bool ParseState( const uint8_t *data, std::size_t size, State &out, std::
 	for ( uint8_t i = 0; i < deviceCount; ++i ) {
 		std::memcpy( &out.devices[ i ], data + offset, sizeof( DevicePose ) );
 		offset += sizeof( DevicePose );
+		const auto &device = out.devices[ i ];
+		if ( !IsFinite3( device.position ) || !IsFinite4( device.rotation ) ||
+			 !IsFinite3( device.velocity ) || !IsFinite3( device.angularVelocity ) ) {
+			if ( error )
+				*error = "non-finite device pose";
+			return false;
+		}
 	}
 	const uint8_t inputCount = data[ offset ];
 	offset += 1 + 3;
@@ -267,11 +280,24 @@ inline bool ParseState( const uint8_t *data, std::size_t size, State &out, std::
 	for ( uint8_t i = 0; i < inputCount; ++i ) {
 		std::memcpy( &out.inputs[ i ], data + offset, sizeof( ControllerInput ) );
 		offset += sizeof( ControllerInput );
+		const auto &input = out.inputs[ i ];
+		if ( !IsFinite( input.trigger ) || !IsFinite( input.grip ) ||
+			 !IsFinite( input.joystickX ) || !IsFinite( input.joystickY ) ||
+			 !IsFinite( input.trackpadX ) || !IsFinite( input.trackpadY ) ) {
+			if ( error )
+				*error = "non-finite controller input";
+			return false;
+		}
+		if ( input.id != static_cast<uint8_t>( DeviceId::LeftController ) &&
+			 input.id != static_cast<uint8_t>( DeviceId::RightController ) ) {
+			if ( error )
+				*error = "invalid controller input";
+			return false;
+		}
 	}
-
-	if ( !std::isfinite( out.timestamp ) ) {
+	if ( size != offset ) {
 		if ( error )
-			*error = "non-finite timestamp";
+			*error = "trailing bytes in state packet";
 		return false;
 	}
 
@@ -283,22 +309,25 @@ inline bool ParseState( const uint8_t *data, std::size_t size, State &out, std::
 
 inline bool ParseImu( const uint8_t *data, std::size_t size, Imu &out )
 {
-	if ( size < sizeof( Imu ) )
+	if ( data == nullptr || ( size != sizeof( Imu ) && size != sizeof( Imu ) + kAuthSize ) )
 		return false;
 	std::memcpy( &out, data, sizeof( Imu ) );
 	if ( !HasMagic( out.header ) || out.header.version != kVersion ||
 		 out.header.type != static_cast<uint8_t>( PacketType::Imu ) )
 		return false;
-	return std::isfinite( out.timestamp );
+	return std::isfinite( out.timestamp ) && IsFinite4( out.quaternion ) &&
+		   IsFinite3( out.gyroscope ) && IsFinite3( out.acceleration );
 }
 
 inline bool ParseTimePing( const uint8_t *data, std::size_t size, TimePing &out )
 {
-	if ( size < sizeof( TimePing ) )
+	if ( data == nullptr || ( size != sizeof( TimePing ) && size != sizeof( TimePing ) + kAuthSize ) )
 		return false;
 	std::memcpy( &out, data, sizeof( TimePing ) );
-	return HasMagic( out.header ) && out.header.version == kVersion &&
-		   out.header.type == static_cast<uint8_t>( PacketType::TimePing );
+	if ( !HasMagic( out.header ) || out.header.version != kVersion ||
+		 out.header.type != static_cast<uint8_t>( PacketType::TimePing ) )
+		return false;
+	return std::isfinite( out.clientTime );
 }
 
 inline Haptic MakeHaptic( uint32_t sequence, uint8_t deviceId, float amplitude, float frequency, float durationSeconds )

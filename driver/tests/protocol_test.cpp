@@ -1,7 +1,9 @@
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -89,6 +91,24 @@ std::vector<uint8_t> BuildStatePacket()
 	return bytes;
 }
 
+std::vector<uint8_t> BytesOf( const void *data, std::size_t size )
+{
+	const auto *start = static_cast<const uint8_t *>( data );
+	return std::vector<uint8_t>( start, start + size );
+}
+
+std::vector<uint8_t> MutateFloat( std::vector<uint8_t> packet, std::size_t offset, float value )
+{
+	std::memcpy( packet.data() + offset, &value, sizeof( value ) );
+	return packet;
+}
+
+std::vector<uint8_t> MutateDouble( std::vector<uint8_t> packet, std::size_t offset, double value )
+{
+	std::memcpy( packet.data() + offset, &value, sizeof( value ) );
+	return packet;
+}
+
 int failures = 0;
 
 #define CHECK( expression ) \
@@ -148,6 +168,130 @@ int main()
 	const std::size_t inputPrefixOffset = sizeof( proto::Header ) + sizeof( double ) + 1 + 3 +
 		sizeof( float ) + ( 2 * sizeof( proto::DevicePose ) );
 	CHECK( !proto::ParseState( noInputs.data(), inputPrefixOffset, truncated ) );
+
+	// Strict validation must match desktop/openvrcardboard/protocol.py:
+	// reject non-finite timestamps and vectors, unknown controller ids and
+	// trailing bytes instead of forwarding corrupted state to OpenVR.
+	const float badFloats[] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+	};
+	const double badDoubles[] = {
+		std::numeric_limits<double>::quiet_NaN(),
+		std::numeric_limits<double>::infinity(),
+		-std::numeric_limits<double>::infinity(),
+	};
+	auto trailingState = bytes;
+	trailingState.push_back( 0 );
+	CHECK( !proto::ParseState( trailingState.data(), trailingState.size(), truncated ) );
+
+	for ( double bad : badDoubles ) {
+		const auto badTimestamp = MutateDouble( bytes, sizeof( proto::Header ), bad );
+		CHECK( !proto::ParseState( badTimestamp.data(), badTimestamp.size(), truncated, &error ) );
+		CHECK( error == "non-finite state timestamp" );
+	}
+
+	const std::size_t stateDevicesOffset = sizeof( proto::Header ) + sizeof( double ) + 1 + 3 + sizeof( float );
+	const std::size_t stateInputsOffset = stateDevicesOffset + 2 * sizeof( proto::DevicePose ) + 1 + 3;
+	const std::size_t deviceFieldOffsets[] = {
+		offsetof( proto::DevicePose, position ),
+		offsetof( proto::DevicePose, rotation ),
+		offsetof( proto::DevicePose, velocity ),
+		offsetof( proto::DevicePose, angularVelocity ),
+	};
+	const std::size_t deviceFieldCounts[] = { 3, 4, 3, 3 };
+	for ( std::size_t field = 0; field < 4; ++field ) {
+		for ( std::size_t component = 0; component < deviceFieldCounts[ field ]; ++component ) {
+			const std::size_t offset = stateDevicesOffset + deviceFieldOffsets[ field ] +
+				component * sizeof( float );
+			for ( float bad : badFloats ) {
+				const auto badPose = MutateFloat( bytes, offset, bad );
+				CHECK( !proto::ParseState( badPose.data(), badPose.size(), truncated, &error ) );
+				CHECK( error == "non-finite device pose" );
+			}
+		}
+	}
+
+	const std::size_t inputFieldOffsets[] = {
+		offsetof( proto::ControllerInput, trigger ),
+		offsetof( proto::ControllerInput, grip ),
+		offsetof( proto::ControllerInput, joystickX ),
+		offsetof( proto::ControllerInput, joystickY ),
+		offsetof( proto::ControllerInput, trackpadX ),
+		offsetof( proto::ControllerInput, trackpadY ),
+	};
+	for ( std::size_t field : inputFieldOffsets ) {
+		for ( float bad : badFloats ) {
+			const auto badInput = MutateFloat( bytes, stateInputsOffset + field, bad );
+			CHECK( !proto::ParseState( badInput.data(), badInput.size(), truncated, &error ) );
+			CHECK( error == "non-finite controller input" );
+		}
+	}
+
+	auto badController = bytes;
+	badController[ stateInputsOffset ] = 0;
+	CHECK( !proto::ParseState( badController.data(), badController.size(), truncated, &error ) );
+	CHECK( error == "invalid controller input" );
+
+	proto::Imu validImu{};
+	validImu.header = proto::MakeHeader( proto::PacketType::Imu, 1 );
+	validImu.timestamp = 2.0;
+	validImu.quaternion[ 3 ] = 1.0f;
+	const auto imuBytes = BytesOf( &validImu, sizeof( validImu ) );
+	proto::Imu parsedImu{};
+	CHECK( proto::ParseImu( imuBytes.data(), imuBytes.size(), parsedImu ) );
+	auto imuAuth = imuBytes;
+	imuAuth.insert( imuAuth.end(), proto::kAuthSize, 0 );
+	CHECK( proto::ParseImu( imuAuth.data(), imuAuth.size(), parsedImu ) );
+	for ( std::size_t extra : { std::size_t( 1 ), std::size_t( 15 ) } ) {
+		auto malformedImu = imuBytes;
+		malformedImu.insert( malformedImu.end(), extra, 0 );
+		CHECK( !proto::ParseImu( malformedImu.data(), malformedImu.size(), parsedImu ) );
+	}
+	auto trailingImu = imuAuth;
+	trailingImu.push_back( 0 );
+	CHECK( !proto::ParseImu( trailingImu.data(), trailingImu.size(), parsedImu ) );
+
+	for ( double bad : badDoubles ) {
+		const auto badImu = MutateDouble( imuBytes, offsetof( proto::Imu, timestamp ), bad );
+		CHECK( !proto::ParseImu( badImu.data(), badImu.size(), parsedImu ) );
+	}
+	const std::size_t imuFieldOffsets[] = {
+		offsetof( proto::Imu, quaternion ),
+		offsetof( proto::Imu, gyroscope ),
+		offsetof( proto::Imu, acceleration ),
+	};
+	const std::size_t imuFieldCounts[] = { 4, 3, 3 };
+	for ( std::size_t field = 0; field < 3; ++field ) {
+		for ( std::size_t component = 0; component < imuFieldCounts[ field ]; ++component ) {
+			const std::size_t offset = imuFieldOffsets[ field ] + component * sizeof( float );
+			for ( float bad : badFloats ) {
+				const auto badImu = MutateFloat( imuBytes, offset, bad );
+				CHECK( !proto::ParseImu( badImu.data(), badImu.size(), parsedImu ) );
+			}
+		}
+	}
+
+	proto::TimePing validPing{};
+	validPing.header = proto::MakeHeader( proto::PacketType::TimePing, 1 );
+	validPing.clientTime = 55.125;
+	const auto pingBytes = BytesOf( &validPing, sizeof( validPing ) );
+	proto::TimePing parsedPing{};
+	CHECK( proto::ParseTimePing( pingBytes.data(), pingBytes.size(), parsedPing ) );
+	auto pingAuth = pingBytes;
+	pingAuth.insert( pingAuth.end(), proto::kAuthSize, 0 );
+	CHECK( proto::ParseTimePing( pingAuth.data(), pingAuth.size(), parsedPing ) );
+	auto trailingPing = pingBytes;
+	trailingPing.push_back( 0 );
+	CHECK( !proto::ParseTimePing( trailingPing.data(), trailingPing.size(), parsedPing ) );
+	auto trailingPingAuth = pingAuth;
+	trailingPingAuth.push_back( 0 );
+	CHECK( !proto::ParseTimePing( trailingPingAuth.data(), trailingPingAuth.size(), parsedPing ) );
+	for ( double bad : badDoubles ) {
+		const auto badPing = MutateDouble( pingBytes, offsetof( proto::TimePing, clientTime ), bad );
+		CHECK( !proto::ParseTimePing( badPing.data(), badPing.size(), parsedPing ) );
+	}
 
 	const auto haptic = proto::MakeHaptic( 7, 1, 0.8f, 120.0f, 0.05f );
 	CHECK( haptic.deviceId == 1 );
