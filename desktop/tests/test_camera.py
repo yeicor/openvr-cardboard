@@ -499,6 +499,40 @@ def test_camera_stop_defers_release_and_restart_while_thread_alive(monkeypatch):
     assert not capture.stopping
 
 
+def test_camera_start_failure_resets_running_state(monkeypatch):
+    from types import SimpleNamespace
+
+    import openvrcardboard.camera as camera_module
+
+    capture = CameraCapture(CameraConfig())
+
+    class FailingThread:
+        def __init__(self, target=None, name=None, daemon=None):
+            self.target = target
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            raise RuntimeError("cannot allocate thread")
+
+    monkeypatch.setattr(
+        camera_module,
+        "threading",
+        SimpleNamespace(
+            Thread=FailingThread,
+            current_thread=camera_module.threading.current_thread,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="cannot allocate thread"):
+        capture.start()
+    assert not capture.running
+    assert capture._thread is None
+    assert capture._stop.is_set()
+    stats = capture.stats()
+    assert not stats.running
+    assert not stats.opened
+
+
 def test_camera_capture_stopping_tracks_unwinding_thread():
     capture = CameraCapture(CameraConfig())
     assert not capture.stopping

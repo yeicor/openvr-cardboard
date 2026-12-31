@@ -324,7 +324,19 @@ class CameraCapture:
                 daemon=True,
             )
             self._thread = thread
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                # A failed thread start must not leave the capture marked
+                # running with a dead handle, or stop() would try to join an
+                # unstarted thread and future restarts would be refused.
+                self._thread = None
+                self._running = False
+                self._stop.set()
+                with self._lock:
+                    self._stats.running = False
+                    self._stats.opened = False
+                raise
         if getattr(self.config, "source", "webcam") == "synthetic":
             LOGGER.info("camera capture starting (synthetic scene)")
         else:
