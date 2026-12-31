@@ -1335,6 +1335,17 @@ def test_cli_xr_listing_and_command_resolution(tmp_path, monkeypatch, capsys):
         "/bin/custom",
         "--flag",
     )
+    sample.append(
+        xr_apps.XRApplication(
+            "args.desktop", "Args XR", ("args-xr", "--mode", "openxr")
+        )
+    )
+    assert app_module._resolve_cli_xr_command(["Args XR", "openxr"]) == (
+        "args-xr",
+        "--mode",
+        "openxr",
+        "openxr",
+    )
 
 
 def test_cli_print_openxr_vulkan_icd_and_disabled_launch(

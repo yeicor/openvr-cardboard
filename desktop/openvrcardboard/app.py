@@ -478,8 +478,14 @@ def _merge_plugin_args(
     merged = list(app.command)
     for argument in extra:
         # Avoid duplicating flags already supplied by the desktop entry's
-        # plugin command (for example the ``--openxr`` launch mode).
-        if argument in app.command[1:] and argument in merged:
+        # plugin command (for example the ``--openxr`` launch mode). Only
+        # flags participate in deduplication: positional arguments and option
+        # values that happen to match plugin tokens remain meaningful extras.
+        if (
+            argument.startswith("-")
+            and argument in app.command[1:]
+            and argument in merged
+        ):
             continue
         merged.append(argument)
     return tuple(merged)
