@@ -711,14 +711,13 @@ def _phone_screen_quaternion_array(value, screen):
     )
 
 
-def _screen_body_omega_prepared(
+def _screen_body_omega_components(
     conjugate: tuple[float, float, float, float],
-    gyroscope: np.ndarray,
+    vx: float,
+    vy: float,
+    vz: float,
 ) -> np.ndarray:
     qx, qy, qz, qw = conjugate
-    vx = float(gyroscope[0])
-    vy = float(gyroscope[1])
-    vz = float(gyroscope[2])
     tx = 2.0 * (qy * vz - qz * vy)
     ty = 2.0 * (qz * vx - qx * vz)
     tz = 2.0 * (qx * vy - qy * vx)
@@ -730,6 +729,24 @@ def _screen_body_omega_prepared(
         ),
         dtype=_FLOAT64_DTYPE,
     )
+
+
+def _screen_body_omega_prepared(
+    conjugate: tuple[float, float, float, float],
+    gyroscope: np.ndarray,
+) -> np.ndarray:
+    if (
+        type(gyroscope) is np.ndarray
+        and gyroscope.dtype is _FLOAT64_DTYPE
+        and gyroscope.ndim == 1
+        and gyroscope.shape == (3,)
+    ):
+        vx, vy, vz = gyroscope.tolist()
+    else:
+        vx = float(gyroscope[0])
+        vy = float(gyroscope[1])
+        vz = float(gyroscope[2])
+    return _screen_body_omega_components(conjugate, vx, vy, vz)
 
 
 def _screen_body_omega(
@@ -1171,8 +1188,11 @@ class PoseComposer:
         self._board_smoothers: dict[
             int, tuple[OneEuroVec3, AdaptiveQuaternionFilter]
         ] = {}
+        self._board_smoothing_raw = getattr(
+            self.tracking, "marker_output_smoothing_hz", 0.0
+        )
         self._board_smoothing_cutoff = max(
-            0.0, float(getattr(self.tracking, "marker_output_smoothing_hz", 0.0) or 0.0)
+            0.0, float(self._board_smoothing_raw or 0.0)
         )
         self._ever_tracked_hmd = False
         self._ever_tracked_controller = {"left": False, "right": False}
@@ -1229,15 +1249,17 @@ class PoseComposer:
         second stage is explicit, off by default and never replaces the
         source-level filter tuning.
         """
-        cutoff = max(
-            0.0, float(getattr(self.tracking, "marker_output_smoothing_hz", 0.0) or 0.0)
-        )
-        if abs(cutoff - self._board_smoothing_cutoff) > 1e-9:
-            # The configuration can be retuned live from the preview sliders.
-            # Reset the second-stage filters in the fusion thread so a changed
-            # cutoff never reuses state from the previous filter.
-            self._board_smoothing_cutoff = cutoff
-            self._board_smoothers.clear()
+        raw = getattr(self.tracking, "marker_output_smoothing_hz", 0.0)
+        cutoff = self._board_smoothing_cutoff
+        if raw != self._board_smoothing_raw:
+            cutoff = max(0.0, float(raw or 0.0))
+            self._board_smoothing_raw = raw
+            if abs(cutoff - self._board_smoothing_cutoff) > 1e-9:
+                # The configuration can be retuned live from the preview sliders.
+                # Reset the second-stage filters in the fusion thread so a changed
+                # cutoff never reuses state from the previous filter.
+                self._board_smoothing_cutoff = cutoff
+                self._board_smoothers.clear()
         if cutoff <= 0.0 or pose.timestamp <= 0.0:
             return pose
         smoother = self._board_smoothers.get(int(marker_id))
@@ -1348,7 +1370,9 @@ class PoseComposer:
         if filtered is None:
             filtered = smoother.update(pose)
             if pose.timestamp > 0.0:
-                self._smoothed_cache[key] = (pose.timestamp, filtered.copy())
+                # Keep the cache entry private from callers; the returned copy
+                # below is the only array set exposed to composition.
+                self._smoothed_cache[key] = (pose.timestamp, filtered)
         # Prediction is the driver's job.  Adding a horizon here as well
         # would stack two extrapolations and make fast motion overshoot.
         return filtered.copy()
@@ -1692,20 +1716,15 @@ class PoseComposer:
     # ------------------------------------------------------------------
     def _compose_inputs(self, snapshot: TrackingSnapshot) -> dict[int, ControllerInput]:
         result: dict[int, ControllerInput] = {}
-
-        def store(item: ControllerInput) -> None:
-            if item is None:
-                return
-            device_id = int(item.device_id)
-            if device_id not in (int(DeviceId.LEFT), int(DeviceId.RIGHT)):
-                return
-            result[device_id] = self._sanitize_input(item)
-
         # Hand inputs are the fallback; real gamepads win.
-        for item in snapshot.hand_inputs.values():
-            store(item)
-        for item in snapshot.gamepads.values():
-            store(item)
+        for items in (snapshot.hand_inputs, snapshot.gamepads):
+            for item in items.values():
+                if item is None:
+                    continue
+                device_id = int(item.device_id)
+                if device_id not in (int(DeviceId.LEFT), int(DeviceId.RIGHT)):
+                    continue
+                result[device_id] = self._sanitize_input(item)
         return result
 
     @staticmethod
@@ -1854,7 +1873,9 @@ class PhonePoseEstimator:
         ``_reference``.  Returns the corrected phone rotation, or ``None``
         when no phone sample is available yet.
         """
-        if self._last_q_screen is None or self._reference is None:
+        last_q = self._last_q_screen
+        reference = self._reference
+        if last_q is None or reference is None:
             return None
         marker = _finite_quaternion_components(marker_rotation)
         if marker is None:
@@ -1866,15 +1887,32 @@ class PhonePoseEstimator:
         # converging to identity and erasing the alignment.  Only yaw is
         # folded in: the phone's gravity-stable pitch and roll are more
         # trustworthy than the planar board's tilt.
-        base = self._reference_base if self._reference_base is not None else self._reference
-        bx = float(base[0])
-        by = float(base[1])
-        bz = float(base[2])
-        bw = float(base[3])
-        qsx = float(self._last_q_screen[0])
-        qsy = float(self._last_q_screen[1])
-        qsz = float(self._last_q_screen[2])
-        qsw = float(self._last_q_screen[3])
+        reference_base = self._reference_base
+        base = reference_base if reference_base is not None else reference
+        if (
+            type(base) is np.ndarray
+            and base.dtype is _FLOAT64_DTYPE
+            and base.ndim == 1
+            and base.shape[0] == 4
+        ):
+            bx, by, bz, bw = base.tolist()
+        else:
+            bx = float(base[0])
+            by = float(base[1])
+            bz = float(base[2])
+            bw = float(base[3])
+        if (
+            type(last_q) is np.ndarray
+            and last_q.dtype is _FLOAT64_DTYPE
+            and last_q.ndim == 1
+            and last_q.shape[0] == 4
+        ):
+            qsx, qsy, qsz, qsw = last_q.tolist()
+        else:
+            qsx = float(last_q[0])
+            qsy = float(last_q[1])
+            qsz = float(last_q[2])
+            qsw = float(last_q[3])
         # Inline the scalar quaternion helpers below.  Each arithmetic
         # expression matches ``_quat_multiply_components``,
         # ``_quat_normalize_components`` and ``_quat_yaw_only_components``
@@ -1943,13 +1981,22 @@ class PhonePoseEstimator:
             else:
                 alpha = 1.0 - _EXP(-dt / self.marker_blend_tau_s)
             existing = self._marker_correction
-            blended = _quat_slerp_components(
-                (
+            if (
+                type(existing) is np.ndarray
+                and existing.dtype is _FLOAT64_DTYPE
+                and existing.ndim == 1
+                and existing.shape[0] == 4
+            ):
+                existing_components = tuple(existing.tolist())
+            else:
+                existing_components = (
                     float(existing[0]),
                     float(existing[1]),
                     float(existing[2]),
                     float(existing[3]),
-                ),
+                )
+            blended = _quat_slerp_components(
+                existing_components,
                 target,
                 max(0.0, min(1.0, alpha)),
             )
@@ -2109,14 +2156,30 @@ class PhonePoseEstimator:
 
         if self._reference is not None:
             ref = self._reference
-            rx = float(ref[0])
-            ry = float(ref[1])
-            rz = float(ref[2])
-            rw = float(ref[3])
-            sx = float(q_screen[0])
-            sy = float(q_screen[1])
-            sz = float(q_screen[2])
-            sw = float(q_screen[3])
+            if (
+                type(ref) is np.ndarray
+                and ref.dtype is _FLOAT64_DTYPE
+                and ref.ndim == 1
+                and ref.shape[0] == 4
+            ):
+                rx, ry, rz, rw = ref.tolist()
+            else:
+                rx = float(ref[0])
+                ry = float(ref[1])
+                rz = float(ref[2])
+                rw = float(ref[3])
+            if (
+                type(q_screen) is np.ndarray
+                and q_screen.dtype is _FLOAT64_DTYPE
+                and q_screen.ndim == 1
+                and q_screen.shape[0] == 4
+            ):
+                sx, sy, sz, sw = q_screen.tolist()
+            else:
+                sx = float(q_screen[0])
+                sy = float(q_screen[1])
+                sz = float(q_screen[2])
+                sw = float(q_screen[3])
             ax = -rx
             ay = -ry
             az = -rz
@@ -2137,18 +2200,21 @@ class PhonePoseEstimator:
         # screen rotation the sensor axes are the screen frame, hence the
         # inverse screen rotation on the angular velocity.
         gyroscope = sample.gyroscope
-        if not (
+        if (
             type(gyroscope) is np.ndarray
             and gyroscope.dtype is _FLOAT64_DTYPE
             and gyroscope.ndim == 1
             and gyroscope.shape == (3,)
-            and _ISFINITE(gyroscope[0])
-            and _ISFINITE(gyroscope[1])
-            and _ISFINITE(gyroscope[2])
         ):
+            gx, gy, gz = gyroscope.tolist()
+            if not (_ISFINITE(gx) and _ISFINITE(gy) and _ISFINITE(gz)):
+                gyroscope = _finite_vector(gyroscope, 3)
+                gx, gy, gz = gyroscope.tolist()
+        else:
             gyroscope = _finite_vector(gyroscope, 3)
-        body_omega = _screen_body_omega_prepared(
-            _SCREEN_CONJUGATE_BY_INDEX[screen_index], gyroscope
+            gx, gy, gz = gyroscope.tolist()
+        body_omega = _screen_body_omega_components(
+            _SCREEN_CONJUGATE_BY_INDEX[screen_index], gx, gy, gz
         )
         # ``np.linalg.norm`` on a 1-D float64 array is sqrt(ravel(x).dot(...)),
         # so keep the same NumPy dot reduction without the Python dispatcher
@@ -2221,10 +2287,7 @@ class PhonePoseEstimator:
             # would change the last bit of the reported orientation.
             if stale:
                 self._body_angular_velocity = np.zeros(3, dtype=np.float64)
-                bx = float(base[0])
-                by = float(base[1])
-                bz = float(base[2])
-                bw = float(base[3])
+                bx, by, bz, bw = base.tolist()
                 length = _SQRT(bx * bx + by * by + bz * bz + bw * bw)
                 if not _ISFINITE(length) or length < 1e-12:
                     qx = qy = qz = 0.0
@@ -2248,13 +2311,8 @@ class PhonePoseEstimator:
                 self._last_pose = pose
                 return pose
             horizon = min(age, self.max_prediction_s)
-            rx = float(base[0])
-            ry = float(base[1])
-            rz = float(base[2])
-            rw = float(base[3])
-            wx = float(omega[0])
-            wy = float(omega[1])
-            wz = float(omega[2])
+            rx, ry, rz, rw = base.tolist()
+            wx, wy, wz = omega.tolist()
             if horizon > 0.0 and _SQRT(wx * wx + wy * wy + wz * wz) >= 1e-8:
                 dx = wx * horizon
                 dy = wy * horizon
@@ -2347,9 +2405,7 @@ class PhonePoseEstimator:
             and body_omega.ndim == 1
             and body_omega.shape[0] == 3
         ):
-            wx = float(body_omega[0])
-            wy = float(body_omega[1])
-            wz = float(body_omega[2])
+            wx, wy, wz = body_omega.tolist()
             if _SQRT(wx * wx + wy * wy + wz * wz) < 1e-8:
                 return rotation.copy()
             dx = wx * seconds
@@ -2366,10 +2422,7 @@ class PhonePoseEstimator:
                 qy = dy * scale
                 qz = dz * scale
                 qw = _COS(half)
-            rx = float(rotation[0])
-            ry = float(rotation[1])
-            rz = float(rotation[2])
-            rw = float(rotation[3])
+            rx, ry, rz, rw = rotation.tolist()
             mx = rw * qx + rx * qw + ry * qz - rz * qy
             my = rw * qy - rx * qz + ry * qw + rz * qx
             mz = rw * qz + rx * qy - ry * qx + rz * qw
@@ -2401,10 +2454,7 @@ class PhonePoseEstimator:
             and omega.ndim == 1
             and omega.shape[0] == 3
         ):
-            qx = float(rotation[0])
-            qy = float(rotation[1])
-            qz = float(rotation[2])
-            qw = float(rotation[3])
+            qx, qy, qz, qw = rotation.tolist()
             length = _SQRT(qx * qx + qy * qy + qz * qz + qw * qw)
             if not _ISFINITE(length) or length < 1e-12:
                 qx = qy = qz = 0.0
@@ -2415,9 +2465,7 @@ class PhonePoseEstimator:
                 qy = qy * inv
                 qz = qz * inv
                 qw = qw * inv
-            vx = float(omega[0])
-            vy = float(omega[1])
-            vz = float(omega[2])
+            vx, vy, vz = omega.tolist()
             tx = 2.0 * (qy * vz - qz * vy)
             ty = 2.0 * (qz * vx - qx * vz)
             tz = 2.0 * (qx * vy - qy * vx)

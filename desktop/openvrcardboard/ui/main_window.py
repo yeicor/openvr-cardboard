@@ -164,9 +164,17 @@ class PairingDialog(QDialog):
         buttons.setSpacing(8)
         buttons.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setAccessibleName("Cancel pairing")
+        self.cancel_button.setAccessibleDescription(
+            "Reject this phone pairing request"
+        )
         self.cancel_button.clicked.connect(self.reject)
         self.pair_button = QPushButton("Pair")
         self.pair_button.setProperty("variant", "primary")
+        self.pair_button.setAccessibleName("Approve and pair phone")
+        self.pair_button.setAccessibleDescription(
+            "Approve the matching code and remember this phone"
+        )
         self.pair_button.clicked.connect(self.accept)
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.pair_button)
@@ -403,8 +411,16 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         self.driver_pill = StatusPill("Checking SteamVR…", "muted")
         self.driver_pill.setToolTip("SteamVR driver link status")
+        self.driver_pill.setAccessibleName("SteamVR driver status")
+        self.driver_pill.setAccessibleDescription(
+            "Current connection state of the SteamVR driver link"
+        )
         self.tracking_pill = StatusPill("Tracking paused", "muted")
         self.tracking_pill.setToolTip("Camera and tracking pipeline status")
+        self.tracking_pill.setAccessibleName("Camera tracking status")
+        self.tracking_pill.setAccessibleDescription(
+            "Current camera and tracking pipeline state"
+        )
         layout.addWidget(self.driver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.tracking_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -414,6 +430,9 @@ class MainWindow(QMainWindow):
             f"Start or stop camera tracking ({TRACKING_SHORTCUT})"
         )
         self.tracking_button.setAccessibleName("Toggle camera tracking")
+        self.tracking_button.setAccessibleDescription(
+            f"Start or stop camera tracking ({TRACKING_SHORTCUT})"
+        )
         self.tracking_button.clicked.connect(self._toggle_tracking_clicked)
         layout.addWidget(self.tracking_button)
 
@@ -422,11 +441,19 @@ class MainWindow(QMainWindow):
             f"Configure cameras, tracking, phone and VR ({SETTINGS_SHORTCUT})"
         )
         self.settings_button.setAccessibleName("Open settings")
+        self.settings_button.setAccessibleDescription(
+            f"Configure cameras, tracking, phone and VR ({SETTINGS_SHORTCUT})"
+        )
         self.settings_button.clicked.connect(lambda: self._open_settings())
         layout.addWidget(self.settings_button)
 
         self.more_button = QToolButton()
         self.more_button.setText("More")
+        self.more_button.setToolTip("Save configuration, About and Quit")
+        self.more_button.setAccessibleName("More actions")
+        self.more_button.setAccessibleDescription(
+            "Open the menu for saving configuration, About and Quit"
+        )
         self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         layout.addWidget(self.more_button)
         return bar

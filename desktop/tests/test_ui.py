@@ -1180,7 +1180,28 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.nav_buttons["phone"].accessibleName() == "Phone page"
         assert window.nav_buttons["diagnostics"].accessibleName() == "Diagnostics page"
         assert window.tracking_button.accessibleName() == "Toggle camera tracking"
+        assert "(Ctrl+T)" in window.tracking_button.accessibleDescription()
         assert window.settings_button.accessibleName() == "Open settings"
+        assert "(Ctrl+,)" in window.settings_button.accessibleDescription()
+        assert (
+            window.driver_pill.accessibleName() == "SteamVR driver status"
+        )
+        assert (
+            "driver link"
+            in window.driver_pill.accessibleDescription().lower()
+        )
+        assert (
+            window.tracking_pill.accessibleName() == "Camera tracking status"
+        )
+        assert (
+            "tracking pipeline"
+            in window.tracking_pill.accessibleDescription().lower()
+        )
+        assert window.more_button.accessibleName() == "More actions"
+        assert (
+            "saving configuration"
+            in window.more_button.accessibleDescription().lower()
+        )
         assert (
             window.home_page.minimize_button.accessibleName()
             == "Minimize warnings"
@@ -3597,7 +3618,9 @@ def test_pairing_dialog_approves_request_from_worker(app, make_window):
     assert dialog.code_label.text() == "123 456"
     assert dialog.code_label.accessibleName() == "Pairing code"
     assert dialog.cancel_button.text() == "Cancel"
+    assert dialog.cancel_button.accessibleName() == "Cancel pairing"
     assert dialog.pair_button.text() == "Pair"
+    assert dialog.pair_button.accessibleName() == "Approve and pair phone"
     assert dialog.accepted_by_user is False
     # A second request while one is pending is refused without blocking.
     assert window._approve_pair_request(_pair_request(phone_id="other")) is False

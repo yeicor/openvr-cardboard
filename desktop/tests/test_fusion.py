@@ -1921,6 +1921,50 @@ def test_phone_estimator_recenter_and_align_clear_angular_velocity():
     assert np.linalg.norm(aligned.angular_velocity) == pytest.approx(0.0)
 
 
+def test_composer_smoothing_cache_returns_isolated_bit_identical_copies():
+    config = TrackingConfig(
+        markers_enabled=True,
+        hands_enabled=False,
+        body_enabled=False,
+    )
+    config.hmd_source = "manual"
+    config.left_source = "markers"
+    config.right_source = "markers"
+    config.left_marker_id = 5
+    config.right_marker_id = 6
+    composer = PoseComposer(config)
+    snapshot = TrackingSnapshot()
+    snapshot.markers[5] = make_pose(
+        position=(0.1, 1.2, -0.4),
+        rotation=from_euler_zyx_deg(15.0, 5.0, -3.0),
+        timestamp=10.0,
+        source="markers",
+    )
+    snapshot.markers[6] = make_pose(
+        position=(-0.1, 1.1, -0.5),
+        rotation=from_euler_zyx_deg(-20.0, 4.0, 2.0),
+        timestamp=10.0,
+        source="markers",
+    )
+    first = composer.update(snapshot, now=10.01)
+    cached = composer._smoothed_cache["left:markers"][1]
+    assert first.left_controller is not None
+    assert first.left_controller is not cached
+    assert not np.shares_memory(first.left_controller.position, cached.position)
+    assert first.left_controller.position.tobytes() == cached.position.tobytes()
+    expected_rotation = first.left_controller.rotation.tobytes()
+
+    # Mutating a returned frame must not alter the cache or smoother state.
+    first.left_controller.position[0] = 99.0
+    second = composer.update(snapshot, now=10.01)
+    assert second.left_controller is not None
+    assert second.left_controller.position.tobytes() == cached.position.tobytes()
+    assert second.left_controller.rotation.tobytes() == expected_rotation
+    assert not np.shares_memory(second.left_controller.position, cached.position)
+    assert first.left_controller is not second.left_controller
+    assert composer._smoothed_cache["left:markers"][1] is cached
+
+
 def test_composer_reset_clears_board_output_smoothers():
     config = TrackingConfig(markers_enabled=True)
     config.marker_output_smoothing_hz = 4.0
