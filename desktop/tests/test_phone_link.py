@@ -518,23 +518,26 @@ def test_receiver_parses_multiple_framed_tcp_packets_from_one_chunk():
         )
         connection.settimeout(3.0)
         packets = (
+            pack_time_ping(11, 10.0),
             valid_imu(1, timestamp=10.0),
-            valid_imu(2, timestamp=10.1),
-            pack_time_ping(11, 10.15),
-            valid_imu(3, timestamp=10.2),
+            pack_time_ping(12, 10.1),
+            pack_time_ping(13, 10.2),
         )
         chunk = b"".join(len(packet).to_bytes(4, "big") + packet for packet in packets)
         connection.sendall(chunk)
-        pong = unpack_time_pong(_recv_tcp_frame(connection))
-        assert pong.sequence == 11
-        assert pong.client_time == pytest.approx(10.15)
+        pongs = [_recv_tcp_frame(connection) for _ in range(3)]
+        decoded = [unpack_time_pong(pong) for pong in pongs]
+        assert [pong.sequence for pong in decoded] == [11, 12, 13]
+        assert [pong.client_time for pong in decoded] == pytest.approx(
+            [10.0, 10.1, 10.2]
+        )
         deadline = time.monotonic() + 2.0
-        while len(events) < 3 and time.monotonic() < deadline:
+        while not events and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert [sample.sequence for sample in events] == [1, 2, 3]
+        assert [sample.sequence for sample in events] == [1]
         stats = receiver.stats()
-        assert stats.pings == 1
-        assert stats.samples == 3
+        assert stats.pings == 3
+        assert stats.samples == 1
     finally:
         if connection is not None:
             connection.close()
