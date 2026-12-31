@@ -207,12 +207,16 @@ class PhoneDiscoveryServer:
                 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 if hasattr(socket, "SO_REUSEADDR"):
                     udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                udp.bind((self.host, port))
+                # A configured port is shared deliberately by discovery TCP
+                # and UDP.  For port 0, let the OS pick the UDP port
+                # independently: the TCP ephemeral port it just assigned can
+                # already belong to an unrelated UDP socket.
+                udp.bind((self.host, 0 if self.requested_port == 0 else port))
                 udp.setblocking(False)
                 self._tcp_socket = tcp
                 self._udp_socket = udp
                 self._tcp_port = port
-                self._udp_port = port
+                self._udp_port = int(udp.getsockname()[1])
                 self._running = True
                 self._udp_thread = threading.Thread(
                     target=self._udp_loop,
@@ -248,7 +252,9 @@ class PhoneDiscoveryServer:
                     thread.join(timeout=1.0)
             raise failure
         LOGGER.info(
-            "phone discovery listening on UDP/TCP %s:%d (desktop %s)",
+            "phone discovery listening on UDP %s:%d and TCP %s:%d (desktop %s)",
+            self.host,
+            self._udp_port,
             self.host,
             self._tcp_port,
             self.store.desktop_id[:8],

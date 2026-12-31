@@ -101,6 +101,42 @@ def test_udp_discovery_replies_with_desktop_identity(tmp_path):
         server.stop()
 
 
+def test_udp_discovery_uses_separate_port_when_configured_port_is_ephemeral(
+    tmp_path, monkeypatch
+):
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocked_port = blocker.getsockname()[1]
+    real_socket = socket.socket
+
+    class FakeSocket:
+        """Report the blocked TCP port while delegating real socket I/O."""
+
+        def __init__(self, family=socket.AF_INET, kind=socket.SOCK_STREAM, proto=0):
+            self._socket = real_socket(family, kind, proto)
+            self._tcp = kind == socket.SOCK_STREAM
+
+        def getsockname(self):
+            if self._tcp:
+                host, _port = self._socket.getsockname()
+                return (host, blocked_port)
+            return self._socket.getsockname()
+
+        def __getattr__(self, name):
+            return getattr(self._socket, name)
+
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    server = PhoneDiscoveryServer(_config(), PairingStore(tmp_path / "peers.json"))
+    try:
+        server.start()
+        assert server.control_port == blocked_port
+        assert server.udp_port > 0
+        assert server.udp_port != blocked_port
+    finally:
+        server.stop()
+        blocker.close()
+
+
 def test_tcp_discover_and_auth_pairing_flow(tmp_path):
     store = PairingStore(tmp_path / "peers.json")
     store.desktop_name = "Desk"
