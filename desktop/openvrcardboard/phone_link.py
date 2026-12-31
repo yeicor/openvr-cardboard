@@ -165,7 +165,10 @@ class PhoneImuReceiver:
         try:
             if os.name != "nt":
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.host, self.local_port))
+            # A configured port is shared with UDP (for adb reverse), but an
+            # ephemeral UDP port may already be used by an unrelated TCP socket,
+            # so let the OS pick a separate TCP port when port=0.
+            sock.bind((self.host, self.port))
             sock.listen(8)
             sock.settimeout(0.2)
         except Exception:

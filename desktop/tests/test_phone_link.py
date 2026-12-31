@@ -544,6 +544,31 @@ def test_receiver_parses_multiple_framed_tcp_packets_from_one_chunk():
         receiver.stop()
 
 
+def test_receiver_uses_separate_tcp_port_when_udp_port_is_ephemeral(monkeypatch):
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    blocked_port = blocker.getsockname()[1]
+
+    class FakeUdpSocket:
+        def getsockname(self):
+            return ("127.0.0.1", blocked_port)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        PhoneImuReceiver, "_open_socket", lambda self: FakeUdpSocket()
+    )
+    receiver = PhoneImuReceiver(host="127.0.0.1", port=0, tcp=True)
+    try:
+        assert receiver.tcp_port > 0
+        assert receiver.tcp_port != blocked_port
+    finally:
+        receiver._tcp_socket.close()
+        blocker.close()
+
+
 @pytest.mark.parametrize("length", [0, 4097])
 def test_receiver_closes_tcp_connection_on_invalid_frame_length(length):
     receiver = PhoneImuReceiver(port=0, tcp=True)
