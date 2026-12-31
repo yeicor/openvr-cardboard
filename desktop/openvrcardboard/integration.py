@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -496,25 +497,26 @@ def _install_driver(
     destination = drivers_dir / DRIVER_NAME
     drivers_dir.mkdir(parents=True, exist_ok=True)
     backup = state.driver_backup
-    if destination.exists() and not _is_our_driver(destination) and not force:
+    if _path_present(destination) and not _is_our_driver(destination) and not force:
         raise IntegrationError(
             f"{destination} exists but does not look like a driver; "
             "use --force to replace it"
         )
 
-    staging = drivers_dir / f".{DRIVER_NAME}-staging-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
+    staging = Path(
+        tempfile.mkdtemp(prefix=f".{DRIVER_NAME}-staging-", dir=drivers_dir)
+    )
     try:
-        shutil.copytree(source, staging)
+        shutil.copytree(source, staging, dirs_exist_ok=True)
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
     moved_original = False
+    previous_holder: Optional[Path] = None
     previous: Optional[Path] = None
     try:
-        if destination.exists():
+        if _path_present(destination):
             # Preserve any existing folder before replacing it unless an
             # original backup is already recorded. A previous OpenVR Cardboard
             # build is backed up too so uninstall can restore it exactly.
@@ -523,7 +525,7 @@ def _install_driver(
                 backup_root.mkdir(parents=True, exist_ok=True)
                 candidate = backup_root / f"driver-{_timestamp()}"
                 counter = 1
-                while candidate.exists():
+                while _path_present(candidate):
                     candidate = backup_root / f"driver-{_timestamp()}-{counter}"
                     counter += 1
                 shutil.move(str(destination), str(candidate))
@@ -533,25 +535,33 @@ def _install_driver(
                 # The original driver is already safe in the backup (or this
                 # is an earlier copy of our own driver). Move the previous
                 # installation aside so a failed swap can be undone.
-                previous = drivers_dir / f".{DRIVER_NAME}-previous-{os.getpid()}"
-                if previous.exists():
-                    shutil.rmtree(previous)
+                previous_holder = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{DRIVER_NAME}-previous-", dir=drivers_dir
+                    )
+                )
+                previous = previous_holder / destination.name
                 destination.rename(previous)
         staging.rename(destination)
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
-        if not destination.exists():
-            if moved_original and backup and Path(backup).exists():
+        if not _path_present(destination):
+            if moved_original and backup and _path_present(Path(backup)):
                 shutil.move(backup, destination)
                 try:
                     backup_root.rmdir()
                 except OSError:
                     pass
-            elif previous is not None and previous.exists():
+            elif previous is not None and _path_present(previous):
                 previous.rename(destination)
+                if previous_holder is not None:
+                    try:
+                        previous_holder.rmdir()
+                    except OSError:
+                        pass
         raise
-    if previous is not None:
-        shutil.rmtree(previous, ignore_errors=True)
+    if previous_holder is not None:
+        shutil.rmtree(previous_holder, ignore_errors=True)
     return destination, backup
 
 
@@ -660,16 +670,17 @@ def _copy_openxr_runtime(source: Path, destination: Path) -> None:
     if source.resolve() == destination.resolve():
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.parent / f".{destination.name}-staging-{os.getpid()}"
-    previous = destination.parent / f".{destination.name}-previous-{os.getpid()}"
-    for path in (staging, previous):
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
+    staging = Path(
+        tempfile.mkdtemp(
+            prefix=f".{destination.name}-staging-", dir=destination.parent
+        )
+    )
     try:
         shutil.copytree(
             source,
             staging,
             symlinks=False,
+            dirs_exist_ok=True,
             ignore=shutil.ignore_patterns(
                 "src", "build", ".git", "__pycache__", "*.pyc"
             ),
@@ -678,18 +689,37 @@ def _copy_openxr_runtime(source: Path, destination: Path) -> None:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     moved_original = False
+    previous_holder: Optional[Path] = None
+    previous: Optional[Path] = None
     try:
-        if destination.exists():
+        if _path_present(destination):
+            previous_holder = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{destination.name}-previous-",
+                    dir=destination.parent,
+                )
+            )
+            previous = previous_holder / destination.name
             destination.rename(previous)
             moved_original = True
         staging.rename(destination)
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
-        if moved_original and not destination.exists() and previous.exists():
+        if (
+            moved_original
+            and not _path_present(destination)
+            and previous is not None
+            and _path_present(previous)
+        ):
             previous.rename(destination)
+            if previous_holder is not None:
+                try:
+                    previous_holder.rmdir()
+                except OSError:
+                    pass
         raise
-    if previous.exists():
-        shutil.rmtree(previous, ignore_errors=True)
+    if previous_holder is not None:
+        shutil.rmtree(previous_holder, ignore_errors=True)
 
 
 def _runtime_file_fingerprint(path: Path) -> str:
@@ -1232,7 +1262,7 @@ def install(
             )
         destination = steamvr_root / "drivers" / DRIVER_NAME
         if (
-            destination.exists()
+            _path_present(destination)
             and not _is_our_driver(destination)
             and not force
         ):

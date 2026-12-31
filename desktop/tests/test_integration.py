@@ -988,3 +988,177 @@ def test_steam_library_roots_candidate_order_and_vdf(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENVRCARDBOARD_STEAMVR", raising=False)
     monkeypatch.delenv("STEAMVR_HOME", raising=False)
     assert integration_module.find_steamvr(None) == library_steamvr
+
+
+def test_integration_staging_preserves_same_pid_directories(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    drivers = steamvr / "drivers"
+    state_path = tmp_path / "app" / "integration.json"
+    install(
+        driver_source=_make_driver(tmp_path, version="first"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    stale_paths = []
+    sentinels = []
+    for prefix in (
+        f".openvrcardboard-staging-{os.getpid()}",
+        f".openvrcardboard-previous-{os.getpid()}",
+    ):
+        stale = drivers / prefix
+        stale.mkdir()
+        sentinel = stale / "in-use.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        stale_paths.append(stale)
+        sentinels.append(sentinel)
+
+    install(
+        driver_source=_make_driver(tmp_path, version="second"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+    )
+
+    assert all(path.read_text(encoding="utf-8") == "keep me" for path in sentinels)
+    leftovers = [
+        path.name
+        for path in drivers.iterdir()
+        if path.name.startswith(".openvrcardboard-") and path not in stale_paths
+    ]
+    assert leftovers == []
+
+
+def test_openxr_runtime_staging_preserves_same_pid_directories(tmp_path):
+    state_path = tmp_path / "app" / "integration.json"
+    openxr_dir = state_path.parent / "openxr"
+    stale_paths = []
+    sentinels = []
+    for prefix in (
+        f".runtime-staging-{os.getpid()}",
+        f".runtime-previous-{os.getpid()}",
+    ):
+        stale = openxr_dir / prefix
+        stale.mkdir(parents=True)
+        sentinel = stale / "in-use.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        stale_paths.append(stale)
+        sentinels.append(sentinel)
+
+    state = install(
+        driver_source=None,
+        install_driver=False,
+        openxr_prefix=_make_openxr(tmp_path),
+        register_openxr=True,
+        state_path=state_path,
+        config_home=tmp_path / "config",
+    )
+
+    runtime = Path(state.openxr_runtime)
+    assert runtime.is_dir()
+    assert (runtime / "lib" / "libopenxr_monado.so").is_file()
+    assert all(path.read_text(encoding="utf-8") == "keep me" for path in sentinels)
+    leftovers = [
+        path.name
+        for path in openxr_dir.iterdir()
+        if path.name.startswith(".runtime-") and path not in stale_paths
+    ]
+    assert leftovers == []
+
+
+def test_install_handles_dangling_driver_symlink(tmp_path):
+    steamvr = _make_steamvr(tmp_path)
+    destination = steamvr / "drivers" / "openvrcardboard"
+    try:
+        destination.symlink_to(tmp_path / "missing-driver")
+    except OSError as exc:  # pragma: no cover - symlink privileges on Windows
+        pytest.skip(f"symlinks unavailable: {exc}")
+    state_path = tmp_path / "app" / "integration.json"
+
+    with pytest.raises(IntegrationError):
+        install(
+            driver_source=_make_driver(tmp_path),
+            steamvr=steamvr,
+            register_openxr=False,
+            state_path=state_path,
+        )
+    assert destination.is_symlink()
+
+    state = install(
+        driver_source=_make_driver(tmp_path),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    assert destination.is_dir()
+    assert not destination.is_symlink()
+    assert Path(state.driver_backup).is_symlink()
+
+
+def test_install_replaces_dangling_runtime_symlink(tmp_path):
+    state_path = tmp_path / "app" / "integration.json"
+    runtime = state_path.parent / "openxr" / "runtime"
+    runtime.parent.mkdir(parents=True)
+    try:
+        runtime.symlink_to(tmp_path / "missing-runtime")
+    except OSError as exc:  # pragma: no cover - symlink privileges on Windows
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    state = install(
+        driver_source=None,
+        install_driver=False,
+        openxr_prefix=_make_openxr(tmp_path),
+        register_openxr=True,
+        state_path=state_path,
+        config_home=tmp_path / "config",
+    )
+
+    assert runtime.is_dir()
+    assert not runtime.is_symlink()
+    assert (runtime / "lib" / "libopenxr_monado.so").is_file()
+    assert state.openxr_runtime == str(runtime)
+
+
+def test_reinstall_driver_swap_failure_restores_previous_installation(
+    tmp_path, monkeypatch
+):
+    steamvr = _make_steamvr(tmp_path)
+    state_path = tmp_path / "app" / "integration.json"
+    install(
+        driver_source=_make_driver(tmp_path, version="first"),
+        steamvr=steamvr,
+        register_openxr=False,
+        state_path=state_path,
+        force=True,
+    )
+    destination = steamvr / "drivers" / "openvrcardboard"
+    original_rename = Path.rename
+
+    def failing_rename(self, target):
+        if (
+            self.parent == destination.parent
+            and self.name.startswith(".openvrcardboard-staging-")
+            and Path(target) == destination
+        ):
+            raise OSError("rename failed")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    with pytest.raises(OSError, match="rename failed"):
+        install(
+            driver_source=_make_driver(tmp_path, version="second"),
+            steamvr=steamvr,
+            register_openxr=False,
+            state_path=state_path,
+        )
+
+    manifest = destination / "driver.vrdrivermanifest"
+    assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "first"
+    leftovers = [
+        path.name
+        for path in destination.parent.iterdir()
+        if path.name.startswith(".openvrcardboard-")
+    ]
+    assert leftovers == []
