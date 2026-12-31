@@ -1083,7 +1083,7 @@ class MainActivity : AppCompatActivity() {
                 color = R.color.on_surface_variant
             }
         }
-        desktopStatusText.text = message
+        setTextIfChanged(desktopStatusText, message)
         desktopStatusText.setTextColor(getColor(color))
     }
 
@@ -2324,6 +2324,12 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+    private fun setTextIfChanged(view: TextView, text: CharSequence) {
+        if (view.text.toString() != text.toString()) {
+            view.text = text
+        }
+    }
+
     private fun setPanelVisible(visible: Boolean) {
         panel.visibility = if (visible) View.VISIBLE else View.GONE
         closePanelButton.visibility = if (visible && running) View.VISIBLE else View.GONE
@@ -2339,7 +2345,7 @@ class MainActivity : AppCompatActivity() {
         updateDesktopStatusText()
         val busy = busyStatus
         if (busy != null) {
-            statusText.text = busy
+            setTextIfChanged(statusText, busy)
             statusText.setTextColor(getColor(R.color.status_warning))
             updateHud()
             return
@@ -2347,7 +2353,7 @@ class MainActivity : AppCompatActivity() {
         if (!running) {
             val error = connectionError
             if (error != null) {
-                statusText.text = error
+                setTextIfChanged(statusText, error)
                 statusText.setTextColor(getColor(R.color.status_error))
                 updateHud()
                 return
@@ -2359,7 +2365,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "$imuStatus\n$videoStatus"
         }
-        statusText.text = summary
+        setTextIfChanged(statusText, summary)
         val bad = if (webcam) cameraBad else imuBad || videoBad
         val pending = isPendingStatus(summary)
         val color = when {
@@ -2383,7 +2389,11 @@ class MainActivity : AppCompatActivity() {
             bad -> if (videoBad) videoStatus else imuStatus
             else -> videoStatus
         }
-        hudText.text = summary
+        setTextIfChanged(hudText, summary)
+        val description = getString(R.string.hud_state_description, summary)
+        if (hud.contentDescription?.toString() != description) {
+            hud.contentDescription = description
+        }
         val pending = !bad && isPendingStatus(summary)
         val colorRes = when {
             bad -> R.color.status_error

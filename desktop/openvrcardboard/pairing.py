@@ -212,17 +212,18 @@ class TokenRegistry:
             return self._tokens
 
     def verify_auth_tag(self, supplied: bytes) -> bool:
-        with self._lock:
-            tags = self._tags
+        # ``update`` replaces these immutable tuples atomically, so readers can
+        # snapshot one without taking the lock on every 240 Hz packet.
+        tags = self._tags
         if not tags:
             return True
         if not isinstance(supplied, (bytes, bytearray)):
             return False
-        return any(hmac.compare_digest(bytes(supplied), tag) for tag in tags)
+        supplied_bytes = bytes(supplied)
+        return any(hmac.compare_digest(supplied_bytes, tag) for tag in tags)
 
     def verify_token(self, supplied: str) -> bool:
-        with self._lock:
-            tokens = self._encoded_tokens
+        tokens = self._encoded_tokens
         if not tokens:
             return True
         candidate = str(supplied or "").encode("utf-8")

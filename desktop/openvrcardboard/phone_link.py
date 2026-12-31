@@ -747,18 +747,19 @@ class PhoneImuReceiver:
                 and type(az) is float
                 and type(payload.timestamp) is float
             ):
+                isfinite = math.isfinite
                 if not (
-                    math.isfinite(qx)
-                    and math.isfinite(qy)
-                    and math.isfinite(qz)
-                    and math.isfinite(qw)
-                    and math.isfinite(gx)
-                    and math.isfinite(gy)
-                    and math.isfinite(gz)
-                    and math.isfinite(ax)
-                    and math.isfinite(ay)
-                    and math.isfinite(az)
-                    and math.isfinite(payload.timestamp)
+                    isfinite(qx)
+                    and isfinite(qy)
+                    and isfinite(qz)
+                    and isfinite(qw)
+                    and isfinite(gx)
+                    and isfinite(gy)
+                    and isfinite(gz)
+                    and isfinite(ax)
+                    and isfinite(ay)
+                    and isfinite(az)
+                    and isfinite(payload.timestamp)
                 ):
                     with self._lock:
                         self._parse_errors += 1
@@ -769,22 +770,23 @@ class PhoneImuReceiver:
                     return None
                 length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
                 if length >= 1e-7:
-                    if math.isfinite(length):
+                    np_array = np.array
+                    if isfinite(length):
                         inv = 1.0 / length
-                        quaternion = np.array(
-                            [qx * inv, qy * inv, qz * inv, qw * inv],
-                            dtype=np.float64,
+                        # Python floats already default to contiguous float64
+                        # arrays; omitting ``dtype`` avoids NumPy's keyword
+                        # parsing on every IMU sample.
+                        quaternion = np_array(
+                            (qx * inv, qy * inv, qz * inv, qw * inv)
                         )
                     else:
-                        quaternion = np.array(
-                            [0.0, 0.0, 0.0, 1.0], dtype=np.float64
-                        )
+                        quaternion = np_array((0.0, 0.0, 0.0, 1.0))
                     return _ValidatedImu(
                         sequence=int(payload.sequence),
                         timestamp=float(payload.timestamp),
                         quaternion=quaternion,
-                        gyroscope=np.array([gx, gy, gz], dtype=np.float64),
-                        acceleration=np.array([ax, ay, az], dtype=np.float64),
+                        gyroscope=np_array(g),
+                        acceleration=np_array(a),
                         accuracy=int(payload.accuracy) & 0x03,
                         screen_rotation=int(payload.screen_rotation) & 0x03,
                     )

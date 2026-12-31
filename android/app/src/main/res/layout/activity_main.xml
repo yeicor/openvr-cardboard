@@ -24,6 +24,7 @@
         android:layout_gravity="top|center_horizontal"
         android:layout_marginTop="12dp"
         android:background="@drawable/bg_hud"
+        android:accessibilityLiveRegion="polite"
         android:clickable="true"
         android:focusable="true"
         android:gravity="center_vertical"
@@ -38,7 +39,8 @@
             android:id="@+id/hudDot"
             android:layout_width="8dp"
             android:layout_height="8dp"
-            android:background="@drawable/bg_dot" />
+            android:background="@drawable/bg_dot"
+            android:importantForAccessibility="no" />
 
         <TextView
             android:id="@+id/hudText"
@@ -46,6 +48,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:ellipsize="end"
+            android:importantForAccessibility="no"
             android:maxLines="1"
             android:textColor="@color/on_surface"
             android:textSize="12sp" />
@@ -60,7 +63,8 @@
             android:id="@+id/panelScrim"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@drawable/bg_scrim" />
+            android:background="@drawable/bg_scrim"
+            android:importantForAccessibility="no" />
 
         <ScrollView
             android:layout_width="match_parent"
@@ -83,6 +87,7 @@
                     android:layout_height="wrap_content"
                     android:clickable="true"
                     android:focusable="true"
+                    android:importantForAccessibility="no"
                     app:cardBackgroundColor="@color/surface"
                     app:cardCornerRadius="20dp"
                     app:cardElevation="12dp"
@@ -110,6 +115,7 @@
                                 <TextView
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
+                                    android:accessibilityHeading="true"
                                     android:text="@string/panel_title"
                                     android:textColor="@color/on_surface"
                                     android:textSize="20sp"
@@ -136,11 +142,23 @@
                                 app:tint="@color/on_surface_variant" />
                         </LinearLayout>
 
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:accessibilityHeading="true"
+                            android:labelFor="@id/modeGroup"
+                            android:letterSpacing="0.08"
+                            android:text="@string/mode_label"
+                            android:textColor="@color/on_surface_variant"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
                         <com.google.android.material.button.MaterialButtonToggleGroup
                             android:id="@+id/modeGroup"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="4dp"
                             app:checkedButton="@id/headsetModeButton"
                             app:selectionRequired="true"
                             app:singleSelection="true">
@@ -172,6 +190,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
+                            android:accessibilityLiveRegion="polite"
                             android:background="@drawable/bg_status"
                             android:lineSpacingExtra="1dp"
                             android:padding="10dp"
@@ -218,6 +237,8 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:accessibilityHeading="true"
+                                android:labelFor="@id/cameraFacingGroup"
                                 android:text="@string/camera_facing_label"
                                 android:textColor="@color/on_surface_variant"
                                 android:textSize="11sp"
@@ -307,6 +328,7 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:accessibilityHeading="true"
                                 android:letterSpacing="0.08"
                                 android:text="@string/status_title"
                                 android:textColor="@color/on_surface_variant"
@@ -327,6 +349,7 @@
                                     android:id="@+id/statusText"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
+                                    android:accessibilityLiveRegion="polite"
                                     android:lineSpacingExtra="2dp"
                                     android:textColor="@color/on_surface_variant"
                                     android:textSize="12sp" />
@@ -342,6 +365,7 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:accessibilityHeading="true"
                                 android:letterSpacing="0.08"
                                 android:text="@string/connection_section_title"
                                 android:textColor="@color/on_surface_variant"

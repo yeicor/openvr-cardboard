@@ -57,6 +57,9 @@ class PacketType(IntEnum):
     TIME_PONG = 0x22
 
 
+_PACKET_TYPE_IMU = int(PacketType.IMU)
+
+
 class DeviceFlags(IntFlag):
     POSE_VALID = 1 << 0
     CONNECTED = 1 << 1
@@ -458,19 +461,20 @@ def pack_imu(
 def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
     values = IMU.unpack_from(data, HEADER.size)
     (timestamp, qx, qy, qz, qw, gx, gy, gz, ax, ay, az, tail) = values
-    if not math.isfinite(timestamp):
+    isfinite = math.isfinite
+    if not isfinite(timestamp):
         raise ProtocolError("non-finite IMU timestamp")
     if not (
-        math.isfinite(qx)
-        and math.isfinite(qy)
-        and math.isfinite(qz)
-        and math.isfinite(qw)
-        and math.isfinite(gx)
-        and math.isfinite(gy)
-        and math.isfinite(gz)
-        and math.isfinite(ax)
-        and math.isfinite(ay)
-        and math.isfinite(az)
+        isfinite(qx)
+        and isfinite(qy)
+        and isfinite(qz)
+        and isfinite(qw)
+        and isfinite(gx)
+        and isfinite(gy)
+        and isfinite(gz)
+        and isfinite(ax)
+        and isfinite(ay)
+        and isfinite(az)
     ):
         raise ProtocolError("non-finite IMU vector")
     if len(data) > IMU_PLAIN_SIZE:
@@ -555,6 +559,15 @@ def parse_packet(data: bytes):
         raise ProtocolError("bad magic")
     if version != VERSION:
         raise ProtocolError(f"unsupported protocol version {version}")
+    # IMU packets dominate the 240 Hz phone link.  Return the validated
+    # payload without constructing a throwaway IntEnum instance just to
+    # compare it against every packet kind.
+    if packet_type == _PACKET_TYPE_IMU:
+        if len(data) < IMU_PLAIN_SIZE:
+            raise ProtocolError("truncated IMU packet")
+        if len(data) not in (IMU_PLAIN_SIZE, IMU_PLAIN_SIZE + AUTH_SIZE):
+            raise ProtocolError("invalid IMU packet size")
+        return PacketType.IMU, _unpack_imu_payload(data, _sequence)
     try:
         kind = PacketType(packet_type)
     except ValueError as exc:
@@ -565,12 +578,6 @@ def parse_packet(data: bytes):
         return kind, unpack_haptic(data)
     if kind == PacketType.STATUS:
         return kind, unpack_status(data)
-    if kind == PacketType.IMU:
-        if len(data) < IMU_PLAIN_SIZE:
-            raise ProtocolError("truncated IMU packet")
-        if len(data) not in (IMU_PLAIN_SIZE, IMU_PLAIN_SIZE + AUTH_SIZE):
-            raise ProtocolError("invalid IMU packet size")
-        return kind, _unpack_imu_payload(data, _sequence)
     if kind == PacketType.TIME_PING:
         return kind, unpack_time_ping(data)
     if kind == PacketType.TIME_PONG:
