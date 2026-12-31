@@ -355,6 +355,15 @@ class PhonePage(QWidget):
                 else "Forget paired phones"
             )
             _set_text(self.forget_button, forget_label)
+            forget_description = (
+                f"Remove all paired phones ({paired}) remembered for automatic pairing"
+                if paired
+                else "Remove all phones remembered for automatic pairing"
+            )
+            if self.forget_button.accessibleName() != forget_label:
+                self.forget_button.setAccessibleName(forget_label)
+            if self.forget_button.accessibleDescription() != forget_description:
+                self.forget_button.setAccessibleDescription(forget_description)
         _set_enabled(self.forget_button, paired > 0 and not busy)
 
 

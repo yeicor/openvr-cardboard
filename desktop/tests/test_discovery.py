@@ -541,6 +541,28 @@ def test_line_reader_buffers_chunked_and_pipelined_lines():
         right.close()
 
 
+def test_line_reader_accepts_exact_limit_and_rejects_overlong():
+    left, right = socket.socketpair()
+    try:
+        reader = _LineReader(left)
+        base = json.dumps({"type": "discover"}).encode("utf-8")
+        limit = 64
+        padded = base + b" " * (limit - len(base))
+        assert len(padded) == limit
+        # Send the payload and newline separately so the reader must handle
+        # reaching the byte limit before the newline arrives.
+        right.sendall(padded)
+        right.sendall(b"\n")
+        assert reader.read_line(1.0, max_bytes=limit) == {"type": "discover"}
+        right.sendall(padded + b" \n")
+        assert reader.read_line(0.2, max_bytes=limit) is None
+        right.sendall(b"\n")
+        assert reader.read_line(0.2, max_bytes=0) is None
+    finally:
+        left.close()
+        right.close()
+
+
 def test_tcp_discovery_accepts_fragmented_request(tmp_path):
     store = PairingStore(tmp_path / "peers.json")
     server = PhoneDiscoveryServer(_config(), store)

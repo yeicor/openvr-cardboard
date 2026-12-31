@@ -1530,6 +1530,24 @@ def test_phone_page_refreshes_empty_paired_state(app, make_window):
     assert not phone.forget_button.isEnabled()
 
 
+def test_phone_page_paired_controls_expose_current_count(app, make_window):
+    runtime, window = make_window()
+    phone = window.phone_page
+    window._refresh()
+    assert phone.forget_button.accessibleName() == "Forget paired phones"
+    assert phone.forget_button.accessibleDescription() == (
+        "Remove all phones remembered for automatic pairing"
+    )
+    runtime.pairing_store.add_peer("phone-1", "Test Phone", "token-1")
+    window._refresh()
+    assert phone.forget_button.accessibleName() == "Forget paired phones (1)"
+    assert "(1)" in phone.forget_button.accessibleDescription()
+    runtime.pairing_store.add_peer("phone-2", "Second Phone", "token-2")
+    window._refresh()
+    assert phone.forget_button.accessibleName() == "Forget paired phones (2)"
+    assert "(2)" in phone.forget_button.accessibleDescription()
+
+
 def test_home_page_preview_downscales_to_configured_width(app):
     image = np.zeros((120, 160, 3), dtype=np.uint8)
     scaled = _numpy_to_qimage(image, max_width=80)

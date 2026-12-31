@@ -356,14 +356,15 @@ object DesktopDiscovery {
     fun readJsonLine(input: InputStream, maxBytes: Int = 16 * 1024): JSONObject? {
         // Single-line convenience helper. Connection code uses JsonLineReader
         // so pipelined bytes stay buffered between calls.
+        if (maxBytes <= 0) return null
         val buffer = java.io.ByteArrayOutputStream()
-        while (buffer.size() < maxBytes) {
+        while (true) {
             val next = input.read()
             if (next < 0) return null
             if (next == '\n'.code) break
+            if (buffer.size() >= maxBytes) return null
             buffer.write(next)
         }
-        if (buffer.size() >= maxBytes) return null
         return try {
             JSONObject(String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r'))
         } catch (_: Exception) {

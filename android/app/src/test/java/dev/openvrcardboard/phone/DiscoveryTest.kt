@@ -184,6 +184,37 @@ class DiscoveryTest {
     }
 
     @Test
+    fun jsonLineFramingAcceptsExactLimitAndRejectsOverlong() {
+        val line = "{\"type\":\"x\"}"
+        val limit = line.toByteArray(Charsets.UTF_8).size
+        val exact = DesktopDiscovery.readJsonLine(
+            ByteArrayInputStream((line + "\n").toByteArray()),
+            maxBytes = limit,
+        )
+        assertEquals("x", exact?.optString("type"))
+        assertNull(
+            DesktopDiscovery.readJsonLine(
+                ByteArrayInputStream((line + " \n").toByteArray()),
+                maxBytes = limit,
+            ),
+        )
+        assertNull(
+            DesktopDiscovery.readJsonLine(
+                ByteArrayInputStream(line.toByteArray()),
+                maxBytes = limit,
+            ),
+        )
+        val reader = DesktopDiscovery.JsonLineReader(
+            ByteArrayInputStream((line + "\n").toByteArray()),
+        )
+        assertEquals("x", reader.readLine(maxBytes = limit)?.optString("type"))
+        val overlong = DesktopDiscovery.JsonLineReader(
+            ByteArrayInputStream((line + " \n").toByteArray()),
+        )
+        assertNull(overlong.readLine(maxBytes = limit))
+    }
+
+    @Test
     fun probeLoopbackDiscoversDesktopOverTcp() {
         val seenRequest = AtomicReference<JSONObject>()
         val (server, thread) = tcpServer { socket ->

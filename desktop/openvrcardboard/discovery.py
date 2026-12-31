@@ -9,6 +9,7 @@ for explicit approval and the confirmation code is shown on both ends.
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import secrets
@@ -79,11 +80,13 @@ class _LineReader:
     def read_line(
         self, timeout: float, max_bytes: int = MAX_LINE_BYTES
     ) -> Optional[dict]:
+        if max_bytes <= 0:
+            return None
         deadline = time.monotonic() + max(0.001, float(timeout))
         while True:
             newline = self._buffer.find(b"\n")
             if newline >= 0:
-                if newline >= max_bytes:
+                if newline > max_bytes:
                     return None
                 line = bytes(self._buffer[:newline])
                 del self._buffer[: newline + 1]
@@ -92,7 +95,7 @@ class _LineReader:
                 except (ValueError, UnicodeDecodeError):
                     return None
                 return payload if isinstance(payload, dict) else None
-            if len(self._buffer) >= max_bytes:
+            if len(self._buffer) > max_bytes:
                 return None
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -480,9 +483,7 @@ class PhoneDiscoveryServer:
             )
             return
         expected = auth_proof(entry["token"], phone_id, desktop_id, str(nonce))
-        import hmac as _hmac
-
-        if not _hmac.compare_digest(expected, proof):
+        if not hmac.compare_digest(expected, proof):
             _send_json(
                 connection,
                 {
@@ -594,14 +595,12 @@ class PhoneDiscoveryServer:
                 nonce2,
             )
             supplied = confirm.get("proof") if isinstance(confirm, dict) else None
-            import hmac as _hmac
-
             if (
                 not isinstance(confirm, dict)
                 or confirm.get("type") != "pair_confirm"
                 or not isinstance(supplied, str)
                 or not supplied.isascii()
-                or not _hmac.compare_digest(expected, supplied)
+                or not hmac.compare_digest(expected, supplied)
             ):
                 _send_json(connection, {"type": "pair_denied", "message": "pairing not confirmed"})
                 return
