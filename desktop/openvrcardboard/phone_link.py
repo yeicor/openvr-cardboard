@@ -13,6 +13,7 @@ import math
 import os
 import select
 import socket
+import struct
 import threading
 import time
 from collections import deque
@@ -324,12 +325,6 @@ class PhoneImuReceiver:
                 if not self._limiter.allow(address, stamp):
                     continue
                 self.handle_datagram(data, address, stamp)
-                try:
-                    readable, _, _ = select.select([self._socket], [], [], 0.0)
-                except (OSError, ValueError):
-                    break
-                if not readable:
-                    break
 
     # ------------------------------------------------------------------
     # Framed TCP transport (used through adb reverse over USB)
@@ -383,6 +378,7 @@ class PhoneImuReceiver:
                 connection.sendall(frame)
 
         buffer = bytearray()
+        unpack_length = struct.Struct(">I").unpack_from
         try:
             while not self._stop.is_set():
                 try:
@@ -395,19 +391,27 @@ class PhoneImuReceiver:
                     break
                 buffer.extend(chunk)
                 # Parse complete frames from a persistent buffer so a read
-                # timeout in the middle of a frame keeps partial bytes.
-                while len(buffer) >= 4:
-                    length = int.from_bytes(buffer[:4], "big")
+                # timeout in the middle of a frame keeps partial bytes. Advance
+                # an offset through the chunk and compact the buffer once, so a
+                # chunk containing many frames does not repeatedly shift the
+                # whole tail in memory.
+                offset = 0
+                buffer_len = len(buffer)
+                while buffer_len - offset >= 4:
+                    length = unpack_length(buffer, offset)[0]
                     if length <= 0 or length > 4096:
                         return
-                    if len(buffer) < 4 + length:
+                    frame_end = offset + 4 + length
+                    if frame_end > buffer_len:
                         break
-                    data = bytes(buffer[4 : 4 + length])
-                    del buffer[: 4 + length]
+                    data = bytes(buffer[offset + 4 : frame_end])
+                    offset = frame_end
                     now = time.monotonic()
                     if not self._limiter.allow(address, now):
                         continue
                     self.handle_datagram(data, address, now, reply=reply)
+                if offset:
+                    del buffer[:offset]
         except OSError:
             pass
         finally:
@@ -453,7 +457,12 @@ class PhoneImuReceiver:
                 self._pings += 1
             # The client timestamp uses the phone's monotonic clock, so a ping
             # that waits in the socket queue only overestimates the offset.
-            self._note_clock_candidate(now - payload.client_time)
+            # Only the active phone (or the first sender before a stream is
+            # active) may update the shared clock window; another authenticated
+            # device must not overwrite the active phone's offset.
+            self._note_clock_candidate(
+                now - payload.client_time, self._source_address(address)
+            )
             pong = pack_time_pong(payload.sequence, payload.client_time, now)
             if reply is not None:
                 try:
@@ -668,10 +677,14 @@ class PhoneImuReceiver:
             minima.popleft()
         self._clock_offset = minima[0][0]
 
-    def _note_clock_candidate(self, candidate: float) -> None:
+    def _note_clock_candidate(
+        self, candidate: float, source: Optional[str] = None
+    ) -> None:
         if not math.isfinite(candidate):
             return
         with self._lock:
+            if source is not None and self._address and source != self._address:
+                return
             if (
                 self._clock_offset is None
                 or abs(candidate - self._clock_offset) > 2.0

@@ -44,6 +44,28 @@ from .components import (
 LOGGER = logging.getLogger(__name__)
 
 
+class _SummaryStatusPill(StatusPill):
+    """Integration summary pill that exposes its live status to assistive tech."""
+
+    def __init__(
+        self,
+        text: str = "",
+        tone: str = "muted",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(text, tone, parent)
+        self._sync_accessible_name()
+
+    def set_status(self, text: str, tone: str = "muted") -> None:
+        super().set_status(text, tone)
+        self._sync_accessible_name()
+
+    def _sync_accessible_name(self) -> None:
+        name = f"Integration status: {self.text()}"
+        if self.accessibleName() != name:
+            self.setAccessibleName(name)
+
+
 class _StatusValueLabel(QLabel):
     """Status text that exposes its row title and current value to assistive tech."""
 
@@ -65,7 +87,8 @@ class _StatusValueLabel(QLabel):
     def _sync_accessible_name(self) -> None:
         if not self._row_title:
             return
-        accessible = f"{self._row_title}: {self.text()}"
+        text = self.text()
+        accessible = f"{self._row_title}: {text}" if text else self._row_title
         if self.accessibleName() != accessible:
             self.setAccessibleName(accessible)
 
@@ -146,7 +169,7 @@ class IntegrationDialog(QDialog):
         titles.addWidget(title)
         titles.addWidget(subtitle)
         header.addLayout(titles, 1)
-        self.summary_pill = StatusPill("Checking…", "muted")
+        self.summary_pill = _SummaryStatusPill("Checking…", "muted")
         header.addWidget(self.summary_pill, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(header)
 
@@ -178,6 +201,7 @@ class IntegrationDialog(QDialog):
         self._openxr_action_mode = ""
         self._openxr_action_label = ""
         self.openxr_hint = self._status_label("")
+        self.openxr_hint.set_row_title("OpenXR runtime guidance")
         self.openxr_hint.setObjectName("settingDescription")
         self.openxr_hint.hide()
         status_card.add_widget(self.openxr_hint)
@@ -242,6 +266,7 @@ class IntegrationDialog(QDialog):
             )
         )
         self.xr_app_status = self._status_label("Scanning…")
+        self.xr_app_status.set_row_title("XR application status")
         self.xr_app_status.setObjectName("settingDescription")
         xr_card.add_widget(self.xr_app_status)
         layout.addWidget(xr_card)
@@ -349,7 +374,7 @@ class IntegrationDialog(QDialog):
         outer.addLayout(buttons)
         configure_dialog_default(self, self.close_button)
 
-    def _status_label(self, text: str) -> QLabel:
+    def _status_label(self, text: str) -> _StatusValueLabel:
         label = _StatusValueLabel(text)
         label.setWordWrap(True)
         return label

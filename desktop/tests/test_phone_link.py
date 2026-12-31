@@ -278,6 +278,49 @@ def test_receiver_rejects_unauthenticated_time_pings():
         receiver.stop()
 
 
+def test_time_ping_from_other_source_does_not_corrupt_active_phone_clock():
+    receiver = PhoneImuReceiver(port=0)
+    active = ("10.0.0.2", 1000)
+    other = ("10.0.0.3", 2000)
+    pongs = []
+    try:
+        assert feed(receiver, 5, 1.0, phone_time=10.0, address=active)
+        before = receiver.stats(now=1.05)
+        # An authenticated ping from another device is still answered, but its
+        # unrelated clock must not reset the active phone's clock window.
+        assert receiver.handle_datagram(
+            pack_time_ping(1, 500.0), other, now=1.05, reply=pongs.append
+        ) is False
+        after = receiver.stats(now=1.05)
+        assert after.pings == before.pings + 1
+        assert after.clock_offset_ms == pytest.approx(before.clock_offset_ms)
+        assert after.address == before.address == "10.0.0.2:1000"
+
+        # Pings from the active phone still participate in clock sync.
+        assert receiver.handle_datagram(
+            pack_time_ping(2, 10.06), active, now=1.06, reply=pongs.append
+        ) is False
+        decoded = [unpack_time_pong(pong) for pong in pongs]
+        assert [pong.sequence for pong in decoded] == [1, 2]
+        assert decoded[0].client_time == pytest.approx(500.0)
+        assert decoded[1].client_time == pytest.approx(10.06)
+        assert receiver.stats(now=1.06).pings == before.pings + 2
+        assert feed(receiver, 6, 1.06, phone_time=10.06, address=active)
+        sample = receiver.latest()
+        assert sample.sequence == 6
+        assert sample.timestamp == pytest.approx(1.06, abs=0.01)
+    finally:
+        receiver.stop()
+
+    # Before any phone streams, a ping is still allowed to seed the clock.
+    fresh = PhoneImuReceiver(port=0)
+    try:
+        assert fresh.handle_datagram(pack_time_ping(1, 10.0), other, now=1.0) is False
+        assert fresh.stats().clock_offset_ms == pytest.approx(-9000.0)
+    finally:
+        fresh.stop()
+
+
 def test_receiver_rejects_non_finite_and_malformed_packets():
     receiver = PhoneImuReceiver(port=0)
     try:
@@ -459,6 +502,58 @@ def test_receiver_accepts_framed_tcp_imu_and_time_pings():
         assert receiver.stats().auth_failures == 2
         assert receiver.stats().samples == 1
         assert receiver.stats().pings == 2
+    finally:
+        connection.close()
+        receiver.stop()
+
+
+def test_receiver_parses_multiple_framed_tcp_packets_from_one_chunk():
+    events = []
+    receiver = PhoneImuReceiver(port=0, tcp=True, on_sample=events.append)
+    connection = None
+    try:
+        receiver.start()
+        connection = socket.create_connection(
+            ("127.0.0.1", receiver.tcp_port), timeout=3.0
+        )
+        connection.settimeout(3.0)
+        packets = (
+            valid_imu(1, timestamp=10.0),
+            valid_imu(2, timestamp=10.1),
+            pack_time_ping(11, 10.15),
+            valid_imu(3, timestamp=10.2),
+        )
+        chunk = b"".join(len(packet).to_bytes(4, "big") + packet for packet in packets)
+        connection.sendall(chunk)
+        pong = unpack_time_pong(_recv_tcp_frame(connection))
+        assert pong.sequence == 11
+        assert pong.client_time == pytest.approx(10.15)
+        deadline = time.monotonic() + 2.0
+        while len(events) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert [sample.sequence for sample in events] == [1, 2, 3]
+        stats = receiver.stats()
+        assert stats.pings == 1
+        assert stats.samples == 3
+    finally:
+        if connection is not None:
+            connection.close()
+        receiver.stop()
+
+
+@pytest.mark.parametrize("length", [0, 4097])
+def test_receiver_closes_tcp_connection_on_invalid_frame_length(length):
+    receiver = PhoneImuReceiver(port=0, tcp=True)
+    receiver.start()
+    connection = socket.create_connection(("127.0.0.1", receiver.tcp_port), timeout=3.0)
+    try:
+        connection.settimeout(3.0)
+        connection.sendall(length.to_bytes(4, "big"))
+        try:
+            closed = connection.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        assert closed
     finally:
         connection.close()
         receiver.stop()

@@ -64,6 +64,48 @@ class _CalibrationBridge(QObject):
     solve_finished = Signal(object)
 
 
+class _NamedStatusPill(StatusPill):
+    """Status pill whose accessible name includes its live text and context."""
+
+    def __init__(
+        self,
+        prefix: str,
+        text: str = "",
+        tone: str = "muted",
+        parent: Optional[QWidget] = None,
+    ):
+        self._accessible_prefix = str(prefix)
+        super().__init__(text, tone, parent)
+        self._sync_accessible_name()
+
+    def set_status(self, text: str, tone: str = "muted") -> None:
+        super().set_status(text, tone)
+        self._sync_accessible_name()
+
+    def _sync_accessible_name(self) -> None:
+        name = f"{self._accessible_prefix}: {self.text()}"
+        if self.accessibleName() != name:
+            self.setAccessibleName(name)
+
+
+class _NamedLabel(QLabel):
+    """Label whose accessible name includes its live text and context."""
+
+    def __init__(self, prefix: str, text: str = ""):
+        super().__init__(text)
+        self._accessible_prefix = str(prefix)
+        self._sync_accessible_name()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setText(text)
+        self._sync_accessible_name()
+
+    def _sync_accessible_name(self) -> None:
+        name = f"{self._accessible_prefix}: {self.text()}"
+        if self.accessibleName() != name:
+            self.setAccessibleName(name)
+
+
 def _detect_corners(
     gray: np.ndarray, cols: int, rows: int, accurate: bool
 ) -> Optional[np.ndarray]:
@@ -279,7 +321,7 @@ class CalibrationDialog(QDialog):
         titles.addWidget(title_label)
         titles.addWidget(subtitle)
         header.addLayout(titles, 1)
-        self.status_pill = StatusPill("Starting", "muted")
+        self.status_pill = _NamedStatusPill("Calibration status", "Starting", "muted")
         header.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(header)
 
@@ -301,7 +343,10 @@ class CalibrationDialog(QDialog):
         self.preview.set_badge("STARTING", "warn")
         preview_card.add_widget(self.preview, 1)
 
-        self.status = QLabel(self._waiting_message or "Looking for the chessboard…")
+        self.status = _NamedLabel(
+            "Calibration message",
+            self._waiting_message or "Looking for the chessboard…",
+        )
         self.status.setObjectName("mutedLabel")
         self.status.setWordWrap(True)
         preview_card.add_widget(self.status)
@@ -376,18 +421,21 @@ class CalibrationDialog(QDialog):
         count_row.setSpacing(10)
         count_column = QVBoxLayout()
         count_column.setSpacing(0)
-        self.views_label = QLabel("0")
+        self.views_label = _NamedLabel("Views captured", "0")
         self.views_label.setObjectName("statValue")
         count_caption = QLabel("views captured")
         count_caption.setObjectName("mutedLabel")
         count_column.addWidget(self.views_label)
         count_column.addWidget(count_caption)
         count_row.addLayout(count_column, 1)
-        self.quality_pill = StatusPill("Need 3+", "muted")
+        self.quality_pill = _NamedStatusPill(
+            "Calibration quality", "Need 3+", "muted"
+        )
         count_row.addWidget(self.quality_pill, 0, Qt.AlignmentFlag.AlignTop)
         count_card.add_layout(count_row)
-        self.quality_hint = QLabel(
-            "Cover the centre, all four corners, close-ups and angled views."
+        self.quality_hint = _NamedLabel(
+            "Coverage guidance",
+            "Cover the centre, all four corners, close-ups and angled views.",
         )
         self.quality_hint.setObjectName("mutedLabel")
         self.quality_hint.setWordWrap(True)

@@ -4030,6 +4030,15 @@ def test_integration_dialog_exposes_accessible_names_and_descriptions(
         assert dialog.steamvr_status.accessibleName().endswith(
             dialog.steamvr_status.text()
         )
+        assert dialog.summary_pill.accessibleName() == (
+            f"Integration status: {dialog.summary_pill.text()}"
+        )
+        assert dialog.xr_app_status.accessibleName() == (
+            f"XR application status: {dialog.xr_app_status.text()}"
+        )
+        assert dialog.openxr_hint.accessibleName() == (
+            f"OpenXR runtime guidance: {dialog.openxr_hint.text()}"
+        )
         assert dialog.xr_app_combo.accessibleName() == "OpenXR application"
         assert "desktop entries" in dialog.xr_app_combo.accessibleDescription()
         assert (
@@ -4113,6 +4122,10 @@ def test_integration_dialog_exposes_accessible_names_and_descriptions(
         assert (
             dialog.openxr_button.accessibleDescription()
             == "Register it so OpenXR applications can use it."
+        )
+        assert dialog.openxr_hint.accessibleName() == (
+            "OpenXR runtime guidance: "
+            "Register it so OpenXR applications can use it."
         )
     finally:
         dialog.close()
@@ -4980,6 +4993,17 @@ def test_calibration_dialog_c_key_captures_current_view(app, tmp_path):
         )
         assert "1 of" in dialog.progress.accessibleDescription()
         assert dialog.views_label.text() == "1"
+        assert dialog.status_pill.accessibleName() == "Calibration status: Starting"
+        assert dialog.quality_pill.accessibleName() == (
+            "Calibration quality: Need 3+"
+        )
+        assert dialog.views_label.accessibleName() == "Views captured: 1"
+        assert dialog.status.accessibleName() == (
+            f"Calibration message: {dialog.status.text()}"
+        )
+        assert dialog.quality_hint.accessibleName() == (
+            f"Coverage guidance: {dialog.quality_hint.text()}"
+        )
     finally:
         dialog.close()
 
@@ -5015,6 +5039,9 @@ def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
         assert dialog.progress.value() == 0
         assert not dialog.finish_button.isEnabled()
         assert dialog.quality_pill.text() == "Need 3+"
+        assert dialog.quality_pill.accessibleName() == (
+            "Calibration quality: Need 3+"
+        )
         assert "Waiting for the phone camera stream" in dialog.status.text()
         assert dialog.auto_capture.isChecked() is True
 
@@ -5022,20 +5049,37 @@ def test_calibration_dialog_collects_resets_and_auto_captures(app, tmp_path):
         for index in range(3):
             dialog._add_view(corners + index)
         assert dialog.views_label.text() == "3"
+        assert dialog.views_label.accessibleName() == "Views captured: 3"
         assert dialog.progress.value() == 3
         assert dialog.quality_pill.text() == "Collecting"
+        assert dialog.quality_pill.accessibleName() == (
+            "Calibration quality: Collecting"
+        )
+        assert dialog.status.accessibleName() == (
+            f"Calibration message: {dialog.status.text()}"
+        )
+        assert dialog.quality_hint.accessibleName() == (
+            f"Coverage guidance: {dialog.quality_hint.text()}"
+        )
         assert dialog.finish_button.isEnabled()
         assert "1 more for a solid calibration" in dialog.status.text()
         dialog._add_view(corners + 3)
         assert dialog.quality_pill.text() == "Ready"
+        assert dialog.quality_pill.accessibleName() == (
+            "Calibration quality: Ready"
+        )
         assert dialog.progress.value() == 4
         assert "ready to calibrate" in dialog.status.text()
 
         dialog.reset_button.click()
         assert dialog.views == []
         assert dialog.views_label.text() == "0"
+        assert dialog.views_label.accessibleName() == "Views captured: 0"
         assert dialog.progress.value() == 0
         assert dialog.quality_pill.text() == "Need 3+"
+        assert dialog.quality_pill.accessibleName() == (
+            "Calibration quality: Need 3+"
+        )
         assert not dialog.finish_button.isEnabled()
 
         # Automatic capture needs three stable frames after the first sample.
@@ -6622,12 +6666,18 @@ def test_integration_dialog_lists_and_launches_generic_xr_apps(
         assert dialog.xr_app_combo.count() == 2
         assert dialog.xr_app_combo.currentText() == "Demo XR"
         assert "2 XR application(s) ready" in dialog.xr_app_status.text()
+        assert dialog.xr_app_status.accessibleName() == (
+            f"XR application status: {dialog.xr_app_status.text()}"
+        )
         assert dialog.xr_launch_button.isEnabled()
 
         dialog.xr_launch_button.click()
         app.processEvents()
         assert launched and launched[-1][0].id == "demo.desktop"
         assert "pid 4321" in dialog.xr_app_status.text()
+        assert dialog.xr_app_status.accessibleName() == (
+            f"XR application status: {dialog.xr_app_status.text()}"
+        )
 
         # Refreshing keeps the current selection when the app still exists.
         dialog.xr_app_combo.setCurrentIndex(1)
