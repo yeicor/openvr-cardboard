@@ -157,6 +157,9 @@ class PairingDialog(QDialog):
         )
         self.code_label.setToolTip("Confirmation code shown on both devices")
         self.code_label.setAccessibleName("Pairing code")
+        self.code_label.setAccessibleDescription(
+            f"{grouped_code}. Confirmation code shown on both devices"
+        )
         layout.addWidget(self.code_label)
 
         buttons = QHBoxLayout()

@@ -12,6 +12,7 @@ import logging
 import math
 import select
 import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -23,13 +24,16 @@ from .fusion import ComposedFrame
 from .mathutil import normalize
 from .netutil import PacketRateLimiter
 from .protocol import (
+    CONTROLLER_INPUT,
+    DEVICE_POSE,
+    MAGIC,
+    STATE_PREFIX,
+    VERSION,
     DeviceFlags,
-    DevicePose,
     DriverStatus,
     HapticEvent,
     PacketType,
     ProtocolError,
-    pack_state,
     parse_packet,
 )
 
@@ -37,6 +41,11 @@ LOGGER = logging.getLogger(__name__)
 
 _FLOAT64_DTYPE = np.dtype(np.float64)
 _IDENTITY_ROTATION = (0.0, 0.0, 0.0, 1.0)
+_INPUT_COUNT = struct.Struct("<B3x")
+_PACKET_TYPE_STATE = int(PacketType.STATE)
+_FLAG_CONNECTED = int(DeviceFlags.CONNECTED)
+_FLAG_POSE_VALID = int(DeviceFlags.POSE_VALID)
+_FLAG_ORIENTATION_ONLY = int(DeviceFlags.ORIENTATION_ONLY)
 
 HapticCallback = Callable[[HapticEvent], None]
 StatusCallback = Callable[[DriverStatus], None]
@@ -412,11 +421,9 @@ def _finite3_tuple(value) -> tuple[float, float, float]:
         type(value) is np.ndarray
         and value.dtype == _FLOAT64_DTYPE
         and value.ndim == 1
-        and value.shape[0] == 3
+        and value.shape == (3,)
     ):
-        x = float(value[0])
-        y = float(value[1])
-        z = float(value[2])
+        x, y, z = value.tolist()
         finite_x = math.isfinite(x)
         finite_y = math.isfinite(y)
         finite_z = math.isfinite(z)
@@ -437,12 +444,9 @@ def _finite4_rotation(value) -> tuple[float, float, float, float]:
         type(value) is np.ndarray
         and value.dtype == _FLOAT64_DTYPE
         and value.ndim == 1
-        and value.shape[0] == 4
+        and value.shape == (4,)
     ):
-        x = float(value[0])
-        y = float(value[1])
-        z = float(value[2])
-        w = float(value[3])
+        x, y, z, w = value.tolist()
         if (
             math.isfinite(x)
             and math.isfinite(y)
@@ -478,29 +482,69 @@ def build_state_packet(
     frame: ComposedFrame, sequence: int, timestamp: float, prediction_ms: float = 0.0
 ) -> bytes:
     """Convert a composed frame to a STATE datagram."""
-    devices: list[DevicePose] = []
-    for device_id, pose in frame.devices():
-        position = _finite3_tuple(pose.position)
-        rotation = _finite4_rotation(pose.rotation)
-        velocity = _finite3_tuple(pose.velocity)
-        angular_velocity = _finite3_tuple(pose.angular_velocity)
-        flags = DeviceFlags.CONNECTED
+    devices = frame.devices()
+    if len(devices) > 16:
+        raise ValueError(f"device count out of range: {len(devices)}")
+    inputs = list(frame.inputs.values())
+    if len(inputs) > 8:
+        raise ValueError(f"input count out of range: {len(inputs)}")
+    horizon = float(prediction_ms)
+    if not math.isfinite(horizon):
+        horizon = 0.0
+    horizon = min(1000.0, max(0.0, horizon))
+    parts = [
+        STATE_PREFIX.pack(
+            MAGIC,
+            VERSION,
+            _PACKET_TYPE_STATE,
+            0,
+            sequence & 0xFFFFFFFF,
+            float(timestamp),
+            len(devices),
+            horizon,
+        )
+    ]
+    # Pack the sanitized poses directly instead of materialising DevicePose
+    # dataclasses and enum flags only to unpack them again inside pack_state.
+    # The struct layout and validation match protocol.pack_state exactly.
+    pack_device = DEVICE_POSE.pack
+    for device_id, pose in devices:
+        numeric_id = int(device_id)
+        if not 0 <= numeric_id <= 255:
+            raise ValueError("device_id out of range")
+        flags = _FLAG_CONNECTED
         if pose.valid:
-            flags |= DeviceFlags.POSE_VALID
+            flags |= _FLAG_POSE_VALID
         if pose.orientation_only:
-            flags |= DeviceFlags.ORIENTATION_ONLY
-        devices.append(
-            DevicePose(
-                device_id=int(device_id),
-                position=position,
-                rotation=rotation,
-                velocity=velocity,
-                angular_velocity=angular_velocity,
-                flags=flags,
+            flags |= _FLAG_ORIENTATION_ONLY
+        parts.append(
+            pack_device(
+                numeric_id,
+                flags,
+                0,
+                *_finite3_tuple(pose.position),
+                *_finite4_rotation(pose.rotation),
+                *_finite3_tuple(pose.velocity),
+                *_finite3_tuple(pose.angular_velocity),
             )
         )
-    inputs = list(frame.inputs.values())
-    return pack_state(sequence, float(timestamp), devices, inputs, prediction_ms)
+    parts.append(_INPUT_COUNT.pack(len(inputs)))
+    pack_input = CONTROLLER_INPUT.pack
+    for item in inputs:
+        parts.append(
+            pack_input(
+                int(item.device_id) & 0xFF,
+                int(item.buttons) & 0xFFFFFFFF,
+                float(item.trigger),
+                float(item.grip),
+                float(item.joystick_x),
+                float(item.joystick_y),
+                float(item.trackpad_x),
+                float(item.trackpad_y),
+                0.0,
+            )
+        )
+    return b"".join(parts)
 
 
 def _finite3(value) -> np.ndarray:

@@ -44,6 +44,7 @@ class TelemetryRow(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 7, 0, 7)
         layout.setSpacing(10)
+        self._title = title
         self.dot = QLabel()
         self.dot.setFixedSize(8, 8)
         layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignTop)
@@ -71,6 +72,9 @@ class TelemetryRow(QFrame):
             return
         self._value_cache = key
         set_text_if_changed(self.value_label, text)
+        accessible = f"{self._title}: {text}"
+        if self.value_label.accessibleName() != accessible:
+            self.value_label.setAccessibleName(accessible)
         if color != self._tone_color:
             self._tone_color = color
             self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")

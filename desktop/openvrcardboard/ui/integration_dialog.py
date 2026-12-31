@@ -44,6 +44,32 @@ from .components import (
 LOGGER = logging.getLogger(__name__)
 
 
+class _StatusValueLabel(QLabel):
+    """Status text that exposes its row title and current value to assistive tech."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self._row_title = ""
+        self.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+    def set_row_title(self, title: str) -> None:
+        self._row_title = str(title)
+        self._sync_accessible_name()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setText(text)
+        self._sync_accessible_name()
+
+    def _sync_accessible_name(self) -> None:
+        if not self._row_title:
+            return
+        accessible = f"{self._row_title}: {self.text()}"
+        if self.accessibleName() != accessible:
+            self.setAccessibleName(accessible)
+
+
 def _integration_status_is_default() -> bool:
     status_fn = getattr(integration, "status", None)
     return (
@@ -324,11 +350,8 @@ class IntegrationDialog(QDialog):
         configure_dialog_default(self, self.close_button)
 
     def _status_label(self, text: str) -> QLabel:
-        label = QLabel(text)
+        label = _StatusValueLabel(text)
         label.setWordWrap(True)
-        label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
         return label
 
     def _status_row(self, title: str, value: QLabel) -> QFrame:
@@ -341,6 +364,8 @@ class IntegrationDialog(QDialog):
         name.setObjectName("settingTitle")
         name.setFixedWidth(130)
         name.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        if isinstance(value, _StatusValueLabel):
+            value.set_row_title(title)
         layout.addWidget(name)
         layout.addWidget(value, 1)
         return frame

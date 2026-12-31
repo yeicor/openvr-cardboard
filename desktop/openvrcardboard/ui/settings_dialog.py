@@ -247,6 +247,10 @@ class SettingsDialog(QDialog):
         body.setSpacing(18)
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("settingsNav")
+        self.nav_list.setAccessibleName("Settings sections")
+        self.nav_list.setAccessibleDescription(
+            "Choose a settings category to edit"
+        )
         self.nav_list.setFixedWidth(205)
         self.nav_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -641,7 +645,18 @@ class SettingsDialog(QDialog):
         widget.setMinimumWidth(240)
         return self._bind(path, widget, "list_text")
 
-    def _pair(self, left: QWidget, right: QWidget) -> QWidget:
+    def _pair(
+        self,
+        left: QWidget,
+        right: QWidget,
+        names: Optional[tuple[str, str]] = None,
+    ) -> QWidget:
+        if names is not None:
+            left_name, right_name = names
+            if left_name and not left.accessibleName():
+                left.setAccessibleName(left_name)
+            if right_name and not right.accessibleName():
+                right.setAccessibleName(right_name)
         container = QWidget()
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -891,11 +906,21 @@ class SettingsDialog(QDialog):
             "a square; then run the wizard here.",
         )
         self.calibrate_camera_button = QPushButton("Calibrate camera…")
+        self.calibrate_camera_button.setAccessibleName("Calibrate camera")
+        self.calibrate_camera_button.setAccessibleDescription(
+            "Open the guided camera calibration wizard"
+        )
         self.calibrate_camera_button.clicked.connect(
             lambda: self._navigate("calibrate_camera")
         )
         self.print_calibration_board_button = QPushButton(
             "Print calibration board…"
+        )
+        self.print_calibration_board_button.setAccessibleName(
+            "Print calibration board"
+        )
+        self.print_calibration_board_button.setAccessibleDescription(
+            "Open the printable chessboard page"
         )
         self.print_calibration_board_button.clicked.connect(
             lambda: self._navigate("generate_calibration_board")
@@ -917,7 +942,11 @@ class SettingsDialog(QDialog):
         )
         calibration.row(
             "Board inner corners",
-            self._pair(self.camera_board_cols, self.camera_board_rows),
+            self._pair(
+                self.camera_board_cols,
+                self.camera_board_rows,
+                ("Board inner corner columns", "Board inner corner rows"),
+            ),
             "Count inner corners, not squares.",
         )
         self.camera_board_square = self._double_field(
@@ -1400,6 +1429,9 @@ class SettingsDialog(QDialog):
             "from measured capture latency and the actual processed frame rate.",
         )
         self.prediction_strength_slider = SliderField("", 0, 100, "%")
+        self.prediction_strength_slider.slider.setAccessibleName(
+            "Prediction strength"
+        )
         self.prediction_strength_slider.setMinimumWidth(240)
         self._bind(
             "tracking.pose_prediction_strength",
@@ -1414,6 +1446,9 @@ class SettingsDialog(QDialog):
         )
         self.motion_smoothness_slider = SliderField(
             "", 0, 100, "%", value_formatter=smoothness_label
+        )
+        self.motion_smoothness_slider.slider.setAccessibleName(
+            "Movement smoothness"
         )
         self.motion_smoothness_slider.setMinimumWidth(240)
         self.motion_smoothness_slider.setToolTip(
@@ -1625,7 +1660,11 @@ class SettingsDialog(QDialog):
         )
         hands.row(
             "Inference size (0 = no limit)",
-            self._pair(inference_width, inference_height),
+            self._pair(
+                inference_width,
+                inference_height,
+                ("Inference width", "Inference height"),
+            ),
             advanced=True,
         )
         hands.row(
@@ -1941,6 +1980,7 @@ class SettingsDialog(QDialog):
             self._pair(
                 self._int_field("phone.width", 160, 3840),
                 self._int_field("phone.height", 120, 2160),
+                ("Per-eye width", "Per-eye height"),
             ),
             advanced=True,
         )
@@ -2327,6 +2367,7 @@ class SettingsDialog(QDialog):
             self._pair(
                 self._int_field("openxr.view_width", 320, 7680),
                 self._int_field("openxr.view_height", 240, 4320),
+                ("Stereo view width", "Stereo view height"),
             ),
             advanced=True,
         )

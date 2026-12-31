@@ -480,3 +480,25 @@ def test_pack_state_tuple_fast_path_matches_generic_sequences():
     malformed = DevicePose(device_id=DeviceId.HMD, position=(1.0, 2.0))
     with pytest.raises(Exception):
         pack_state(11, 12.5, [malformed], inputs, 0.0)
+
+
+def test_build_state_packet_validates_device_and_input_limits():
+    pose = make_pose()
+    too_many_devices = ComposedFrame(
+        trackers={DeviceId.TRACKER_BASE + index: pose for index in range(17)}
+    )
+    with pytest.raises(ValueError, match="device count out of range"):
+        build_state_packet(too_many_devices, 1, 1.0)
+
+    too_many_inputs = ComposedFrame(
+        inputs={
+            index: ControllerInput(DeviceId.LEFT, trigger=index / 10.0)
+            for index in range(9)
+        }
+    )
+    with pytest.raises(ValueError, match="input count out of range"):
+        build_state_packet(too_many_inputs, 1, 1.0)
+
+    invalid_device = ComposedFrame(trackers={256: pose})
+    with pytest.raises(ValueError, match="device_id out of range"):
+        build_state_packet(invalid_device, 1, 1.0)

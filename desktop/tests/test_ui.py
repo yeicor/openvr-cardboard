@@ -757,10 +757,21 @@ def test_settings_camera_mode_probe_and_custom(app, monkeypatch):
 def test_settings_rows_propagate_accessible_metadata_to_nested_controls(app):
     dialog = _dialog(app)
     try:
+        assert dialog.nav_list.accessibleName() == "Settings sections"
+        assert "category" in dialog.nav_list.accessibleDescription().lower()
+        assert (
+            dialog.prediction_strength_slider.slider.accessibleName()
+            == "Prediction strength"
+        )
+        assert (
+            dialog.motion_smoothness_slider.slider.accessibleName()
+            == "Movement smoothness"
+        )
+
         cols = dialog.field("camera.calibration_board_cols")
         rows = dialog.field("camera.calibration_board_rows")
-        assert cols.accessibleName() == "Board inner corners"
-        assert rows.accessibleName() == "Board inner corners"
+        assert cols.accessibleName() == "Board inner corner columns"
+        assert rows.accessibleName() == "Board inner corner rows"
         assert "inner corners" in cols.accessibleDescription().lower()
         assert "inner corners" in rows.accessibleDescription().lower()
 
@@ -768,20 +779,32 @@ def test_settings_rows_propagate_accessible_metadata_to_nested_controls(app):
         app.processEvents()
         view_width = dialog.field("openxr.view_width")
         view_height = dialog.field("openxr.view_height")
-        assert view_width.accessibleName() == "Stereo view size"
-        assert view_height.accessibleName() == "Stereo view size"
+        assert view_width.accessibleName() == "Stereo view width"
+        assert view_height.accessibleName() == "Stereo view height"
+        inference_width = dialog.field("tracking.inference_width")
+        inference_height = dialog.field("tracking.inference_height")
+        assert inference_width.accessibleName() == "Inference width"
+        assert inference_height.accessibleName() == "Inference height"
+        phone_width = dialog.field("phone.width")
+        phone_height = dialog.field("phone.height")
+        assert phone_width.accessibleName() == "Per-eye width"
+        assert phone_height.accessibleName() == "Per-eye height"
 
         assert (
             dialog.calibrate_camera_button.accessibleName()
-            == "Camera calibration"
+            == "Calibrate camera"
         )
         assert (
-            "lens distortion"
+            "wizard"
             in dialog.calibrate_camera_button.accessibleDescription().lower()
         )
         assert (
             dialog.print_calibration_board_button.accessibleName()
-            == "Camera calibration"
+            == "Print calibration board"
+        )
+        assert (
+            "chessboard"
+            in dialog.print_calibration_board_button.accessibleDescription().lower()
         )
     finally:
         dialog.close()
@@ -3066,6 +3089,9 @@ def test_diagnostics_and_phone_format_exact_strings_and_changes(
             "webcam · 0.0 fps · 1280×720 · 0.0 ms · auto exp -1.0 "
             "gain -1.0 · markers 0/0 · brightness 50%"
         )
+        assert page.rows["camera"].value_label.accessibleName().startswith(
+            "Camera: webcam"
+        )
         assert page.rows["markers"].value_label.text() == (
             "2/2 boards visible · cuda · 0.0 ms · hmd:TRACKING, left:?"
         )
@@ -3617,6 +3643,7 @@ def test_pairing_dialog_approves_request_from_worker(app, make_window):
     assert dialog.address_label.text() == "192.168.1.50:5555"
     assert dialog.code_label.text() == "123 456"
     assert dialog.code_label.accessibleName() == "Pairing code"
+    assert "123 456" in dialog.code_label.accessibleDescription()
     assert dialog.cancel_button.text() == "Cancel"
     assert dialog.cancel_button.accessibleName() == "Cancel pairing"
     assert dialog.pair_button.text() == "Pair"
@@ -3984,6 +4011,12 @@ def test_integration_dialog_exposes_accessible_names_and_descriptions(
     dialog.show()
     _wait_for_integration_dialog(app, dialog)
     try:
+        assert dialog.steamvr_status.accessibleName().startswith(
+            "SteamVR: "
+        )
+        assert dialog.steamvr_status.accessibleName().endswith(
+            dialog.steamvr_status.text()
+        )
         assert dialog.xr_app_combo.accessibleName() == "OpenXR application"
         assert "desktop entries" in dialog.xr_app_combo.accessibleDescription()
         assert (
@@ -4929,6 +4962,11 @@ def test_calibration_dialog_c_key_captures_current_view(app, tmp_path):
         assert (
             dialog.preview.accessibleName() == "Chessboard calibration preview"
         )
+        assert (
+            dialog.progress.accessibleName() == "Calibration capture progress"
+        )
+        assert "1 of" in dialog.progress.accessibleDescription()
+        assert dialog.views_label.text() == "1"
     finally:
         dialog.close()
 

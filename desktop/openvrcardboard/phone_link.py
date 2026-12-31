@@ -128,6 +128,10 @@ class PhoneImuReceiver:
         # so the smallest value is closest to the true offset.
         self._clock_offset: Optional[float] = None
         self._clock_candidates: deque[float] = deque(maxlen=256)
+        # Monotonic queue of (candidate, append_index) for the rolling-window
+        # minimum, so accepting a sample is O(1) instead of scanning 256 items.
+        self._clock_minima: deque[tuple[float, int]] = deque()
+        self._clock_next_index = 0
         # A one-sample reorder buffer lets a packet that overtook its
         # neighbour on the network be emitted in sensor order.  The timeout
         # flushes the last sample of a burst so a stopped stream leaves one
@@ -493,7 +497,7 @@ class PhoneImuReceiver:
                         new_offset = candidate
                         reset_clock_window = True
                     else:
-                        new_offset = self._prospective_clock_offset(candidate)
+                        new_offset = self._prospective_clock_offset_fast(candidate)
             if validated.timestamp > 0.0:
                 offset = new_offset if new_offset is not None else 0.0
                 desktop_time = validated.timestamp + offset
@@ -558,17 +562,17 @@ class PhoneImuReceiver:
                 self._last_received = 0.0
                 self._clock_offset = None
                 self._clock_candidates.clear()
+                self._clock_minima.clear()
+                self._clock_next_index = 0
                 self._pending.clear()
                 self._last_emitted_timestamp = 0.0
                 if source:
                     LOGGER.info("phone IMU samples from %s", source)
             if candidate is not None:
                 if reset_clock_window:
-                    self._clock_candidates.clear()
-                    self._clock_candidates.append(candidate)
-                    self._clock_offset = candidate
+                    self._reset_clock_window_locked(candidate)
                 else:
-                    self._clock_candidates.append(candidate)
+                    self._append_clock_candidate_locked(candidate)
                     self._clock_offset = new_offset
             self._last_sequence = next_sequence
             self._last_received = sample.received_at
@@ -611,6 +615,18 @@ class PhoneImuReceiver:
         allocating a full copy for every IMU sample.
         """
         candidates = self._clock_candidates
+        current_min = self._clock_offset
+        if current_min is not None:
+            limit = candidates.maxlen
+            if not (
+                limit is not None
+                and len(candidates) >= limit
+                and candidates
+                and candidates[0] == current_min
+            ):
+                # The cached minimum stays in the window after appending the
+                # candidate, so no full-deque scan is needed on the hot path.
+                return min(candidate, current_min)
         limit = candidates.maxlen
         existing: Iterable[float]
         if limit is not None and len(candidates) >= limit and candidates:
@@ -618,6 +634,39 @@ class PhoneImuReceiver:
         else:
             existing = iter(candidates)
         return min(candidate, min(existing, default=candidate))
+
+    def _prospective_clock_offset_fast(self, candidate: float) -> float:
+        """O(1) prospective window minimum using the monotonic queue."""
+        minima = self._clock_minima
+        if not minima:
+            return candidate
+        # The next append gets index ``_clock_next_index`` and would evict the
+        # index ``_clock_next_index - 256`` if it is still the front minimum.
+        expired = self._clock_next_index - 256
+        if minima[0][1] <= expired:
+            base = minima[1][0] if len(minima) > 1 else candidate
+        else:
+            base = minima[0][0]
+        return base if base < candidate else candidate
+
+    def _reset_clock_window_locked(self, candidate: float) -> None:
+        self._clock_candidates.clear()
+        self._clock_minima.clear()
+        self._clock_next_index = 0
+        self._append_clock_candidate_locked(candidate)
+
+    def _append_clock_candidate_locked(self, candidate: float) -> None:
+        self._clock_candidates.append(candidate)
+        index = self._clock_next_index
+        self._clock_next_index = index + 1
+        minima = self._clock_minima
+        while minima and minima[-1][0] > candidate:
+            minima.pop()
+        minima.append((candidate, index))
+        expired = index - 256
+        while minima and minima[0][1] <= expired:
+            minima.popleft()
+        self._clock_offset = minima[0][0]
 
     def _note_clock_candidate(self, candidate: float) -> None:
         if not math.isfinite(candidate):
@@ -629,10 +678,9 @@ class PhoneImuReceiver:
             ):
                 # First packet, phone reboot or a different device: start a
                 # fresh window instead of averaging unrelated clocks.
-                self._clock_offset = candidate
-                self._clock_candidates.clear()
-            self._clock_candidates.append(candidate)
-            self._clock_offset = min(self._clock_candidates)
+                self._reset_clock_window_locked(candidate)
+            else:
+                self._append_clock_candidate_locked(candidate)
 
     def _emit_locked(self, sample: PhoneSample, emitted: list[PhoneSample]) -> None:
         if sample.timestamp <= self._last_emitted_timestamp + 1e-9:

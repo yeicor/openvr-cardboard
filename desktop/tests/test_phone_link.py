@@ -652,3 +652,40 @@ def test_receiver_reorder_buffer_keeps_stable_order_for_equal_timestamps():
         assert [sample.sequence for sample in receiver._pending] == [2, 1, 3]
     finally:
         receiver.stop()
+
+
+def test_prospective_clock_offset_fast_path_matches_full_window_scan():
+    receiver = PhoneImuReceiver(port=0)
+    try:
+        candidates = receiver._clock_candidates
+        candidates.extend([5.0] + [float(index) for index in range(1, 256)])
+        assert len(candidates) == 256
+        receiver._clock_offset = 1.0
+        # The oldest sample expires on append, but the cached minimum is in
+        # the remaining window so no scan is needed.
+        assert receiver._prospective_clock_offset(10.0) == pytest.approx(1.0)
+        assert receiver._prospective_clock_offset(0.5) == pytest.approx(0.5)
+        assert len(candidates) == 256
+        assert candidates[0] == pytest.approx(5.0)
+
+        # When the oldest entry is the cached minimum, it expires and the
+        # slower scan must find the next smallest value in the window.
+        candidates.clear()
+        candidates.extend(float(index) for index in range(1, 257))
+        receiver._clock_offset = 1.0
+        assert receiver._prospective_clock_offset(300.0) == pytest.approx(2.0)
+        assert len(candidates) == 256
+
+        # The monotonic queue used by the live hot path must return the same
+        # prospective minimum as the reference scan over many window sizes.
+        receiver._reset_clock_window_locked(0.0)
+        for index in range(600):
+            candidate = float((index * 37) % 101)
+            assert receiver._prospective_clock_offset_fast(
+                candidate
+            ) == receiver._prospective_clock_offset(candidate)
+            receiver._append_clock_candidate_locked(candidate)
+            assert receiver._clock_offset == min(candidates)
+            assert len(candidates) == min(index + 2, 256)
+    finally:
+        receiver.stop()

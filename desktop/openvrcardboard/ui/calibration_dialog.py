@@ -309,6 +309,7 @@ class CalibrationDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setRange(0, max(3, int(self.config.calibration_min_views)))
         self.progress.setValue(0)
+        self.progress.setAccessibleName("Calibration capture progress")
         preview_card.add_widget(self.progress)
 
         actions = QHBoxLayout()
@@ -493,6 +494,9 @@ class CalibrationDialog(QDialog):
         configure_dialog_default(self, self.finish_button)
 
         self.progress.setRange(0, max(3, int(self.config.calibration_min_views)))
+        self.progress.setAccessibleDescription(
+            f"0 of {max(3, int(self.config.calibration_min_views))} required views captured"
+        )
         self.views_label.setText("0")
         self.quality_pill.set_status("Need 3+", "muted")
         if not self._waiting_message:
@@ -817,7 +821,11 @@ class CalibrationDialog(QDialog):
         count = len(self.views)
         target = max(3, self.min_views.value())
         self.progress.setRange(0, target)
-        self.progress.setValue(min(count, target))
+        captured = min(count, target)
+        self.progress.setValue(captured)
+        self.progress.setAccessibleDescription(
+            f"{captured} of {target} required views captured"
+        )
         self.views_label.setText(str(count))
         if count < 3:
             self.quality_pill.set_status("Need 3+", "muted")
