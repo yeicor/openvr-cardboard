@@ -107,6 +107,15 @@ def _finite_timestamp(value) -> Optional[float]:
     return stamp if math.isfinite(stamp) else None
 
 
+def _visibility_value(value) -> float:
+    """Return a finite landmark visibility, treating malformed values as hidden."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
 def _video_timestamp(now: float, last_ms: int) -> int:
     """Return a strictly increasing millisecond timestamp for VIDEO mode."""
     try:
@@ -363,7 +372,7 @@ class HandTracker:
                 if name:
                     label = str(name).lower()
                 confidence = float(category.score)
-            except (AttributeError, IndexError, TypeError, ValueError):
+            except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
                 pass
             if self.swap_hands:
                 label = "left" if label == "right" else "right"
@@ -870,7 +879,10 @@ class BodyTracker:
         landmarks = result.pose_landmarks[0]
         points = _normalised_points(landmarks)
         visibility = np.array(
-            [float(getattr(point, "visibility", 1.0)) for point in landmarks],
+            [
+                _visibility_value(getattr(point, "visibility", 1.0))
+                for point in landmarks
+            ],
             dtype=np.float64,
         )
         pixels = _pixels(points, active_model.width, active_model.height)

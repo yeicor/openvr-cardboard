@@ -770,7 +770,7 @@ class _KWinScreenCapture:
                 raise VideoSourceError("screen capture region has an invalid size")
             try:
                 x, y, width, height = (int(value) for value in self.region)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise VideoSourceError("screen capture region has invalid coordinates") from exc
             if width <= 0 or height <= 0:
                 raise VideoSourceError("screen capture region has an invalid size")
@@ -973,7 +973,12 @@ class ScreenSource(VideoSource):
                 raise VideoSourceError("screen capture found no monitors")
             mss_capture: Any
             if self.region:
-                x, y, width, height = (int(v) for v in self.region)
+                try:
+                    x, y, width, height = (int(v) for v in self.region)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise VideoSourceError(
+                        "screen capture region has invalid coordinates"
+                    ) from exc
                 if width <= 0 or height <= 0:
                     raise VideoSourceError("screen capture region has an invalid size")
                 mss_capture = {

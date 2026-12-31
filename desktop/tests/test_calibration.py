@@ -246,6 +246,20 @@ def _quad_grid_view(quad, cols=5, rows=4):
     return np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
 
 
+def test_calibration_rejects_non_object_root_payloads():
+    for payload in (None, [], ["width", 640, "height", 480]):
+        with pytest.raises(ValueError, match="root is not an object"):
+            CameraModel.from_dict(payload)
+
+
+def test_assess_calibration_coverage_ignores_overflowing_views():
+    coverage = assess_calibration_coverage(
+        [[[10**400, 0.0], [1.0, 2.0]]], (640, 480), 5, 4
+    )
+    assert coverage.zone_count == 0
+    assert coverage.min_scale == 0.0
+
+
 def test_assess_calibration_coverage_tracks_zones_tilt_and_scale():
     # Top-left tilted board, centre board and a larger bottom-right close-up.
     top_left = _quad_grid_view(

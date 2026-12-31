@@ -530,12 +530,24 @@ class _InferenceWorker:
                 if image is not None:
                     try:
                         source_size = (int(image.shape[1]), int(image.shape[0]))
-                    except (AttributeError, IndexError, TypeError, ValueError):
+                    except (
+                        AttributeError,
+                        IndexError,
+                        TypeError,
+                        ValueError,
+                        OverflowError,
+                    ):
                         source_size = None
                 elif frame_size is not None:
                     try:
                         source_size = (int(frame_size[0]), int(frame_size[1]))
-                    except (TypeError, ValueError, IndexError, KeyError):
+                    except (
+                        TypeError,
+                        ValueError,
+                        IndexError,
+                        KeyError,
+                        OverflowError,
+                    ):
                         source_size = None
                 if (
                     source_size is not None
@@ -1044,12 +1056,12 @@ class TrackingWorker:
             if callable(getter):
                 try:
                     camera_key = str(getter() or "")
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     camera_key = ""
             if self.phone_calibrations is not None and camera_key:
                 try:
                     revision = int(self.phone_calibrations.revision)
-                except (AttributeError, TypeError, ValueError):
+                except (AttributeError, TypeError, ValueError, OverflowError):
                     revision = None
                 if revision is not None:
                     if self._phone_models_revision != revision:
@@ -1065,7 +1077,7 @@ class TrackingWorker:
                             model = self.phone_calibrations.get(
                                 camera_key, frame.width, frame.height
                             )
-                        except (AttributeError, TypeError, ValueError):
+                        except (AttributeError, TypeError, ValueError, OverflowError):
                             model = None
                         self._phone_model_cache[phone_cache_key] = model
                     model = self._phone_model_cache[phone_cache_key]
@@ -1254,7 +1266,7 @@ class TrackingWorker:
             preview_width = int(
                 getattr(ui_config, "preview_width", 0) or 0
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             preview_width = 0
         target = None
         get_target = getattr(self.state, "preview_target", None)

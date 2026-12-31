@@ -199,6 +199,12 @@ def test_capture_server_can_restart_after_stop():
         server.stop()
 
 
+def test_capture_server_sanitizes_overflowing_event_numbers():
+    assert OpenXRCaptureServer._finite_number(10**400) is None
+    assert OpenXRCaptureServer._finite_number(float("inf")) is None
+    assert OpenXRCaptureServer._finite_number("0.5") == pytest.approx(0.5)
+
+
 def test_capture_server_ignores_malformed_events_and_keeps_stream():
     haptics = []
     server = OpenXRCaptureServer(

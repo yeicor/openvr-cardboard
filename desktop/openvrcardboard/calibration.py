@@ -441,6 +441,8 @@ class CameraModel:
 
     @classmethod
     def from_dict(cls, values: dict) -> "CameraModel":
+        if not isinstance(values, dict):
+            raise ValueError("calibration root is not an object")
         raw_width = values.get("width")
         raw_height = values.get("height")
         if raw_width is None or raw_height is None:
@@ -818,7 +820,7 @@ def camera_model_for_config(
             model = CameraModel.load(path, config.width, config.height)
             LOGGER.info("loaded camera calibration from %s", path)
             return model, warnings
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
             warnings.append(
                 f"camera calibration {path} unusable ({exc}); using default "
                 f"{config.horizontal_fov_deg:g}° pinhole calibration"
@@ -915,7 +917,7 @@ def assess_calibration_coverage(
     for view in views:
         try:
             points = np.asarray(view, dtype=np.float64).reshape(-1, 2)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if points.shape[0] < expected:
             continue

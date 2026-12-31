@@ -217,6 +217,36 @@ def test_screen_source_releases_mss_instance_on_invalid_region(monkeypatch):
     assert source._capture is None
 
 
+def test_screen_source_rejects_overflowing_region_coordinates(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    instances = []
+
+    class FakeMSS:
+        def __init__(self):
+            self.monitors = [{"left": 0, "top": 0, "width": 100, "height": 100}]
+            self.closed = False
+            instances.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setitem(sys.modules, "mss", SimpleNamespace(MSS=FakeMSS))
+    source = ScreenSource(region=[0, 0, float("inf"), 10], backend="mss")
+    with pytest.raises(VideoSourceError, match="invalid coordinates"):
+        source.open()
+    assert instances[0].closed
+    assert source._mss is None
+    assert source._capture is None
+
+
+def test_kwin_screen_capture_rejects_overflowing_region_coordinates():
+    source = ScreenSource(region=[0, 0, float("inf"), 10], backend="kwin")
+    with pytest.raises(VideoSourceError, match="invalid coordinates"):
+        source.open()
+
+
 def test_screen_source_rejects_empty_monitor_list(monkeypatch):
     import sys
     from types import SimpleNamespace

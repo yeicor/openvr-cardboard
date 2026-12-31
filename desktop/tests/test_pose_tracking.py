@@ -1398,6 +1398,47 @@ def test_trackers_reset_stale_smoother_after_zero_timestamp(camera, monkeypatch)
     assert reset_calls == [33]
 
 
+def test_trackers_sanitize_overflowing_confidence_and_visibility(
+    camera, monkeypatch
+):
+    model, position, rotation = camera
+    rgb = _fake_mediapipe(monkeypatch)
+    hand_pixels = make_hand()
+    hand_normalised = hand_pixels / np.array([model.width, model.height])
+    hand_landmarks = [
+        types.SimpleNamespace(x=float(x), y=float(y)) for x, y in hand_normalised
+    ]
+    hand_result = types.SimpleNamespace(
+        hand_landmarks=[hand_landmarks],
+        handedness=[[types.SimpleNamespace(category_name="Right", score=10**400)]],
+    )
+    hands = HandTracker(model, position, rotation)
+    hands._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: hand_result
+    )
+    hand_observations = hands.process(None, timestamp=1.0, rgb=rgb)
+    assert hand_observations["right"].confidence == 1.0
+
+    body_pixels = make_body()
+    body_normalised = body_pixels / np.array([model.width, model.height])
+    body_landmarks = [
+        types.SimpleNamespace(
+            x=float(x),
+            y=float(y),
+            visibility=10**400 if index == 0 else 1.0,
+        )
+        for index, (x, y) in enumerate(body_normalised)
+    ]
+    body_result = types.SimpleNamespace(pose_landmarks=[body_landmarks])
+    body = BodyTracker(model, position, rotation)
+    body._landmarker = types.SimpleNamespace(
+        detect_for_video=lambda image, stamp: body_result
+    )
+    observation = body.process(None, timestamp=1.0, rgb=rgb)
+    assert observation is not None
+    assert math.isfinite(observation.confidence)
+
+
 def test_landmark_smoother_rejects_overflowing_landmarks_and_weights():
     smoother = LandmarkSmoother(2, 2, min_cutoff=4.0, beta=0.0)
     with pytest.raises(ValueError):

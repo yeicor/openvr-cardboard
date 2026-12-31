@@ -409,6 +409,25 @@ def test_actual_state_detects_manual_install_and_cleans_up_without_record(tmp_pa
     assert not state_path.exists()
 
 
+def test_foreign_monado_config_with_overflowing_numbers_is_ignored(tmp_path):
+    from openvrcardboard.integration import _is_our_monado_config
+
+    config = tmp_path / "config_v0.json"
+    huge = "1" + "0" * 400
+    config.write_text(
+        '{"active": "remote", "remote": {"view_count": 2, '
+        f'"w_meters": {huge}, "h_meters": 0.07}}}}',
+        encoding="utf-8",
+    )
+    assert not _is_our_monado_config(config)
+    config.write_text(
+        '{"active": "remote", "remote": {"view_count": 1e400, '
+        '"w_meters": 0.13, "h_meters": 0.07}}',
+        encoding="utf-8",
+    )
+    assert not _is_our_monado_config(config)
+
+
 def test_actual_state_detects_foreign_files_without_touching_them(tmp_path):
     steamvr = _make_steamvr(tmp_path)
     foreign_driver = steamvr / "drivers" / "openvrcardboard"

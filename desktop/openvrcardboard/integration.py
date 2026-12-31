@@ -217,7 +217,7 @@ def _is_our_monado_config(path: Path) -> bool:
             and abs(float(remote.get("w_meters", 0.0)) - 0.13) < 1e-6
             and abs(float(remote.get("h_meters", 0.0)) - 0.07) < 1e-6
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 

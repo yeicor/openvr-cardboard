@@ -227,7 +227,7 @@ class DriverLink:
     def _clamp_prediction(value: float) -> float:
         try:
             horizon = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0.0
         if not math.isfinite(horizon):
             return 0.0
@@ -544,7 +544,7 @@ def build_state_packet(
 def _finite3(value) -> np.ndarray:
     try:
         result = np.asarray(value, dtype=np.float64).reshape(3)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return np.zeros(3, dtype=np.float64)
     return np.where(np.isfinite(result), result, 0.0)
 
@@ -552,7 +552,7 @@ def _finite3(value) -> np.ndarray:
 def _finite4(value, fallback=(0.0, 0.0, 0.0, 1.0)) -> np.ndarray:
     try:
         result = np.asarray(value, dtype=np.float64).reshape(4)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return np.asarray(fallback, dtype=np.float64)
     if not np.all(np.isfinite(result)) or float(np.linalg.norm(result)) < 1e-8:
         return np.asarray(fallback, dtype=np.float64)

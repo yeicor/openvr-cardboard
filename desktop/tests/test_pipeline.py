@@ -1603,6 +1603,52 @@ def test_pipeline_timestamp_sanitizer_handles_overflow():
         assert math.isfinite(stamp) and stamp >= 0.0
 
 
+def test_tracking_worker_sanitizes_overflowing_calibration_revision():
+    config = AppConfig()
+    config.camera.horizontal_fov_deg = 65.0
+    frame = CameraFrame(
+        image=np.zeros((480, 640, 3), dtype=np.uint8),
+        timestamp=1.0,
+        sequence=1,
+        width=640,
+        height=480,
+        source="webcam",
+    )
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(640, 480, 65.0),
+        np.zeros(3),
+        np.array([0.0, 0.0, 0.0, 1.0]),
+        camera=_SingleFrameCamera(frame),
+    )
+
+    class PhoneCamera:
+        def camera_key(self):
+            return "phone:test:0"
+
+        def horizontal_fov(self):
+            return 65.0
+
+    class OverflowRevisionStore:
+        @property
+        def revision(self):
+            return float("inf")
+
+        def get(self, camera_key, width, height):
+            return None
+
+    worker.phone_camera = PhoneCamera()
+    worker.phone_calibrations = OverflowRevisionStore()
+    phone_frame = type(
+        "Frame", (), {"source": "phone", "width": 640, "height": 480}
+    )()
+    model = worker._camera_model(phone_frame)
+    expected = CameraModel.estimate(640, 480, 65.0)
+    assert model.fx == pytest.approx(expected.fx)
+    assert model.fy == pytest.approx(expected.fy)
+
+
 def test_tracking_worker_sanitizes_overflowing_phone_fov_fallback():
     config = AppConfig()
     config.camera.horizontal_fov_deg = 10**400

@@ -7,6 +7,7 @@ import pytest
 import openvrcardboard.driver_link as driver_link_module
 from openvrcardboard.driver_link import (
     DriverLink,
+    _finite3,
     _finite4,
     _finite4_rotation,
     build_state_packet,
@@ -509,6 +510,13 @@ def test_build_state_packet_fast_path_matches_generic_inputs_and_edges():
     assert _finite4_rotation(np.array([2e-8, 0.0, 0.0, 0.0])) == (1.0, 0.0, 0.0, 0.0)
     huge = np.array([1e308, 1e308, 0.0, 0.0], dtype=np.float64)
     assert _finite4_rotation(huge) == (0.0, 0.0, 0.0, 1.0)
+
+
+def test_driver_link_sanitizes_overflowing_vectors_and_prediction():
+    huge = 10**400
+    assert _finite3([huge, 1.0, 2.0]).tolist() == [0.0, 0.0, 0.0]
+    assert _finite4([huge, 0.0, 0.0, 1.0]).tolist() == [0.0, 0.0, 0.0, 1.0]
+    assert DriverLink._clamp_prediction(huge) == 0.0
 
 
 def test_pack_state_tuple_fast_path_matches_generic_sequences():
