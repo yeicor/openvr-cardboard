@@ -13,6 +13,7 @@ import hmac
 import json
 import logging
 import secrets
+import select
 import socket
 import threading
 import time
@@ -323,11 +324,20 @@ class PhoneDiscoveryServer:
             if sock is None:
                 break
             try:
+                readable, _, _ = select.select([sock], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            try:
                 data, address = sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except BlockingIOError:
-                time.sleep(0.01)
+                continue
+            except ConnectionResetError:
+                # Windows reports ICMP port-unreachable from an earlier
+                # reply as a reset on the next receive; keep serving.
                 continue
             except OSError:
                 break

@@ -101,6 +101,81 @@ def test_udp_discovery_replies_with_desktop_identity(tmp_path):
         server.stop()
 
 
+def test_udp_loop_waits_for_readability_without_busy_polling(monkeypatch):
+    from types import SimpleNamespace
+
+    import openvrcardboard.discovery as discovery_module
+
+    server = PhoneDiscoveryServer(_config(), PairingStore(None))
+
+    class IdleSocket:
+        def recvfrom(self, _size):
+            raise AssertionError("recvfrom called while socket is idle")
+
+    server._udp_socket = IdleSocket()
+    timeouts = []
+
+    def fake_select(_readable, _writable, _exceptional, timeout):
+        timeouts.append(timeout)
+        if len(timeouts) >= 2:
+            server._stop.set()
+        return ([], [], [])
+
+    monkeypatch.setattr(
+        discovery_module, "select", SimpleNamespace(select=fake_select)
+    )
+    server._udp_loop()
+    assert len(timeouts) == 2
+    assert all(timeout is not None and timeout >= 0.1 for timeout in timeouts)
+
+
+def test_udp_loop_recovers_from_connection_reset(monkeypatch):
+    from types import SimpleNamespace
+
+    import openvrcardboard.discovery as discovery_module
+
+    store = PairingStore(None)
+    server = PhoneDiscoveryServer(_config(), store)
+    probe = json.dumps(
+        {"type": "ovrc_discover", "protocol": 2, "phone_id": "phone-a"}
+    ).encode("utf-8")
+    sent = []
+
+    class ResettingSocket:
+        calls = 0
+
+        def recvfrom(self, _size):
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionResetError("simulated ICMP port unreachable")
+            return probe, ("127.0.0.1", 45678)
+
+        def sendto(self, data, address):
+            sent.append((data, address))
+
+    sock = ResettingSocket()
+    server._udp_socket = sock
+    select_calls = 0
+
+    def fake_select(_readable, _writable, _exceptional, timeout):
+        nonlocal select_calls
+        select_calls += 1
+        if select_calls <= 2:
+            return ([sock], [], [])
+        server._stop.set()
+        return ([], [], [])
+
+    monkeypatch.setattr(
+        discovery_module, "select", SimpleNamespace(select=fake_select)
+    )
+    server._udp_loop()
+    assert sock.calls == 2
+    assert len(sent) == 1
+    reply = json.loads(sent[0][0].decode("utf-8"))
+    assert reply["type"] == "desktop_info"
+    assert reply["desktop_id"] == store.desktop_id
+
+
 def test_udp_discovery_uses_separate_port_when_configured_port_is_ephemeral(
     tmp_path, monkeypatch
 ):
