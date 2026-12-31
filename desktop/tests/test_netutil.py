@@ -45,6 +45,25 @@ def test_quiet_sources_are_forgotten():
     assert "old" not in limiter._buckets
 
 
+def test_clock_step_back_does_not_refill_bucket():
+    limiter = PacketRateLimiter(rate_hz=100.0, burst=2.0)
+    assert limiter.allow("phone", now=10.0)
+    assert limiter.allow("phone", now=10.0)
+    assert not limiter.allow("phone", now=10.0)
+    # An NTP/manual clock step must not manufacture tokens from a negative gap.
+    assert not limiter.allow("phone", now=5.0)
+    assert limiter.allow("phone", now=10.01)
+
+
+def test_rejected_packet_is_counted_and_bucket_stays_usable():
+    limiter = PacketRateLimiter(rate_hz=10.0, burst=1.0)
+    assert limiter.allow("phone", now=1.0)
+    assert not limiter.allow("phone", now=1.0)
+    assert limiter.allow("phone", now=1.1)
+    assert limiter.allow("phone", now=1.3)
+    assert limiter.dropped == 1
+
+
 def test_concurrent_use_preserves_bucket_accounting():
     limiter = PacketRateLimiter(rate_hz=10.0, burst=5.0, max_sources=8)
     sources = [f"source-{index}" for index in range(8)]

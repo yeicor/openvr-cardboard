@@ -32,7 +32,10 @@ class PacketRateLimiter:
         self.burst = max(1.0, float(burst if burst is not None else self.rate_hz * 0.1))
         self.max_sources = max(1, int(max_sources))
         self.dropped = 0
-        self._buckets: dict[Hashable, tuple[float, float]] = {}
+        # Buckets are mutated in place on the per-packet hot path. Replacing a
+        # tuple entry on every accepted datagram allocated two objects per
+        # packet on the 240 Hz phone links for no benefit.
+        self._buckets: dict[Hashable, list[float]] = {}
         self._last_prune = 0.0
         # Receivers with both UDP and TCP transports call ``allow`` from
         # several threads. Keep the bucket table and counters consistent.
@@ -42,33 +45,44 @@ class PacketRateLimiter:
         """Return True when a datagram from ``source`` may be processed."""
         stamp = time.monotonic() if now is None else float(now)
         with self._lock:
+            buckets = self._buckets
             if stamp - self._last_prune > 5.0:
                 self._prune(stamp)
                 self._last_prune = stamp
-            bucket = self._buckets.get(source)
-            if bucket is None:
-                if len(self._buckets) >= self.max_sources:
-                    self._prune(stamp)
-                    if len(self._buckets) >= self.max_sources:
-                        self._buckets.pop(next(iter(self._buckets)))
-                tokens = self.burst
-            else:
-                tokens, last = bucket
-                tokens = min(
-                    self.burst, tokens + max(0.0, stamp - last) * self.rate_hz
-                )
+            bucket = buckets.get(source)
+            if bucket is not None:
+                elapsed = stamp - bucket[1]
+                if elapsed < 0.0:
+                    elapsed = 0.0
+                tokens = bucket[0] + elapsed * self.rate_hz
+                burst = self.burst
+                if tokens > burst:
+                    tokens = burst
+                if tokens < 1.0:
+                    bucket[0] = tokens
+                    bucket[1] = stamp
+                    self.dropped += 1
+                    return False
+                bucket[0] = tokens - 1.0
+                bucket[1] = stamp
+                return True
+            if len(buckets) >= self.max_sources:
+                self._prune(stamp)
+                if len(buckets) >= self.max_sources:
+                    buckets.pop(next(iter(buckets)))
+            tokens = self.burst
             if tokens < 1.0:
-                self._buckets[source] = (tokens, stamp)
+                buckets[source] = [tokens, stamp]
                 self.dropped += 1
                 return False
-            self._buckets[source] = (tokens - 1.0, stamp)
+            buckets[source] = [tokens - 1.0, stamp]
             return True
 
     def _prune(self, now: float) -> None:
         stale = [
             source
-            for source, (_, last) in self._buckets.items()
-            if now - last > 5.0
+            for source, bucket in self._buckets.items()
+            if now - bucket[1] > 5.0
         ]
         for source in stale:
             del self._buckets[source]

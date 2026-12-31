@@ -527,6 +527,14 @@ def test_compose_image_duplicates_eyes():
     assert mono.size == (320, 180)
 
 
+def test_font_loading_is_cached_across_annotated_frames():
+    from openvrcardboard import video as video_module
+
+    first = video_module._load_font(29, bold=True)
+    second = video_module._load_font(29, bold=True)
+    assert first is second
+
+
 def test_compose_preserves_aspect_with_letterbox():
     source = Image.new("RGB", (160, 90), (255, 0, 0))
     output = compose_image(source, "mono", 100, 100)

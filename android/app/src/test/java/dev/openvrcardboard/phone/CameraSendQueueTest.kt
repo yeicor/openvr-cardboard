@@ -53,6 +53,35 @@ class CameraSendQueueTest {
     }
 
     @Test
+    fun keyframeOverflowKeepsNewKeyframeAndClearsOlderFrames() {
+        val queue = CameraSendQueue<Int>(3)
+        queue.offer(1, true)
+        queue.offer(2, false)
+        queue.offer(3, false)
+
+        // A fresh keyframe can start a clean reference chain immediately, so
+        // keep it instead of dropping it and stalling until the next IDR.
+        assertEquals(CameraSendQueue.Result.ACCEPTED, queue.offer(4, true))
+        assertEquals(3L, queue.dropped)
+        assertEquals(1, queue.size)
+        assertEquals(4, queue.poll())
+    }
+
+    @Test
+    fun keyframeAfterBackpressureIsAcceptedAndEndsDropping() {
+        val queue = CameraSendQueue<Int>(2)
+        queue.offer(1, true)
+        queue.offer(2, false)
+        queue.dropAfterBackpressure()
+        assertEquals(CameraSendQueue.Result.DROPPED, queue.offer(3, false))
+
+        assertEquals(CameraSendQueue.Result.ACCEPTED, queue.offer(4, true))
+        assertEquals(CameraSendQueue.Result.ACCEPTED, queue.offer(5, false))
+        assertEquals(4, queue.poll())
+        assertEquals(5, queue.poll())
+    }
+
+    @Test
     fun resetClearsQueuedFramesAndResumesAcceptingNonKeyframes() {
         val queue = CameraSendQueue<Int>(2)
         queue.offer(1, false)

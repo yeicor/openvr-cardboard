@@ -12,6 +12,7 @@ layouts; the encoded frame is twice as wide (side-by-side) or twice as tall
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.util
 import io
@@ -130,6 +131,7 @@ def layout_value(layout: str) -> VideoLayout:
     return VideoLayout.MONO
 
 
+@functools.lru_cache(maxsize=32)
 def _load_font(size: int, bold: bool = False):
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
