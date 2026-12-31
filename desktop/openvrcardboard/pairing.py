@@ -154,15 +154,16 @@ def unseal_token(
 def valid_hex(value: object, min_length: int, max_length: int) -> bool:
     if not isinstance(value, str):
         return False
-    text = value.strip()
+    text = value
     if not min_length <= len(text) <= max_length or len(text) % 2:
         return False
     try:
         decoded = bytes.fromhex(text)
     except ValueError:
         return False
-    # bytes.fromhex() tolerates ASCII whitespace; reject embedded whitespace
-    # so the validated length matches the decoded bytes.
+    # bytes.fromhex() tolerates ASCII whitespace; reject embedded or surrounding
+    # whitespace so the validated length matches the decoded bytes exactly,
+    # matching Android PairingProtocol.fromHex().
     return len(decoded) * 2 == len(text)
 
 

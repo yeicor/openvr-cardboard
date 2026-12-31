@@ -98,6 +98,10 @@ def test_valid_hex_checks_shape_and_content():
     assert not valid_hex("00 " * 10 + "00" * 5, 16, 64)
     assert not valid_hex("00\t11", 2, 8)
     assert not valid_hex("00\n11", 2, 8)
+    # Surrounding whitespace is rejected too, matching Android fromHex().
+    assert not valid_hex(" 00ff", 2, 8)
+    assert not valid_hex("00ff ", 2, 8)
+    assert not valid_hex("\t00ff\n", 2, 8)
 
 
 def test_token_registry_updates_and_verifies_tokens():

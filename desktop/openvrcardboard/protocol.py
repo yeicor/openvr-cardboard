@@ -620,7 +620,7 @@ def pack_video_frame(
     keyframe: bool = True,
     config: bool = False,
 ) -> bytes:
-    if not 0 <= width <= 0xFFFF or not 0 <= height <= 0xFFFF:
+    if not 1 <= width <= 0xFFFF or not 1 <= height <= 0xFFFF:
         raise ValueError("invalid video dimensions")
     flags = video_codec_value(codec) & 0x07
     if keyframe:

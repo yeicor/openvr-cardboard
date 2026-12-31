@@ -268,6 +268,17 @@ def test_unpack_video_frame_rejects_non_finite_timestamp(bad_timestamp):
         unpack_video_frame_details(packet)
 
 
+def test_pack_video_frame_rejects_invalid_dimensions():
+    with pytest.raises(ValueError, match="invalid video dimensions"):
+        pack_video_frame(1, 2.0, VideoLayout.SBS, 0, 90, b"jpeg")
+    with pytest.raises(ValueError, match="invalid video dimensions"):
+        pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 0, b"jpeg")
+    with pytest.raises(ValueError, match="invalid video dimensions"):
+        pack_video_frame(1, 2.0, VideoLayout.SBS, -1, 90, b"jpeg")
+    with pytest.raises(ValueError, match="invalid video dimensions"):
+        pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 0x10000, b"jpeg")
+
+
 def test_unpack_video_frame_rejects_invalid_layout_and_dimensions():
     packet = pack_video_frame(1, 2.0, VideoLayout.SBS, 320, 90, b"jpeg")
     malformed = bytearray(packet)
