@@ -197,6 +197,28 @@ def test_ts_demuxer_resynchronises_after_a_lost_byte():
     assert flushed[0][0].startswith(third_frame)
 
 
+def test_ts_demuxer_reassembles_multi_packet_access_units():
+    demuxer = TsDemuxer()
+    pat = _ts_packet(0, b"\x00" + _pat(), True, 0)
+    pmt = _ts_packet(0x1000, b"\x00" + _pmt(), True, 0)
+    payload = (bytes(range(256)) * 2 + b"\x01" * 31)[:541]
+    assert len(_pes(payload)) == 182 + 184 * 2
+    pes = _pes(payload)
+    # The keyframe packet has a two-byte adaptation field header, leaving 182
+    # payload bytes; continuation packets carry the full 184 bytes.
+    first = _ts_packet(0x0101, pes[:182], True, 0, random_access=True)
+    second = _ts_packet(0x0101, pes[182:366], False, 1)
+    other = _ts_packet(0x0999, b"\x55" * 184, False, 0)
+    third = _ts_packet(0x0101, pes[366:], False, 2)
+    next_frame = b"\x00\x00\x00\x01\x02\x01\xBB" + b"\xCC" * 168
+    assert len(_pes(next_frame)) == 184
+    fourth = _ts_packet(0x0101, _pes(next_frame), True, 3)
+    units = demuxer.feed(pat + pmt + first + second + other + third + fourth)
+    assert units == [(payload, True)]
+    flushed = demuxer.flush()
+    assert flushed == [(next_frame, False)]
+
+
 def test_ts_demuxer_rejects_a_malformed_section_length():
     demuxer = TsDemuxer()
     # A zero section_length must not be interpreted as a negative slice that
@@ -222,6 +244,14 @@ def test_ivf_demuxer_handles_partial_frames():
     for index in range(0, len(payload), 7):
         units.extend(demuxer.feed(payload[index : index + 7]))
     assert units == frames
+
+
+def test_ivf_demuxer_rejects_zero_sized_frame():
+    header = b"DKIF" + (0).to_bytes(2, "little") + (32).to_bytes(2, "little")
+    header += b"AV01" + bytes(20)
+    demuxer = IvfDemuxer()
+    with pytest.raises(EncoderError, match="invalid IVF frame size 0"):
+        demuxer.feed(header + (0).to_bytes(4, "little") + bytes(8))
 
 
 def test_parameter_sets_extracts_vps_sps_pps():

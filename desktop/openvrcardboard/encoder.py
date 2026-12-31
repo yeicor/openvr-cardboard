@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import struct
 import subprocess
 import threading
 import time
@@ -97,16 +98,34 @@ class TsDemuxer:
         units: list[tuple[bytes, bool]] = []
         buffer = self._buffer
         start = 0
+        length = len(buffer)
         view = memoryview(buffer)
         try:
-            while len(buffer) - start >= self.PACKET:
+            while length - start >= self.PACKET:
                 if not self._synced or buffer[start] != 0x47:
                     # Resynchronise after lost bytes rather than reordering
                     # the remainder of the stream.
                     start, self._synced = self._locate_sync(buffer, start)
                     if not self._synced:
                         break
-                unit = self._packet(view[start : start + self.PACKET])
+                header1 = view[start + 1]
+                # Mid-frame video continuation packets dominate an encoded
+                # stream.  Append them inline without a method call or
+                # per-packet adaptation-field bookkeeping.
+                if (
+                    not (header1 & 0x40)
+                    and ((view[start + 3] >> 4) & 0x03) == 0x01
+                    and self._video_pid
+                    and self._video_pid != 0
+                    and self._pmt_pid != self._video_pid
+                    and (((header1 & 0x1F) << 8) | view[start + 2])
+                    == self._video_pid
+                ):
+                    if self._unit_started:
+                        self._unit.extend(view[start + 4 : start + self.PACKET])
+                    start += self.PACKET
+                    continue
+                unit = self._packet_at(view, start)
                 start += self.PACKET
                 if unit is not None:
                     units.append(unit)
@@ -127,21 +146,26 @@ class TsDemuxer:
         """
         length = len(buffer)
         limit = length - self.PACKET
-        for index in range(start, limit + 1):
-            if buffer[index] != 0x47:
-                continue
+        find = buffer.find
+        sync = b"\x47"
+        index = start
+        while True:
+            index = find(sync, index, limit + 1)
+            if index < 0:
+                break
             next_index = index + self.PACKET
             if (
                 next_index + self.PACKET <= length
                 and buffer[next_index] != 0x47
             ):
+                index += 1
                 continue
             return index, True
         # No full packet is verifiable yet; keep the earliest possible partial
         # packet at the tail so the next feed can complete it.
-        for index in range(limit + 1, length):
-            if buffer[index] == 0x47:
-                return index, False
+        index = find(sync, max(start, limit + 1), length)
+        if index >= 0:
+            return index, False
         return length, False
 
     def flush(self) -> list[tuple[bytes, bool]]:
@@ -153,21 +177,26 @@ class TsDemuxer:
         return units
 
     def _packet(self, packet: bytes | memoryview) -> Optional[tuple[bytes, bool]]:
-        pid = ((packet[1] & 0x1F) << 8) | packet[2]
-        pusi = bool(packet[1] & 0x40)
-        offset = 4
+        return self._packet_at(packet, 0)
+
+    def _packet_at(
+        self, packet: bytes | memoryview, start: int
+    ) -> Optional[tuple[bytes, bool]]:
+        end = start + self.PACKET
+        header1 = packet[start + 1]
+        pid = ((header1 & 0x1F) << 8) | packet[start + 2]
+        pusi = bool(header1 & 0x40)
+        offset = start + 4
         random_access = False
-        adaptation = (packet[3] >> 4) & 0x03
+        adaptation = (packet[start + 3] >> 4) & 0x03
         if adaptation & 0x02:
-            if offset >= self.PACKET:
-                return None
-            adaptation_length = packet[4]
-            if adaptation_length >= 1 and offset + 1 < self.PACKET:
+            adaptation_length = packet[offset]
+            if adaptation_length >= 1 and offset + 1 < end:
                 random_access = bool(packet[offset + 1] & 0x40)
             offset += 1 + adaptation_length
-        if not adaptation & 0x01 or offset >= self.PACKET:
+        if not adaptation & 0x01 or offset >= end:
             return None
-        payload = packet[offset:]
+        payload = packet[offset:end]
 
         if pid == 0:
             self._parse_pat(payload, pusi)
@@ -316,7 +345,8 @@ class IvfDemuxer:
         self._header_done = False
 
     def feed(self, data: bytes) -> list[bytes]:
-        self._buffer.extend(data or b"")
+        if data:
+            self._buffer.extend(data)
         units: list[bytes] = []
         if not self._header_done:
             if len(self._buffer) < 32:
@@ -329,15 +359,26 @@ class IvfDemuxer:
                 return units
             del self._buffer[:skip]
             self._header_done = True
-        while len(self._buffer) >= 12:
-            size = int.from_bytes(self._buffer[:4], "little")
-            if size <= 0 or size > 32 * 1024 * 1024:
-                raise EncoderError(f"invalid IVF frame size {size}")
-            end = 12 + size
-            if len(self._buffer) < end:
-                break
-            units.append(bytes(self._buffer[12:end]))
-            del self._buffer[:end]
+        buffer = self._buffer
+        start = 0
+        length = len(buffer)
+        view = memoryview(buffer)
+        try:
+            try:
+                while length - start >= 12:
+                    size = struct.unpack_from("<I", buffer, start)[0]
+                    if size <= 0 or size > 32 * 1024 * 1024:
+                        raise EncoderError(f"invalid IVF frame size {size}")
+                    end = start + 12 + size
+                    if end > length:
+                        break
+                    units.append(view[start + 12 : end].tobytes())
+                    start = end
+            finally:
+                view.release()
+        finally:
+            if start:
+                del buffer[:start]
         return units
 
 

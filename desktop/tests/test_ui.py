@@ -2653,9 +2653,17 @@ def test_main_window_refresh_updates_pages_and_status_pills(
 
     phone = window.phone_page
     assert phone.link_pill.text() == "Connected"
+    assert phone.link_pill.accessibleName() == "Phone connection: Connected"
+    assert phone.link_pill.accessibleDescription() == phone.link_detail.text()
     assert "72 Hz" in phone.link_detail.text()
     assert phone.camera_pill.text() == "Connected"
+    assert phone.camera_pill.accessibleName() == "Phone camera: Connected"
+    assert phone.camera_pill.accessibleDescription() == phone.camera_detail.text()
     assert "Rear camera" in phone.camera_detail.text()
+    assert phone.video_status_label.accessibleName().startswith(
+        "Phone video status:"
+    )
+    assert "Streaming to 1 phone" in phone.video_status_label.accessibleName()
     assert "1 phone(s) are paired" in phone.paired_detail.text()
     assert phone.forget_button.isEnabled()
     assert "(1)" in phone.forget_button.text()
@@ -2888,6 +2896,8 @@ def test_stat_cards_and_telemetry_rows_skip_unchanged_tone_styles(
         tracking["camera"]["fps"] = 61.0
         page.update_status(status, tracking, runtime)
         assert page.camera_stat.value.text() == "61 fps"
+        assert page.camera_stat.accessibleName().startswith("Camera: 61 fps")
+        assert "1920×1080" in page.camera_stat.accessibleName()
         assert page.rows["camera"].value_label.text().startswith("webcam")
         assert card_styles == []
         assert row_styles == []
@@ -3299,9 +3309,11 @@ def test_alert_banner_and_slider_skip_unchanged_updates(app, monkeypatch):
         banner.show_message("Ready", "ok")
         assert len(polish_calls) == 1
         assert text_calls == ["Ready"]
+        assert banner.label.accessibleName() == "Success: Ready"
         banner.show_message("Ready", "warn")
         assert len(polish_calls) == 2
         assert text_calls == ["Ready"]
+        assert banner.label.accessibleName() == "Warning: Ready"
     finally:
         banner.close()
 
@@ -3392,6 +3404,7 @@ def test_issue_row_updates_only_changed_fields_and_tone_style(app, monkeypatch):
             ("button_enabled", False),
         ]
         assert row._action == ""
+        assert row.accessibleName() == "Camera: Still missing"
         assert row.button.accessibleName() == "Retry: Camera"
         assert row.button.accessibleDescription() == "Still missing"
     finally:

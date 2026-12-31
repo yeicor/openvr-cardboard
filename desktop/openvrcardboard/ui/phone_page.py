@@ -28,6 +28,14 @@ _set_text = set_text_if_changed
 _set_enabled = set_enabled_if_changed
 
 
+def _sync_pill_accessibility(pill: StatusPill, prefix: str, detail: str) -> None:
+    name = f"{prefix}: {pill.text()}"
+    if pill.accessibleName() != name:
+        pill.setAccessibleName(name)
+    if pill.accessibleDescription() != detail:
+        pill.setAccessibleDescription(detail)
+
+
 class PhonePage(QWidget):
     """The Android companion app, kept to a few clear actions."""
 
@@ -157,6 +165,12 @@ class PhonePage(QWidget):
         paired_card.add_layout(paired_actions)
         layout.addWidget(paired_card)
         layout.addStretch(1)
+        _sync_pill_accessibility(
+            self.link_pill, "Phone connection", self.link_detail.text()
+        )
+        _sync_pill_accessibility(
+            self.camera_pill, "Phone camera", self.camera_detail.text()
+        )
 
     # ------------------------------------------------------------------
     # Live updates
@@ -191,6 +205,9 @@ class PhonePage(QWidget):
         else:
             self.link_pill.set_status("Not connected", "muted")
             _set_text(self.link_detail, "Waiting for the Android app to connect.")
+        _sync_pill_accessibility(
+            self.link_pill, "Phone connection", self.link_detail.text()
+        )
 
         # -- Video -----------------------------------------------------------
         video = getattr(runtime, "video", None)
@@ -215,6 +232,9 @@ class PhonePage(QWidget):
                 self.video_status_label,
                 "Phone video is stopped. Start it before using Headset mode.",
             )
+        video_accessible = f"Phone video status: {self.video_status_label.text()}"
+        if self.video_status_label.accessibleName() != video_accessible:
+            self.video_status_label.setAccessibleName(video_accessible)
         video_label = "Stop phone video" if video_running else "Start phone video"
         _set_text(self.video_button, video_label)
         busy = self._busy
@@ -306,6 +326,9 @@ class PhonePage(QWidget):
                 "releases its webcam while fresh phone frames arrive and reopens "
                 f"it after the phone stops. {calibration_count} saved calibration(s).",
             )
+        _sync_pill_accessibility(
+            self.camera_pill, "Phone camera", self.camera_detail.text()
+        )
 
         # -- Paired phones ---------------------------------------------------
         paired = 0

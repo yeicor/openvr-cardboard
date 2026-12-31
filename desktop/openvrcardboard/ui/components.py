@@ -408,6 +408,7 @@ class StatCard(QFrame):
     def __init__(self, label: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("statCard")
+        self._title = str(label)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(4)
@@ -444,6 +445,11 @@ class StatCard(QFrame):
         self._value_cache = key
         set_text_if_changed(self.value, value)
         set_text_if_changed(self.detail, detail)
+        accessible = f"{self._title}: {value}"
+        if detail:
+            accessible += f" — {detail}"
+        if self.accessibleName() != accessible:
+            self.setAccessibleName(accessible)
         if color != self._tone_color:
             self._tone_color = color
             self.dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
@@ -919,6 +925,14 @@ class AlertBanner(QFrame):
             self._dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
         if self.label.text() != text:
             self.label.setText(text)
+        tone_label = {
+            "ok": "Success",
+            "warn": "Warning",
+            "bad": "Error",
+        }.get(tone, "Notice")
+        accessible = f"{tone_label}: {text}" if text else tone_label
+        if self.label.accessibleName() != accessible:
+            self.label.setAccessibleName(accessible)
         if self.isHidden():
             self.show()
         self._hide_timer.stop()
@@ -994,6 +1008,9 @@ class IssueRow(QFrame):
             self.title_label.setText(title)
         if self.summary_label.text() != summary:
             self.summary_label.setText(summary)
+        accessible_row = f"{title}: {summary}" if title and summary else title or summary
+        if self.accessibleName() != accessible_row:
+            self.setAccessibleName(accessible_row)
         tip = tooltip or summary
         if self.toolTip() != tip:
             self.setToolTip(tip)
