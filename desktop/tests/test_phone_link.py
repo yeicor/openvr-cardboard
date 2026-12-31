@@ -812,3 +812,34 @@ def test_prospective_clock_offset_fast_path_matches_full_window_scan():
             assert len(candidates) == min(index + 2, 256)
     finally:
         receiver.stop()
+
+def test_receive_loop_waits_for_pending_reorder_deadline(monkeypatch):
+    import openvrcardboard.phone_link as phone_link_module
+
+    receiver = PhoneImuReceiver(port=0)
+    try:
+        calls = []
+
+        def stop_select(_read, _write, _error, timeout):
+            calls.append(timeout)
+            receiver._stop.set()
+            return [], [], []
+
+        monkeypatch.setattr(phone_link_module.select, "select", stop_select)
+        receiver._receive_loop()
+        assert calls == [pytest.approx(0.05)]
+
+        calls.clear()
+        now = time.monotonic()
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=now),
+            ("10.0.0.2", 1000),
+            now=now,
+        )
+        assert receiver._pending
+        receiver._stop.clear()
+        receiver._receive_loop()
+        assert len(calls) == 1
+        assert 0.0 <= calls[0] <= receiver._reorder_deadline_s
+    finally:
+        receiver.stop()

@@ -581,7 +581,9 @@ class FfmpegVideoEncoder:
         index = 0
         try:
             while True:
-                chunk = process.stdout.read(188 * 8)
+                # Read a bounded batch of MPEG-TS packets per syscall instead
+                # of a single 8-packet (1504 byte) burst.
+                chunk = process.stdout.read(188 * 128)
                 if not chunk:
                     break
                 if isinstance(demuxer, IvfDemuxer):

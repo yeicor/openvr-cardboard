@@ -45,7 +45,7 @@ from .components import (
 )
 from .diagnostics_page import DiagnosticsPage
 from .home_page import HomePage
-from .phone_page import PhonePage
+from .phone_page import PhonePage, _sync_pill_accessibility
 from .settings_dialog import SettingsDialog
 
 LOGGER = logging.getLogger(__name__)
@@ -414,15 +414,17 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         self.driver_pill = StatusPill("Checking SteamVR…", "muted")
         self.driver_pill.setToolTip("SteamVR driver link status")
-        self.driver_pill.setAccessibleName("SteamVR driver status")
-        self.driver_pill.setAccessibleDescription(
-            "Current connection state of the SteamVR driver link"
+        _sync_pill_accessibility(
+            self.driver_pill,
+            "SteamVR driver status",
+            "Current connection state of the SteamVR driver link",
         )
         self.tracking_pill = StatusPill("Tracking paused", "muted")
         self.tracking_pill.setToolTip("Camera and tracking pipeline status")
-        self.tracking_pill.setAccessibleName("Camera tracking status")
-        self.tracking_pill.setAccessibleDescription(
-            "Current camera and tracking pipeline state"
+        _sync_pill_accessibility(
+            self.tracking_pill,
+            "Camera tracking status",
+            "Current camera and tracking pipeline state",
         )
         layout.addWidget(self.driver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.tracking_pill, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1397,6 +1399,16 @@ class MainWindow(QMainWindow):
                 self.tracking_pill.set_status("Starting camera", "warn")
         else:
             self.tracking_pill.set_status("Tracking paused", "muted")
+        _sync_pill_accessibility(
+            self.driver_pill,
+            "SteamVR driver status",
+            "Current connection state of the SteamVR driver link",
+        )
+        _sync_pill_accessibility(
+            self.tracking_pill,
+            "Camera tracking status",
+            "Current camera and tracking pipeline state",
+        )
 
         current = self.pages.currentWidget()
         if update_all_pages or current is self.home_page:

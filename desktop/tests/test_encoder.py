@@ -811,3 +811,45 @@ def test_find_ffmpeg_prefers_an_explicit_path(monkeypatch, tmp_path):
 def test_ffmpeg_encoder_rejects_unknown_codec():
     with pytest.raises(Exception):
         FfmpegVideoEncoder("vp9", 640, 360, 30)
+
+
+def test_encoder_reader_uses_bounded_large_reads_and_preserves_order():
+    import io
+
+    stream, keyframe, second_frame, third_frame = _ts_video_stream()
+    chunks = [stream[index : index + 400] for index in range(0, len(stream), 400)]
+    read_sizes = []
+
+    class RecordingStdout:
+        def read(self, size):
+            read_sizes.append(size)
+            return chunks.pop(0) if chunks else b""
+
+    process = SimpleNamespace(stdout=RecordingStdout(), stderr=io.BytesIO(b""))
+    encoder = FfmpegVideoEncoder(
+        "h264",
+        320,
+        180,
+        15,
+        ffmpeg="/fake/ffmpeg",
+        encoder="libx264",
+    )
+    encoder._process = process
+    try:
+        encoder._read_loop()
+        packets = []
+        while True:
+            try:
+                packets.append(encoder._queue.get_nowait())
+            except Exception:
+                break
+        assert read_sizes and all(size >= 188 * 128 for size in read_sizes)
+        assert len(packets) == 3
+        assert packets[0].data.startswith(keyframe)
+        assert packets[0].keyframe is True
+        assert packets[1].data.startswith(second_frame)
+        assert packets[2].data.startswith(third_frame)
+        assert encoder._process is process
+        assert encoder._stderr == ""
+    finally:
+        encoder._process = None

@@ -304,12 +304,18 @@ class PhoneImuReceiver:
 
     def _receive_loop(self) -> None:
         while not self._stop.is_set():
+            pending_deadline = self._pending_deadline()
+            if pending_deadline is None:
+                timeout = 0.05
+            else:
+                timeout = min(0.05, max(0.0, pending_deadline - time.monotonic()))
             try:
-                readable, _, _ = select.select([self._socket], [], [], 0.004)
+                readable, _, _ = select.select([self._socket], [], [], timeout)
             except (OSError, ValueError):
                 break
             now = time.monotonic()
-            self.flush(now)
+            if pending_deadline is not None:
+                self.flush(now)
             if not readable:
                 continue
             # Bound the work done per iteration so a flood cannot delay the
@@ -602,6 +608,12 @@ class PhoneImuReceiver:
         self._dispatch(emitted)
         return True
 
+    def _pending_deadline(self) -> Optional[float]:
+        with self._lock:
+            if not self._pending:
+                return None
+            return self._pending[0].received_at + self._reorder_deadline_s
+
     def flush(self, now: Optional[float] = None) -> None:
         """Emit buffered samples whose reorder deadline has passed."""
         stamp = time.monotonic() if now is None else float(now)
@@ -613,7 +625,8 @@ class PhoneImuReceiver:
                     break
                 self._pending.pop(0)
                 self._emit_locked(oldest, emitted)
-        self._dispatch(emitted)
+        if emitted:
+            self._dispatch(emitted)
 
     def _authorized(self, payload) -> bool:
         """Return True when no token is required or the auth tag matches."""

@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
@@ -19,9 +20,11 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.accessibility.AccessibilityManager
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
@@ -85,6 +88,7 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_VIDEO_PORT = 8765
         private const val DEFAULT_CAMERA_PORT = 8766
         private const val DEFAULT_SENSOR_HZ = 120
+        private const val AUTO_HIDE_RETRY_MS = 1000L
     }
 
     private fun formatInteger(value: Int): String = String.format(Locale.US, "%d", value)
@@ -100,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var stopButton: Button
     private lateinit var statusText: TextView
     private lateinit var panel: android.view.View
+    private lateinit var panelCard: android.view.View
     private lateinit var panelScrim: android.view.View
     private lateinit var closePanelButton: android.view.View
     private lateinit var panelSubtitle: TextView
@@ -182,6 +187,7 @@ class MainActivity : AppCompatActivity() {
     private var imuBad = false
     private var videoBad = false
     private var cameraBad = false
+    private var lastStatusAnnouncement: String? = null
     private var loadingPreferences = false
     private var pendingWebcamStart: (() -> Unit)? = null
     private var pendingLocalNetworkStart: (() -> Unit)? = null
@@ -207,9 +213,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val autoHidePanel = Runnable {
-        if (running && !imuBad && !videoBad && !cameraBad) {
-            setPanelVisible(false)
+        if (!running) return@Runnable
+        // Keep controls visible for accessibility users and while the user is
+        // editing fields or the stream is still connecting.
+        if (isAccessibilityActive()) return@Runnable
+        val webcam = isWebcamMode()
+        val bad = if (webcam) cameraBad else imuBad || videoBad
+        val summary = if (webcam) cameraStatus else "$imuStatus\n$videoStatus"
+        if (bad || isPendingStatus(summary) || panelCard.findFocus() != null) {
+            scheduleAutoHide(AUTO_HIDE_RETRY_MS)
+            return@Runnable
         }
+        setPanelVisible(false)
     }
 
     private val frameRunnable = Runnable {
@@ -566,6 +581,7 @@ class MainActivity : AppCompatActivity() {
         manualFields = findViewById(R.id.manualFields)
         cameraFacingGroup = findViewById(R.id.cameraFacingGroup)
         panel = findViewById(R.id.panel)
+        panelCard = findViewById(R.id.panelCard)
         panelScrim = findViewById(R.id.panelScrim)
         closePanelButton = findViewById(R.id.closePanelButton)
         panelSubtitle = findViewById(R.id.panelSubtitle)
@@ -578,7 +594,7 @@ class MainActivity : AppCompatActivity() {
         hudText = findViewById(R.id.hudText)
         videoView = findViewById(R.id.videoView)
         videoSurface = findViewById(R.id.videoSurface)
-        findViewById<android.view.View>(R.id.panelCard).setOnClickListener { }
+        panelCard.setOnClickListener { }
         videoSurface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 if (running && hardwareActive) {
@@ -936,6 +952,18 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+        if (webcam || !manual) {
+            // Sensor Hz only applies to a manual headset connection. When the
+            // field is hidden, never let a stale/invalid value block Start.
+            val text = sensorHzField.text.toString().trim()
+            if (text.isNotEmpty() && (text.toIntOrNull() ?: 0) !in 10..400) {
+                sensorHzField.setText(
+                    formatInteger(
+                        prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ).coerceIn(10, 400),
+                    ),
+                )
+            }
+        }
         helpText.setText(if (webcam) R.string.help_webcam else R.string.help)
     }
 
@@ -1091,15 +1119,16 @@ class MainActivity : AppCompatActivity() {
         cancelPendingAutostart()
         if (running || connecting) return
         val webcam = isWebcamMode()
+        val manual = manualModeSwitch.isChecked
         val mode = if (webcam) MODE_WEBCAM else MODE_HEADSET
-        // The sensor rate only applies to headset mode. In Camera mode the
-        // hidden field must not block starting with a stale value.
-        val sensorHz = if (webcam) {
+        // The sensor rate field is hidden in Camera mode and in automatic
+        // connection mode. Never let a stale hidden value block Start.
+        val sensorHz = if (webcam || !manual) {
             prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ).coerceIn(10, 400)
         } else {
             parseSensorRate() ?: return
         }
-        if (manualModeSwitch.isChecked) {
+        if (manual) {
             startManualStreaming(mode, sensorHz)
             return
         }
@@ -1841,8 +1870,7 @@ class MainActivity : AppCompatActivity() {
         videoClient = client
         client.start()
 
-        mainHandler.removeCallbacks(autoHidePanel)
-        mainHandler.postDelayed(autoHidePanel, 1500)
+        scheduleAutoHide(1500)
     }
 
     private fun startWebcam(
@@ -1907,8 +1935,7 @@ class MainActivity : AppCompatActivity() {
         cameraStreamer = streamer
         streamer.start()
 
-        mainHandler.removeCallbacks(autoHidePanel)
-        mainHandler.postDelayed(autoHidePanel, 2000)
+        scheduleAutoHide(2000)
     }
 
     private fun stopStreaming(
@@ -2341,6 +2368,46 @@ class MainActivity : AppCompatActivity() {
         updateHud()
     }
 
+    private fun scheduleAutoHide(delayMs: Long) {
+        mainHandler.removeCallbacks(autoHidePanel)
+        if (running) mainHandler.postDelayed(autoHidePanel, delayMs)
+    }
+
+    private fun isAccessibilityActive(): Boolean {
+        val manager = getSystemService(AccessibilityManager::class.java) ?: return false
+        return manager.isEnabled || manager.isTouchExplorationEnabled
+    }
+
+    private fun isPointInside(view: View, event: MotionEvent): Boolean {
+        val rect = Rect()
+        if (!view.getGlobalVisibleRect(rect)) return false
+        return rect.contains(event.rawX.toInt(), event.rawY.toInt())
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (
+            ::panelCard.isInitialized &&
+            ::panel.isInitialized &&
+            running &&
+            panel.visibility == View.VISIBLE &&
+            (ev.actionMasked == MotionEvent.ACTION_DOWN ||
+                ev.actionMasked == MotionEvent.ACTION_MOVE) &&
+            isPointInside(panelCard, ev)
+        ) {
+            // User interaction resets the auto-hide countdown.
+            scheduleAutoHide(1500)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun announceStatusIfChanged(message: String) {
+        val previous = lastStatusAnnouncement
+        if (previous == message) return
+        lastStatusAnnouncement = message
+        if (previous == null || message.isEmpty()) return
+        panel.announceForAccessibility(message)
+    }
+
     private fun isPendingStatus(message: String): Boolean =
         listOf("connect", "start", "wait", "idle").any {
             message.contains(it, ignoreCase = true)
@@ -2353,6 +2420,7 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(statusText, busy)
             statusText.setTextColor(getColor(R.color.status_warning))
             updateHud()
+            announceStatusIfChanged(busy)
             return
         }
         if (!running) {
@@ -2361,6 +2429,7 @@ class MainActivity : AppCompatActivity() {
                 setTextIfChanged(statusText, error)
                 statusText.setTextColor(getColor(R.color.status_error))
                 updateHud()
+                announceStatusIfChanged("Connection failed: $error")
                 return
             }
         }
@@ -2381,6 +2450,27 @@ class MainActivity : AppCompatActivity() {
         }
         statusText.setTextColor(getColor(color))
         updateHud()
+        val announcement = when {
+            busy != null -> busy
+            !running && connectionError != null -> "Connection failed: $connectionError"
+            !running && bad -> if (webcam) cameraStatus else "$imuStatus\n$videoStatus"
+            !running -> if (lastStatusAnnouncement.isNullOrEmpty()) {
+                ""
+            } else {
+                "Streaming stopped"
+            }
+            bad -> if (webcam) {
+                "Camera error: $cameraStatus"
+            } else if (videoBad) {
+                "Video error: $videoStatus"
+            } else {
+                "IMU error: $imuStatus"
+            }
+            pending -> if (webcam) "Camera connecting" else "Connecting to desktop"
+            webcam -> "Camera streaming"
+            else -> "Streaming to desktop"
+        }
+        announceStatusIfChanged(announcement)
     }
 
     private fun updateHud() {

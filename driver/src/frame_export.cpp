@@ -1236,6 +1236,11 @@ std::shared_ptr<ExportedTextureSet> FrameExporter::CreateTextureSet( uint32_t pi
 		Log( "FrameExporter: IPC resource manager unavailable" );
 		return nullptr;
 	}
+	// Record every input handle before taking extra references. The caller
+	// transfers ownership of the whole array, so a partial failure must still
+	// release handles that RefResource never got to (or failed to reference).
+	for ( size_t i = 0; i < handles.size(); ++i )
+		set->slots[ i ].handle = handles[ i ];
 	bool success = true;
 	for ( size_t i = 0; i < handles.size(); ++i ) {
 		const vr::SharedTextureHandle_t handle = handles[ i ];
@@ -1250,9 +1255,6 @@ std::shared_ptr<ExportedTextureSet> FrameExporter::CreateTextureSet( uint32_t pi
 			success = false;
 			break;
 		}
-		// Only record handles that RefResource succeeded on so failure
-		// cleanup unreferences exactly those handles.
-		set->slots[ i ].handle = handle;
 		int fd = -1;
 		if ( !resourceManager->ReceiveSharedFd( ipcHandle, &fd ) || fd < 0 ) {
 			Log( "FrameExporter: ReceiveSharedFd failed for handle %llu",

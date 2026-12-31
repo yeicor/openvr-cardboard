@@ -1218,14 +1218,16 @@ def test_main_window_keyboard_shortcuts_and_accessibility(app, make_window):
         assert window.settings_button.accessibleName() == "Open settings"
         assert "(Ctrl+,)" in window.settings_button.accessibleDescription()
         assert (
-            window.driver_pill.accessibleName() == "SteamVR driver status"
+            window.driver_pill.accessibleName()
+            == f"SteamVR driver status: {window.driver_pill.text()}"
         )
         assert (
             "driver link"
             in window.driver_pill.accessibleDescription().lower()
         )
         assert (
-            window.tracking_pill.accessibleName() == "Camera tracking status"
+            window.tracking_pill.accessibleName()
+            == f"Camera tracking status: {window.tracking_pill.text()}"
         )
         assert (
             "tracking pipeline"
@@ -2657,8 +2659,16 @@ def test_main_window_refresh_updates_pages_and_status_pills(
 
     assert window.driver_pill.text() == "SteamVR connected"
     assert window.driver_pill.tone() == "ok"
+    assert (
+        window.driver_pill.accessibleName()
+        == "SteamVR driver status: SteamVR connected"
+    )
     assert window.tracking_pill.text() == "Tracking · 60 fps"
     assert window.tracking_pill.tone() == "ok"
+    assert (
+        window.tracking_pill.accessibleName()
+        == "Camera tracking status: Tracking · 60 fps"
+    )
     home = window.home_page
     assert home.preview_widget.has_frame() is False
 

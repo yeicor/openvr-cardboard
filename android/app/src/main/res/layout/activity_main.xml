@@ -24,7 +24,6 @@
         android:layout_gravity="top|center_horizontal"
         android:layout_marginTop="12dp"
         android:background="@drawable/bg_hud"
-        android:accessibilityLiveRegion="polite"
         android:clickable="true"
         android:focusable="true"
         android:gravity="center_vertical"
@@ -190,7 +189,6 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
-                            android:accessibilityLiveRegion="polite"
                             android:background="@drawable/bg_status"
                             android:lineSpacingExtra="1dp"
                             android:padding="10dp"
@@ -349,7 +347,6 @@
                                     android:id="@+id/statusText"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:accessibilityLiveRegion="polite"
                                     android:lineSpacingExtra="2dp"
                                     android:textColor="@color/on_surface_variant"
                                     android:textSize="12sp" />
