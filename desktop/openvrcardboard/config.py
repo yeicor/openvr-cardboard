@@ -503,16 +503,23 @@ def _coerce_float(incoming: Any) -> Any:
     if type(incoming) is float:
         return incoming if math.isfinite(incoming) else _INVALID
     if type(incoming) is int:
-        return float(incoming)
+        try:
+            value = float(incoming)
+        except OverflowError:
+            return _INVALID
+        return value if math.isfinite(value) else _INVALID
     if isinstance(incoming, bool):
         return _INVALID
     if isinstance(incoming, (int, float)):
-        value = float(incoming)
+        try:
+            value = float(incoming)
+        except (OverflowError, ValueError):
+            return _INVALID
         return value if math.isfinite(value) else _INVALID
     if isinstance(incoming, str):
         try:
             value = float(incoming.strip())
-        except ValueError:
+        except (ValueError, OverflowError):
             return _INVALID
         return value if math.isfinite(value) else _INVALID
     return _INVALID
@@ -790,7 +797,7 @@ def _float_list(value: Any, length: int, fallback: list[float]) -> list[float]:
             result = [float(v) for v in value]
         else:
             result = [float(v) for v in list(value)]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return list(fallback)
     if len(result) != length or not all(map(math.isfinite, result)):
         return list(fallback)
@@ -810,7 +817,7 @@ def _vector_dict(value: Any, length: int) -> dict[str, list[float]]:
                 numbers = [float(v) for v in vector]
             else:
                 numbers = [float(v) for v in list(vector)]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if len(numbers) != length or not all(map(math.isfinite, numbers)):
             continue
@@ -823,11 +830,14 @@ def _clamp(value: int | float, low: int | float, high: int | float, cast=float):
         if type(value) is float:
             pass
         elif type(value) is int:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                value = float(low)
         else:
             try:
                 value = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 value = float(low)
         if not math.isfinite(value):
             value = float(low)
@@ -835,12 +845,12 @@ def _clamp(value: int | float, low: int | float, high: int | float, cast=float):
         if type(value) is not int:
             try:
                 value = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 value = int(low)
     else:
         try:
             value = cast(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = cast(low)
         if isinstance(value, float) and not math.isfinite(value):
             value = cast(low)
@@ -900,7 +910,15 @@ def _validate_board(board: BoardConfig, name: str, warnings: list[str]) -> None:
     board.object_position = _float_list(board.object_position, 3, [0.0, 0.0, 0.0])
     board.object_rotation = _float_list(board.object_rotation, 4, [0.0, 1.0, 0.0, 0.0])
     norm = math.sqrt(sum(value * value for value in board.object_rotation))
-    if norm < 1e-6:
+    if math.isinf(norm):
+        # Squaring very large finite components overflows even though the
+        # normalized rotation is representable. Rescale first so the result
+        # stays a unit quaternion.
+        scale = max(abs(value) for value in board.object_rotation)
+        scaled = [value / scale for value in board.object_rotation]
+        norm = math.sqrt(sum(value * value for value in scaled))
+        board.object_rotation = [value / norm for value in scaled]
+    elif norm < 1e-6:
         board.object_rotation = [0.0, 1.0, 0.0, 0.0]
     else:
         board.object_rotation = [value / norm for value in board.object_rotation]
@@ -1261,7 +1279,7 @@ def validate_config(config: AppConfig) -> list[str]:
     if isinstance(raw_region, (list, tuple)):
         try:
             region = [int(v) for v in raw_region[:4]]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             warnings.append("phone.capture_region must contain integers; ignoring it")
             region = []
         if region and len(region) != 4:
@@ -1368,7 +1386,7 @@ def load_config(path: str | Path | None = None) -> tuple[AppConfig, list[str]]:
             else:
                 try:
                     version = int(values.get("config_version", 0))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     version = 0
                 if version > CONFIG_VERSION:
                     warnings.append(

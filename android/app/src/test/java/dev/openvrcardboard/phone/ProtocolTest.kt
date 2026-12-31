@@ -117,6 +117,63 @@ class ProtocolTest {
     }
 
     @Test
+    fun imuAndPingEncodersRejectInvalidVectorLengthsAndAuthTags() {
+        val quaternion = floatArrayOf(0f, 0f, 0f, 1f)
+        val gyroscope = FloatArray(3)
+        val acceleration = FloatArray(3)
+        val wrongVectors = listOf(
+            Triple(floatArrayOf(0f, 0f, 0f), gyroscope, acceleration),
+            Triple(FloatArray(5), gyroscope, acceleration),
+            Triple(quaternion, FloatArray(2), acceleration),
+            Triple(quaternion, FloatArray(4), acceleration),
+            Triple(quaternion, gyroscope, FloatArray(2)),
+            Triple(quaternion, gyroscope, FloatArray(4)),
+        )
+        for ((q, g, a) in wrongVectors) {
+            assertThrows(IllegalArgumentException::class.java) {
+                Protocol.imuPacket(1, 0.0, q, g, a, 0, 0)
+            }
+            val buffer = ByteBuffer.allocate(Protocol.IMU_SIZE)
+                .order(ByteOrder.LITTLE_ENDIAN)
+            assertThrows(IllegalArgumentException::class.java) {
+                Protocol.writeImu(buffer, 1, 0.0, q, g, a, 0, 0)
+            }
+        }
+
+        val badAuth = ByteArray(Protocol.AUTH_SIZE - 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            Protocol.imuPacket(
+                1,
+                0.0,
+                quaternion,
+                gyroscope,
+                acceleration,
+                0,
+                0,
+                badAuth,
+            )
+        }
+        val buffer = ByteBuffer.allocate(Protocol.IMU_SIZE)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        assertThrows(IllegalArgumentException::class.java) {
+            Protocol.writeImu(
+                buffer,
+                1,
+                0.0,
+                quaternion,
+                gyroscope,
+                acceleration,
+                0,
+                0,
+                badAuth,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Protocol.timePingPacket(1, 0.0, badAuth)
+        }
+    }
+
+    @Test
     fun timePingMatchesDocumentedLayout() {
         val packet = Protocol.timePingPacket(sequence = 9, clientTime = 55.125)
         assertEquals(Protocol.TIME_PING_SIZE, packet.size)

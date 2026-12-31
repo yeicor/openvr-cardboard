@@ -333,6 +333,98 @@ def test_malformed_config_values_are_ignored_without_crashing(tmp_path):
     save_config(config, tmp_path / "clean.json")
 
 
+def test_load_config_handles_overflowing_numbers_without_crashing(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "config_version": CONFIG_VERSION,
+                "camera": {
+                    "focus": 10**400,
+                    "position": [10**400, 1.0, 2.0],
+                },
+                "tracking": {
+                    "smoothing_min_cutoff": -(10**400),
+                    "marker_offsets": {
+                        "hmd": [10**400, 1, 2],
+                        "left": [1, 2, 3],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config, warnings = load_config(path)
+    defaults = AppConfig()
+    assert config.camera.focus == pytest.approx(defaults.camera.focus)
+    assert config.camera.position == defaults.camera.position
+    assert config.tracking.smoothing_min_cutoff == pytest.approx(
+        defaults.tracking.smoothing_min_cutoff
+    )
+    assert config.tracking.marker_offsets == {"left": [1.0, 2.0, 3.0]}
+    assert (
+        "ignoring invalid config value for camera.focus: expected float"
+        in warnings
+    )
+    assert (
+        "ignoring invalid config value for camera.position: expected list[float]"
+        in warnings
+    )
+    assert (
+        "ignoring invalid config value for tracking.smoothing_min_cutoff: "
+        "expected float" in warnings
+    )
+    assert "ignoring invalid config entry tracking.marker_offsets['hmd']" in warnings
+    clean = save_config(config, tmp_path / "clean.json")
+    reloaded, reload_warnings = load_config(clean)
+    assert reload_warnings == []
+    assert dataclasses.asdict(reloaded) == dataclasses.asdict(config)
+
+
+def test_load_config_non_finite_version_falls_back_to_migration(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        '{"config_version": 1e400, "camera": {"width": 1280}}',
+        encoding="utf-8",
+    )
+    config, warnings = load_config(path)
+    assert config.config_version == CONFIG_VERSION
+    assert config.camera.width == 1280
+    assert any(
+        "migrating configuration from version 0" in warning
+        for warning in warnings
+    )
+
+
+def test_validate_config_handles_overflowing_assigned_values():
+    config = AppConfig()
+    config.camera.focus = 10**400
+    config.camera.width = float("inf")
+    config.camera.height = float("-inf")
+    config.phone.capture_region = [float("inf"), 0, 640, 480]
+    config.camera.position = [10**400, 1.0, 2.0]
+    config.tracking.marker_offsets = {
+        "hmd": [10**400, 1.0, 2.0],
+        "left": [1.0, 2.0, 3.0],
+    }
+    config.tracking.boards.hmd.object_rotation = [10**200, 0.0, 0.0, 0.0]
+    warnings = validate_config(config)
+    assert config.camera.focus == pytest.approx(-1.0)
+    assert config.camera.width == 320
+    assert config.camera.height == 240
+    assert config.phone.capture_region == []
+    assert config.camera.position == [0.0, 1.5, -1.5]
+    assert config.tracking.marker_offsets == {"left": [1.0, 2.0, 3.0]}
+    assert config.tracking.boards.hmd.object_rotation == pytest.approx(
+        [1.0, 0.0, 0.0, 0.0]
+    )
+    assert any(
+        "capture_region must contain integers" in warning
+        for warning in warnings
+    )
+    assert validate_config(config) == []
+
+
 def test_driver_and_imu_udp_port_collision_repairs_imu_port():
     config = AppConfig()
     config.phone.imu_port = config.driver.udp_port

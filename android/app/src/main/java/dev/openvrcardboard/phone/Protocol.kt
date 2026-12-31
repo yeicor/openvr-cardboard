@@ -80,6 +80,22 @@ object Protocol {
         return digest.digest(token.toByteArray(Charsets.UTF_8)).copyOf(AUTH_SIZE)
     }
 
+    private fun requireImuVectors(
+        quaternion: FloatArray,
+        gyroscope: FloatArray,
+        acceleration: FloatArray,
+    ) {
+        require(quaternion.size == 4 && gyroscope.size == 3 && acceleration.size == 3) {
+            "invalid IMU vector length"
+        }
+    }
+
+    private fun requireAuthTag(authTag: ByteArray) {
+        require(authTag.isEmpty() || authTag.size == AUTH_SIZE) {
+            "invalid auth tag length ${authTag.size}"
+        }
+    }
+
     fun imuPacket(
         sequence: Int,
         timestamp: Double,
@@ -90,6 +106,8 @@ object Protocol {
         screenRotation: Int,
         authTag: ByteArray = ByteArray(0),
     ): ByteArray {
+        requireImuVectors(quaternion, gyroscope, acceleration)
+        requireAuthTag(authTag)
         val buffer = ByteBuffer.allocate(IMU_SIZE + authTag.size).order(ByteOrder.LITTLE_ENDIAN)
         writeHeader(buffer, TYPE_IMU, sequence)
         buffer.putDouble(timestamp)
@@ -116,6 +134,8 @@ object Protocol {
         screenRotation: Int,
         authTag: ByteArray = ByteArray(0),
     ) {
+        requireImuVectors(quaternion, gyroscope, acceleration)
+        requireAuthTag(authTag)
         buffer.clear()
         writeHeader(buffer, TYPE_IMU, sequence)
         buffer.putDouble(timestamp)
@@ -135,6 +155,7 @@ object Protocol {
         clientTime: Double,
         authTag: ByteArray = ByteArray(0),
     ): ByteArray {
+        requireAuthTag(authTag)
         val buffer = ByteBuffer.allocate(TIME_PING_SIZE + authTag.size)
             .order(ByteOrder.LITTLE_ENDIAN)
         writeHeader(buffer, TYPE_TIME_PING, sequence)
