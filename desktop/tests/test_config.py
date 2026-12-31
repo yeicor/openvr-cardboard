@@ -701,6 +701,37 @@ def test_save_config_bytes_match_dataclasses_asdict(tmp_path):
     assert dataclasses.asdict(loaded) == payload
 
 
+def test_save_config_preserves_unrelated_temp_and_cleans_failed_write(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "config.json"
+    target.write_text("previous\n", encoding="utf-8")
+    unrelated = tmp_path / "config.json.tmp"
+    unrelated.write_text("keep me\n", encoding="utf-8")
+    config = AppConfig()
+    save_config(config, target)
+    assert unrelated.read_text(encoding="utf-8") == "keep me\n"
+    assert json.loads(target.read_text(encoding="utf-8"))["config_version"] == CONFIG_VERSION
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "config.json",
+        "config.json.tmp",
+    ]
+    saved_before = target.read_text(encoding="utf-8")
+
+    def fail_replace(source, destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("openvrcardboard.fsutil.os.replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        save_config(config, target)
+    assert target.read_text(encoding="utf-8") == saved_before
+    assert unrelated.read_text(encoding="utf-8") == "keep me\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "config.json",
+        "config.json.tmp",
+    ]
+
+
 def test_merge_dataclass_generic_annotations_keep_fallback_semantics():
 
     @dataclass

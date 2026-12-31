@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional, cast
 
 from .config import default_config_dir
+from .fsutil import atomic_write_text
 
 DRIVER_NAME = "openvrcardboard"
 BACKUP_DIRNAME = ".openvrcardboard-backups"
@@ -344,20 +345,11 @@ class InstallState:
         return payload
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        try:
-            temporary.write_text(
-                json.dumps(asdict(self), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            temporary.replace(path)
-        except BaseException:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise
+        atomic_write_text(
+            path,
+            json.dumps(asdict(self), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
     @classmethod
     def load(cls, path: Path) -> "InstallState":

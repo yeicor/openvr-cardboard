@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union, get_args, get_origin, get_type_hints
 
 from .camera_modes import DEFAULT_CAMERA_MODE
+from .fsutil import atomic_write_text
 
 APP_NAME = "openvrcardboard"
 CONFIG_VERSION = 8
@@ -1446,10 +1447,9 @@ def save_config(config: AppConfig, path: str | Path | None = None) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = _config_payload(config)
     payload["config_version"] = CONFIG_VERSION
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, target)
-    return target
+    return atomic_write_text(
+        target, json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def config_dir_for(path: str | Path | None) -> Path:

@@ -195,6 +195,16 @@ def test_state_roundtrip_ignores_unknown_keys(tmp_path):
     assert json.loads(path.read_text())["driver"] == "/tmp/driver"
 
 
+def test_state_save_preserves_unrelated_temp_file(tmp_path):
+    path = tmp_path / "state.json"
+    stale = tmp_path / "state.json.tmp"
+    stale.write_text("keep me", encoding="utf-8")
+    state = InstallState(driver="/tmp/driver")
+    state.save(path)
+    assert stale.read_text(encoding="utf-8") == "keep me"
+    assert json.loads(path.read_text(encoding="utf-8"))["driver"] == "/tmp/driver"
+
+
 def test_install_preflights_openxr_before_touching_driver(tmp_path):
     steamvr = _make_steamvr(tmp_path)
     previous_driver = steamvr / "drivers" / "openvrcardboard"
