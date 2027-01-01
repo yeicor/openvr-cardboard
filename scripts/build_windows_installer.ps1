@@ -32,13 +32,15 @@ if (-not (Test-Path (Join-Path $SourceDir "openvrcardboard.exe"))) {
 
 if (-not $Iscc) {
     $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
         (Get-Command ISCC.exe -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
     ) | Where-Object { $_ -and (Test-Path $_) }
     if (-not $candidates) {
-        throw "Inno Setup 6 was not found; install it from https://jrsoftware.org/isinfo.php"
+        throw "Inno Setup was not found; install it from https://jrsoftware.org/isinfo.php"
     }
     $Iscc = @($candidates)[0]
 }

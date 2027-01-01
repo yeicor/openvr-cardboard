@@ -31,7 +31,8 @@
   },
   "vulnerabilityAlerts": {
     "enabled": true,
-    "automerge": true
+    "automerge": true,
+    "branchTopic": "{{#if (equals depName \"gradle\")}}gradle{{else}}{{datasource}}-{{depNameSanitized}}-vulnerability{{/if}}"
   },
   "pre-commit": {
     "enabled": true
@@ -70,13 +71,6 @@
       "format": "plain",
       "transformTemplates": [
         "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<remotePackage path=\"system-images;android-([0-9]+(?:\\.[0-9]+)?);google_apis;x86_64\"/).groups[0]).{\"version\": $}}"
-      ]
-    },
-    "chocolatey-innosetup": {
-      "defaultRegistryUrlTemplate": "https://community.chocolatey.org/api/v2/FindPackagesById()?id='innosetup'",
-      "format": "plain",
-      "transformTemplates": [
-        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<d:Version>([^<]+)/).groups[0]).{\"version\": $}}"
       ]
     }
   },
@@ -294,13 +288,14 @@
         "/^\\.github/workflows/ci\\.yml$/"
       ],
       "matchStrings": [
-        "choco install innosetup --version=(?<currentValue>[0-9]+(?:\\.[0-9]+)+)"
+        "INNOSETUP_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
       ],
       "depNameTemplate": "innosetup",
-      "packageNameTemplate": "innosetup",
-      "datasourceTemplate": "custom.chocolatey-innosetup",
-      "versioningTemplate": "loose",
-      "autoReplaceStringTemplate": "choco install innosetup --version={{newValue}}"
+      "packageNameTemplate": "jrsoftware/issrc",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver",
+      "extractVersionTemplate": "^is-(?<major>\\d+)_(?<minor>\\d+)_(?<patch>\\d+)(?:_(?<build>\\d+))?$",
+      "autoReplaceStringTemplate": "INNOSETUP_VERSION: \"{{newValue}}\""
     },
     {
       "customType": "regex",
@@ -584,6 +579,22 @@
         "major"
       ],
       "automerge": false
+    },
+    {
+      "description": "Group GitHub-hosted runner upgrades separately from Docker images and require manual review",
+      "matchDatasources": [
+        "github-runners"
+      ],
+      "groupName": "GitHub-hosted runners",
+      "automerge": false
+    },
+    {
+      "description": "Do not report actively maintained packages as abandoned",
+      "matchPackageNames": [
+        "pre-commit/pre-commit-hooks",
+        "jeepney"
+      ],
+      "abandonmentThreshold": null
     },
     {
       "description": "Python runtime upgrades need a coordinated manual review",

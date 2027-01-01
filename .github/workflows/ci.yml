@@ -25,6 +25,7 @@ env:
   BUILD_VERSION: "1.6.1"
   PYINSTALLER_VERSION: "6.22.3"
   PYTEST_VERSION: "9.2.0"
+  INNOSETUP_VERSION: "7.1.1"
 
 jobs:
   openxr-runtime:
@@ -738,11 +739,25 @@ jobs:
 
       - name: Install Inno Setup
         shell: pwsh
-        run: choco install innosetup --version=6.7.1 --no-progress -y
+        run: |
+          $version = "$env:INNOSETUP_VERSION"
+          $tag = "is-" + ($version -replace '\.', '_')
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP "innosetup"
+          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$version-x64.exe" -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$installDir" -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Inno Setup installer failed with exit code $($process.ExitCode)"
+          }
+          if (-not (Test-Path (Join-Path $installDir 'ISCC.exe'))) {
+            throw "Inno Setup did not install ISCC.exe to $installDir"
+          }
 
       - name: Build the setup executable
         shell: pwsh
-        run: scripts\build_windows_installer.ps1 -SourceDir dist\openvrcardboard
+        run: |
+          $iscc = Join-Path $env:RUNNER_TEMP "innosetup\ISCC.exe"
+          scripts\build_windows_installer.ps1 -SourceDir dist\openvrcardboard -Iscc $iscc
 
       - name: Verify the installer
         shell: pwsh
