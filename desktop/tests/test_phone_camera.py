@@ -1583,6 +1583,86 @@ def test_receiver_precreate_is_cancelled_by_the_first_frame(monkeypatch):
         receiver.stop()
 
 
+def _failing_thread_factory(monkeypatch, fail_when):
+    real_thread = threading.Thread
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            self._thread = real_thread(*args, **kwargs)
+
+        def start(self):
+            if fail_when():
+                raise RuntimeError("cannot start decoder thread")
+            self._thread.start()
+
+        def is_alive(self):
+            return self._thread.is_alive()
+
+        def join(self, timeout=None):
+            self._thread.join(timeout)
+
+    monkeypatch.setattr(phone_camera.threading, "Thread", FailingThread)
+
+
+def test_receiver_retries_decoder_spawn_after_thread_start_fails(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    fail = {"value": True}
+    _failing_thread_factory(monkeypatch, lambda: fail["value"])
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    packet = pack_camera_frame(1, 1.0, 16, 16, b"\x00\x00\x01\x65key", True)
+    try:
+        receiver._handle_binary(packet, None, session=1)
+        assert receiver._decoder is None
+        assert receiver._decoder_starting_size is None
+        assert receiver._decoder_starting_session == 0
+        assert not receiver._decoder_pending
+        assert "cannot start decoder thread" in receiver._last_error
+        assert FakeDecoder.instances == []
+
+        fail["value"] = False
+        receiver._handle_binary(packet, None, session=1)
+        assert _wait_for(lambda: receiver._decoder is not None, timeout=2.0)
+        assert receiver._decoder is FakeDecoder.instances[0]
+        assert receiver._decoder.feeds == [(b"\x00\x00\x01\x65key", True)]
+    finally:
+        fail["value"] = False
+        receiver.stop()
+
+
+def test_receiver_precreate_thread_start_failure_is_ignored(monkeypatch):
+    FakeDecoder.instances.clear()
+    monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)
+    fail = {"value": True}
+    _failing_thread_factory(monkeypatch, lambda: fail["value"])
+    receiver = PhoneCameraReceiver(
+        PhoneConfig(camera_enabled=True, camera_port=0)
+    )
+    receiver._running = True
+    receiver._connected = True
+    with receiver._lock:
+        receiver._active_session = 1
+    try:
+        receiver._schedule_decoder_precreate(16, 16, 1)
+        assert receiver._decoder_precreate_cancel is None
+        assert FakeDecoder.instances == []
+
+        fail["value"] = False
+        receiver._schedule_decoder_precreate(16, 16, 1)
+        assert _wait_for(lambda: receiver._decoder is not None, timeout=2.0)
+        assert receiver._decoder is FakeDecoder.instances[0]
+        assert receiver._decoder_starting_size is None
+    finally:
+        fail["value"] = False
+        receiver.stop()
+
+
 def test_receiver_async_decoder_buffers_frames_during_cuda_warmup(monkeypatch):
     FakeDecoder.instances.clear()
     monkeypatch.setattr(phone_camera, "_H264Decoder", FakeDecoder)

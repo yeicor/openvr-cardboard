@@ -1818,12 +1818,21 @@ class PhoneCameraReceiver:
                 # if no usable frames are buffered.
                 request_keyframe = False
         if spawn:
-            threading.Thread(
-                target=self._create_decoder_async,
-                args=(size[0], size[1], generation),
-                name="openvrcardboard-camera-decoder-init",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._create_decoder_async,
+                    args=(size[0], size[1], generation),
+                    name="openvrcardboard-camera-decoder-init",
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                with self._decoder_lock:
+                    self._abort_decoder_start_locked(generation, size)
+                with self._lock:
+                    self._last_error = f"could not start camera decoder: {exc}"
+                LOGGER.warning(
+                    "could not start phone camera decoder thread: %s", exc
+                )
         if request_keyframe:
             # Non-keyframes cannot start a stream; ask for an IDR while the
             # creation thread finishes (the phone also sends periodic IDRs).
@@ -2008,11 +2017,34 @@ class PhoneCameraReceiver:
                 size[0], size[1], generation, request_keyframe=False
             )
 
-        threading.Thread(
-            target=run,
-            name="openvrcardboard-camera-decoder-precreate",
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=run,
+                name="openvrcardboard-camera-decoder-precreate",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._decoder_lock:
+                if self._decoder_precreate_cancel is cancel:
+                    self._decoder_precreate_cancel = None
+            LOGGER.warning(
+                "could not start phone camera decoder precreate thread",
+                exc_info=True,
+            )
+
+    def _abort_decoder_start_locked(
+        self, generation: int, size: tuple[int, int]
+    ) -> None:
+        """Reset a pending decoder start after its worker could not launch."""
+        if (
+            self._decoder_starting_generation == generation
+            and self._decoder_starting_size == size
+        ):
+            self._decoder_starting_size = None
+            self._decoder_starting_session = 0
+            self._decoder_warmup_pending = False
+            self._predecode_dropped += len(self._decoder_pending)
+            self._clear_decoder_pending_locked()
 
     def _create_decoder_async(
         self,
@@ -2062,15 +2094,7 @@ class PhoneCameraReceiver:
         need_keyframe = False
         if fresh is None:
             with self._decoder_lock:
-                if (
-                    self._decoder_starting_generation == generation
-                    and self._decoder_starting_size == size
-                ):
-                    self._decoder_starting_size = None
-                    self._decoder_starting_session = 0
-                    self._decoder_warmup_pending = False
-                    self._predecode_dropped += len(self._decoder_pending)
-                    self._clear_decoder_pending_locked()
+                self._abort_decoder_start_locked(generation, size)
             with self._lock:
                 self._last_error = str(error or "could not create camera decoder")
             LOGGER.warning("phone camera decoder creation failed: %s", error)
