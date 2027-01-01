@@ -1461,6 +1461,55 @@ def test_video_server_slow_source_welcome_then_video_config():
     assert not thread.is_alive()
 
 
+def test_video_server_handle_client_cleans_up_when_sender_start_fails(monkeypatch):
+    config = PhoneConfig(
+        video_enabled=True,
+        video_port=0,
+        layout="mono",
+        capture_source="test",
+        width=80,
+        height=60,
+        fps=5,
+    )
+    server = VideoStreamServer(config, host="127.0.0.1")
+    server._running = True
+    aborted = threading.Event()
+
+    class Connection:
+        def __init__(self):
+            self.request = SimpleNamespace(path="/video")
+            self.remote_address = ("127.0.0.1", 2)
+            self.messages = []
+
+        def send(self, message):
+            self.messages.append(json.loads(message))
+
+        def recv(self, timeout=None):
+            raise ConnectionError("stopped")
+
+        def close(self):
+            aborted.set()
+
+        def close_socket(self):
+            aborted.set()
+
+    connection = Connection()
+
+    def fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            server._handle_client(connection)
+    finally:
+        server._running = False
+
+    assert str(exc_info.value) == "can't start new thread"
+    assert aborted.is_set()
+    assert server._clients == []
+
+
 _STEAMVR_HEADER_SIZE = 4096
 _STEAMVR_SLOT_HEADER_SIZE = 64
 

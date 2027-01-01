@@ -515,13 +515,14 @@ class VideoStreamServer:
                         client.queue.put_nowait(last_keyframe)
                 except Full:
                     pass
-            sender = threading.Thread(
+            sender_thread = threading.Thread(
                 target=self._client_sender,
                 args=(client,),
                 name="openvrcardboard-video-client",
                 daemon=True,
             )
-            sender.start()
+            sender_thread.start()
+            sender = sender_thread
             while self._running and client.active:
                 try:
                     message = connection.recv(timeout=0.5)
