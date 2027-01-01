@@ -421,7 +421,9 @@ class PhoneDiscoveryServer:
                         connection.close()
                     except OSError:
                         pass
-                    raise
+                    LOGGER.exception(
+                        "could not start discovery client handler for %s", address
+                    )
 
     def _handle_client(self, connection: socket.socket, address: tuple) -> None:
         peer = f"{address[0]}:{address[1]}"

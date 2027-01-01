@@ -873,6 +873,57 @@ def test_tcp_client_thread_is_started_before_stop_can_join_it(tmp_path, monkeypa
     assert server._client_threads == []
 
 
+def test_discovery_accept_loop_survives_client_thread_start_failure(
+    tmp_path, monkeypatch
+):
+    import openvrcardboard.discovery as discovery_module
+
+    store = PairingStore(tmp_path / "peers.json")
+    server = PhoneDiscoveryServer(_config(), store)
+    first = None
+    try:
+        server.start()
+        real_thread = threading.Thread
+        failed = threading.Event()
+
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self._thread = real_thread(*args, **kwargs)
+
+            def start(self):
+                failed.set()
+                raise RuntimeError("cannot start client")
+
+        monkeypatch.setattr(discovery_module.threading, "Thread", FailingThread)
+        first = _connect(server.control_port)
+        assert failed.wait(2.0)
+        deadline = time.monotonic() + 2.0
+        while (server._clients or server._client_threads) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not server._clients
+        assert not server._client_threads
+        first.settimeout(2.0)
+        try:
+            closed = first.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        assert closed
+
+        monkeypatch.setattr(discovery_module.threading, "Thread", real_thread)
+        with _connect(server.control_port) as replacement:
+            _send_json(
+                replacement,
+                {"type": "discover", "phone_id": "phone-after-failure"},
+            )
+            reply = _read_json(replacement)
+            assert reply["type"] == "desktop_info"
+            assert reply["desktop_id"] == store.desktop_id
+    finally:
+        if first is not None:
+            first.close()
+        server.stop()
+
+
 def _capture_error(callback, errors):
     try:
         callback()

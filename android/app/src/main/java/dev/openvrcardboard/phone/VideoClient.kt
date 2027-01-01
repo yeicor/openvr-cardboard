@@ -61,6 +61,7 @@ class VideoClient(
     private val displayWidth: Int,
     private val displayHeight: Int,
     private val listener: Listener,
+    private val startThread: (Thread) -> Unit = { it.start() },
 ) {
     interface Listener {
         fun onVideoStatus(message: String)
@@ -80,7 +81,9 @@ class VideoClient(
         const val MAX_HARDWARE_QUEUE = 3
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandlerDelegate = lazy { Handler(Looper.getMainLooper()) }
+    private val mainHandler: Handler
+        get() = mainHandlerDelegate.value
     private val running = AtomicBoolean(false)
     private val reconnecting = AtomicBoolean(false)
     private val connectionGeneration = AtomicLong(0)
@@ -132,7 +135,7 @@ class VideoClient(
     private var decoderHeight = 0
     private var decoderFps = 0
 
-    private val decodeOptions = BitmapFactory.Options()
+    private val decodeOptions by lazy { BitmapFactory.Options() }
     private var statsAt = 0L
     private var statsFrames = 0L
     private var statsDropped = 0L
@@ -142,33 +145,53 @@ class VideoClient(
     fun start() {
         if (running.getAndSet(true)) return
         val generation = sessionGeneration.incrementAndGet()
+        fallbackRequested = false
+        reconnecting.set(false)
+        try {
+            synchronized(decodeLock) {
+                pendingJpeg = null
+                hardwareQueue.clear()
+                hardwareNeedsKeyframe = true
+                hardwareReset = true
+                val thread = Thread(
+                    { decodeLoop(generation) },
+                    "openvrcardboard-video-decode",
+                ).apply {
+                    priority = Thread.NORM_PRIORITY + 1
+                    isDaemon = true
+                }
+                decodeThread = thread
+                startThread(thread)
+            }
+        } catch (error: Throwable) {
+            // A failed thread start must not leave the client marked running
+            // with an unstarted handle, or stop() and future starts would
+            // believe a decode worker is still active.
+            running.set(false)
+            sessionGeneration.incrementAndGet()
+            synchronized(decodeLock) {
+                decodeThread = null
+                pendingJpeg = null
+                hardwareQueue.clear()
+                hardwareNeedsKeyframe = true
+                hardwareReset = true
+                decodeLock.notifyAll()
+            }
+            throw error
+        }
         statsAt = SystemClock.elapsedRealtime()
         statsFrames = 0
         statsDropped = 0
         statsReplaced = 0
-        fallbackRequested = false
-        reconnecting.set(false)
-        synchronized(decodeLock) {
-            pendingJpeg = null
-            hardwareQueue.clear()
-            hardwareNeedsKeyframe = true
-            hardwareReset = true
-            decodeThread = Thread(
-                { decodeLoop(generation) },
-                "openvrcardboard-video-decode",
-            ).apply {
-                priority = Thread.NORM_PRIORITY + 1
-                isDaemon = true
-                start()
-            }
-        }
         connect()
     }
 
     fun stop() {
         if (!running.getAndSet(false)) return
         connectionGeneration.incrementAndGet()
-        mainHandler.removeCallbacksAndMessages(null)
+        if (mainHandlerDelegate.isInitialized()) {
+            mainHandler.removeCallbacksAndMessages(null)
+        }
         synchronized(decodeLock) {
             pendingJpeg = null
             hardwareQueue.clear()
