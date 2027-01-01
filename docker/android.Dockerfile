@@ -37,7 +37,7 @@ RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
 RUN yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null \
     && "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
         "platform-tools" \
-        "platforms;android-37.0" \
+        "platforms;android-37.2" \
         "build-tools;37.0.0" >/dev/null
 
 COPY android /workspace/android
