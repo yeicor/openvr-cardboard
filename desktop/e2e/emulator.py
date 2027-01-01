@@ -108,7 +108,7 @@ class E2EConfig:
     apk: Optional[Path] = None
     serial: Optional[str] = None
     avd_name: str = "ovrc_e2e"
-    system_image: str = "system-images;android-34;google_apis;x86_64"
+    system_image: str = "system-images;android-37.2;google_apis;x86_64"
     device_profile: str = "pixel_2"
     boot_timeout: float = 300.0
     openxr_prefix: Optional[Path] = None

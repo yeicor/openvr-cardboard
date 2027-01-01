@@ -59,7 +59,7 @@ RUN yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev
     && yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
         "platform-tools" \
         "emulator" \
-        "system-images;android-34;google_apis;x86_64" >/dev/null \
+        "system-images;android-37.2;google_apis;x86_64" >/dev/null \
     && rm -rf /root/.android/cache
 
 COPY docker/emulator-entrypoint.sh /usr/local/bin/emulator-entrypoint.sh
