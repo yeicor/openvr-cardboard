@@ -75,7 +75,6 @@ def collect(
 
     windows = build_assets / "package-windows"
     linux = build_assets / "package-linux"
-    python = build_assets / "desktop-package"
 
     windows_setup = _require(
         _first(windows, "OpenVR-Cardboard-*-Setup.exe"),
@@ -108,11 +107,6 @@ def collect(
             appimage,
             output / f"OpenVR-Cardboard-{version}-linux-x86_64.AppImage",
         )
-    )
-
-    sdist = _require(_first(python, "*.tar.gz"), "Python source distribution")
-    outputs.append(
-        _copy(sdist, output / f"openvrcardboard-{version}.tar.gz")
     )
 
     demos = (

@@ -568,26 +568,16 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Build wheel and source distribution
+      - name: Build wheel
         run: |
           python -m pip install --upgrade "pip==${{ env.PIP_VERSION }}" "build==${{ env.BUILD_VERSION }}"
-          python -m build --outdir dist desktop
+          python -m build --wheel --outdir dist desktop
 
       - name: Smoke-test the wheel
         run: |
           python -m venv /tmp/ovrc-wheel
           /tmp/ovrc-wheel/bin/python -m pip install dist/*.whl
           /tmp/ovrc-wheel/bin/openvrcardboard --version
-
-      - name: Upload package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: desktop-package
-          # The wheel is only smoke-tested here; the release publishes the
-          # platform-independent source distribution instead of a Linux-only
-          # ABI-specific wheel.
-          path: dist/*.tar.gz
-          if-no-files-found: error
 
   package-linux:
     name: Portable package (Linux)

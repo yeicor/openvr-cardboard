@@ -61,11 +61,11 @@ def test_prepare_release_flattens_names_and_archives_drivers(tmp_path):
     paths = prepare_release.collect(assets, apk, output, "1.2.3")
     names = {path.name for path in paths}
 
-    assert len(paths) == 10
+    assert len(paths) == 9
     assert "OpenVR-Cardboard-1.2.3-windows-x64-Setup.exe" in names
     assert "OpenVR-Cardboard-1.2.3-linux-x86_64.AppImage" in names
     assert "OpenVR-Cardboard-1.2.3-android.apk" in names
-    assert "openvrcardboard-1.2.3.tar.gz" in names
+    assert "openvrcardboard-1.2.3.tar.gz" not in names
     assert not any(name.endswith(".whl") for name in names)
     assert "openxr-simple-example-1.2.3-linux-x86_64.tar.gz" in names
     assert "openxr-simple-example-1.2.3-windows-x64.zip" in names
@@ -79,17 +79,12 @@ def test_prepare_release_flattens_names_and_archives_drivers(tmp_path):
         assert "openvrcardboard/driver.vrdrivermanifest" in archive.namelist()
 
 
-def test_prepare_release_ignores_python_wheel(tmp_path):
+def test_prepare_release_ignores_python_packages(tmp_path):
     assets = _fixture_assets(tmp_path)
-    pure_wheel = assets / "desktop-package" / "openvrcardboard-1.2.3-py3-none-any.whl"
-    pure_wheel.unlink()
-    pure_wheel.with_name(
-        "openvrcardboard-1.2.3-cp312-cp312-linux_x86_64.whl"
-    ).write_bytes(b"wheel")
     output = tmp_path / "out"
     prepare_release.collect(assets, None, output, "1.2.3")
     assert not list(output.glob("*.whl"))
-    assert (output / "openvrcardboard-1.2.3.tar.gz").is_file()
+    assert not (output / "openvrcardboard-1.2.3.tar.gz").exists()
 
 
 def test_prepare_release_reports_missing_linux_demo(tmp_path):
