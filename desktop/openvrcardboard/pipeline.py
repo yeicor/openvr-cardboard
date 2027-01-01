@@ -858,20 +858,23 @@ class TrackingWorker:
             self._last_preview_render = 0.0
             with self._preview_lock:
                 self._preview_job = None
-            self._preview_thread = threading.Thread(
+            preview_thread = threading.Thread(
                 target=self._preview_loop,
                 name="openvrcardboard-preview",
                 daemon=True,
             )
-            self._preview_thread.start()
-            self._feed_thread = threading.Thread(
+            preview_thread.start()
+            self._preview_thread = preview_thread
+            feed_thread = threading.Thread(
                 target=self._feed_loop, name="openvrcardboard-capture", daemon=True
             )
-            self._feed_thread.start()
-            self._thread = threading.Thread(
+            feed_thread.start()
+            self._feed_thread = feed_thread
+            thread = threading.Thread(
                 target=self._loop, name="openvrcardboard-tracking", daemon=True
             )
-            self._thread.start()
+            thread.start()
+            self._thread = thread
         except Exception:
             self.stop()
             raise

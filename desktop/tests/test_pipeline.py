@@ -428,6 +428,76 @@ def test_tracking_worker_start_failure_cleans_partial_resources():
         worker.stop()
 
 
+@pytest.mark.parametrize("fail_index", [0, 1, 2])
+def test_tracking_worker_thread_start_failure_cleans_partial_resources(
+    monkeypatch, fail_index
+):
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+
+    camera = _SingleFrameCamera(frame)
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=camera,
+    )
+    real_thread = threading.Thread
+    started: list[threading.Thread] = []
+    starts = 0
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_thread(*args, **kwargs)
+
+        def start(self):
+            nonlocal starts
+            index = starts
+            starts += 1
+            if index == fail_index:
+                raise RuntimeError("could not start thread")
+            self._inner.start()
+            started.append(self)
+
+        def is_alive(self):
+            return self._inner.is_alive()
+
+        def join(self, timeout=None):
+            self._inner.join(timeout)
+
+    monkeypatch.setattr(threading, "Thread", FailingThread)
+    with pytest.raises(RuntimeError, match="could not start thread"):
+        worker.start()
+
+    assert not worker.running
+    assert not camera.running
+    assert worker.inference is None
+    assert worker._thread is None
+    assert worker._feed_thread is None
+    assert worker._preview_thread is None
+    assert all(not thread.is_alive() for thread in started)
+
+    monkeypatch.setattr(threading, "Thread", real_thread)
+    worker.start()
+    try:
+        assert worker.running
+    finally:
+        worker.stop()
+
+
 def test_tracking_worker_stop_defers_tracker_close_when_inference_lingers():
     image = np.zeros((4, 6, 3), dtype=np.uint8)
     frame = CameraFrame(
