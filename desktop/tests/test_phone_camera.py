@@ -1886,6 +1886,31 @@ def test_receiver_predecode_keyframe_requests_are_throttled(monkeypatch):
     assert len(sent) == 2
 
 
+def test_start_cuda_warmup_marks_done_when_thread_start_fails(monkeypatch):
+    done = threading.Event()
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_STARTED", False)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_DONE", done)
+    monkeypatch.setattr(phone_camera, "_CUDA_WARMUP_LOCK", threading.Lock())
+    monkeypatch.setattr(phone_camera, "cuda_extension_status", lambda: (True, "ok"))
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("could not start thread")
+
+    monkeypatch.setattr(threading, "Thread", FailingThread)
+
+    phone_camera._start_cuda_warmup()
+
+    assert phone_camera._CUDA_WARMUP_STARTED is True
+    assert done.is_set()
+    started = time.monotonic()
+    phone_camera._wait_cuda_warmup(10.0)
+    assert time.monotonic() - started < 0.5
+
+
 def test_camera_router_wait_frame_keeps_phone_during_gap_and_falls_back():
     local = make_frame(10, "webcam")
 

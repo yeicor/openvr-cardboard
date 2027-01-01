@@ -110,11 +110,15 @@ def _start_cuda_warmup() -> None:
         finally:
             _CUDA_WARMUP_DONE.set()
 
-    threading.Thread(
-        target=warm,
-        name="openvrcardboard-cuda-warmup",
-        daemon=True,
-    ).start()
+    try:
+        threading.Thread(
+            target=warm,
+            name="openvrcardboard-cuda-warmup",
+            daemon=True,
+        ).start()
+    except Exception:
+        _CUDA_WARMUP_DONE.set()
+        LOGGER.warning("could not start CUDA warmup thread", exc_info=True)
 
 
 def _wait_cuda_warmup(timeout: float = 10.0) -> None:
