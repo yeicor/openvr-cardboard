@@ -330,7 +330,7 @@ def test_harness_writes_summary_and_result(tmp_path):
 
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["status"] == "running"
-    assert summary["package"] == "dev.openvrcardboard.phone"
+    assert summary["package"] == "com.github.yeicor.openvrcardboard"
     assert summary["screenshots"]["mean"] == 12.35
     assert harness._result().markers_seen == [0, 5, 10]
     assert harness._result().summary == tmp_path / "summary.json"

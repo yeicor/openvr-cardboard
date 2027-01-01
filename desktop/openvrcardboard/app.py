@@ -491,6 +491,37 @@ def _merge_plugin_args(
     return tuple(merged)
 
 
+def _begin_xr_capture_request(
+    config: AppConfig, config_path: Optional[Path]
+) -> Optional[Path]:
+    if not getattr(config.phone, "video_enabled", True):
+        return None
+    from .config import config_dir_for
+
+    directory = config_dir_for(config_path) / "xr-capture-requests"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{os.getpid()}-{os.urandom(4).hex()}.req"
+        path.write_text(str(os.getpid()), encoding="utf-8")
+        return path
+    except OSError:
+        LOGGER.debug("could not create OpenXR capture request", exc_info=True)
+        return None
+
+
+def _end_xr_capture_request(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+
+
 def run_xr_launch(
     tokens: list[str], config: AppConfig, config_path: Optional[Path]
 ) -> int:
@@ -522,9 +553,13 @@ def run_xr_launch(
             env = xr_apps.build_openxr_environment(
                 config, state_path=state_path
             )
-            result = xr_apps.launch_xr_application(
-                command, env=env, state_path=state_path, wait=True
-            )
+            request = _begin_xr_capture_request(config, config_path)
+            try:
+                result = xr_apps.launch_xr_application(
+                    command, env=env, state_path=state_path, wait=True
+                )
+            finally:
+                _end_xr_capture_request(request)
             return result if isinstance(result, int) else 0
         except xr_apps.XRLaunchError as exc:
             print(f"error: {exc}", file=sys.stderr)

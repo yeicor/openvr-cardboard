@@ -193,6 +193,12 @@ class Runtime:
         self._setup_cache_at = 0.0
         self._setup_cache_integration = False
         self._xr_processes: list = []
+        self._xr_capture_activations = 0
+        self._xr_capture_previous_source: Optional[str] = None
+        self._xr_capture_video_was_running = False
+        self._xr_capture_started_video = False
+        self._capture_request_stop = threading.Event()
+        self._capture_request_thread: Optional[threading.Thread] = None
 
     @classmethod
     def _construct(
@@ -371,6 +377,15 @@ class Runtime:
                 except Exception as exc:
                     problems.append(f"video: {exc}")
                     self._video_error = str(exc)
+            self._capture_request_stop.clear()
+            if self._capture_request_thread is None or not self._capture_request_thread.is_alive():
+                thread = threading.Thread(
+                    target=self._watch_capture_requests,
+                    name="openvrcardboard-xr-capture-requests",
+                    daemon=True,
+                )
+                self._capture_request_thread = thread
+                thread.start()
         for problem in problems:
             self.state.add_note(problem)
             LOGGER.warning("%s", problem)
@@ -409,7 +424,21 @@ class Runtime:
                             process.kill()
                 except Exception:
                     LOGGER.debug("could not stop XR application", exc_info=True)
+            self._capture_request_stop.set()
+            request_thread = self._capture_request_thread
+            self._capture_request_thread = None
+            if (
+                request_thread is not None
+                and request_thread is not threading.current_thread()
+            ):
+                try:
+                    request_thread.join(timeout=1.0)
+                except RuntimeError:
+                    pass
             self.stop_video()
+            if self._xr_capture_activations > 0:
+                self._xr_capture_activations = 1
+                self._release_openxr_capture(restore_video=False)
             for name, component in (
                 ("USB bridge", self.adb_bridge),
                 ("phone discovery", self.discovery),
@@ -962,6 +991,145 @@ class Runtime:
     # ------------------------------------------------------------------
     # Generic OpenXR application launching
     # ------------------------------------------------------------------
+    def _watch_capture_requests(self) -> None:
+        """Watch for local capture activation requests from CLI launches.
+
+        ``openvrcardboard --launch-xr`` can reuse an already-running runtime
+        (its Monado and capture ports are open) without owning the video
+        server. It creates an empty request file while the XR application is
+        running; this loop temporarily switches the running video server to
+        the OpenXR capture source and restores it when the file disappears.
+        """
+        directory = self.base_dir / "xr-capture-requests"
+        held: set[str] = set()
+        while not self._capture_request_stop.wait(0.15):
+            try:
+                if directory.is_dir():
+                    names = {
+                        entry.name
+                        for entry in directory.iterdir()
+                        if entry.name.endswith(".req")
+                    }
+                else:
+                    names = set()
+            except OSError:
+                continue
+            if self._capture_request_stop.is_set():
+                break
+            for name in sorted(names - held):
+                if self._capture_request_stop.is_set():
+                    break
+                try:
+                    self._activate_openxr_capture()
+                except Exception as exc:
+                    LOGGER.warning(
+                        "could not activate OpenXR capture for %s: %s", name, exc
+                    )
+                    continue
+                held.add(name)
+            for name in sorted(held - names):
+                held.discard(name)
+                self._release_openxr_capture()
+
+    def _activate_openxr_capture(self) -> None:
+        """Temporarily route phone video from the OpenXR capture shim.
+
+        The user's configured capture source is only overridden in memory for
+        the duration of an XR launch; the video server is restarted so an
+        already-running stream picks up the new source immediately.
+        """
+        with self._lock:
+            if not self._running:
+                return
+            if self._xr_capture_activations > 0:
+                self._xr_capture_activations += 1
+                return
+            previous_source = self.config.phone.capture_source
+            video_was_running = bool(
+                self.video is not None
+                and getattr(self.video, "running", True)
+            )
+            started_video = False
+            changed_source = False
+            if self.config.phone.video_enabled:
+                changed_source = previous_source != "openxr"
+                if changed_source:
+                    self.config.phone.capture_source = "openxr"
+                try:
+                    if video_was_running and changed_source:
+                        self.stop_video()
+                        self.start_video()
+                    elif not video_was_running:
+                        self.start_video()
+                        started_video = True
+                except Exception:
+                    if changed_source:
+                        self.config.phone.capture_source = previous_source
+                    if video_was_running and self.video is None:
+                        try:
+                            self.start_video()
+                        except Exception:
+                            LOGGER.debug(
+                                "could not restore phone video after capture activation failed",
+                                exc_info=True,
+                            )
+                    raise
+            self._xr_capture_activations = 1
+            self._xr_capture_previous_source = previous_source
+            self._xr_capture_video_was_running = video_was_running
+            self._xr_capture_started_video = started_video
+            if changed_source:
+                self.state.add_note(
+                    "phone video capture switched to OpenXR for the XR application"
+                )
+
+    def _release_openxr_capture(self, *, restore_video: bool = True) -> None:
+        """Release one temporary OpenXR capture activation."""
+        with self._lock:
+            if self._xr_capture_activations <= 0:
+                return
+            self._xr_capture_activations -= 1
+            if self._xr_capture_activations > 0:
+                return
+            previous_source = self._xr_capture_previous_source
+            video_was_running = self._xr_capture_video_was_running
+            started_video = self._xr_capture_started_video
+            self._xr_capture_previous_source = None
+            self._xr_capture_video_was_running = False
+            self._xr_capture_started_video = False
+            if previous_source is None:
+                return
+            if (
+                self.config.phone.capture_source == "openxr"
+                and previous_source != "openxr"
+            ):
+                self.config.phone.capture_source = previous_source
+            if not restore_video or not self.config.phone.video_enabled:
+                return
+            video_running = bool(
+                self.video is not None
+                and getattr(self.video, "running", True)
+            )
+            try:
+                if started_video and not video_was_running:
+                    if video_running:
+                        self.stop_video()
+                elif video_was_running:
+                    if video_running:
+                        self.stop_video()
+                    self.start_video()
+            except Exception as exc:
+                LOGGER.warning("could not restore phone video capture: %s", exc)
+                self.state.add_note(f"phone video restore failed: {exc}")
+
+    def _watch_xr_process(self, process) -> None:
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finally:
+            self._release_openxr_capture()
+
     def xr_environment(self, env: Optional[dict] = None) -> dict[str, str]:
         """Environment for any OpenXR application launched by this runtime."""
         from . import xr_apps
@@ -1018,25 +1186,43 @@ class Runtime:
                 if "OpenXR" in problem or "tracking" in problem:
                     raise xr_apps.XRLaunchError(problem)
         env = self.xr_environment()
-        if wait:
-            return xr_apps.launch_xr_application(
+        self._activate_openxr_capture()
+        try:
+            if wait:
+                try:
+                    return xr_apps.launch_xr_application(
+                        target,
+                        env=env,
+                        wait=True,
+                        log_path=log_path,
+                    )
+                finally:
+                    self._release_openxr_capture()
+            process = xr_apps.launch_xr_application(
                 target,
                 env=env,
-                wait=True,
+                wait=False,
                 log_path=log_path,
+                detach=detach,
             )
-        process = xr_apps.launch_xr_application(
-            target,
-            env=env,
-            wait=False,
-            log_path=log_path,
-            detach=detach,
-        )
+        except BaseException:
+            self._release_openxr_capture()
+            raise
         with self._lock:
             self._xr_processes = [
                 item for item in self._xr_processes if item.poll() is None
             ]
             self._xr_processes.append(process)
+        if hasattr(process, "wait"):
+            watcher = threading.Thread(
+                target=self._watch_xr_process,
+                args=(process,),
+                name="openvrcardboard-xr-capture",
+                daemon=True,
+            )
+            watcher.start()
+        else:
+            self._release_openxr_capture()
         return process
 
     def xr_process_status(self) -> list[dict]:

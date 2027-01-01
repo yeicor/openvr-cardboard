@@ -3,242 +3,467 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/root"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@color/surface_container">
 
-    <dev.openvrcardboard.phone.StereoView
-        android:id="@+id/videoView"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <dev.openvrcardboard.phone.VideoSurfaceView
-        android:id="@+id/videoSurface"
+    <ScrollView
+        android:id="@+id/controlsScreen"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_gravity="center"
-        android:visibility="gone" />
+        android:background="@drawable/bg_background"
+        android:clipToPadding="false"
+        android:fillViewport="true"
+        android:overScrollMode="never"
+        android:scrollbars="none">
 
-    <LinearLayout
-        android:id="@+id/hud"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="12dp"
-        android:background="@drawable/bg_hud"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingStart="14dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="16dp"
-        android:paddingBottom="8dp"
-        android:visibility="gone">
-
-        <View
-            android:id="@+id/hudDot"
-            android:layout_width="8dp"
-            android:layout_height="8dp"
-            android:background="@drawable/bg_dot"
-            android:importantForAccessibility="no" />
-
-        <TextView
-            android:id="@+id/hudText"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:importantForAccessibility="no"
-            android:maxLines="1"
-            android:textColor="@color/on_surface"
-            android:textSize="12sp" />
-    </LinearLayout>
-
-    <FrameLayout
-        android:id="@+id/panel"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent">
-
-        <View
-            android:id="@+id/panelScrim"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@drawable/bg_scrim"
-            android:importantForAccessibility="no" />
-
-        <ScrollView
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:clipToPadding="false"
-            android:fillViewport="true"
-            android:overScrollMode="never"
-            android:padding="12dp"
-            android:scrollbars="none">
+            android:orientation="vertical"
+            android:paddingStart="16dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="20dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center"
-                android:orientation="vertical">
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-                <com.google.android.material.card.MaterialCardView
-                    android:id="@+id/panelCard"
-                    android:layout_width="match_parent"
+                <FrameLayout
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_logo"
+                    android:padding="10dp">
+
+                    <ImageView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:contentDescription="@null"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_headset"
+                        app:tint="@color/accent" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:importantForAccessibility="no"
-                    app:cardBackgroundColor="@color/surface"
-                    app:cardCornerRadius="20dp"
-                    app:cardElevation="12dp"
-                    app:strokeColor="@color/outline_variant"
-                    app:strokeWidth="1dp">
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
 
-                    <LinearLayout
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:accessibilityHeading="true"
+                        android:text="@string/panel_title"
+                        android:textColor="@color/on_surface"
+                        android:textSize="22sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/panelSubtitle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="1dp"
+                        android:text="@string/panel_subtitle_headset"
+                        android:textColor="@color/on_surface_variant"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/returnToViewerButton"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/return_to_video"
+                    android:src="@drawable/ic_back_to_video"
+                    android:visibility="gone"
+                    app:tint="@color/on_surface" />
+
+                <TextView
+                    android:id="@+id/versionBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_badge"
+                    android:paddingStart="10dp"
+                    android:paddingTop="4dp"
+                    android:paddingEnd="10dp"
+                    android:paddingBottom="4dp"
+                    android:textColor="@color/accent"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:accessibilityHeading="true"
+                android:labelFor="@id/modeGroup"
+                android:letterSpacing="0.1"
+                android:text="@string/mode_label"
+                android:textColor="@color/accent"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/modeGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                app:checkedButton="@id/headsetModeButton"
+                app:selectionRequired="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/headsetModeButton"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_weight="1"
+                    android:checked="true"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="@string/mode_headset" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/webcamModeButton"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_weight="1"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="@string/mode_webcam" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:baselineAligned="false"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.card.MaterialCardView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
+                        app:cardBackgroundColor="@color/surface"
+                        app:cardCornerRadius="18dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="@color/outline_variant"
+                        app:strokeWidth="1dp">
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
+                            android:orientation="vertical"
+                            android:padding="14dp">
 
                             <LinearLayout
-                                android:layout_width="0dp"
+                                android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <View
+                                    android:id="@+id/connectionDot"
+                                    android:layout_width="9dp"
+                                    android:layout_height="9dp"
+                                    android:background="@drawable/bg_dot"
+                                    android:importantForAccessibility="no" />
 
                                 <TextView
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
+                                    android:layout_marginStart="8dp"
                                     android:accessibilityHeading="true"
-                                    android:text="@string/panel_title"
-                                    android:textColor="@color/on_surface"
-                                    android:textSize="20sp"
+                                    android:letterSpacing="0.1"
+                                    android:text="@string/connection_section_title"
+                                    android:textColor="@color/accent"
+                                    android:textSize="11sp"
                                     android:textStyle="bold" />
-
-                                <TextView
-                                    android:id="@+id/panelSubtitle"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="1dp"
-                                    android:text="@string/panel_subtitle_headset"
-                                    android:textColor="@color/on_surface_variant"
-                                    android:textSize="12sp" />
                             </LinearLayout>
 
-                            <ImageButton
-                                android:id="@+id/closePanelButton"
-                                android:layout_width="48dp"
-                                android:layout_height="48dp"
-                                android:background="?attr/selectableItemBackgroundBorderless"
-                                android:contentDescription="@string/hide_settings"
-                                android:src="@drawable/ic_close"
-                                android:visibility="gone"
-                                app:tint="@color/on_surface_variant" />
+                            <TextView
+                                android:id="@+id/desktopStatusText"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:background="@drawable/bg_status"
+                                android:lineSpacingExtra="1dp"
+                                android:padding="11dp"
+                                android:text="@string/desktop_searching_hint"
+                                android:textColor="@color/on_surface_variant"
+                                android:textSize="12sp" />
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="12dp"
+                                android:orientation="horizontal">
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/startButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="50dp"
+                                    android:layout_weight="1"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:text="@string/start" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/stopButton"
+                                    style="@style/Widget.Material3.Button.OutlinedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="50dp"
+                                    android:layout_marginStart="8dp"
+                                    android:layout_weight="1"
+                                    android:enabled="false"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:text="@string/stop" />
+                            </LinearLayout>
                         </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
 
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:accessibilityHeading="true"
-                            android:labelFor="@id/modeGroup"
-                            android:letterSpacing="0.08"
-                            android:text="@string/mode_label"
-                            android:textColor="@color/on_surface_variant"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <com.google.android.material.button.MaterialButtonToggleGroup
-                            android:id="@+id/modeGroup"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            app:checkedButton="@id/headsetModeButton"
-                            app:selectionRequired="true"
-                            app:singleSelection="true">
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/headsetModeButton"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
-                                android:layout_width="0dp"
-                                android:layout_height="48dp"
-                                android:layout_weight="1"
-                                android:checked="true"
-                                android:insetTop="0dp"
-                                android:insetBottom="0dp"
-                                android:text="@string/mode_headset" />
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/webcamModeButton"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
-                                android:layout_width="0dp"
-                                android:layout_height="48dp"
-                                android:layout_weight="1"
-                                android:insetTop="0dp"
-                                android:insetBottom="0dp"
-                                android:text="@string/mode_webcam" />
-                        </com.google.android.material.button.MaterialButtonToggleGroup>
-
-                        <TextView
-                            android:id="@+id/desktopStatusText"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:background="@drawable/bg_status"
-                            android:lineSpacingExtra="1dp"
-                            android:padding="10dp"
-                            android:text="@string/desktop_searching_hint"
-                            android:textColor="@color/on_surface_variant"
-                            android:textSize="12sp" />
+                    <com.google.android.material.card.MaterialCardView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        app:cardBackgroundColor="@color/surface"
+                        app:cardCornerRadius="18dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="@color/outline_variant"
+                        app:strokeWidth="1dp">
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:orientation="horizontal">
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/startButton"
-                                android:layout_width="0dp"
-                                android:layout_height="48dp"
-                                android:layout_weight="1"
-                                android:insetTop="0dp"
-                                android:insetBottom="0dp"
-                                android:text="@string/start" />
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/stopButton"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
-                                android:layout_width="0dp"
-                                android:layout_height="48dp"
-                                android:layout_marginStart="8dp"
-                                android:layout_weight="1"
-                                android:enabled="false"
-                                android:insetTop="0dp"
-                                android:insetBottom="0dp"
-                                android:text="@string/stop" />
-                        </LinearLayout>
-
-                        <LinearLayout
-                            android:id="@+id/cameraFields"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
                             android:orientation="vertical"
-                            android:visibility="gone">
+                            android:padding="14dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:accessibilityHeading="true"
+                                android:letterSpacing="0.1"
+                                android:text="@string/status_title"
+                                android:textColor="@color/accent"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/statusText"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:background="@drawable/bg_status"
+                                android:lineSpacingExtra="2dp"
+                                android:padding="11dp"
+                                android:textColor="@color/on_surface_variant"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.card.MaterialCardView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        app:cardBackgroundColor="@color/surface"
+                        app:cardCornerRadius="18dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="@color/outline_variant"
+                        app:strokeWidth="1dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="14dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:accessibilityHeading="true"
+                                android:labelFor="@id/manualModeSwitch"
+                                android:letterSpacing="0.1"
+                                android:text="@string/advanced_connection_title"
+                                android:textColor="@color/accent"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/manualModeSwitch"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="@string/manual_mode"
+                                android:textColor="@color/on_surface"
+                                android:textSize="13sp" />
+
+                            <LinearLayout
+                                android:id="@+id/manualFields"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical"
+                                android:visibility="gone">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:lineSpacingExtra="1dp"
+                                    android:text="@string/manual_mode_hint"
+                                    android:textColor="@color/on_surface_variant"
+                                    android:textSize="11sp" />
+
+                                <com.google.android.material.textfield.TextInputLayout
+                                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:hint="@string/host_label">
+
+                                    <com.google.android.material.textfield.TextInputEditText
+                                        android:id="@+id/hostField"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:imeOptions="actionNext"
+                                        android:inputType="textUri"
+                                        android:maxLines="1" />
+                                </com.google.android.material.textfield.TextInputLayout>
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="6dp"
+                                    android:baselineAligned="false"
+                                    android:orientation="horizontal">
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        android:id="@+id/imuPortLayout"
+                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:hint="@string/imu_port_label">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/imuPortField"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="number"
+                                            android:maxLength="5"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        android:id="@+id/videoPortLayout"
+                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginStart="6dp"
+                                        android:layout_weight="1"
+                                        android:hint="@string/video_port_label">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/videoPortField"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="number"
+                                            android:maxLength="5"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        android:id="@+id/cameraPortLayout"
+                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginStart="6dp"
+                                        android:layout_weight="1"
+                                        android:hint="@string/camera_port_label"
+                                        android:visibility="gone">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/cameraPortField"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="number"
+                                            android:maxLength="5"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+                                </LinearLayout>
+
+                                <LinearLayout
+                                    android:id="@+id/headsetFields"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="6dp"
+                                    android:baselineAligned="false"
+                                    android:orientation="horizontal">
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:hint="@string/sensor_hz_label">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/sensorHzField"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="number"
+                                            android:maxLength="3"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+                                </LinearLayout>
+                            </LinearLayout>
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+
+                    <com.google.android.material.card.MaterialCardView
+                        android:id="@+id/cameraFields"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:visibility="gone"
+                        app:cardBackgroundColor="@color/surface"
+                        app:cardCornerRadius="18dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="@color/outline_variant"
+                        app:strokeWidth="1dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="14dp">
 
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:accessibilityHeading="true"
                                 android:labelFor="@id/cameraFacingGroup"
+                                android:letterSpacing="0.1"
                                 android:text="@string/camera_facing_label"
-                                android:textColor="@color/on_surface_variant"
+                                android:textColor="@color/accent"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
 
@@ -246,7 +471,7 @@
                                 android:id="@+id/cameraFacingGroup"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
+                                android:layout_marginTop="5dp"
                                 app:checkedButton="@id/rearCameraButton"
                                 app:selectionRequired="true"
                                 app:singleSelection="true">
@@ -316,202 +541,103 @@
                                 </com.google.android.material.textfield.TextInputLayout>
                             </LinearLayout>
                         </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+
+                    <com.google.android.material.card.MaterialCardView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        app:cardBackgroundColor="@color/surface"
+                        app:cardCornerRadius="18dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="@color/outline_variant"
+                        app:strokeWidth="1dp">
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:orientation="vertical">
+                            android:orientation="vertical"
+                            android:padding="14dp">
 
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:accessibilityHeading="true"
-                                android:letterSpacing="0.08"
-                                android:text="@string/status_title"
-                                android:textColor="@color/on_surface_variant"
+                                android:letterSpacing="0.1"
+                                android:text="@string/update_section_title"
+                                android:textColor="@color/accent"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
-
-                            <LinearLayout
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
-                                android:background="@drawable/bg_status"
-                                android:gravity="center_vertical"
-                                android:minHeight="44dp"
-                                android:orientation="vertical"
-                                android:padding="10dp">
-
-                                <TextView
-                                    android:id="@+id/statusText"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:lineSpacingExtra="2dp"
-                                    android:textColor="@color/on_surface_variant"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-                        </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:orientation="vertical">
 
                             <TextView
-                                android:layout_width="wrap_content"
+                                android:id="@+id/updateStatusText"
+                                android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:accessibilityHeading="true"
-                                android:letterSpacing="0.08"
-                                android:text="@string/connection_section_title"
+                                android:layout_marginTop="8dp"
+                                android:lineSpacingExtra="1dp"
                                 android:textColor="@color/on_surface_variant"
-                                android:textSize="11sp"
-                                android:textStyle="bold" />
+                                android:textSize="12sp" />
 
-                            <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/manualModeSwitch"
+                            <ProgressBar
+                                android:id="@+id/updateProgress"
+                                style="?android:attr/progressBarStyleHorizontal"
                                 android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="2dp"
-                                android:text="@string/manual_mode"
-                                android:textColor="@color/on_surface"
-                                android:textSize="13sp" />
+                                android:layout_height="4dp"
+                                android:layout_marginTop="10dp"
+                                android:importantForAccessibility="no"
+                                android:max="100"
+                                android:progressBackgroundTint="@color/surface_variant"
+                                android:progressTint="@color/accent"
+                                android:visibility="gone" />
 
-                            <LinearLayout
-                                android:id="@+id/manualFields"
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/updateButton"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:orientation="vertical"
-                                android:visibility="gone">
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:lineSpacingExtra="1dp"
-                                    android:text="@string/manual_mode_hint"
-                                    android:textColor="@color/on_surface_variant"
-                                    android:textSize="11sp" />
-
-                                <LinearLayout
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="8dp"
-                                    android:baselineAligned="false"
-                                    android:orientation="horizontal">
-
-                                    <com.google.android.material.textfield.TextInputLayout
-                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_weight="1.4"
-                                        android:hint="@string/host_label">
-
-                                        <com.google.android.material.textfield.TextInputEditText
-                                            android:id="@+id/hostField"
-                                            android:layout_width="match_parent"
-                                            android:layout_height="wrap_content"
-                                            android:imeOptions="actionNext"
-                                            android:inputType="textUri"
-                                            android:maxLines="1" />
-                                    </com.google.android.material.textfield.TextInputLayout>
-
-                                    <com.google.android.material.textfield.TextInputLayout
-                                        android:id="@+id/imuPortLayout"
-                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_marginStart="6dp"
-                                        android:layout_weight="1"
-                                        android:hint="@string/imu_port_label">
-
-                                        <com.google.android.material.textfield.TextInputEditText
-                                            android:id="@+id/imuPortField"
-                                            android:layout_width="match_parent"
-                                            android:layout_height="wrap_content"
-                                            android:inputType="number"
-                                            android:maxLength="5"
-                                            android:maxLines="1" />
-                                    </com.google.android.material.textfield.TextInputLayout>
-
-                                    <com.google.android.material.textfield.TextInputLayout
-                                        android:id="@+id/videoPortLayout"
-                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_marginStart="6dp"
-                                        android:layout_weight="1"
-                                        android:hint="@string/video_port_label">
-
-                                        <com.google.android.material.textfield.TextInputEditText
-                                            android:id="@+id/videoPortField"
-                                            android:layout_width="match_parent"
-                                            android:layout_height="wrap_content"
-                                            android:inputType="number"
-                                            android:maxLength="5"
-                                            android:maxLines="1" />
-                                    </com.google.android.material.textfield.TextInputLayout>
-
-                                    <com.google.android.material.textfield.TextInputLayout
-                                        android:id="@+id/cameraPortLayout"
-                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_marginStart="6dp"
-                                        android:layout_weight="1"
-                                        android:hint="@string/camera_port_label"
-                                        android:visibility="gone">
-
-                                        <com.google.android.material.textfield.TextInputEditText
-                                            android:id="@+id/cameraPortField"
-                                            android:layout_width="match_parent"
-                                            android:layout_height="wrap_content"
-                                            android:inputType="number"
-                                            android:maxLength="5"
-                                            android:maxLines="1" />
-                                    </com.google.android.material.textfield.TextInputLayout>
-                                </LinearLayout>
-
-                                <LinearLayout
-                                    android:id="@+id/headsetFields"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="8dp"
-                                    android:baselineAligned="false"
-                                    android:orientation="horizontal">
-
-                                    <com.google.android.material.textfield.TextInputLayout
-                                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                                        android:layout_width="0dp"
-                                        android:layout_height="wrap_content"
-                                        android:layout_weight="1"
-                                        android:hint="@string/sensor_hz_label">
-
-                                        <com.google.android.material.textfield.TextInputEditText
-                                            android:id="@+id/sensorHzField"
-                                            android:layout_width="match_parent"
-                                            android:layout_height="wrap_content"
-                                            android:inputType="number"
-                                            android:maxLength="3"
-                                            android:maxLines="1" />
-                                    </com.google.android.material.textfield.TextInputLayout>
-                                </LinearLayout>
-                            </LinearLayout>
+                                android:layout_height="44dp"
+                                android:layout_marginTop="10dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="@string/update_check" />
                         </LinearLayout>
-
-                        <TextView
-                            android:id="@+id/helpText"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:lineSpacingExtra="1dp"
-                            android:text="@string/help"
-                            android:textColor="@color/on_surface_variant"
-                            android:textSize="11sp" />
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
+                    </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
             </LinearLayout>
-        </ScrollView>
+
+            <TextView
+                android:id="@+id/helpText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:lineSpacingExtra="2dp"
+                android:text="@string/help"
+                android:textColor="@color/on_surface_variant"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- Pure stereo viewer: no HUD, scrim, controls or other Android overlay. -->
+    <FrameLayout
+        android:id="@+id/viewerScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:clickable="true"
+        android:contentDescription="@string/viewer_controls_description"
+        android:focusable="true"
+        android:importantForAccessibility="yes"
+        android:visibility="gone">
+
+        <com.github.yeicor.openvrcardboard.StereoView
+            android:id="@+id/videoView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <com.github.yeicor.openvrcardboard.VideoSurfaceView
+            android:id="@+id/videoSurface"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:visibility="gone" />
     </FrameLayout>
 </FrameLayout>

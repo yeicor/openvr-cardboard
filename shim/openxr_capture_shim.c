@@ -33,6 +33,7 @@
 #include <openxr/openxr.h>
 #include <vulkan/vulkan.h>
 #include <openxr/openxr_platform.h>
+#include <openxr/openxr_loader_negotiation.h>
 
 #include <arpa/inet.h>
 #include <endian.h>
@@ -40,6 +41,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <jpeglib.h>
 #include <netdb.h>
@@ -243,6 +245,10 @@ static struct vk_api g_vk;
 static int g_vk_attempted;
 static int g_vk_available;
 
+static void *g_real_runtime_lib;
+static int g_real_runtime_attempted;
+static PFN_xrGetInstanceProcAddr g_negotiated_runtime_gipa;
+static int g_negotiated_symbols_loaded;
 static XrResult (*real_xrGetInstanceProcAddr)(XrInstance, const char *, PFN_xrVoidFunction *);
 static XrResult (*real_xrCreateSession)(XrInstance, const XrSessionCreateInfo *, XrSession *);
 static XrResult (*real_xrDestroySession)(XrSession);
@@ -283,10 +289,55 @@ shim_log(const char *message)
 	fflush(stderr);
 }
 
+static int
+ensure_real_runtime_library(void)
+{
+	if (g_real_runtime_attempted) {
+		return g_real_runtime_lib != NULL;
+	}
+	g_real_runtime_attempted = 1;
+	Dl_info info;
+	if (dladdr((void *)&ensure_real_runtime_library, &info) == 0 || info.dli_fname == NULL) {
+		return 0;
+	}
+	char resolved[PATH_MAX];
+	const char *source = info.dli_fname;
+	if (realpath(info.dli_fname, resolved) != NULL) {
+		source = resolved;
+	}
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s", source);
+	char *slash = strrchr(path, '/');
+	if (slash == NULL) {
+		return 0;
+	}
+	*slash = '\0';
+	size_t length = strlen(path);
+	const char *suffix = "/libopenxr_monado.so";
+	if (length + strlen(suffix) + 1 >= sizeof(path)) {
+		return 0;
+	}
+	strcat(path, suffix);
+	g_real_runtime_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (g_real_runtime_lib == NULL) {
+		char buffer[PATH_MAX + 128];
+		snprintf(buffer, sizeof(buffer), "could not load OpenXR runtime %s: %s", path,
+		         dlerror() != NULL ? dlerror() : "unknown error");
+		shim_log(buffer);
+	}
+	return g_real_runtime_lib != NULL;
+}
+
 static void *
 load_next_symbol(const char *name)
 {
-	void *symbol = dlsym(RTLD_NEXT, name);
+	void *symbol = NULL;
+	if (ensure_real_runtime_library()) {
+		symbol = dlsym(g_real_runtime_lib, name);
+	}
+	if (symbol == NULL) {
+		symbol = dlsym(RTLD_NEXT, name);
+	}
 	if (symbol == NULL) {
 		void *loader = dlopen("libopenxr_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
 		if (loader == NULL) {
@@ -718,46 +769,53 @@ initialize_once(void)
 	read_environment();
 	g_started_at = now_seconds();
 
-	real_xrGetInstanceProcAddr =
-	    (XrResult(*)(XrInstance, const char *, PFN_xrVoidFunction *))
-	        load_next_symbol("xrGetInstanceProcAddr");
-	real_xrCreateSession =
-	    (XrResult(*)(XrInstance, const XrSessionCreateInfo *, XrSession *))
-	        load_next_symbol("xrCreateSession");
-	real_xrDestroySession = (XrResult(*)(XrSession))load_next_symbol("xrDestroySession");
-	real_xrCreateSwapchain = (XrResult(*)(XrSession, const XrSwapchainCreateInfo *, XrSwapchain *))
-	    load_next_symbol("xrCreateSwapchain");
-	real_xrDestroySwapchain = (XrResult(*)(XrSwapchain))load_next_symbol("xrDestroySwapchain");
-	real_xrEnumerateSwapchainImages =
-	    (XrResult(*)(XrSwapchain, uint32_t, uint32_t *, XrSwapchainImageBaseHeader *))
-	        load_next_symbol("xrEnumerateSwapchainImages");
-	real_xrAcquireSwapchainImage =
-	    (XrResult(*)(XrSwapchain, const XrSwapchainImageAcquireInfo *, uint32_t *))
-	        load_next_symbol("xrAcquireSwapchainImage");
-	real_xrEndFrame = (XrResult(*)(XrSession, const XrFrameEndInfo *))load_next_symbol("xrEndFrame");
-	real_xrCreateAction =
-	    (XrResult(*)(XrActionSet, const XrActionCreateInfo *, XrAction *))
-	        load_next_symbol("xrCreateAction");
-	real_xrStringToPath =
-	    (XrResult(*)(XrInstance, const char *, XrPath *))load_next_symbol("xrStringToPath");
-	real_xrGetActionStateFloat =
-	    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateFloat *))
-	        load_next_symbol("xrGetActionStateFloat");
-	real_xrApplyHapticFeedback =
-	    (XrResult(*)(XrSession, const XrHapticActionInfo *, const XrHapticBaseHeader *))
-	        load_next_symbol("xrApplyHapticFeedback");
-	real_xrSuggestInteractionProfileBindings =
-	    (XrResult(*)(XrInstance, const XrInteractionProfileSuggestedBinding *))
-	        load_next_symbol("xrSuggestInteractionProfileBindings");
-	real_xrGetCurrentInteractionProfile =
-	    (XrResult(*)(XrSession, XrPath, XrInteractionProfileState *))
-	        load_next_symbol("xrGetCurrentInteractionProfile");
-	real_xrGetActionStateBoolean =
-	    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateBoolean *))
-	        load_next_symbol("xrGetActionStateBoolean");
-	real_xrGetActionStateVector2f =
-	    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateVector2f *))
-	        load_next_symbol("xrGetActionStateVector2f");
+	if (g_negotiated_runtime_gipa != NULL) {
+		/* Loaded as the negotiated runtime: resolve instance functions from
+		 * the real runtime's proc-address callback instead of the loader
+		 * (which would recurse back into this shim). */
+		real_xrGetInstanceProcAddr = g_negotiated_runtime_gipa;
+	} else {
+		real_xrGetInstanceProcAddr =
+		    (XrResult(*)(XrInstance, const char *, PFN_xrVoidFunction *))
+		        load_next_symbol("xrGetInstanceProcAddr");
+		real_xrCreateSession =
+		    (XrResult(*)(XrInstance, const XrSessionCreateInfo *, XrSession *))
+		        load_next_symbol("xrCreateSession");
+		real_xrDestroySession = (XrResult(*)(XrSession))load_next_symbol("xrDestroySession");
+		real_xrCreateSwapchain = (XrResult(*)(XrSession, const XrSwapchainCreateInfo *, XrSwapchain *))
+		    load_next_symbol("xrCreateSwapchain");
+		real_xrDestroySwapchain = (XrResult(*)(XrSwapchain))load_next_symbol("xrDestroySwapchain");
+		real_xrEnumerateSwapchainImages =
+		    (XrResult(*)(XrSwapchain, uint32_t, uint32_t *, XrSwapchainImageBaseHeader *))
+		        load_next_symbol("xrEnumerateSwapchainImages");
+		real_xrAcquireSwapchainImage =
+		    (XrResult(*)(XrSwapchain, const XrSwapchainImageAcquireInfo *, uint32_t *))
+		        load_next_symbol("xrAcquireSwapchainImage");
+		real_xrEndFrame = (XrResult(*)(XrSession, const XrFrameEndInfo *))load_next_symbol("xrEndFrame");
+		real_xrCreateAction =
+		    (XrResult(*)(XrActionSet, const XrActionCreateInfo *, XrAction *))
+		        load_next_symbol("xrCreateAction");
+		real_xrStringToPath =
+		    (XrResult(*)(XrInstance, const char *, XrPath *))load_next_symbol("xrStringToPath");
+		real_xrGetActionStateFloat =
+		    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateFloat *))
+		        load_next_symbol("xrGetActionStateFloat");
+		real_xrApplyHapticFeedback =
+		    (XrResult(*)(XrSession, const XrHapticActionInfo *, const XrHapticBaseHeader *))
+		        load_next_symbol("xrApplyHapticFeedback");
+		real_xrSuggestInteractionProfileBindings =
+		    (XrResult(*)(XrInstance, const XrInteractionProfileSuggestedBinding *))
+		        load_next_symbol("xrSuggestInteractionProfileBindings");
+		real_xrGetCurrentInteractionProfile =
+		    (XrResult(*)(XrSession, XrPath, XrInteractionProfileState *))
+		        load_next_symbol("xrGetCurrentInteractionProfile");
+		real_xrGetActionStateBoolean =
+		    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateBoolean *))
+		        load_next_symbol("xrGetActionStateBoolean");
+		real_xrGetActionStateVector2f =
+		    (XrResult(*)(XrSession, const XrActionStateGetInfo *, XrActionStateVector2f *))
+		        load_next_symbol("xrGetActionStateVector2f");
+	}
 
 	load_gl_symbols();
 	load_vulkan_symbols();
@@ -2468,30 +2526,126 @@ xrApplyHapticFeedback(XrSession session,
 	return result;
 }
 
+static void
+populate_negotiated_symbols(XrInstance instance)
+{
+	if (g_negotiated_runtime_gipa == NULL || g_negotiated_symbols_loaded ||
+	    instance == XR_NULL_HANDLE) {
+		return;
+	}
+	g_negotiated_symbols_loaded = 1;
+	PFN_xrVoidFunction symbol = NULL;
+#define RESOLVE_REAL(target, symbol_name)                                         \
+	do {                                                                       \
+		symbol = NULL;                                                         \
+		if (XR_SUCCEEDED(g_negotiated_runtime_gipa(instance, symbol_name, &symbol)) && \
+		    symbol != NULL) {                                                   \
+			(target) = (__typeof__(target))symbol;                           \
+		}                                                                       \
+	} while (0)
+	RESOLVE_REAL(real_xrCreateSession, "xrCreateSession");
+	RESOLVE_REAL(real_xrDestroySession, "xrDestroySession");
+	RESOLVE_REAL(real_xrCreateSwapchain, "xrCreateSwapchain");
+	RESOLVE_REAL(real_xrDestroySwapchain, "xrDestroySwapchain");
+	RESOLVE_REAL(real_xrEnumerateSwapchainImages, "xrEnumerateSwapchainImages");
+	RESOLVE_REAL(real_xrAcquireSwapchainImage, "xrAcquireSwapchainImage");
+	RESOLVE_REAL(real_xrEndFrame, "xrEndFrame");
+	RESOLVE_REAL(real_xrCreateAction, "xrCreateAction");
+	RESOLVE_REAL(real_xrStringToPath, "xrStringToPath");
+	RESOLVE_REAL(real_xrGetActionStateFloat, "xrGetActionStateFloat");
+	RESOLVE_REAL(real_xrApplyHapticFeedback, "xrApplyHapticFeedback");
+	RESOLVE_REAL(real_xrSuggestInteractionProfileBindings,
+	             "xrSuggestInteractionProfileBindings");
+	RESOLVE_REAL(real_xrGetCurrentInteractionProfile, "xrGetCurrentInteractionProfile");
+	RESOLVE_REAL(real_xrGetActionStateBoolean, "xrGetActionStateBoolean");
+	RESOLVE_REAL(real_xrGetActionStateVector2f, "xrGetActionStateVector2f");
+#undef RESOLVE_REAL
+}
+
+OVRC_EXPORT XrResult
+xrNegotiateLoaderRuntimeInterface(const XrNegotiateLoaderInfo *loader_info,
+                                  XrNegotiateRuntimeRequest *runtime_request)
+{
+	if (loader_info == NULL || runtime_request == NULL) {
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
+	if (!ensure_real_runtime_library()) {
+		return XR_ERROR_RUNTIME_UNAVAILABLE;
+	}
+	typedef XrResult (*NegotiateFn)(const XrNegotiateLoaderInfo *,
+	                                XrNegotiateRuntimeRequest *);
+	NegotiateFn negotiate = (NegotiateFn)dlsym(
+	    g_real_runtime_lib, "xrNegotiateLoaderRuntimeInterface");
+	if (negotiate == NULL) {
+		shim_log("OpenXR runtime is missing xrNegotiateLoaderRuntimeInterface");
+		return XR_ERROR_RUNTIME_UNAVAILABLE;
+	}
+	XrResult result = negotiate(loader_info, runtime_request);
+	if (XR_SUCCEEDED(result)) {
+		g_negotiated_runtime_gipa = runtime_request->getInstanceProcAddr;
+		/* Route every function lookup through the capture hooks as well. */
+		runtime_request->getInstanceProcAddr = xrGetInstanceProcAddr;
+	}
+	return result;
+}
+
 OVRC_EXPORT XrResult
 xrGetInstanceProcAddr(XrInstance instance, const char *name, PFN_xrVoidFunction *function)
 {
 	pthread_once(&g_once, initialize_once);
+	PFN_xrGetInstanceProcAddr backend =
+	    g_negotiated_runtime_gipa != NULL ? g_negotiated_runtime_gipa
+	                                     : real_xrGetInstanceProcAddr;
 	if (function == NULL) {
-		if (real_xrGetInstanceProcAddr != NULL) {
-			return real_xrGetInstanceProcAddr(instance, name, function);
+		if (backend != NULL) {
+			return backend(instance, name, function);
 		}
 		return XR_ERROR_VALIDATION_FAILURE;
 	}
 	*function = NULL;
 	if (name == NULL) {
-		if (real_xrGetInstanceProcAddr != NULL) {
-			return real_xrGetInstanceProcAddr(instance, name, function);
+		if (backend != NULL) {
+			return backend(instance, name, function);
 		}
 		return XR_ERROR_VALIDATION_FAILURE;
 	}
-	if (real_xrGetInstanceProcAddr == NULL) {
-		return XR_ERROR_FUNCTION_UNSUPPORTED;
-	}
-	XrResult result = real_xrGetInstanceProcAddr(instance, name, function);
 	if (strcmp(name, "xrGetInstanceProcAddr") == 0) {
 		*function = (PFN_xrVoidFunction)xrGetInstanceProcAddr;
 		return XR_SUCCESS;
+	}
+	if (backend == NULL) {
+		return XR_ERROR_FUNCTION_UNSUPPORTED;
+	}
+	if (g_negotiated_runtime_gipa != NULL) {
+		populate_negotiated_symbols(instance);
+	}
+	XrResult result = backend(instance, name, function);
+	if (!XR_SUCCEEDED(result) || *function == NULL) {
+		return result;
+	}
+	if (g_negotiated_runtime_gipa != NULL && instance != XR_NULL_HANDLE) {
+#define SAVE_REAL(target, symbol_name)                                           \
+		if (strcmp(name, symbol_name) == 0) {                                \
+			(target) = (__typeof__(target))(*function);                  \
+		}
+		SAVE_REAL(real_xrCreateSession, "xrCreateSession");
+		SAVE_REAL(real_xrDestroySession, "xrDestroySession");
+		SAVE_REAL(real_xrCreateSwapchain, "xrCreateSwapchain");
+		SAVE_REAL(real_xrDestroySwapchain, "xrDestroySwapchain");
+		SAVE_REAL(real_xrEnumerateSwapchainImages, "xrEnumerateSwapchainImages");
+		SAVE_REAL(real_xrAcquireSwapchainImage, "xrAcquireSwapchainImage");
+		SAVE_REAL(real_xrEndFrame, "xrEndFrame");
+		SAVE_REAL(real_xrCreateAction, "xrCreateAction");
+		SAVE_REAL(real_xrStringToPath, "xrStringToPath");
+		SAVE_REAL(real_xrGetActionStateFloat, "xrGetActionStateFloat");
+		SAVE_REAL(real_xrApplyHapticFeedback, "xrApplyHapticFeedback");
+		SAVE_REAL(real_xrSuggestInteractionProfileBindings,
+		          "xrSuggestInteractionProfileBindings");
+		SAVE_REAL(real_xrGetCurrentInteractionProfile,
+		          "xrGetCurrentInteractionProfile");
+		SAVE_REAL(real_xrGetActionStateBoolean, "xrGetActionStateBoolean");
+		SAVE_REAL(real_xrGetActionStateVector2f, "xrGetActionStateVector2f");
+#undef SAVE_REAL
 	}
 #define HOOK_XR(func_name, symbol_name)                                             \
 	if (strcmp(name, symbol_name) == 0) {                                       \

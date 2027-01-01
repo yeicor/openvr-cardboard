@@ -605,10 +605,25 @@ def _pick_monado_library(prefix: Path) -> Optional[Path]:
     return matches[-1] if matches else None
 
 
+def _pick_openxr_runtime_entry(prefix: Path) -> Path:
+    """Return the library the runtime manifest should load.
+
+    Prefer the capture shim when it is present: it negotiates with the loader
+    as a runtime wrapper and forwards to the real Monado runtime while
+    installing its capture hooks. That way OpenXR applications launched
+    directly (without the generated wrapper scripts or ``LD_PRELOAD``) still
+    stream their frames to the phone.
+    """
+    shim = prefix / "lib" / "libovrc_xr_capture.so"
+    if shim.is_file():
+        return shim
+    return _pick_openxr_library(prefix)
+
+
 def _runtime_manifest(prefix: Path) -> str:
     runtime = {
         "name": "OpenVR Cardboard Monado",
-        "library_path": str(_pick_openxr_library(prefix).resolve()),
+        "library_path": str(_pick_openxr_runtime_entry(prefix).resolve()),
     }
     monado = _pick_monado_library(prefix)
     if monado is not None:

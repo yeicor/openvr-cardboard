@@ -17,6 +17,7 @@ including the bundled example, goes through exactly the same path.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -484,6 +485,25 @@ def _prepend_preload(existing: str, library: str) -> str:
     return f"{library}:{existing}" if existing else library
 
 
+def _manifest_uses_capture_shim(manifest: Path, shim: Path) -> bool:
+    """Check whether a runtime manifest already loads the capture shim."""
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        runtime = payload.get("runtime", {})
+        library = str(runtime.get("library_path") or "")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+    if not library:
+        return False
+    candidate = Path(library).expanduser()
+    if not candidate.is_absolute():
+        candidate = manifest.parent / candidate
+    try:
+        return candidate.resolve() == shim.resolve()
+    except OSError:
+        return False
+
+
 def build_openxr_environment(
     config: Optional[AppConfig] = None,
     *,
@@ -511,7 +531,9 @@ def build_openxr_environment(
                 "the OpenXR capture shim is missing; reinstall or repair the "
                 "bundled OpenXR runtime"
             )
-    else:
+    elif not _manifest_uses_capture_shim(
+        Path(env.get("XR_RUNTIME_JSON", "")).expanduser(), shim
+    ):
         env["LD_PRELOAD"] = _prepend_preload(
             env.get("LD_PRELOAD", ""), str(shim)
         )

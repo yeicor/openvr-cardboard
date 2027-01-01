@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.openvrcardboard.phone"
+    namespace = "com.github.yeicor.openvrcardboard"
     // AGP 9 resolves the versioned SDK platform (platforms;android-37.0).
     compileSdk {
         version = release(37)
@@ -13,7 +13,7 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "dev.openvrcardboard.phone"
+        applicationId = "com.github.yeicor.openvrcardboard"
         minSdk = 26
         targetSdk = 37
         versionCode = 9

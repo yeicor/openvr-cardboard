@@ -37,7 +37,7 @@ from openvrcardboard.config import AppConfig, save_config
 from openvrcardboard.openxr_stack import OpenXRStack, find_openxr_prefix
 from openvrcardboard.pairing import PairingStore
 
-PACKAGE = "dev.openvrcardboard.phone"
+PACKAGE = "com.github.yeicor.openvrcardboard"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 TAG = "OpenVRCardboard"
 TOKEN = "ovrc-e2e-token"

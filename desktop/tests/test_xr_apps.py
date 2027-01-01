@@ -461,3 +461,18 @@ def test_xr_discovery_benchmark_reports_finite_metrics(tmp_path):
     assert isinstance(result["discover_us"], float)
     assert math.isfinite(result["discover_us"])
     assert result["discover_us"] > 0.0
+
+
+def test_build_openxr_environment_does_not_preload_shim_when_manifest_uses_it(tmp_path):
+    prefix = _fake_openxr_prefix(tmp_path)
+    shim = prefix / "lib" / "libovrc_xr_capture.so"
+    manifest = prefix / "share" / "openxr" / "1" / "openxr_monado.json"
+    manifest.write_text(
+        '{"runtime": {"library_path": "' + str(shim) + '"}}\n',
+        encoding="utf-8",
+    )
+    env = xr_apps.build_openxr_environment(
+        AppConfig(), prefix=prefix, base_env={"PATH": "/usr/bin"}
+    )
+    assert env["XR_RUNTIME_JSON"] == str(manifest)
+    assert "LD_PRELOAD" not in env

@@ -1435,3 +1435,168 @@ def test_cli_override_warnings_are_reported_before_launch_xr(
     )
     assert launched == [["/bin/true"]]
     assert any("phone.video_port must differ" in item for item in logged)
+
+
+def test_runtime_launch_xr_application_switches_and_restores_capture_source(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    import sys
+
+    from openvrcardboard import xr_apps
+
+    config = make_config()
+    config.openxr.enabled = True
+    config.phone.video_enabled = True
+    config.phone.video_port = 39555
+    config.phone.capture_source = "test"
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    _write_openxr_test_state(tmp_path)
+    runtime._running = True
+    started = []
+    stopped = []
+    stops = []
+
+    class FakeVideo:
+        running = True
+
+        def __init__(self, source):
+            self.source = source
+
+        def stop(self):
+            started[-1].running = False
+            stopped.append(self.source)
+
+    monkeypatch.setattr(
+        runtime,
+        "start_video",
+        lambda: started.append(FakeVideo(config.phone.capture_source))
+        or setattr(runtime, "video", started[-1]),
+    )
+    def fake_stop():
+        stops.append(config.phone.capture_source)
+        if runtime.video is not None:
+            runtime.video.running = False
+        runtime.video = None
+
+    monkeypatch.setattr(runtime, "stop_video", fake_stop)
+
+    def fake_launch(target, **kwargs):
+        assert config.phone.capture_source == "openxr"
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        )
+
+    monkeypatch.setattr(xr_apps, "launch_xr_application", fake_launch)
+    try:
+        process = runtime.launch_xr_application("example-xr --openxr")
+        assert config.phone.capture_source == "openxr"
+        runtime.stop()
+        assert process.poll() is not None
+        assert config.phone.capture_source == "test"
+    finally:
+        if "process" in locals() and process.poll() is None:
+            process.kill()
+        runtime.stop()
+
+
+def test_runtime_watcher_activates_and_releases_cli_capture_requests(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    config = make_config()
+    config.phone.video_enabled = True
+    config.phone.video_port = 39556
+    config.phone.capture_source = "test"
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    runtime._running = True
+
+    class FakeVideo:
+        running = True
+
+        def __init__(self, source):
+            self.source = source
+
+    def fake_start_video():
+        runtime.video = FakeVideo(config.phone.capture_source)
+
+    def fake_stop_video():
+        if runtime.video is not None:
+            runtime.video.running = False
+        runtime.video = None
+
+    monkeypatch.setattr(runtime, "start_video", fake_start_video)
+    monkeypatch.setattr(runtime, "stop_video", fake_stop_video)
+    runtime.video = FakeVideo("test")
+
+    def wait_for(predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    runtime._capture_request_stop.clear()
+    watcher = threading.Thread(
+        target=runtime._watch_capture_requests, daemon=True
+    )
+    watcher.start()
+    request = tmp_path / "xr-capture-requests" / "1234-test.req"
+    try:
+        request.parent.mkdir(parents=True, exist_ok=True)
+        request.write_text("1234", encoding="utf-8")
+        assert wait_for(
+            lambda: config.phone.capture_source == "openxr"
+            and runtime.video is not None
+            and runtime.video.source == "openxr"
+        )
+        request.unlink()
+        assert wait_for(
+            lambda: config.phone.capture_source == "test"
+            and runtime.video is not None
+            and runtime.video.source == "test"
+        )
+    finally:
+        runtime._capture_request_stop.set()
+        watcher.join(timeout=2.0)
+        request.unlink(missing_ok=True)
+        runtime.stop()
+
+
+def test_cli_xr_launch_posts_capture_request_while_reusing_runtime(
+    tmp_path, monkeypatch
+):
+    from openvrcardboard import app as app_module
+    from openvrcardboard import openxr as openxr_module
+    from openvrcardboard import xr_apps
+
+    config = make_config()
+    config.openxr.enabled = True
+    config.phone.video_enabled = True
+    config.phone.capture_source = "test"
+    config_path = tmp_path / "config.json"
+    monkeypatch.setattr(openxr_module, "_port_is_open", lambda host, port: True)
+    monkeypatch.setattr(
+        xr_apps,
+        "build_openxr_environment",
+        lambda config, state_path=None: {"XR_RUNTIME_JSON": "/fake/manifest.json"},
+    )
+    seen = []
+
+    def fake_launch(command, *, env, state_path, wait):
+        requests = list((tmp_path / "xr-capture-requests").glob("*.req"))
+        assert len(requests) == 1
+        assert wait is True
+        assert env["XR_RUNTIME_JSON"] == "/fake/manifest.json"
+        seen.append((command, requests[0].read_text(encoding="utf-8")))
+        return 0
+
+    monkeypatch.setattr(xr_apps, "launch_xr_application", fake_launch)
+    assert (
+        app_module.run_xr_launch(["/bin/true"], config, config_path) == 0
+    )
+    assert seen and seen[0][0] == ("/bin/true",)
+    assert seen[0][1].isdigit()
+    assert not (tmp_path / "xr-capture-requests").exists()

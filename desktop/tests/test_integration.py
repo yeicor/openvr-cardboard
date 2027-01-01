@@ -813,7 +813,7 @@ def test_refresh_openxr_runtime_updates_owned_copy_and_manifest(tmp_path):
     assert (runtime / "lib" / "libmonado-real.so.25").read_bytes() == b"realv2"
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     assert Path(payload["runtime"]["library_path"]) == (
-        runtime / "lib" / "libopenxr_monado.so"
+        runtime / "lib" / "libovrc_xr_capture.so"
     )
     assert Path(payload["runtime"]["MND_libmonado_path"]) == (
         runtime / "lib" / "libmonado.so.25"
