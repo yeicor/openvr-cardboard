@@ -608,13 +608,44 @@ class EmulatorE2E:
             if booted:
                 animation = self._adb("shell", "getprop", "init.svc.bootanim", check=False, timeout=10)
                 if animation.stdout.strip() in ("stopped", ""):
+                    # sys.boot_completed can flip before system_server has
+                    # finished bringing up binder services. Wait for the
+                    # package manager so adb install does not race it.
+                    self._wait_for_package_manager()
                     _log(f"device {self.serial} booted")
                     time.sleep(1.0)
                     return
             time.sleep(1.0)
         raise E2EError(f"device {self.serial} did not finish booting in {self.config.boot_timeout:.0f} s")
 
+    def _wait_for_package_manager(self) -> None:
+        assert self.serial is not None
+        deadline = time.monotonic() + self.config.boot_timeout
+        last_output = ""
+        while time.monotonic() < deadline:
+            result = self._adb(
+                "shell", "pm", "path", "android", check=False, timeout=10
+            )
+            output = f"{result.stdout}\n{result.stderr}".strip()
+            if result.returncode == 0 and any(
+                line.strip().startswith("package:")
+                for line in result.stdout.splitlines()
+            ):
+                return
+            last_output = output
+            if self._emulator is not None and self._emulator.poll() is not None:
+                raise E2EError(
+                    "the Android emulator exited while waiting for the package manager:\n"
+                    f"{self._tail(self.artifact_dir / 'emulator.log')}"
+                )
+            time.sleep(1.0)
+        raise E2EError(
+            "the Android package manager did not become ready in "
+            f"{self.config.boot_timeout:.0f} s:\n{last_output}"
+        )
+
     def _prepare_device(self) -> None:
+        self._wait_for_package_manager()
         self._adb("shell", "settings", "put", "global", "window_animation_scale", "0", check=False)
         self._adb("shell", "settings", "put", "global", "transition_animation_scale", "0", check=False)
         self._adb("shell", "settings", "put", "global", "animator_duration_scale", "0", check=False)
@@ -627,8 +658,21 @@ class EmulatorE2E:
         assert self.apk is not None
         _log(f"installing {self.apk.name}")
         install = self._adb("install", "-r", "-t", str(self.apk), timeout=180, check=False)
-        if install.returncode != 0 or "Success" not in install.stdout:
-            raise E2EError(f"adb install failed:\n{install.stdout}\n{install.stderr}")
+        for attempt in range(3):
+            if install.returncode == 0 and "Success" in install.stdout:
+                break
+            output = f"{install.stdout}\n{install.stderr}"
+            transient = (
+                "Can't find service: package" in output
+                or "device offline" in output
+                or "closed" in output.lower()
+            )
+            if attempt == 2 or not transient:
+                raise E2EError(f"adb install failed:\n{install.stdout}\n{install.stderr}")
+            _log("adb install hit a transient device error; waiting and retrying")
+            time.sleep(5.0)
+            self._wait_for_package_manager()
+            install = self._adb("install", "-r", "-t", str(self.apk), timeout=180, check=False)
         self._adb("shell", "pm", "clear", PACKAGE, check=False)
         self._device_ready = True
 

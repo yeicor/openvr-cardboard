@@ -108,10 +108,36 @@ for required in \
     bin/monado-service \
     bin/openxr-example \
     lib/libopenxr_monado.so \
-    lib/libmonado.so.25 \
-    lib/libmonado-real.so.25 \
+    lib/libmonado.so \
     lib/libovrc_xr_capture.so \
     share/openxr/1/openxr_monado.json; do
+    if [ ! -e "${STAGING}/${required}" ]; then
+        echo "error: portable OpenXR output is missing ${required}" >&2
+        exit 1
+    fi
+done
+
+monado_wrapper=""
+for candidate in "${STAGING}"/lib/libmonado.so.[0-9]*; do
+    [ -f "${candidate}" ] || continue
+    suffix="$(basename "${candidate}")"
+    suffix="${suffix#libmonado.so.}"
+    case "${suffix}" in
+        *.*) continue ;;
+        *)
+            monado_wrapper="${candidate}"
+            MONADO_SOVERSION="${suffix}"
+            break
+            ;;
+    esac
+done
+if [ -z "${monado_wrapper}" ]; then
+    echo "error: portable OpenXR output is missing the libmonado compatibility wrapper" >&2
+    exit 1
+fi
+for required in \
+    "lib/libmonado.so.${MONADO_SOVERSION}" \
+    "lib/libmonado-real.so.${MONADO_SOVERSION}"; do
     if [ ! -e "${STAGING}/${required}" ]; then
         echo "error: portable OpenXR output is missing ${required}" >&2
         exit 1
@@ -130,4 +156,4 @@ echo "  runtime manifest : ${PREFIX}/share/openxr/1/openxr_monado.json"
 echo "  service          : ${PREFIX}/bin/monado-service"
 echo "  example          : ${PREFIX}/bin/openxr-example"
 echo "  capture shim     : ${PREFIX}/lib/libovrc_xr_capture.so"
-echo "  libmonado compat : ${PREFIX}/lib/libmonado.so.25"
+echo "  libmonado compat : ${PREFIX}/lib/libmonado.so.${MONADO_SOVERSION}"

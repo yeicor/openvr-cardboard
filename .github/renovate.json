@@ -441,7 +441,8 @@
       "customType": "regex",
       "description": "Track the Android emulator system image default used by the E2E harness",
       "managerFilePatterns": [
-        "/^desktop/e2e/emulator\\.py$/"
+        "/^desktop/e2e/emulator\\.py$/",
+        "/^scripts/emulator_e2e\\.py$/"
       ],
       "matchStrings": [
         "system-images;android-(?<currentValue>[0-9]+(?:\\.[0-9]+)?);google_apis;x86_64"
@@ -554,39 +555,24 @@
       ]
     },
     {
-      "description": "Require manual review for Android SDK major upgrades",
-      "matchPackageNames": [
-        "android-build-tools",
-        "android-platform",
-        "android-compile-sdk",
-        "android-target-sdk",
-        "android-system-image"
-      ],
-      "matchUpdateTypes": [
-        "major"
-      ],
-      "automerge": false
-    },
-    {
-      "description": "Keep Ubuntu base image major upgrades on a manual PR for glibc compatibility",
+      "description": "Keep the portable OpenXR builder on Ubuntu 22.04 for maximum glibc compatibility",
       "matchDatasources": [
         "docker"
       ],
       "matchPackageNames": [
         "ubuntu"
       ],
-      "matchUpdateTypes": [
-        "major"
+      "matchFileNames": [
+        "docker/openxr.Dockerfile"
       ],
-      "automerge": false
+      "enabled": false
     },
     {
-      "description": "Group GitHub-hosted runner upgrades separately from Docker images and require manual review",
+      "description": "Group GitHub-hosted runner upgrades separately from Docker images",
       "matchDatasources": [
         "github-runners"
       ],
-      "groupName": "GitHub-hosted runners",
-      "automerge": false
+      "groupName": "GitHub-hosted runners"
     },
     {
       "description": "Do not report actively maintained packages as abandoned",
@@ -597,12 +583,11 @@
       "abandonmentThreshold": null
     },
     {
-      "description": "Python runtime upgrades need a coordinated manual review",
+      "description": "Group Python runtime updates across CI and tooling",
       "matchDatasources": [
         "python-version"
       ],
-      "groupName": "Python runtime",
-      "automerge": false
+      "groupName": "Python runtime"
     }
   ]
 }

@@ -34,7 +34,7 @@ jobs:
     # third-party shared libraries bundled and relative RUNPATHs; glibc,
     # compiler runtime and graphics drivers come from the host. The resulting
     # tree runs on any reasonably modern Linux distribution, including the
-    # Ubuntu 24.04 test/package runners and the Android emulator.
+    # Ubuntu 26.04 test/package runners and the Android emulator.
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,7 +170,7 @@ jobs:
     name: Desktop tests
     needs: openxr-runtime
     # The portable runtime runs on this runner and in docker/desktop.Dockerfile
-    # (both Ubuntu 24.04).
+    # (both Ubuntu 26.04).
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -472,7 +472,7 @@ jobs:
       - android
       - openxr-runtime
     # The portable runtime from the build job runs directly on this Ubuntu
-    # 24.04 host.
+    # 26.04 host.
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
@@ -536,6 +536,7 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_2
+          ram-size: 4096M
           disable-animations: true
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -no-snapshot

@@ -6,7 +6,7 @@
 #
 # Build and run through scripts/run-e2e.sh.
 #
-# The base matches the Ubuntu 24.04 GitHub runner used by CI so the OpenXR
+# The base matches the Ubuntu 26.04 GitHub runner used by CI so the OpenXR
 # runtime built there has the same C library and shared-library SONAMEs as the
 # container that runs the desktop E2E suite.
 
@@ -25,9 +25,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # packages ship their own bundled wheels inside the virtual environment.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
-        python3.12 \
-        python3.12-venv \
-        libpython3.12 \
+        python3-venv \
+        libpython3.14 \
         binutils \
         file \
         libgssapi-krb5-2 \

@@ -54,9 +54,10 @@ static void
 resolve_real_functions(void)
 {
 	/*
-	 * The wrapper carries a DT_NEEDED entry for libmonado-real.so.25, so the
-	 * real library is already in this object's dependency scope. RTLD_NEXT
-	 * skips our interposed symbols and resolves the next definition.
+	 * The wrapper carries a DT_NEEDED entry for the matching
+	 * libmonado-real.so SONAME, so the real library is already in this
+	 * object's dependency scope. RTLD_NEXT skips our interposed symbols and
+	 * resolves the next definition.
 	 */
 	g_real_get_reference = (get_reference_fn)dlsym(
 	    RTLD_NEXT, "mnd_root_get_reference_space_offset");

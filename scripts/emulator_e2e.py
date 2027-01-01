@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--avd", default="ovrc_e2e", help="AVD name to create or reuse")
     parser.add_argument(
         "--system-image",
-        default="system-images;android-34;google_apis;x86_64",
+        default="system-images;android-37.2;google_apis;x86_64",
     )
     parser.add_argument("--device-profile", default="pixel_2")
     return parser

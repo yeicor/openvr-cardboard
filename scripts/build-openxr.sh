@@ -242,33 +242,47 @@ build_shim() {
 build_monado_compat() {
     local source="${ROOT}/shim/monado_reference_space_compat.c"
     local libdir="${PREFIX}/lib"
-    local wrapper="${libdir}/libmonado.so.25"
-    local real="${libdir}/libmonado-real.so.25.1.0"
-    local real_link="${libdir}/libmonado-real.so.25"
 
+    # Discover the libmonado SONAME installed by the pinned Monado revision.
     # Keep the unmodified libmonado under a distinct SONAME so the wrapper can
-    # depend on it without colliding with its own public filename. The
-    # wrapper is installed as libmonado.so.25 because that is what the runtime
-    # manifest's MND_libmonado_path points to.
+    # depend on it without colliding with its own public filename. The wrapper
+    # takes over the public SONAME because that is what the runtime manifest's
+    # MND_libmonado_path points to.
     local original=""
-    for candidate in "${libdir}"/libmonado.so.25.[0-9]*; do
+    for candidate in "${libdir}"/libmonado.so.[0-9]*.[0-9]*; do
         if [ -f "${candidate}" ] && [ ! -L "${candidate}" ]; then
             original="${candidate}"
             break
         fi
     done
-    if [ -L "${wrapper}" ] && [ -e "${wrapper}" ]; then
-        local resolved
-        resolved="$(readlink -f "${wrapper}")"
-        case "$(basename "${resolved}")" in
-            libmonado-real.so.*) ;;
-            *)
-                if [ -z "${original}" ]; then
-                    original="${resolved}"
-                fi
-                ;;
-        esac
+
+    local monado_version=""
+    if [ -n "${original}" ]; then
+        monado_version="$(basename "${original}")"
+        monado_version="${monado_version#libmonado.so.}"
+    else
+        for candidate in "${libdir}"/libmonado-real.so.[0-9]*.[0-9]*; do
+            if [ -f "${candidate}" ] && [ ! -L "${candidate}" ]; then
+                monado_version="$(basename "${candidate}")"
+                monado_version="${monado_version#libmonado-real.so.}"
+                break
+            fi
+        done
     fi
+    if [ -z "${monado_version}" ]; then
+        echo "error: libmonado library was not installed under ${libdir}" >&2
+        exit 1
+    fi
+    local soversion="${monado_version%%.*}"
+    if ! [[ "${soversion}" =~ ^[0-9]+$ ]]; then
+        echo "error: could not determine libmonado SONAME from ${monado_version}" >&2
+        exit 1
+    fi
+    MONADO_SOVERSION="${soversion}"
+    local wrapper="${libdir}/libmonado.so.${soversion}"
+    local real="${libdir}/libmonado-real.so.${monado_version}"
+    local real_link="${libdir}/libmonado-real.so.${soversion}"
+
     if [ -n "${original}" ] && [ -f "${original}" ]; then
         if [ ! -f "${real}" ] || [ "${original}" -nt "${real}" ]; then
             cp -L --preserve=mode,timestamps "${original}" "${real}"
@@ -278,21 +292,25 @@ build_monado_compat() {
         echo "error: real libmonado library was not installed under ${libdir}" >&2
         exit 1
     fi
-    patchelf --set-soname libmonado-real.so.25 "${real}"
+    patchelf --set-soname "libmonado-real.so.${soversion}" "${real}"
     ln -sfn "$(basename "${real}")" "${real_link}"
 
     echo "-- Building the Monado compatibility wrapper"
     local temporary="${wrapper}.new"
     rm -f "${temporary}"
+    # The wrapper resolves the real library through dlsym(RTLD_NEXT), so it
+    # has no direct symbol references to keep DT_NEEDED without --no-as-needed.
     cc -shared -fPIC -O2 -Wall -Wextra \
         -I"${PREFIX}/include" \
         -Wl,-soname,libovrc_monado_compat.so \
         -Wl,-rpath,'$ORIGIN' \
         -o "${temporary}" "${source}" \
-        -L"${libdir}" -l:libmonado-real.so.25 -ldl -lpthread
+        -L"${libdir}" -Wl,--no-as-needed \
+        -l:"libmonado-real.so.${soversion}" -Wl,--as-needed \
+        -ldl -lpthread
     rm -f "${wrapper}"
     mv "${temporary}" "${wrapper}"
-    ln -sfn libmonado.so.25 "${libdir}/libmonado.so"
+    ln -sfn "libmonado.so.${soversion}" "${libdir}/libmonado.so"
 }
 
 build_monado
@@ -309,7 +327,7 @@ OpenXR runtime ready in ${PREFIX}
   service          : ${PREFIX}/bin/monado-service
   example          : ${PREFIX}/bin/openxr-example
   capture shim     : ${PREFIX}/lib/libovrc_xr_capture.so
-  libmonado compat : ${PREFIX}/lib/libmonado.so.25
+  libmonado compat : ${PREFIX}/lib/libmonado.so.${MONADO_SOVERSION}
 
 Run the recorded emulator E2E with:
 
