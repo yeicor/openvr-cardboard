@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import os
 import sys
@@ -468,7 +469,7 @@ def test_build_openxr_environment_does_not_preload_shim_when_manifest_uses_it(tm
     shim = prefix / "lib" / "libovrc_xr_capture.so"
     manifest = prefix / "share" / "openxr" / "1" / "openxr_monado.json"
     manifest.write_text(
-        '{"runtime": {"library_path": "' + str(shim) + '"}}\n',
+        json.dumps({"runtime": {"library_path": str(shim)}}) + "\n",
         encoding="utf-8",
     )
     env = xr_apps.build_openxr_environment(
