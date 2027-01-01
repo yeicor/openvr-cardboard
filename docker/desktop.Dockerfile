@@ -10,7 +10,7 @@
 # runtime built there has the same C library and shared-library SONAMEs as the
 # container that runs the desktop E2E suite.
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
