@@ -35,7 +35,7 @@ jobs:
     # compiler runtime and graphics drivers come from the host. The resulting
     # tree runs on any reasonably modern Linux distribution, including the
     # Ubuntu 24.04 test/package runners and the Android emulator.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,7 +171,7 @@ jobs:
     needs: openxr-runtime
     # The portable runtime runs on this runner and in docker/desktop.Dockerfile
     # (both Ubuntu 24.04).
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,7 +273,7 @@ jobs:
 
   quality:
     name: Lint, types and coverage
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -346,7 +346,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.actor != 'github-actions[bot]'
     needs: quality
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
@@ -473,7 +473,7 @@ jobs:
       - openxr-runtime
     # The portable runtime from the build job runs directly on this Ubuntu
     # 24.04 host.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -595,7 +595,7 @@ jobs:
       - openxr-runtime
     # The bundled OpenXR runtime is portable across modern Linux desktops;
     # this runner builds the frozen app and AppImage around it.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -779,7 +779,7 @@ jobs:
   demo-linux:
     name: OpenXR demo (Linux)
     needs: openxr-runtime
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
