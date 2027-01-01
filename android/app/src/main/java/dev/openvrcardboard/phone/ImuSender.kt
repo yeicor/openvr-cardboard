@@ -157,6 +157,7 @@ class ImuSender(
         pairSensors(timestamp)
         sendPacket(timestamp, rotationSample)
     }
+    private val clockSync = ClockSyncEstimator()
 
     private val periodUs: Int = (1_000_000 / sensorHz.coerceIn(10, 400)).coerceAtLeast(1)
 
@@ -202,15 +203,21 @@ class ImuSender(
             var started = false
             synchronized(lifecycleLock) {
                 if (running.get()) {
-                    sensorManager.registerListener(this, rotation, periodUs, sensorHandler)
-                    gyroSensor?.let {
-                        sensorManager.registerListener(this, it, periodUs, sensorHandler)
+                    try {
+                        sensorManager.registerListener(this, rotation, periodUs, sensorHandler)
+                        gyroSensor?.let {
+                            sensorManager.registerListener(this, it, periodUs, sensorHandler)
+                        }
+                        accelSensor?.let {
+                            sensorManager.registerListener(this, it, periodUs, sensorHandler)
+                        }
+                        started = startClockSync()
+                    } catch (error: Exception) {
+                        failTransport(
+                            "IMU setup failed: " +
+                                (error.message ?: error.javaClass.simpleName),
+                        )
                     }
-                    accelSensor?.let {
-                        sensorManager.registerListener(this, it, periodUs, sensorHandler)
-                    }
-                    startClockSync()
-                    started = true
                 }
             }
             if (started) {
@@ -350,7 +357,7 @@ class ImuSender(
         sock.send(DatagramPacket(packet, packet.size, destination))
     }
 
-    private fun startClockSync() {
+    private fun startClockSync(): Boolean {
         pingThread = Thread({
             var pingSequence = 0
             while (running.get() && !Thread.currentThread().isInterrupted) {
@@ -368,7 +375,15 @@ class ImuSender(
                     break
                 }
             }
-        }, "openvrcardboard-time-ping").also { it.isDaemon = true; it.start() }
+        }, "openvrcardboard-time-ping").also { it.isDaemon = true }
+        try {
+            pingThread?.start()
+        } catch (error: Exception) {
+            failTransport(
+                "IMU setup failed: " + (error.message ?: error.javaClass.simpleName),
+            )
+            return false
+        }
 
         receiveThread = Thread({
             if (useTcp) {
@@ -429,7 +444,16 @@ class ImuSender(
                     }
                 }
             }
-        }, "openvrcardboard-time-recv").also { it.isDaemon = true; it.start() }
+        }, "openvrcardboard-time-recv").also { it.isDaemon = true }
+        try {
+            receiveThread?.start()
+        } catch (error: Exception) {
+            failTransport(
+                "IMU setup failed: " + (error.message ?: error.javaClass.simpleName),
+            )
+            return false
+        }
+        return true
     }
 
     private fun applyTimePong(data: ByteArray, length: Int) {
@@ -438,10 +462,8 @@ class ImuSender(
         val client = Protocol.clientTime(data, length) ?: return
         val server = Protocol.serverTime(data, length) ?: return
         val now = SystemClock.elapsedRealtimeNanos() / 1e9
-        val rtt = now - client
-        if (rtt in 0.0..1.0) {
-            clockOffsetMs = (server - (client + rtt / 2.0)) * 1000.0
-        }
+        val offset = clockSync.record(client, server, now) ?: return
+        clockOffsetMs = offset
     }
 
     private fun sendPacket(sensorTimestampNs: Long, orientation: FloatArray) {
