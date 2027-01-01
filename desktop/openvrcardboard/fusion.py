@@ -1987,7 +1987,10 @@ class PhonePoseEstimator:
                 and existing.ndim == 1
                 and existing.shape[0] == 4
             ):
-                existing_components = tuple(existing.tolist())
+                existing_components = cast(
+                    tuple[float, float, float, float],
+                    tuple(existing.tolist()),
+                )
             else:
                 existing_components = (
                     float(existing[0]),
