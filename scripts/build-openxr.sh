@@ -36,7 +36,7 @@ FORCE=0
 MONADO_URL="https://gitlab.freedesktop.org/monado/monado.git"
 MONADO_REV="9dc151cd2efae21d1308fcc4e974b6c9a97a7513"
 OPENXR_SDK_URL="https://github.com/KhronosGroup/OpenXR-SDK.git"
-OPENXR_SDK_REV="f90488c4fb1537f4256d09d4a4d3ad5543ebaf24"
+OPENXR_SDK_REV="955db1688a7e783c24a3a6bf48f9ebef203715b9"
 EXAMPLE_URL="https://gitlab.freedesktop.org/monado/demos/openxr-simple-example.git"
 EXAMPLE_REV="bf920800ff156424e2710e3ca63f84be121e62cb"
 
