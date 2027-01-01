@@ -217,6 +217,34 @@ def test_harness_prepare_device_grants_local_network_permission(monkeypatch, tmp
     assert harness._device_ready
 
 
+def test_harness_enlarges_avd_resources(tmp_path):
+    from e2e.emulator import EmulatorE2E, _size_to_bytes
+
+    assert _size_to_bytes("6G") == 6 * 1024**3
+    assert _size_to_bytes("800M") == 800 * 1024**2
+    assert _size_to_bytes("not-a-size") == 0
+
+    avd = tmp_path / "ovrc_e2e.avd"
+    avd.mkdir()
+    config = avd / "config.ini"
+    config.write_text("hw.cpu.ncore=4\nhw.ramSize=1536M\ndisk.dataPartition.size=800M\n")
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path / "artifacts"))
+
+    harness._ensure_avd_resources(avd)
+    text = config.read_text()
+    assert "hw.cpu.ncore=4" in text
+    assert "hw.ramSize=4096M" in text
+    assert "disk.dataPartition.size=6G" in text
+
+    config.write_text("hw.ramSize=8G\ndisk.dataPartition.size=8G\n")
+    harness._ensure_avd_resources(avd)
+    assert config.read_text() == "hw.ramSize=8G\ndisk.dataPartition.size=8G\n"
+
+    config.unlink()
+    harness._ensure_avd_resources(avd)
+    assert config.read_text() == "disk.dataPartition.size=6G\nhw.ramSize=4096M\n"
+
+
 def test_harness_probe_time_samples_active_streaming_window():
     from e2e.emulator import _video_probe_time, _video_probe_times
 

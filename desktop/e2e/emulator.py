@@ -98,6 +98,15 @@ def _phone_prefs_xml(phone_id: str, desktop_id: str, desktop_name: str, token: s
     )
 
 
+def _size_to_bytes(value: str) -> int:
+    match = re.fullmatch(r"\s*(\d+)\s*([KMG]?)\s*", value)
+    if match is None:
+        return 0
+    unit = match.group(2)
+    factor = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[unit]
+    return int(match.group(1)) * factor
+
+
 @dataclass
 class E2EConfig:
     artifacts: Path = field(default_factory=lambda: Path("artifacts/emulator-e2e"))
@@ -477,32 +486,77 @@ class EmulatorE2E:
                 "avdmanager not found; install Android cmdline-tools and a system image"
             )
         listing = self._exec([self.avdmanager, "list", "avd"], quiet=True, check=False)
-        if re.search(rf"^\s*Name:\s*{re.escape(self.config.avd_name)}\s*$", listing.stdout, re.M):
+        avd_dir = self._avd_path(listing.stdout)
+        if avd_dir is not None:
             _log(f"reusing AVD {self.config.avd_name}")
-            return
-        _log(f"creating AVD {self.config.avd_name} ({self.config.system_image})")
-        result = self._exec(
-            [
-                self.avdmanager,
-                "create",
-                "avd",
-                "--force",
-                "-n",
-                self.config.avd_name,
-                "-k",
-                self.config.system_image,
-                "-d",
-                self.config.device_profile,
-            ],
-            input_text="no\n",
-            check=False,
-        )
-        if result.returncode != 0:
-            raise E2EError(
-                "could not create the Android AVD. Install the system image with\n"
-                f"  sdkmanager '{self.config.system_image}'\n"
-                f"{result.stdout}\n{result.stderr}"
+        else:
+            _log(f"creating AVD {self.config.avd_name} ({self.config.system_image})")
+            result = self._exec(
+                [
+                    self.avdmanager,
+                    "create",
+                    "avd",
+                    "--force",
+                    "-n",
+                    self.config.avd_name,
+                    "-k",
+                    self.config.system_image,
+                    "-d",
+                    self.config.device_profile,
+                ],
+                input_text="no\n",
+                check=False,
             )
+            if result.returncode != 0:
+                raise E2EError(
+                    "could not create the Android AVD. Install the system image with\n"
+                    f"  sdkmanager '{self.config.system_image}'\n"
+                    f"{result.stdout}\n{result.stderr}"
+                )
+            listing = self._exec([self.avdmanager, "list", "avd"], quiet=True, check=False)
+            avd_dir = self._avd_path(listing.stdout)
+            if avd_dir is None:
+                raise E2EError(
+                    f"could not locate the newly created AVD {self.config.avd_name}:\n"
+                    f"{listing.stdout}\n{listing.stderr}"
+                )
+        self._ensure_avd_resources(avd_dir)
+
+    def _avd_path(self, listing: str) -> Optional[Path]:
+        pattern = re.compile(
+            rf"^\s*Name:\s*{re.escape(self.config.avd_name)}\s*\n"
+            rf"(?:(?!^\s*Name:).*\n)*?^\s*Path:\s*(.+?)\s*$",
+            re.M,
+        )
+        match = pattern.search(listing)
+        return Path(match.group(1).strip()) if match else None
+
+    def _ensure_avd_resources(self, avd_dir: Path) -> None:
+        # avdmanager defaults data to 800 MB and RAM to 1.5 GB, which is too
+        # small to install the debug APK on modern system images.
+        config = avd_dir / "config.ini"
+        lines = config.read_text().splitlines() if config.is_file() else []
+        for key, desired in (
+            ("disk.dataPartition.size", "6G"),
+            ("hw.ramSize", "4096M"),
+        ):
+            updated: list[str] = []
+            found = False
+            for line in lines:
+                line_key, separator, value = line.partition("=")
+                if separator and line_key.strip() == key:
+                    found = True
+                    if _size_to_bytes(value.strip()) < _size_to_bytes(desired):
+                        updated.append(f"{key}={desired}")
+                    else:
+                        updated.append(line)
+                else:
+                    updated.append(line)
+            if not found:
+                updated.append(f"{key}={desired}")
+            lines = updated
+        if not config.is_file() or lines != config.read_text().splitlines():
+            config.write_text("\n".join(lines) + "\n")
 
     def _start_emulator(self) -> None:
         if self.emulator is None:
@@ -666,6 +720,7 @@ class EmulatorE2E:
                 "Can't find service: package" in output
                 or "device offline" in output
                 or "closed" in output.lower()
+                or "broken pipe" in output.lower()
             )
             if attempt == 2 or not transient:
                 raise E2EError(f"adb install failed:\n{install.stdout}\n{install.stderr}")
