@@ -1,7 +1,7 @@
 # Android emulator end-to-end image.
 #
 # Extends the desktop test image (Python, Qt, OpenCV, Xvfb, ffmpeg) with the
-# Android SDK, emulator and an API 34 x86_64 system image. Run it with
+# Android SDK, emulator and an x86_64 google_apis system image. Run it with
 # `--device /dev/kvm --shm-size=2g` through scripts/run-e2e.sh emulator.
 #
 # Build arguments:

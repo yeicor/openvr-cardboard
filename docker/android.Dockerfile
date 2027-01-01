@@ -1,7 +1,7 @@
 # Android build/test image.
 #
-# Contains JDK 17, Gradle 9.9.1 and the Android SDK (platform 37.0,
-# build-tools 37.0.0) so `testDebugUnitTest` and `assembleDebug` run without a
+# Contains JDK 17, Gradle and the Android SDK (platform, build-tools and
+# platform-tools) so `testDebugUnitTest` and `assembleDebug` run without a
 # local Android Studio installation.
 #
 # Build and run through scripts/run-e2e.sh.

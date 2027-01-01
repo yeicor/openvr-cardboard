@@ -1,0 +1,597 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "config:best-practices"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "schedule": [
+    "* * * * 0,6"
+  ],
+  "automerge": true,
+  "automergeType": "branch",
+  "platformAutomerge": false,
+  "prNotPendingHours": 25,
+  "rebaseWhen": "behind-base-branch",
+  "internalChecksFilter": "strict",
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "dependencyDashboardApproval": false,
+  "pinDigests": true,
+  "osvVulnerabilityAlerts": true,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": [
+      "* * * * 0,6"
+    ]
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "automerge": true
+  },
+  "pre-commit": {
+    "enabled": true
+  },
+  "customDatasources": {
+    "android-build-tools": {
+      "defaultRegistryUrlTemplate": "https://dl.google.com/android/repository/repository2-3.xml",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<remotePackage path=\"build-tools;([0-9]+\\.[0-9]+\\.[0-9]+)\">/).groups[0]).{\"version\": $}}"
+      ]
+    },
+    "android-platforms": {
+      "defaultRegistryUrlTemplate": "https://dl.google.com/android/repository/repository2-3.xml",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<remotePackage path=\"platforms;android-([0-9]+(?:\\.[0-9]+)?)\">/).groups[0]).{\"version\": $}}"
+      ]
+    },
+    "android-platform-majors": {
+      "defaultRegistryUrlTemplate": "https://dl.google.com/android/repository/repository2-3.xml",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<remotePackage path=\"platforms;android-([0-9]+)(?:\\.[0-9]+)?\">/).groups[0]).{\"version\": $}}"
+      ]
+    },
+    "android-cmdline-tools": {
+      "defaultRegistryUrlTemplate": "https://dl.google.com/android/repository/repository2-3.xml",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /commandlinetools-linux-([0-9]+)_latest\\.zip/).groups[0]).{\"version\": $}}"
+      ]
+    },
+    "android-system-images": {
+      "defaultRegistryUrlTemplate": "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<remotePackage path=\"system-images;android-([0-9]+(?:\\.[0-9]+)?);google_apis;x86_64\"/).groups[0]).{\"version\": $}}"
+      ]
+    },
+    "chocolatey-innosetup": {
+      "defaultRegistryUrlTemplate": "https://community.chocolatey.org/api/v2/FindPackagesById()?id='innosetup'",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": $distinct($match($join($.releases.version, \"\\n\"), /<d:Version>([^<]+)/).groups[0]).{\"version\": $}}"
+      ]
+    }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track the Monado commit pin used by the portable OpenXR runtime",
+      "managerFilePatterns": [
+        "/^scripts/build-openxr\\.sh$/"
+      ],
+      "matchStrings": [
+        "MONADO_REV=\"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "monado",
+      "packageNameTemplate": "https://gitlab.freedesktop.org/monado/monado.git",
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "main",
+      "versioningTemplate": "git",
+      "autoReplaceStringTemplate": "MONADO_REV=\"{{newDigest}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Khronos OpenXR SDK commit pin",
+      "managerFilePatterns": [
+        "/^scripts/build-openxr\\.sh$/"
+      ],
+      "matchStrings": [
+        "OPENXR_SDK_REV=\"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "OpenXR-SDK",
+      "packageNameTemplate": "https://github.com/KhronosGroup/OpenXR-SDK.git",
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "main",
+      "versioningTemplate": "git",
+      "autoReplaceStringTemplate": "OPENXR_SDK_REV=\"{{newDigest}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the openxr-simple-example commit pin on Linux",
+      "managerFilePatterns": [
+        "/^scripts/build-openxr\\.sh$/"
+      ],
+      "matchStrings": [
+        "EXAMPLE_REV=\"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "openxr-simple-example",
+      "packageNameTemplate": "https://gitlab.freedesktop.org/monado/demos/openxr-simple-example.git",
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "master",
+      "versioningTemplate": "git",
+      "autoReplaceStringTemplate": "EXAMPLE_REV=\"{{newDigest}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the openxr-simple-example commit pin on Windows",
+      "managerFilePatterns": [
+        "/^scripts/build_demo_windows\\.ps1$/"
+      ],
+      "matchStrings": [
+        "\\[string\\]\\$Revision = \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "openxr-simple-example",
+      "packageNameTemplate": "https://gitlab.freedesktop.org/monado/demos/openxr-simple-example.git",
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "master",
+      "versioningTemplate": "git",
+      "autoReplaceStringTemplate": "[string]$Revision = \"{{newDigest}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Python runtime version used by CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "PYTHON_VERSION: \"(?<currentValue>3\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version",
+      "versioningTemplate": "python",
+      "autoReplaceStringTemplate": "PYTHON_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track Ruff's Python target version",
+      "managerFilePatterns": [
+        "/^desktop/pyproject\\.toml$/"
+      ],
+      "matchStrings": [
+        "target-version = \"py(?<major>[0-9])(?<minor>[0-9]{2})\""
+      ],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version",
+      "currentValueTemplate": "{{major}}.{{minor}}",
+      "versioningTemplate": "python",
+      "autoReplaceStringTemplate": "target-version = \"py{{replace '\\\\.' '' newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track mypy's Python target version",
+      "managerFilePatterns": [
+        "/^desktop/pyproject\\.toml$/"
+      ],
+      "matchStrings": [
+        "python_version = \"(?<currentValue>3\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version",
+      "versioningTemplate": "python",
+      "autoReplaceStringTemplate": "python_version = \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track pip used in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "PIP_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
+      ],
+      "depNameTemplate": "pip",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "PIP_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track uv used in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "UV_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
+      ],
+      "depNameTemplate": "uv",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "UV_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track build used to produce Python distributions in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "BUILD_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
+      ],
+      "depNameTemplate": "build",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "BUILD_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track PyInstaller used to freeze desktop packages in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "PYINSTALLER_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
+      ],
+      "depNameTemplate": "pyinstaller",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "PYINSTALLER_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track pytest used outside the locked development environment in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "PYTEST_VERSION: \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""
+      ],
+      "depNameTemplate": "pytest",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "PYTEST_VERSION: \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track pytest installed in the desktop E2E container",
+      "managerFilePatterns": [
+        "/^docker/desktop\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "pytest==(?<currentValue>[0-9]+(?:\\.[0-9]+)+)"
+      ],
+      "depNameTemplate": "pytest",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440",
+      "autoReplaceStringTemplate": "pytest=={{newValue}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the AppImage tool used to build the Linux portable package",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "github\\.com/AppImage/appimagetool/releases/download/(?<currentValue>[^/]+)/appimagetool-x86_64\\.AppImage"
+      ],
+      "depNameTemplate": "appimagetool",
+      "packageNameTemplate": "AppImage/appimagetool",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "github.com/AppImage/appimagetool/releases/download/{{newValue}}/appimagetool-x86_64.AppImage"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Inno Setup version used to build the Windows installer",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "choco install innosetup --version=(?<currentValue>[0-9]+(?:\\.[0-9]+)+)"
+      ],
+      "depNameTemplate": "innosetup",
+      "packageNameTemplate": "innosetup",
+      "datasourceTemplate": "custom.chocolatey-innosetup",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "choco install innosetup --version={{newValue}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK build-tools version used by Gradle",
+      "managerFilePatterns": [
+        "/^android/app/build\\.gradle\\.kts$/"
+      ],
+      "matchStrings": [
+        "buildToolsVersion = \"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "android-build-tools",
+      "datasourceTemplate": "custom.android-build-tools",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "buildToolsVersion = \"{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK build-tools installed in the Android container",
+      "managerFilePatterns": [
+        "/^docker/android\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "\"build-tools;(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "android-build-tools",
+      "datasourceTemplate": "custom.android-build-tools",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "\"build-tools;{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK build-tools apksigner path used to verify release APKs",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "/opt/android-sdk/build-tools/(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)/apksigner"
+      ],
+      "depNameTemplate": "android-build-tools",
+      "datasourceTemplate": "custom.android-build-tools",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "/opt/android-sdk/build-tools/{{newValue}}/apksigner"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK platform installed in the Android container",
+      "managerFilePatterns": [
+        "/^docker/android\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "\"platforms;android-(?<currentValue>[0-9]+(?:\\.[0-9]+)?)\""
+      ],
+      "depNameTemplate": "android-platform",
+      "datasourceTemplate": "custom.android-platforms",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "\"platforms;android-{{newValue}}\""
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android compileSdk major version alongside the installed platform",
+      "managerFilePatterns": [
+        "/^android/app/build\\.gradle\\.kts$/"
+      ],
+      "matchStrings": [
+        "version = release\\((?<currentValue>[0-9]+)\\)"
+      ],
+      "depNameTemplate": "android-compile-sdk",
+      "datasourceTemplate": "custom.android-platform-majors",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "version = release({{newValue}})"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android targetSdk major version",
+      "managerFilePatterns": [
+        "/^android/app/build\\.gradle\\.kts$/"
+      ],
+      "matchStrings": [
+        "targetSdk = (?<currentValue>[0-9]+)"
+      ],
+      "depNameTemplate": "android-target-sdk",
+      "datasourceTemplate": "custom.android-platform-majors",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "targetSdk = {{newValue}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK command-line tools build used in the Android container",
+      "managerFilePatterns": [
+        "/^docker/android\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "commandlinetools-linux-(?<currentValue>[0-9]+)_latest\\.zip"
+      ],
+      "depNameTemplate": "android-cmdline-tools",
+      "datasourceTemplate": "custom.android-cmdline-tools",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "commandlinetools-linux-{{newValue}}_latest.zip"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android SDK command-line tools build used in the emulator container",
+      "managerFilePatterns": [
+        "/^docker/emulator\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "commandlinetools-linux-(?<currentValue>[0-9]+)_latest\\.zip"
+      ],
+      "depNameTemplate": "android-cmdline-tools",
+      "datasourceTemplate": "custom.android-cmdline-tools",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "commandlinetools-linux-{{newValue}}_latest.zip"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android emulator system image used by the container",
+      "managerFilePatterns": [
+        "/^docker/emulator\\.Dockerfile$/"
+      ],
+      "matchStrings": [
+        "system-images;android-(?<currentValue>[0-9]+(?:\\.[0-9]+)?);google_apis;x86_64"
+      ],
+      "depNameTemplate": "android-system-image",
+      "datasourceTemplate": "custom.android-system-images",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "system-images;android-{{newValue}};google_apis;x86_64"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android emulator API level used by CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "api-level: (?<currentValue>[0-9]+(?:\\.[0-9]+)?)"
+      ],
+      "depNameTemplate": "android-system-image",
+      "datasourceTemplate": "custom.android-system-images",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "api-level: {{newValue}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Android emulator system image default used by the E2E harness",
+      "managerFilePatterns": [
+        "/^desktop/e2e/emulator\\.py$/"
+      ],
+      "matchStrings": [
+        "system-images;android-(?<currentValue>[0-9]+(?:\\.[0-9]+)?);google_apis;x86_64"
+      ],
+      "depNameTemplate": "android-system-image",
+      "datasourceTemplate": "custom.android-system-images",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "system-images;android-{{newValue}};google_apis;x86_64"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Ignore unpinned apt packages; they follow the pinned Ubuntu base images",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchDatasources": [
+        "deb"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Ignore the locally built e2e base image tag",
+      "matchPackageNames": [
+        "openvrcardboard-e2e-desktop"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Ignore the setup-python expression; the env value is tracked separately",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "enabled": false
+    },
+    {
+      "groupName": "GitHub Actions",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "action"
+      ],
+      "pinDigests": true
+    },
+    {
+      "groupName": "AndroidX",
+      "matchPackageNames": [
+        "/^androidx\\./"
+      ]
+    },
+    {
+      "groupName": "Android Gradle plugin",
+      "matchPackageNames": [
+        "/^com\\.android\\.(tools\\.build|application)/"
+      ]
+    },
+    {
+      "groupName": "Gradle",
+      "matchPackageNames": [
+        "gradle"
+      ]
+    },
+    {
+      "groupName": "openxr-simple-example",
+      "matchPackageNames": [
+        "https://gitlab.freedesktop.org/monado/demos/openxr-simple-example.git"
+      ]
+    },
+    {
+      "groupName": "Python CI tooling",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "pip",
+        "uv",
+        "build",
+        "pyinstaller",
+        "pytest"
+      ]
+    },
+    {
+      "groupName": "Android SDK build-tools",
+      "matchPackageNames": [
+        "android-build-tools"
+      ]
+    },
+    {
+      "groupName": "Android SDK platform and compile/target SDK",
+      "matchPackageNames": [
+        "android-platform",
+        "android-compile-sdk",
+        "android-target-sdk"
+      ]
+    },
+    {
+      "groupName": "Android SDK command-line tools",
+      "matchPackageNames": [
+        "android-cmdline-tools"
+      ]
+    },
+    {
+      "groupName": "Android emulator system image",
+      "matchPackageNames": [
+        "android-system-image"
+      ]
+    },
+    {
+      "description": "Require manual review for Android SDK major upgrades",
+      "matchPackageNames": [
+        "android-build-tools",
+        "android-platform",
+        "android-compile-sdk",
+        "android-target-sdk",
+        "android-system-image"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Keep Ubuntu base image major upgrades on a manual PR for glibc compatibility",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ubuntu"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Python runtime upgrades need a coordinated manual review",
+      "matchDatasources": [
+        "python-version"
+      ],
+      "groupName": "Python runtime",
+      "automerge": false
+    }
+  ]
+}

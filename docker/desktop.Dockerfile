@@ -98,7 +98,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # bind-mounted at run time, so the tests always exercise the mounted sources.
 RUN python3 -m venv "${VIRTUAL_ENV}"
 COPY desktop /workspace/desktop
-RUN pip install -e "/workspace/desktop[all]" pytest
+RUN pip install -e "/workspace/desktop[all]" pytest==9.2.0
 
 COPY docker/desktop-entrypoint.sh /usr/local/bin/desktop-entrypoint.sh
 RUN chmod +x /usr/local/bin/desktop-entrypoint.sh
