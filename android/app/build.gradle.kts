@@ -16,8 +16,8 @@ android {
         applicationId = "com.github.yeicor.openvrcardboard"
         minSdk = 26
         targetSdk = 37
-        versionCode = 10
-        versionName = "1.3.2"
+        versionCode = 11
+        versionName = "1.3.3"
     }
 
     // Release APKs must always be signed with the same key, otherwise Android
