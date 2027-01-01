@@ -34,7 +34,7 @@ JOBS="${OVRC_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 FORCE=0
 
 MONADO_URL="https://gitlab.freedesktop.org/monado/monado.git"
-MONADO_REV="9dc151cd2efae21d1308fcc4e974b6c9a97a7513"
+MONADO_REV="bd5168b59587c328f5ad8112543f8bd28192f731"
 OPENXR_SDK_URL="https://github.com/KhronosGroup/OpenXR-SDK.git"
 OPENXR_SDK_REV="f90488c4fb1537f4256d09d4a4d3ad5543ebaf24"
 EXAMPLE_URL="https://gitlab.freedesktop.org/monado/demos/openxr-simple-example.git"
