@@ -5,10 +5,10 @@
 ; runs the bundled openvrcardboard-install.exe to register the SteamVR driver,
 ; and unregisters it again on uninstall.
 ;
-; ISCC /DAppVersion=1.2.3 /DSourceDir=C:\path\to\dist\openvrcardboard build.iss
+; ISCC /DAppVersion=1.3.0 /DSourceDir=C:\path\to\dist\openvrcardboard build.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.2.3"
+  #define AppVersion "1.3.0"
 #endif
 
 #ifndef SourceDir

@@ -16,8 +16,8 @@ android {
         applicationId = "dev.openvrcardboard.phone"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.2.3"
+        versionCode = 8
+        versionName = "1.3.0"
     }
 
     // Release APKs must always be signed with the same key, otherwise Android
