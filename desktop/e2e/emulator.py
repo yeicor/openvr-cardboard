@@ -674,6 +674,16 @@ class EmulatorE2E:
             self._wait_for_package_manager()
             install = self._adb("install", "-r", "-t", str(self.apk), timeout=180, check=False)
         self._adb("shell", "pm", "clear", PACKAGE, check=False)
+        # Android 17+ requires this runtime permission before the phone can
+        # open LAN sockets; the unattended E2E cannot interact with the prompt.
+        self._adb(
+            "shell",
+            "pm",
+            "grant",
+            PACKAGE,
+            "android.permission.ACCESS_LOCAL_NETWORK",
+            check=False,
+        )
         self._device_ready = True
 
     def _seed_phone_pairing(self) -> None:

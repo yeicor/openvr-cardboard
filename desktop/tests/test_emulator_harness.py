@@ -187,6 +187,36 @@ def test_harness_uses_an_explicit_apk(monkeypatch, tmp_path):
     assert harness.apk == apk
 
 
+def test_harness_prepare_device_grants_local_network_permission(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from e2e.emulator import PACKAGE, EmulatorE2E
+
+    apk = tmp_path / "app-debug.apk"
+    apk.write_bytes(b"apk")
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path / "artifacts", apk=apk))
+    harness._prepare_apk()
+    commands: list[tuple[str, ...]] = []
+
+    def fake_adb(*args, **kwargs):
+        commands.append(args)
+        return SimpleNamespace(returncode=0, stdout="Success", stderr="")
+
+    harness._wait_for_package_manager = lambda: None  # type: ignore[method-assign]
+    harness._adb = fake_adb  # type: ignore[method-assign]
+    harness._prepare_device()
+
+    assert ("shell", "pm", "clear", PACKAGE) in commands
+    assert (
+        "shell",
+        "pm",
+        "grant",
+        PACKAGE,
+        "android.permission.ACCESS_LOCAL_NETWORK",
+    ) in commands
+    assert harness._device_ready
+
+
 def test_harness_probe_time_samples_active_streaming_window():
     from e2e.emulator import _video_probe_time, _video_probe_times
 
