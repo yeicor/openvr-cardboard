@@ -10,7 +10,7 @@
 # Build through scripts/build-openxr-docker.sh, which extracts the scratch
 # output stage into out/openxr (or a requested prefix).
 
-FROM ubuntu:22.04 AS builder
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS builder
 
 ARG JOBS=4
 
