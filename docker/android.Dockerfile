@@ -6,7 +6,7 @@
 #
 # Build and run through scripts/run-e2e.sh.
 
-FROM gradle:9.9.1-jdk17
+FROM gradle:9.9.4-jdk17@sha256:b1519855caf683f916cbcc89eabf01fd83ee711ab8a7dcbfd0104ffb605f9436
 
 USER root
 
