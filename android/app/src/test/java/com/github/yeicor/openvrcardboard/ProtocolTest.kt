@@ -315,4 +315,105 @@ class ProtocolTest {
         assertNull(Protocol.clientTime(packet, 12))
         assertNull(Protocol.serverTime(packet, 20))
     }
+
+    private fun netFeedbackPacket(
+        sequence: Int = 42,
+        lossRatio: Float = 0.25f,
+        reorderRatio: Float = 0.125f,
+        jitterMs: Float = 18.5f,
+        reorderDepth: Int = 3,
+        flags: Int = Protocol.FEEDBACK_FLAG_LOSS or Protocol.FEEDBACK_FLAG_LATE,
+        droppedTotal: Long = 12,
+        reorderedTotal: Long = 5,
+    ): ByteArray {
+        val packet = ByteArray(Protocol.NET_FEEDBACK_SIZE)
+        val buffer = wrap(packet)
+        Protocol.writeHeader(buffer, Protocol.TYPE_NET_FEEDBACK, sequence)
+        buffer.putFloat(lossRatio)
+        buffer.putFloat(reorderRatio)
+        buffer.putFloat(jitterMs)
+        buffer.put(reorderDepth.toByte())
+        buffer.put(flags.toByte())
+        buffer.putShort(0)
+        buffer.putInt((droppedTotal and 0xFFFFFFFFL).toInt())
+        buffer.putInt((reorderedTotal and 0xFFFFFFFFL).toInt())
+        return packet
+    }
+
+    @Test
+    fun netFeedbackMatchesDocumentedLayoutAndLittleEndianOrder() {
+        val packet = netFeedbackPacket()
+        assertEquals(Protocol.NET_FEEDBACK_SIZE, packet.size)
+        assertEquals(Protocol.TYPE_NET_FEEDBACK, Protocol.packetType(packet, packet.size))
+
+        val feedback = Protocol.netFeedback(packet)
+        assertEquals(42, feedback!!.sequence)
+        assertEquals(0.25f, feedback.lossRatio, 0f)
+        assertEquals(0.125f, feedback.reorderRatio, 0f)
+        assertEquals(18.5f, feedback.jitterMs, 0f)
+        assertEquals(3, feedback.reorderDepth)
+        assertEquals(
+            Protocol.FEEDBACK_FLAG_LOSS or Protocol.FEEDBACK_FLAG_LATE,
+            feedback.flags,
+        )
+        assertEquals(12L, feedback.droppedTotal)
+        assertEquals(5L, feedback.reorderedTotal)
+
+        // Floats and counts are little-endian regardless of the JVM default.
+        val buffer = wrap(packet)
+        assertEquals(0.25f, buffer.getFloat(12), 0f)
+        assertEquals(0.125f, buffer.getFloat(16), 0f)
+        assertEquals(18.5f, buffer.getFloat(20), 0f)
+        assertEquals(3, packet[24].toInt())
+        assertEquals(Protocol.FEEDBACK_FLAG_LOSS or Protocol.FEEDBACK_FLAG_LATE, packet[25].toInt())
+        assertEquals(12, buffer.getInt(28))
+        assertEquals(5, buffer.getInt(32))
+
+        val unsigned = Protocol.netFeedback(
+            netFeedbackPacket(
+                droppedTotal = 0xFFFFFFFFL,
+                reorderedTotal = 0x80000000L,
+            ),
+        )!!
+        assertEquals(0xFFFFFFFFL, unsigned.droppedTotal)
+        assertEquals(0x80000000L, unsigned.reorderedTotal)
+    }
+
+    @Test
+    fun netFeedbackRejectsMalformedPacketsAndOutOfRangeFields() {
+        val valid = netFeedbackPacket()
+        assertNull(Protocol.netFeedback(ByteArray(Protocol.NET_FEEDBACK_SIZE)))
+        assertNull(Protocol.netFeedback(valid.copyOf(valid.size - 1)))
+        assertNull(Protocol.netFeedback(valid + 0, valid.size + 1))
+        assertNull(Protocol.netFeedback(valid, Protocol.NET_FEEDBACK_SIZE - 1))
+
+        val wrongType = valid.copyOf()
+        wrongType[5] = Protocol.TYPE_IMU.toByte()
+        assertNull(Protocol.netFeedback(wrongType))
+
+        val wrongMagic = valid.copyOf()
+        wrongMagic[0] = 'X'.code.toByte()
+        assertNull(Protocol.netFeedback(wrongMagic))
+
+        val wrongVersion = valid.copyOf()
+        wrongVersion[4] = 2
+        assertNull(Protocol.netFeedback(wrongVersion))
+
+        assertNull(Protocol.netFeedback(netFeedbackPacket(lossRatio = Float.NaN)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(reorderRatio = Float.POSITIVE_INFINITY)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(jitterMs = Float.NEGATIVE_INFINITY)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(lossRatio = -0.01f)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(lossRatio = 1.01f)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(reorderRatio = -0.01f)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(reorderRatio = 1.01f)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(jitterMs = -1f)))
+        assertNull(Protocol.netFeedback(netFeedbackPacket(reorderDepth = Protocol.MAX_REORDER_DEPTH + 1)))
+
+        val maxDepth = Protocol.netFeedback(
+            netFeedbackPacket(reorderDepth = Protocol.MAX_REORDER_DEPTH),
+        )!!
+        assertEquals(Protocol.MAX_REORDER_DEPTH, maxDepth.reorderDepth)
+        val zeroDepth = Protocol.netFeedback(netFeedbackPacket(reorderDepth = 0))!!
+        assertEquals(0, zeroDepth.reorderDepth)
+    }
 }

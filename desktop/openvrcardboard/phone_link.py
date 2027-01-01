@@ -19,7 +19,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from itertools import islice
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import Callable, Iterable, NamedTuple, Optional, cast
 
 import numpy as np
 
@@ -30,14 +30,24 @@ from .protocol import (
     PacketType,
     PhoneImuPacket,
     ProtocolError,
+    TimePing,
+    pack_net_feedback,
     pack_time_pong,
     parse_packet,
+    unpack_imu_payload,
 )
+from .rtp_transport import is_rtp_imu, parse_rtp_imu
 from .types import PhoneSample
 
 LOGGER = logging.getLogger(__name__)
 
 SampleCallback = Callable[[PhoneSample], None]
+
+FEEDBACK_FLAG_LOSS = 1 << 0
+FEEDBACK_FLAG_REORDER = 1 << 1
+FEEDBACK_FLAG_JITTER = 1 << 2
+FEEDBACK_FLAG_LATE = 1 << 3
+FEEDBACK_FLAG_DUPLICATE = 1 << 4
 
 
 class _ValidatedImu(NamedTuple):
@@ -69,6 +79,18 @@ class PhoneImuStats:
     dropped_samples: int = 0
     buffered_samples: int = 0
     rate_limited: int = 0
+    # Network quality telemetry and adaptive transport state.
+    lost_samples: int = 0
+    reordered_samples: int = 0
+    late_samples: int = 0
+    duplicate_samples: int = 0
+    reorder_depth: int = 1
+    max_reorder_depth: int = 1
+    jitter_ms: float = 0.0
+    loss_ratio: float = 0.0
+    reorder_ratio: float = 0.0
+    feedback_sent: int = 0
+    warning: str = ""
 
     @property
     def connected(self) -> bool:
@@ -89,10 +111,14 @@ class PhoneImuReceiver:
         token_registry: Optional[TokenRegistry] = None,
         socket_factory: Callable[..., socket.socket] = socket.socket,
         tcp: bool = False,
+        on_warning: Optional[Callable[[str], None]] = None,
+        feedback_interval_s: float = 0.5,
     ):
         self.host = host
         self.port = int(port)
         self.on_sample = on_sample
+        self.on_warning = on_warning
+        self._feedback_interval_s = max(0.1, float(feedback_interval_s))
         self._token_registry = token_registry or TokenRegistry()
         self._socket_factory = socket_factory
         self._socket = self._open_socket()
@@ -133,15 +159,70 @@ class PhoneImuReceiver:
         # minimum, so accepting a sample is O(1) instead of scanning 256 items.
         self._clock_minima: deque[tuple[float, int]] = deque()
         self._clock_next_index = 0
-        # A one-sample reorder buffer lets a packet that overtook its
-        # neighbour on the network be emitted in sensor order.  The timeout
-        # flushes the last sample of a burst so a stopped stream leaves one
-        # final pose available.
+        # Reorder tolerance starts at one sample and adapts up to a few
+        # samples when the network shows reordering or burst loss.  The
+        # timeout flushes the last sample of a burst so a stopped stream
+        # leaves one final pose available.
+        self._reorder_min_samples = 1
+        self._reorder_max_samples = 4
         self._reorder_samples = 1
         self._reorder_deadline_s = 0.020
+        self._reorder_base_deadline_s = 0.020
+        self._reorder_decay_s = 5.0
+        self._max_sequence_gap = 1024
+        self._reorder_recovery_window = 8
         self._pending: list[PhoneSample] = []
         self._last_emitted_timestamp = 0.0
         self._dropped_samples = 0
+        self._lost_samples = 0
+        self._reordered_samples = 0
+        self._late_samples = 0
+        self._duplicate_samples = 0
+        self._max_reorder_depth = 1
+        self._jitter_ms = 0.0
+        self._jitter_samples = 0
+        self._prev_transit: Optional[float] = None
+        self._last_arrival: Optional[float] = None
+        self._last_phone_timestamp: Optional[float] = None
+        self._last_reorder_at = -math.inf
+        self._last_loss_at = -math.inf
+        self._last_adapt_at = -math.inf
+        self._seen_sequences: deque[int] = deque(maxlen=256)
+        self._seen_sequence_set: set[int] = set()
+        self._outstanding_lost: set[int] = set()
+        # Short-lived per-issue counters drive the user-visible warning.
+        self._recent_lost = 0
+        self._recent_reordered = 0
+        self._recent_late = 0
+        self._recent_duplicate = 0
+        self._last_issue_at = -math.inf
+        self._warning_window_s = max(1.0, 2.0 * self._feedback_interval_s)
+        self._warning_clear_s = max(2.0, 4.0 * self._feedback_interval_s)
+        self._warning_rate_limit_s = max(1.0, self._feedback_interval_s)
+        self._warning = ""
+        self._warning_log_at = -math.inf
+        self._warning_callback_at = -math.inf
+        self._last_warning_message = ""
+        # Sliding window used for the feedback packet and user-visible stats.
+        self._window_received = 0
+        self._window_lost = 0
+        self._window_reordered = 0
+        self._window_late = 0
+        self._window_duplicate = 0
+        self._window_started = 0.0
+        self._loss_ratio = 0.0
+        self._reorder_ratio = 0.0
+        self._pending_feedback_flags = 0
+        self._last_sent_feedback_flags = 0
+        self._last_sent_feedback_depth = 1
+        self._feedback_sequence = 0
+        self._feedback_sent = 0
+        self._last_feedback_at = 0.0
+        self._udp_address: Optional[tuple] = None
+        # RTP only carries a 16-bit sequence in its fixed header; track the
+        # per-source unwrap state so the 32-bit IMU sequence stays monotonic.
+        self._rtp_sequence_lock = threading.Lock()
+        self._rtp_sequence_state: dict[str, int] = {}
         # IMU streams top out near 500 Hz; anything above this is a flood.
         self._limiter = PacketRateLimiter(rate_hz=2000.0)
 
@@ -292,6 +373,8 @@ class PhoneImuReceiver:
             self._socket.close()
         except OSError:
             pass
+        with self._rtp_sequence_lock:
+            self._rtp_sequence_state.clear()
         if was_running:
             LOGGER.info("phone IMU receiver stopped")
 
@@ -449,6 +532,26 @@ class PhoneImuReceiver:
     # ------------------------------------------------------------------
     # Datagram handling
     # ------------------------------------------------------------------
+    def _unwrap_rtp_sequence(self, address, raw_sequence: int) -> int:
+        key = self._source_address(address)
+        raw = int(raw_sequence) & 0xFFFF
+        with self._rtp_sequence_lock:
+            state = self._rtp_sequence_state
+            previous = state.get(key)
+            if previous is None:
+                extended = raw
+            else:
+                delta = (raw - (previous & 0xFFFF)) & 0xFFFF
+                if delta >= 0x8000:
+                    delta -= 0x10000
+                extended = previous + delta
+                if len(state) > 64:
+                    state.clear()
+                    state[key] = max(0, previous)
+            if previous is None or extended > previous:
+                state[key] = extended
+            return extended & 0xFFFFFFFF
+
     def handle_datagram(
         self,
         data: bytes,
@@ -458,8 +561,15 @@ class PhoneImuReceiver:
     ) -> bool:
         """Process one datagram. Returns True when a sample was accepted."""
         now = time.monotonic() if now is None else float(now)
+        rtp_sequence: Optional[int] = None
         try:
-            kind, payload = parse_packet(data)
+            if is_rtp_imu(data):
+                raw_sequence, imu_payload, auth = parse_rtp_imu(data)
+                payload = unpack_imu_payload(imu_payload, raw_sequence, auth)
+                rtp_sequence = raw_sequence
+                kind = PacketType.IMU
+            else:
+                kind, payload = parse_packet(data)
         except ProtocolError as exc:
             with self._lock:
                 self._parse_errors += 1
@@ -471,8 +581,13 @@ class PhoneImuReceiver:
                 self._auth_failures += 1
             LOGGER.debug("ignoring unauthenticated phone packet from %s", address)
             return False
+        if rtp_sequence is not None:
+            # Only track the RTP sequence unwrap state after authentication so
+            # an unauthenticated or malformed packet cannot poison it.
+            payload.sequence = self._unwrap_rtp_sequence(address, rtp_sequence)
 
         if kind == PacketType.TIME_PING:
+            ping = cast(TimePing, payload)
             with self._lock:
                 self._pings += 1
             # The client timestamp uses the phone's monotonic clock, so a ping
@@ -481,9 +596,9 @@ class PhoneImuReceiver:
             # active) may update the shared clock window; another authenticated
             # device must not overwrite the active phone's offset.
             self._note_clock_candidate(
-                now - payload.client_time, self._source_address(address)
+                now - ping.client_time, self._source_address(address)
             )
-            pong = pack_time_pong(payload.sequence, payload.client_time, now)
+            pong = pack_time_pong(ping.sequence, ping.client_time, now)
             if reply is not None:
                 try:
                     reply(pong)
@@ -506,6 +621,10 @@ class PhoneImuReceiver:
 
         emitted: list[PhoneSample] = []
         source = self._source_address(address)
+        accepted = False
+        warning_message = ""
+        feedback_packet: Optional[bytes] = None
+        feedback_target = None
         with self._lock:
             source_changed = source != self._address
             # Validate everything that depends on the source's clock before
@@ -540,84 +659,501 @@ class PhoneImuReceiver:
                 or now - desktop_time > 0.5
             ):
                 self._dropped_samples += 1
-                return False
-
-            sample = PhoneSample(
-                sequence=validated.sequence,
-                timestamp=float(desktop_time),
-                quaternion=validated.quaternion,
-                gyroscope=validated.gyroscope,
-                acceleration=validated.acceleration,
-                accuracy=validated.accuracy,
-                received_at=now,
-                source_address=source,
-                screen_rotation=validated.screen_rotation,
-            )
-            effective_sequence = None if source_changed else self._last_sequence
-            if effective_sequence is not None:
-                delta = (sample.sequence - effective_sequence) & 0xFFFFFFFF
-                if delta == 0:
-                    self._dropped_samples += 1
-                    return False
-                if delta >= 0x80000000:
-                    # A small backwards step is likely network reordering and
-                    # goes through the reorder buffer; anything older is
-                    # stale.  The timestamp check below makes the final call.
-                    if (0x100000000 - delta) > 8:
-                        self._dropped_samples += 1
-                        return False
-                    next_sequence = effective_sequence
+                self._advance_window_locked(now)
+                warning_message = self._maybe_warning_locked(now)
+            else:
+                sample = PhoneSample(
+                    sequence=validated.sequence,
+                    timestamp=float(desktop_time),
+                    quaternion=validated.quaternion,
+                    gyroscope=validated.gyroscope,
+                    acceleration=validated.acceleration,
+                    accuracy=validated.accuracy,
+                    received_at=now,
+                    source_address=source,
+                    screen_rotation=validated.screen_rotation,
+                )
+                effective_sequence = None if source_changed else self._last_sequence
+                delta: Optional[int]
+                if effective_sequence is not None:
+                    delta = (sample.sequence - effective_sequence) & 0xFFFFFFFF
+                else:
+                    delta = None
+                duplicate = delta == 0
+                stale_sequence = False
+                reorder = False
+                gap = 0
+                if delta is not None:
+                    if delta == 0:
+                        next_sequence = effective_sequence
+                    elif delta >= 0x80000000:
+                        distance = 0x100000000 - delta
+                        if distance > self._reorder_recovery_window:
+                            stale_sequence = True
+                            next_sequence = effective_sequence
+                        else:
+                            # A small backwards step is likely network
+                            # reordering and goes through the reorder buffer;
+                            # the timestamp check below makes the final call.
+                            reorder = True
+                            next_sequence = effective_sequence
+                    else:
+                        if delta > 1:
+                            gap = delta - 1
+                        next_sequence = sample.sequence
                 else:
                     next_sequence = sample.sequence
-            else:
-                next_sequence = sample.sequence
-            effective_emitted = (
-                0.0 if source_changed else self._last_emitted_timestamp
-            )
-            if sample.timestamp <= effective_emitted + 1e-9:
-                self._dropped_samples += 1
-                return False
+                effective_emitted = (
+                    0.0 if source_changed else self._last_emitted_timestamp
+                )
+                late_timestamp = sample.timestamp <= effective_emitted + 1e-9
 
-            # Everything validated: commit the source transition, clock
-            # candidate, sequence and telemetry together so a rejected packet
-            # leaves the previous stream untouched.
-            if source_changed:
-                # A different phone took over. Do not mix its sequence
-                # numbers, clock offset or rate estimate with the previous
-                # device. Reset before converting this sample's timestamp.
-                self._address = source
-                self._last_sequence = None
-                self._rate_hz = 0.0
-                self._last_received = 0.0
-                self._clock_offset = None
-                self._clock_candidates.clear()
-                self._clock_minima.clear()
-                self._clock_next_index = 0
-                self._pending.clear()
-                self._last_emitted_timestamp = 0.0
-                if source:
-                    LOGGER.info("phone IMU samples from %s", source)
-            if candidate is not None:
-                if reset_clock_window:
-                    self._reset_clock_window_locked(candidate)
+                if duplicate:
+                    self._dropped_samples += 1
+                    self._record_duplicate_locked(now)
+                    self._advance_window_locked(now)
+                    warning_message = self._maybe_warning_locked(now)
+                elif stale_sequence or late_timestamp:
+                    self._dropped_samples += 1
+                    self._record_late_locked(now)
+                    self._advance_window_locked(now)
+                    warning_message = self._maybe_warning_locked(now)
                 else:
-                    self._append_clock_candidate_locked(candidate)
-                    self._clock_offset = new_offset
-            self._last_sequence = next_sequence
-            self._last_received = sample.received_at
-            self._last_accuracy = sample.accuracy
-            self._screen_rotation = sample.screen_rotation
+                    # Everything validated: commit the source transition,
+                    # clock candidate, sequence and telemetry together so a
+                    # rejected packet leaves the previous stream untouched.
+                    if source_changed:
+                        # A different phone took over. Do not mix its sequence
+                        # numbers, clock offset or rate estimate with the
+                        # previous device. Reset before converting this
+                        # sample's timestamp.
+                        self._address = source
+                        self._last_sequence = None
+                        self._rate_hz = 0.0
+                        self._last_received = 0.0
+                        self._clock_offset = None
+                        self._clock_candidates.clear()
+                        self._clock_minima.clear()
+                        self._clock_next_index = 0
+                        self._pending.clear()
+                        self._last_emitted_timestamp = 0.0
+                        self._reset_stream_network_state_locked(now)
+                        if source:
+                            LOGGER.info("phone IMU samples from %s", source)
+                    if candidate is not None:
+                        if reset_clock_window:
+                            self._reset_clock_window_locked(candidate)
+                        else:
+                            self._append_clock_candidate_locked(candidate)
+                            self._clock_offset = new_offset
 
-            pending = self._pending
-            index = len(pending)
-            while index and pending[index - 1].timestamp > sample.timestamp:
-                index -= 1
-            pending.insert(index, sample)
-            while len(pending) > self._reorder_samples:
-                self._emit_locked(pending.pop(0), emitted)
+                    if effective_sequence is not None:
+                        if reorder:
+                            self._record_reorder_locked(
+                                effective_sequence, sample.sequence, now
+                            )
+                        else:
+                            if gap:
+                                self._record_gap_locked(
+                                    effective_sequence, gap, now
+                                )
+                            self._maybe_decay_reorder_locked(now)
+                    else:
+                        self._maybe_decay_reorder_locked(now)
+                    if not reorder:
+                        self._update_jitter_locked(
+                            validated.timestamp, now, source_changed
+                        )
+                    resolved_sequence = (
+                        sample.sequence
+                        if next_sequence is None
+                        else next_sequence
+                    )
+                    self._prune_missing_locked(resolved_sequence)
 
-        self._dispatch(emitted)
-        return True
+                    self._last_sequence = resolved_sequence
+                    self._last_received = sample.received_at
+                    self._last_accuracy = sample.accuracy
+                    self._screen_rotation = sample.screen_rotation
+                    self._window_received += 1
+                    if reorder:
+                        self._window_reordered += 1
+                    self._advance_window_locked(now)
+
+                    pending = self._pending
+                    index = len(pending)
+                    while index and pending[index - 1].timestamp > sample.timestamp:
+                        index -= 1
+                    pending.insert(index, sample)
+                    while len(pending) > self._reorder_samples:
+                        self._emit_locked(pending.pop(0), emitted)
+
+                    accepted = True
+                    warning_message = self._maybe_warning_locked(now)
+                    if reply is None:
+                        try:
+                            self._udp_address = (address[0], int(address[1]))
+                        except (IndexError, TypeError, ValueError):
+                            pass
+                    due = (
+                        now - self._last_feedback_at
+                        >= self._feedback_interval_s
+                    )
+                    if reply is None:
+                        if (
+                            due
+                            and self._udp_address is not None
+                            and self._running
+                        ):
+                            feedback_packet, _flags = (
+                                self._build_feedback_locked(now)
+                            )
+                            feedback_target = self._udp_address
+                    else:
+                        peek_flags = self._peek_feedback_flags_locked()
+                        meaningful = (
+                            peek_flags != 0
+                            or self._reorder_samples > self._reorder_min_samples
+                            or self._last_sent_feedback_flags != 0
+                            or self._last_sent_feedback_depth
+                            != self._reorder_samples
+                        )
+                        min_gap = min(0.1, self._feedback_interval_s)
+                        if meaningful and (
+                            due
+                            or (
+                                peek_flags != 0
+                                and now - self._last_feedback_at >= min_gap
+                            )
+                        ):
+                            feedback_packet, _flags = (
+                                self._build_feedback_locked(now)
+                            )
+
+        if emitted:
+            self._dispatch(emitted)
+        if warning_message:
+            self._dispatch_warning(warning_message)
+        if feedback_packet is not None:
+            sent = False
+            if reply is not None:
+                try:
+                    reply(feedback_packet)
+                    sent = True
+                except Exception as exc:
+                    LOGGER.debug(
+                        "could not send NET_FEEDBACK to %s: %s", address, exc
+                    )
+            elif feedback_target is not None:
+                try:
+                    self._socket.sendto(feedback_packet, feedback_target)
+                    sent = True
+                except OSError as exc:
+                    LOGGER.debug(
+                        "could not send NET_FEEDBACK to %s: %s",
+                        feedback_target,
+                        exc,
+                    )
+            if sent:
+                with self._lock:
+                    self._feedback_sent += 1
+        return accepted
+
+    def _reset_stream_network_state_locked(self, now: float) -> None:
+        self._reorder_samples = self._reorder_min_samples
+        self._reorder_deadline_s = self._reorder_base_deadline_s
+        self._max_reorder_depth = self._reorder_min_samples
+        self._lost_samples = 0
+        self._reordered_samples = 0
+        self._late_samples = 0
+        self._duplicate_samples = 0
+        self._outstanding_lost.clear()
+        self._seen_sequences.clear()
+        self._seen_sequence_set.clear()
+        self._jitter_ms = 0.0
+        self._jitter_samples = 0
+        self._prev_transit = None
+        self._last_arrival = None
+        self._last_phone_timestamp = None
+        self._last_reorder_at = -math.inf
+        self._last_loss_at = -math.inf
+        self._last_adapt_at = -math.inf
+        self._recent_lost = 0
+        self._recent_reordered = 0
+        self._recent_late = 0
+        self._recent_duplicate = 0
+        self._last_issue_at = -math.inf
+        self._warning = ""
+        self._last_warning_message = ""
+        self._warning_log_at = -math.inf
+        self._warning_callback_at = -math.inf
+        self._window_received = 0
+        self._window_lost = 0
+        self._window_reordered = 0
+        self._window_late = 0
+        self._window_duplicate = 0
+        self._window_started = now
+        self._loss_ratio = 0.0
+        self._reorder_ratio = 0.0
+        self._pending_feedback_flags = 0
+        self._last_sent_feedback_flags = 0
+        self._last_sent_feedback_depth = self._reorder_min_samples
+        self._last_feedback_at = now
+        self._udp_address = None
+
+    def _update_reorder_deadline_locked(self) -> None:
+        steps = self._reorder_samples - self._reorder_min_samples
+        self._reorder_deadline_s = min(
+            0.060,
+            self._reorder_base_deadline_s * (1.0 + 0.5 * max(0, steps)),
+        )
+
+    def _prepare_issue_window_locked(self, now: float) -> None:
+        if self._last_issue_at > -math.inf and (
+            now < self._last_issue_at
+            or now - self._last_issue_at > self._warning_window_s
+        ):
+            self._recent_lost = 0
+            self._recent_reordered = 0
+            self._recent_late = 0
+            self._recent_duplicate = 0
+        self._last_issue_at = now
+
+    def _record_gap_locked(self, old_max: int, gap: int, now: float) -> None:
+        self._prepare_issue_window_locked(now)
+        tracked = max(0, min(int(gap), self._max_sequence_gap))
+        if tracked <= 0:
+            return
+        for offset in range(1, tracked + 1):
+            missing = (old_max + offset) & 0xFFFFFFFF
+            if missing not in self._seen_sequence_set:
+                self._outstanding_lost.add(missing)
+        self._lost_samples += tracked
+        self._window_lost += tracked
+        self._recent_lost += tracked
+        self._last_loss_at = now
+
+    def _record_reorder_locked(
+        self, old_max: int, sequence: int, now: float
+    ) -> None:
+        self._prepare_issue_window_locked(now)
+        recovered = sequence in self._outstanding_lost
+        if recovered:
+            self._outstanding_lost.discard(sequence)
+            # The sample was previously presumed lost; net it out now that it
+            # arrived within the reorder tolerance.
+            if self._lost_samples > 0:
+                self._lost_samples -= 1
+            if self._window_lost > 0:
+                self._window_lost -= 1
+            if self._recent_lost > 0:
+                self._recent_lost -= 1
+        self._reordered_samples += 1
+        self._window_reordered += 1
+        self._recent_reordered += 1
+        distance = (old_max - sequence) & 0xFFFFFFFF
+        desired = min(
+            self._reorder_max_samples,
+            max(self._reorder_samples, distance + 1),
+        )
+        if desired > self._reorder_samples:
+            self._reorder_samples = desired
+            self._max_reorder_depth = max(self._max_reorder_depth, desired)
+            self._update_reorder_deadline_locked()
+            self._last_adapt_at = now
+        self._last_reorder_at = now
+
+    def _record_late_locked(self, now: float) -> None:
+        self._prepare_issue_window_locked(now)
+        self._late_samples += 1
+        self._window_late += 1
+        self._recent_late += 1
+
+    def _record_duplicate_locked(self, now: float) -> None:
+        self._prepare_issue_window_locked(now)
+        self._duplicate_samples += 1
+        self._window_duplicate += 1
+        self._recent_duplicate += 1
+
+    def _maybe_decay_reorder_locked(self, now: float) -> None:
+        if (
+            self._reorder_samples > self._reorder_min_samples
+            and self._last_reorder_at > -math.inf
+            and now - self._last_reorder_at >= self._reorder_decay_s
+        ):
+            self._reorder_samples -= 1
+            self._update_reorder_deadline_locked()
+            # Reset the decay timer so the buffer steps down gradually.
+            self._last_reorder_at = now
+            self._last_adapt_at = now
+
+    def _update_jitter_locked(
+        self, phone_timestamp: float, now: float, source_changed: bool
+    ) -> None:
+        if source_changed:
+            self._prev_transit = None
+            self._jitter_samples = 0
+            self._jitter_ms = 0.0
+        transit = now - phone_timestamp
+        if not math.isfinite(transit):
+            return
+        previous = self._prev_transit
+        if previous is not None:
+            delta_ms = abs(transit - previous) * 1000.0
+            if math.isfinite(delta_ms) and delta_ms <= 5000.0:
+                if self._jitter_samples == 0:
+                    self._jitter_ms = delta_ms
+                else:
+                    self._jitter_ms += (delta_ms - self._jitter_ms) / 16.0
+                self._jitter_samples += 1
+        self._prev_transit = transit
+        self._last_arrival = now
+        self._last_phone_timestamp = phone_timestamp
+
+    def _prune_missing_locked(self, max_sequence: int) -> None:
+        if not self._outstanding_lost:
+            return
+        window = self._reorder_recovery_window
+        stale = [
+            sequence
+            for sequence in self._outstanding_lost
+            if ((max_sequence - sequence) & 0xFFFFFFFF) > window
+        ]
+        for sequence in stale:
+            self._outstanding_lost.discard(sequence)
+
+    def _window_snapshot_locked(self) -> tuple[float, float, int]:
+        received = self._window_received
+        lost = self._window_lost
+        reordered = self._window_reordered
+        total = received + lost
+        if total > 0:
+            loss_ratio = min(1.0, lost / total)
+        else:
+            loss_ratio = self._loss_ratio
+        if received > 0:
+            reorder_ratio = min(1.0, reordered / received)
+        elif reordered > 0:
+            reorder_ratio = 1.0
+        else:
+            reorder_ratio = self._reorder_ratio
+        flags = 0
+        if lost > 0:
+            flags |= FEEDBACK_FLAG_LOSS
+        if reordered > 0:
+            flags |= FEEDBACK_FLAG_REORDER
+        if self._jitter_ms >= 10.0:
+            flags |= FEEDBACK_FLAG_JITTER
+        if self._window_late > 0:
+            flags |= FEEDBACK_FLAG_LATE
+        if self._window_duplicate > 0:
+            flags |= FEEDBACK_FLAG_DUPLICATE
+        return loss_ratio, reorder_ratio, flags
+
+    def _complete_window_locked(self) -> None:
+        loss_ratio, reorder_ratio, flags = self._window_snapshot_locked()
+        self._loss_ratio = loss_ratio
+        self._reorder_ratio = reorder_ratio
+        self._pending_feedback_flags |= flags
+        self._window_received = 0
+        self._window_lost = 0
+        self._window_reordered = 0
+        self._window_late = 0
+        self._window_duplicate = 0
+
+    def _advance_window_locked(self, now: float) -> None:
+        if self._window_started <= 0.0:
+            self._window_started = now
+            return
+        if now < self._window_started:
+            self._window_started = now
+            return
+        if now - self._window_started < self._feedback_interval_s:
+            return
+        self._complete_window_locked()
+        self._window_started = now
+
+    def _peek_feedback_flags_locked(self) -> int:
+        _loss, _reorder, live_flags = self._window_snapshot_locked()
+        return self._pending_feedback_flags | live_flags
+
+    def _build_feedback_locked(self, now: float) -> tuple[bytes, int]:
+        self._advance_window_locked(now)
+        loss_ratio, reorder_ratio, live_flags = self._window_snapshot_locked()
+        flags = self._pending_feedback_flags | live_flags
+        self._loss_ratio = loss_ratio
+        self._reorder_ratio = reorder_ratio
+        self._feedback_sequence = (self._feedback_sequence + 1) & 0xFFFFFFFF
+        packet = pack_net_feedback(
+            sequence=self._feedback_sequence,
+            loss_ratio=loss_ratio,
+            reorder_ratio=reorder_ratio,
+            jitter_ms=self._jitter_ms,
+            reorder_depth=self._reorder_samples,
+            flags=flags,
+            dropped_total=self._lost_samples,
+            reordered_total=self._reordered_samples,
+        )
+        self._window_received = 0
+        self._window_lost = 0
+        self._window_reordered = 0
+        self._window_late = 0
+        self._window_duplicate = 0
+        self._window_started = now
+        self._pending_feedback_flags = 0
+        self._last_feedback_at = now
+        self._last_sent_feedback_flags = flags
+        self._last_sent_feedback_depth = self._reorder_samples
+        return packet, flags
+
+    def _warning_message_locked(self, now: float) -> str:
+        if self._last_issue_at > -math.inf and (
+            now - self._last_issue_at > self._warning_clear_s
+        ):
+            self._recent_lost = 0
+            self._recent_reordered = 0
+            self._recent_late = 0
+            self._recent_duplicate = 0
+        parts: list[str] = []
+        if self._recent_lost > 0:
+            parts.append(f"{self._recent_lost} lost")
+        if self._recent_reordered > 0:
+            parts.append(
+                f"{self._recent_reordered} reordered "
+                f"(buffer {self._reorder_samples})"
+            )
+        if self._recent_late > 0:
+            parts.append(f"{self._recent_late} late dropped")
+        if self._recent_duplicate > 0:
+            parts.append(f"{self._recent_duplicate} duplicate")
+        if self._jitter_ms >= 10.0:
+            parts.append(f"jitter {self._jitter_ms:.0f} ms")
+        if not parts:
+            return ""
+        return "Network telemetry: " + ", ".join(parts)
+
+    def _maybe_warning_locked(self, now: float) -> str:
+        message = self._warning_message_locked(now)
+        self._warning = message
+        if not message:
+            return ""
+        if now - self._warning_callback_at < self._warning_rate_limit_s:
+            return ""
+        self._warning_callback_at = now
+        self._last_warning_message = message
+        if now - self._warning_log_at >= self._warning_rate_limit_s:
+            self._warning_log_at = now
+            LOGGER.warning("%s", message)
+        return message
+
+    def _dispatch_warning(self, message: str) -> None:
+        callback = self.on_warning
+        if callback is None:
+            return
+        try:
+            callback(message)
+        except Exception:  # pragma: no cover - warning errors must not kill receiver
+            LOGGER.exception("phone IMU warning callback failed")
 
     def _pending_deadline(self) -> Optional[float]:
         with self._lock:
@@ -879,6 +1415,9 @@ class PhoneImuReceiver:
     def stats(self, now: Optional[float] = None) -> PhoneImuStats:
         stamp = time.monotonic() if now is None else float(now)
         with self._lock:
+            loss_ratio, reorder_ratio, _flags = self._window_snapshot_locked()
+            active_warning = self._warning_message_locked(stamp)
+            self._warning = active_warning
             return PhoneImuStats(
                 running=self._running,
                 address=self._address,
@@ -897,4 +1436,15 @@ class PhoneImuReceiver:
                 dropped_samples=self._dropped_samples,
                 buffered_samples=len(self._pending),
                 rate_limited=self._limiter.dropped,
+                lost_samples=self._lost_samples,
+                reordered_samples=self._reordered_samples,
+                late_samples=self._late_samples,
+                duplicate_samples=self._duplicate_samples,
+                reorder_depth=self._reorder_samples,
+                max_reorder_depth=self._max_reorder_depth,
+                jitter_ms=self._jitter_ms,
+                loss_ratio=loss_ratio,
+                reorder_ratio=reorder_ratio,
+                feedback_sent=self._feedback_sent,
+                warning=active_warning,
             )

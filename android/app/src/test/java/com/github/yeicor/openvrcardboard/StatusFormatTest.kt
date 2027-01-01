@@ -66,4 +66,79 @@ class StatusFormatTest {
             Locale.setDefault(previous)
         }
     }
+
+    @Test
+    fun networkAndFrameDropWarningsUseStableFormatting() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.GERMANY)
+        try {
+            val feedback = NetFeedback(
+                sequence = 7,
+                lossRatio = 0.25f,
+                reorderRatio = 0.5f,
+                jitterMs = 18f,
+                reorderDepth = 3,
+                flags = Protocol.FEEDBACK_FLAG_LOSS or
+                    Protocol.FEEDBACK_FLAG_REORDER or
+                    Protocol.FEEDBACK_FLAG_JITTER or
+                    Protocol.FEEDBACK_FLAG_LATE or
+                    Protocol.FEEDBACK_FLAG_DUPLICATE,
+                droppedTotal = 12,
+                reorderedTotal = 5,
+            )
+            assertEquals(
+                "Network warning: 25% lost, 50% reordered (buffer 3), " +
+                    "jitter 18 ms, late packets dropped, duplicate packets",
+                StatusFormat.networkWarning(feedback),
+            )
+            assertEquals(
+                "",
+                StatusFormat.networkWarning(
+                    NetFeedback(8, 0f, 0f, 0f, 1, 0, 0, 0),
+                ),
+            )
+            assertEquals(
+                "Network warning: 0% reordered (buffer 3)",
+                StatusFormat.networkWarning(
+                    NetFeedback(
+                        9,
+                        0f,
+                        0f,
+                        0f,
+                        3,
+                        Protocol.FEEDBACK_FLAG_REORDER,
+                        0,
+                        2,
+                    ),
+                ),
+            )
+            assertEquals(
+                "Network warning: jitter 12 ms",
+                StatusFormat.networkWarning(
+                    NetFeedback(
+                        10,
+                        0f,
+                        0f,
+                        12f,
+                        1,
+                        Protocol.FEEDBACK_FLAG_JITTER,
+                        0,
+                        0,
+                    ),
+                ),
+            )
+            assertEquals("", StatusFormat.frameDropWarning(0))
+            assertEquals("", StatusFormat.frameDropWarning(-1))
+            assertEquals(
+                "Video warning: 1 frame dropped",
+                StatusFormat.frameDropWarning(1),
+            )
+            assertEquals(
+                "Video warning: 4 frames dropped",
+                StatusFormat.frameDropWarning(4),
+            )
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
 }

@@ -15,6 +15,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
@@ -61,6 +62,7 @@ class VideoClient(
     private val displayWidth: Int,
     private val displayHeight: Int,
     private val listener: Listener,
+    private val useTcp: Boolean = false,
     private val startThread: (Thread) -> Unit = { it.start() },
 ) {
     interface Listener {
@@ -70,6 +72,12 @@ class VideoClient(
         fun onHardwareFrame()
         fun onVideoRecenter()
         fun onVideoError(message: String)
+
+        /** Frames dropped in the latest stats interval; zero clears the warning. */
+        fun onVideoDrops(dropped: Long) {}
+
+        /** Negotiated IMU transport, e.g. `rtp_udp` when a low-latency LAN path is used. */
+        fun onImuTransport(transport: String) {}
     }
 
     private companion object {
@@ -79,6 +87,8 @@ class VideoClient(
         // Two frames of slack hides codec scheduling jitter; a deeper queue
         // only adds latency, so late non-keyframes are dropped.
         const val MAX_HARDWARE_QUEUE = 3
+        const val RTP_FALLBACK_TIMEOUT_NS = 1_500_000_000L
+        const val RTP_WATCHDOG_MS = 100L
     }
 
     private val mainHandlerDelegate = lazy { Handler(Looper.getMainLooper()) }
@@ -91,6 +101,8 @@ class VideoClient(
     @Volatile
     private var webSocket: WebSocket? = null
     private var client: OkHttpClient? = null
+    private val rtpLock = Any()
+    private var rtpSession: RtpVideoSession? = null
 
     private val decodeLock = Object()
     private val hardwareLock = Any()
@@ -189,6 +201,7 @@ class VideoClient(
     fun stop() {
         if (!running.getAndSet(false)) return
         connectionGeneration.incrementAndGet()
+        stopRtpVideo()
         if (mainHandlerDelegate.isInitialized()) {
             mainHandler.removeCallbacksAndMessages(null)
         }
@@ -283,6 +296,7 @@ class VideoClient(
     private fun connect() {
         if (!running.get()) return
         val generation = connectionGeneration.incrementAndGet()
+        stopRtpVideo()
         fallbackRequested = false
         val request = try {
             Request.Builder()
@@ -364,6 +378,7 @@ class VideoClient(
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (!current()) return
+                    stopRtpVideo()
                     listener.onVideoStatus("Video closed")
                     scheduleReconnect(generation)
                 }
@@ -381,6 +396,7 @@ class VideoClient(
                         listener.onVideoError(lastError)
                         return
                     }
+                    stopRtpVideo()
                     lastError = error.message ?: error.javaClass.simpleName
                     val suffix = if (code != null) " (HTTP $code)" else ""
                     listener.onVideoError("Video link failed: $lastError$suffix")
@@ -392,6 +408,7 @@ class VideoClient(
 
     private fun handleWelcome(message: JSONObject) {
         val video = message.optJSONObject("video") ?: return
+        negotiateTransports(message)
         val codec = HardwareVideoDecoder.canonicalCodec(
             video.optString("codec", "jpeg"),
         )
@@ -516,6 +533,226 @@ class VideoClient(
             Base64.decode(value, Base64.DEFAULT)
         } catch (_: IllegalArgumentException) {
             ByteArray(0)
+        }
+    }
+
+    private fun canUseRtpTransport(): Boolean =
+        !useTcp && !DesktopEndpoint.isLoopback(host)
+
+    private fun negotiateTransports(message: JSONObject) {
+        val allowed = canUseRtpTransport()
+        if (allowed && message.optString("imu_transport", "").lowercase() == "rtp_udp") {
+            try {
+                listener.onImuTransport("rtp_udp")
+            } catch (_: Exception) {
+            }
+        }
+        val transport = message.optString("video_transport", "").lowercase()
+        val mtu = message.optInt("rtp_mtu", RtpTransport.MTU)
+        if (allowed && transport == "rtp_udp") {
+            startRtpVideo(
+                RtpTransport.MTU.coerceIn(512, 65507).let { fallbackMtu ->
+                    mtu.takeIf { it in 512..65507 } ?: fallbackMtu
+                },
+            )
+        } else {
+            stopRtpVideo()
+        }
+    }
+
+    private fun startRtpVideo(mtu: Int) {
+        if (!running.get()) return
+        stopRtpVideo()
+        val connection = connectionGeneration.get()
+        val session = RtpVideoSession(connection, mtu)
+        synchronized(rtpLock) {
+            if (!running.get() || connectionGeneration.get() != connection) return
+            rtpSession = session
+        }
+        session.start()
+    }
+
+    private fun stopRtpVideo() {
+        val session = synchronized(rtpLock) {
+            val current = rtpSession
+            rtpSession = null
+            current
+        }
+        session?.stop()
+    }
+
+    private fun requestRtpFallback(session: RtpVideoSession, reason: String) {
+        var receiver: RtpUdpReceiver? = null
+        var notifyFallback = false
+        synchronized(rtpLock) {
+            if (rtpSession !== session) return
+            rtpSession = null
+            session.stopped = true
+            receiver = session.receiver
+            session.receiver = null
+            notifyFallback = running.get() &&
+                connectionGeneration.get() == session.connection
+        }
+        try {
+            receiver?.stop()
+        } catch (_: Exception) {
+        }
+        if (notifyFallback) {
+            try {
+                webSocket?.send(
+                    JSONObject()
+                        .put("type", "video_transport")
+                        .put("transport", "websocket")
+                        .toString(),
+                )
+            } catch (_: Exception) {
+            }
+        }
+        Log.i(TAG, "video RTP fallback to WebSocket: $reason")
+    }
+
+    private inner class RtpVideoSession(
+        val connection: Long,
+        val mtu: Int,
+    ) {
+        @Volatile
+        var stopped: Boolean = false
+        @Volatile
+        var receiver: RtpUdpReceiver? = null
+        @Volatile
+        var lastFrameNanos: Long = 0L
+        @Volatile
+        var announced: Boolean = false
+        val startedAtNanos: Long = System.nanoTime()
+        private var connectThread: Thread? = null
+        private var watchdog: Thread? = null
+
+        fun start() {
+            val worker = Thread({ connect() }, "openvrcardboard-rtp-video-start").apply {
+                isDaemon = true
+            }
+            connectThread = worker
+            try {
+                worker.start()
+            } catch (_: Exception) {
+                connectThread = null
+                requestRtpFallback(this, "could not start RTP setup thread")
+            }
+        }
+
+        private fun connect() {
+            if (stopped || !running.get()) return
+            val endpointHost = try {
+                DesktopEndpoint.hostPort(host, port).first
+            } catch (_: Exception) {
+                requestRtpFallback(this, "invalid video host")
+                return
+            }
+            val allowedAddress = try {
+                InetAddress.getByName(endpointHost)
+            } catch (_: Exception) {
+                requestRtpFallback(this, "could not resolve video host")
+                return
+            }
+            val udp = RtpUdpReceiver(
+                payloadType = RtpTransport.PAYLOAD_VIDEO,
+                token = token,
+                allowedAddress = allowedAddress,
+                initialBitrateKbps = 40000,
+                reportIntervalS = 0.3,
+                frameTimeoutS = 0.15,
+                onFrame = { frame ->
+                    if (!stopped &&
+                        running.get() &&
+                        connectionGeneration.get() == connection
+                    ) {
+                        lastFrameNanos = System.nanoTime()
+                        enqueue(frame)
+                    }
+                },
+            )
+            if (!udp.start()) {
+                requestRtpFallback(this, "could not bind UDP socket")
+                return
+            }
+            if (stopped) {
+                udp.stop()
+                return
+            }
+            receiver = udp
+            val sent = try {
+                webSocket?.send(
+                    JSONObject()
+                        .put("type", "video_transport")
+                        .put("transport", "rtp_udp")
+                        .put("port", udp.localPort)
+                        .toString(),
+                ) == true
+            } catch (_: Exception) {
+                false
+            }
+            if (!sent) {
+                requestRtpFallback(this, "could not advertise UDP endpoint")
+                return
+            }
+            announced = true
+            startWatchdog()
+        }
+
+        private fun startWatchdog() {
+            val worker = Thread({
+                while (!stopped) {
+                    try {
+                        Thread.sleep(RTP_WATCHDOG_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    if (stopped) break
+                    val now = System.nanoTime()
+                    val firstFrame = lastFrameNanos
+                    val timedOut = if (firstFrame == 0L) {
+                        now - startedAtNanos >= RTP_FALLBACK_TIMEOUT_NS
+                    } else {
+                        now - firstFrame >= RTP_FALLBACK_TIMEOUT_NS
+                    }
+                    if (timedOut) {
+                        if (firstFrame == 0L) {
+                            requestRtpFallback(this, "no RTP video frames")
+                        } else {
+                            requestRtpFallback(this, "RTP video frames stalled")
+                        }
+                        break
+                    }
+                }
+            }, "openvrcardboard-rtp-video-watchdog").apply {
+                isDaemon = true
+            }
+            watchdog = worker
+            try {
+                worker.start()
+            } catch (_: Exception) {
+                watchdog = null
+            }
+        }
+
+        fun stop() {
+            stopped = true
+            val udp = receiver
+            receiver = null
+            try {
+                udp?.stop()
+            } catch (_: Exception) {
+            }
+            val watchdogWorker = watchdog
+            watchdog = null
+            if (watchdogWorker != null && watchdogWorker !== Thread.currentThread()) {
+                try {
+                    watchdogWorker.join(200)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
         }
     }
 
@@ -914,6 +1151,7 @@ class VideoClient(
             statsReplaced = replacedFrames
         }
         val codec = synchronized(decodeLock) { formatCodec.ifBlank { "jpeg" } }
+        val intervalDropped = dropped + replaced
         listener.onVideoStatus(
             StatusFormat.videoStatus(
                 frames,
@@ -922,9 +1160,10 @@ class VideoClient(
                 width,
                 height,
                 fps,
-                dropped + replaced,
+                intervalDropped,
             ),
         )
+        listener.onVideoDrops(intervalDropped)
     }
 
     private fun layoutValue(value: String): Int = when (value.lowercase()) {

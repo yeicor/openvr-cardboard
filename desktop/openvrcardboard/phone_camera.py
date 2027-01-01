@@ -40,6 +40,7 @@ from .camera import CameraFrame, CameraStats, FrameRateMeter
 from .config import PhoneConfig
 from .gpu import cuda_extension_status, find_ffmpeg
 from .pairing import TokenRegistry
+from .rtp_transport import RTP_PAYLOAD_CAMERA, RtpUdpReceiver
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1306,6 +1307,10 @@ class PhoneCameraReceiver:
         self._client_lock = threading.Lock()
         self._connection: Optional[Any] = None
         self._send_lock = threading.Lock()
+        self._rtp_lock = threading.Lock()
+        self._rtp_receiver: Optional[RtpUdpReceiver] = None
+        self._rtp_session = 0
+        self._rtp_port = 0
         self._keyframe_lock = threading.Lock()
         self._last_keyframe_request = 0.0
 
@@ -1349,6 +1354,11 @@ class PhoneCameraReceiver:
     @property
     def local_port(self) -> int:
         return self._local_port
+
+    @property
+    def udp_port(self) -> int:
+        with self._rtp_lock:
+            return self._rtp_port
 
     def horizontal_fov(self) -> float:
         """Reported phone camera horizontal FOV in degrees (0 when unknown)."""
@@ -1433,6 +1443,7 @@ class PhoneCameraReceiver:
             return
         self._running = False
         self._stop.set()
+        self._close_rtp_receiver()
         self._close_client()
         self._close_decoder()
         server = self._server
@@ -1532,15 +1543,14 @@ class PhoneCameraReceiver:
             self._send_json({"type": "error", "message": "unknown path"}, connection)
             connection.close()
             return
-        if self._tokens_required():
-            query = parse_qs(parsed.query)
-            supplied = (query.get("token") or [""])[0]
-            if not self._token_authorized(supplied):
-                self._send_json(
-                    {"type": "error", "message": "invalid pairing token"}, connection
-                )
-                connection.close()
-                return
+        query = parse_qs(parsed.query)
+        supplied = (query.get("token") or [""])[0]
+        if self._tokens_required() and not self._token_authorized(supplied):
+            self._send_json(
+                {"type": "error", "message": "invalid pairing token"}, connection
+            )
+            connection.close()
+            return
 
         with self._client_lock:
             previous = self._connection
@@ -1604,16 +1614,19 @@ class PhoneCameraReceiver:
                 previous.close(1012, "replaced by another phone")
             except Exception:
                 pass
-        self._send_json(
-            {
-                "type": "camera_welcome",
-                "protocol": 1,
-                "session": self._session,
-                "codec": "h264",
-                "bitrate_mbps": self._bitrate_mbps,
-            },
-            connection,
-        )
+        udp_port = self._start_rtp_receiver(session, connection, supplied)
+        with self._rtp_lock:
+            udp_transport = self._rtp_port > 0 and self._rtp_session == session
+        welcome = {
+            "type": "camera_welcome",
+            "protocol": 1,
+            "session": self._session,
+            "codec": "h264",
+            "bitrate_mbps": self._bitrate_mbps,
+            "camera_transport": "rtp_udp" if udp_transport else "websocket",
+            "camera_udp_port": int(udp_port),
+        }
+        self._send_json(welcome, connection)
         LOGGER.info("phone camera connected: %s", address)
 
         try:
@@ -1634,6 +1647,7 @@ class PhoneCameraReceiver:
                 else:
                     self._handle_text(message, connection, session)
         finally:
+            self._close_rtp_receiver(session)
             with self._client_lock:
                 current = self._connection is connection
                 if current:
@@ -1669,6 +1683,67 @@ class PhoneCameraReceiver:
 
     def _token_authorized(self, supplied: str) -> bool:
         return bool(self.token_registry.verify_token(str(supplied or "")))
+
+    def _start_rtp_receiver(
+        self, session: int, connection: Any, token: str = ""
+    ) -> int:
+        remote = getattr(connection, "remote_address", None)
+        allowed_host = ""
+        if isinstance(remote, (tuple, list)) and remote:
+            allowed_host = str(remote[0])
+
+        def on_frame(frame: bytes) -> None:
+            if not self._running:
+                return
+            with self._lock:
+                if self._active_session != session:
+                    return
+            self._handle_binary(frame, connection, session)
+
+        try:
+            udp = RtpUdpReceiver(
+                self.host,
+                0,
+                payload_type=RTP_PAYLOAD_CAMERA,
+                token=str(token or ""),
+                on_frame=on_frame,
+                allowed_host=allowed_host,
+                initial_bitrate_kbps=max(
+                    100, int(self._bitrate_mbps * 1000.0)
+                ),
+                on_frame_lost=lambda _frame_id: self._request_keyframe(),
+            )
+            udp.start()
+        except Exception as exc:
+            LOGGER.warning("could not start phone camera RTP receiver: %s", exc)
+            return 0
+        previous: Optional[RtpUdpReceiver] = None
+        with self._rtp_lock:
+            previous = self._rtp_receiver
+            self._rtp_receiver = udp
+            self._rtp_session = session
+            self._rtp_port = udp.local_port
+        if previous is not None and previous is not udp:
+            try:
+                previous.close()
+            except Exception:
+                pass
+        return self._rtp_port
+
+    def _close_rtp_receiver(self, session: Optional[int] = None) -> None:
+        receiver: Optional[RtpUdpReceiver] = None
+        with self._rtp_lock:
+            if session is not None and self._rtp_session != session:
+                return
+            receiver = self._rtp_receiver
+            self._rtp_receiver = None
+            self._rtp_session = 0
+            self._rtp_port = 0
+        if receiver is not None:
+            try:
+                receiver.close()
+            except Exception:
+                pass
 
     def _handle_text(self, message: str, connection: Any, session: int = 0) -> None:
         try:

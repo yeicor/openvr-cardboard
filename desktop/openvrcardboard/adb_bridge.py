@@ -19,6 +19,57 @@ from typing import Iterable, Optional
 
 LOGGER = logging.getLogger(__name__)
 
+TRANSPORT_USB = "usb"
+TRANSPORT_WIRELESS = "wireless"
+
+
+def classify_adb_serial(serial: str) -> str:
+    """Return ``wireless`` for network ADB devices, otherwise ``usb``.
+
+    Wired USB devices have a bare serial (or ``emulator-NNNN`` for Android
+    emulators).  Wireless debugging devices are either ``host:port`` after
+    ``adb connect`` or an mDNS TLS service name such as
+    ``adb-XXXXX._adb-tls-connect._tcp``.  Applying ``adb reverse`` to a
+    wireless device would make the phone's loopback probe succeed over the
+    network and incorrectly report a USB connection, so those devices are
+    deliberately left alone.
+    """
+    text = str(serial).strip().rstrip(".")
+    if not text:
+        return TRANSPORT_USB
+    lowered = text.lower()
+    if lowered.endswith("._adb-tls-connect._tcp"):
+        return TRANSPORT_WIRELESS
+    if text.startswith("["):
+        # Bracketed IPv6: [fe80::1]:5555
+        closing = text.find("]")
+        if closing > 0 and closing + 1 < len(text) and text[closing + 1] == ":":
+            port = text[closing + 2 :]
+            if port.isdigit() and 0 < int(port) <= 65535:
+                return TRANSPORT_WIRELESS
+        return TRANSPORT_USB
+    if text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if host and port.isdigit() and 0 < int(port) <= 65535:
+            return TRANSPORT_WIRELESS
+    return TRANSPORT_USB
+
+
+def parse_adb_devices(output: str) -> dict[str, str]:
+    """Parse ``adb devices`` output into ``{serial: state}``."""
+    devices: dict[str, str] = {}
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("List of devices"):
+            continue
+        if stripped.startswith("*"):
+            # daemon startup/status banner
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2:
+            devices[parts[0]] = parts[1]
+    return devices
+
 
 def find_adb() -> Optional[str]:
     override = os.environ.get("ADB", "").strip()
@@ -59,7 +110,12 @@ def find_adb() -> Optional[str]:
 
 
 class AdbBridge:
-    """Re-applies ``adb reverse`` for connected devices while the runtime runs."""
+    """Re-applies ``adb reverse`` for wired USB devices while the runtime runs.
+
+    Wireless ADB devices are detected and skipped: they already reach the
+    desktop directly over the LAN, and forwarding their ports to loopback
+    would make the Android app misreport the connection as USB.
+    """
 
     def __init__(self, config, interval: float = 2.0):
         self.config = config
@@ -69,9 +125,26 @@ class AdbBridge:
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
         self._applied: dict[str, set[int]] = {}
+        self._devices: dict[str, str] = {}
+        self._transports: dict[str, str] = {}
         self._adb_path: Optional[str] = None
         self._adb_checked = False
         self._next_adb_check = 0.0
+
+    @property
+    def devices(self) -> dict[str, str]:
+        """Snapshot of known ADB serials mapped to ``usb`` or ``wireless``."""
+        with self._lock:
+            return dict(self._transports)
+
+    @property
+    def wireless_serials(self) -> list[str]:
+        with self._lock:
+            return sorted(
+                serial
+                for serial, transport in self._transports.items()
+                if transport == TRANSPORT_WIRELESS
+            )
 
     def _ports(self) -> list[int]:
         ports = [int(getattr(self.config, "discovery_port", 39103))]
@@ -157,17 +230,30 @@ class AdbBridge:
         output = self._run(adb, ["devices"], timeout=3.0)
         if output is None or self._stop.is_set():
             return
-        serials: set[str] = set()
-        for line in output.splitlines()[1:]:
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == "device":
-                serials.add(parts[0])
+        devices = parse_adb_devices(output)
+        connected = {
+            serial for serial, state in devices.items() if state == "device"
+        }
+        transports = {
+            serial: classify_adb_serial(serial) for serial in connected
+        }
+        wired = {
+            serial
+            for serial, transport in transports.items()
+            if transport == TRANSPORT_USB
+        }
         with self._lock:
+            self._devices = dict(devices)
+            self._transports = transports
             for serial in list(self._applied):
-                if serial not in serials:
+                if serial not in wired:
                     self._applied.pop(serial, None)
+        for serial in sorted(connected - wired):
+            LOGGER.debug(
+                "skipping adb reverse for wireless device %s", serial
+            )
         ports = self._ports()
-        for serial in serials:
+        for serial in sorted(wired):
             if self._stop.is_set():
                 return
             for port in ports:

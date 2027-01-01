@@ -14,6 +14,7 @@ from openvrcardboard.protocol import (
     VideoLayout,
     pack_haptic,
     pack_imu,
+    pack_net_feedback,
     pack_state,
     pack_status,
     pack_time_ping,
@@ -22,6 +23,7 @@ from openvrcardboard.protocol import (
     parse_packet,
     unpack_haptic,
     unpack_imu,
+    unpack_net_feedback,
     unpack_state,
     unpack_status,
     unpack_time_ping,
@@ -344,3 +346,98 @@ def test_pack_state_fast_path_preserves_counts_and_sequence_handling():
     assert state.prediction_ms == 0.0
     assert [device.device_id for device in state.devices] == [int(DeviceId.HMD)]
     assert len(state.inputs) == 1
+
+
+def test_pack_and_unpack_net_feedback_round_trip():
+    packet = pack_net_feedback(
+        sequence=7,
+        loss_ratio=0.25,
+        reorder_ratio=0.125,
+        jitter_ms=18.5,
+        reorder_depth=3,
+        flags=0b10101,
+        dropped_total=12,
+        reordered_total=5,
+    )
+    assert len(packet) == 36
+    feedback = unpack_net_feedback(packet)
+    assert feedback.sequence == 7
+    assert feedback.loss_ratio == pytest.approx(0.25)
+    assert feedback.reorder_ratio == pytest.approx(0.125)
+    assert feedback.jitter_ms == pytest.approx(18.5)
+    assert feedback.reorder_depth == 3
+    assert feedback.flags == 0b10101
+    assert feedback.dropped_total == 12
+    assert feedback.reordered_total == 5
+
+    kind, parsed = parse_packet(packet)
+    assert kind == PacketType.NET_FEEDBACK
+    assert parsed == feedback
+
+
+def test_pack_net_feedback_clamps_and_masks_values():
+    packet = pack_net_feedback(
+        sequence=-1,
+        loss_ratio=2.5,
+        reorder_ratio=-1.0,
+        jitter_ms=float("nan"),
+        reorder_depth=99,
+        flags=0x1FF,
+        dropped_total=-5,
+        reordered_total=0x1_0000_0003,
+    )
+    feedback = unpack_net_feedback(packet)
+    assert feedback.sequence == 0xFFFFFFFF
+    assert feedback.loss_ratio == 1.0
+    assert feedback.reorder_ratio == 0.0
+    assert feedback.jitter_ms == 0.0
+    assert feedback.reorder_depth == 8
+    assert feedback.flags == 0xFF
+    assert feedback.dropped_total == 0
+    assert feedback.reordered_total == 3
+
+
+@pytest.mark.parametrize(
+    ("packet", "message"),
+    [
+        (pack_net_feedback(1, 0.0, 0.0, 0.0, 1)[:-1], "truncated NET_FEEDBACK"),
+        (pack_net_feedback(1, 0.0, 0.0, 0.0, 1) + b"\x00", "invalid NET_FEEDBACK packet size"),
+        (pack_net_feedback(1, 0.0, 0.0, 0.0, 1)[:20], "truncated NET_FEEDBACK"),
+    ],
+)
+def test_unpack_net_feedback_rejects_bad_lengths(packet, message):
+    with pytest.raises(ProtocolError, match=message):
+        unpack_net_feedback(packet)
+    if len(packet) >= 12:
+        with pytest.raises(ProtocolError, match=message):
+            parse_packet(packet)
+
+
+def test_unpack_net_feedback_rejects_invalid_fields():
+    packet = pack_net_feedback(1, 0.2, 0.1, 5.0, 2)
+    with pytest.raises(ProtocolError, match="truncated NET_FEEDBACK"):
+        unpack_net_feedback(packet[:-1])
+    # Header says NET_FEEDBACK but payload is from another packet type.
+    wrong_type = bytearray(packet)
+    wrong_type[5] = int(PacketType.IMU)
+    with pytest.raises(ProtocolError, match="not a NET_FEEDBACK packet"):
+        unpack_net_feedback(bytes(wrong_type))
+    unhandled = bytearray(packet)
+    unhandled[5] = 0x7F
+    with pytest.raises(ProtocolError, match="unknown packet type"):
+        parse_packet(bytes(unhandled))
+
+    for offset, fmt, value, message in [
+        (12, "<f", math.nan, "non-finite NET_FEEDBACK"),
+        (16, "<f", math.inf, "non-finite NET_FEEDBACK"),
+        (20, "<f", -math.inf, "non-finite NET_FEEDBACK"),
+        (12, "<f", 1.5, "ratio out of range"),
+        (16, "<f", -0.1, "ratio out of range"),
+        (20, "<f", -1.0, "value out of range"),
+        (24, "<B", 9, "value out of range"),
+    ]:
+        corrupted = _mutate(packet, offset, fmt, value)
+        with pytest.raises(ProtocolError, match=message):
+            unpack_net_feedback(corrupted)
+        with pytest.raises(ProtocolError, match=message):
+            parse_packet(corrupted)

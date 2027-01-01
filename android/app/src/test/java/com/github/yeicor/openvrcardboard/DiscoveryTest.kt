@@ -549,5 +549,162 @@ class DiscoveryTest {
         assertTrue(DesktopControl.PAIR_APPROVAL_TIMEOUT_MS <= 200_000)
     }
 
+    @Test
+    fun nsdTxtNormalizesKeysAndTrimsPadding() {
+        val attributes = mapOf(
+            "Desktop_ID" to " desktop-1\u0000".toByteArray(Charsets.UTF_8),
+            "  " to "ignored".toByteArray(Charsets.UTF_8),
+            "desktop_name" to "  Studio PC  ".toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(
+            mapOf(
+                "desktop_id" to "desktop-1",
+                "desktop_name" to "Studio PC",
+            ),
+            DesktopDiscovery.nsdTxt(attributes),
+        )
+    }
+
+    @Test
+    fun desktopInfoFromNsdUsesTxtAndSrvFallbacks() {
+        val attributes = mapOf(
+            "desktop_id" to "desk-1234".toByteArray(Charsets.UTF_8),
+            "desktop_name" to "Studio PC".toByteArray(Charsets.UTF_8),
+            "protocol" to "2".toByteArray(Charsets.UTF_8),
+            "control_port" to "40000".toByteArray(Charsets.UTF_8),
+            "imu_port" to "40001".toByteArray(Charsets.UTF_8),
+            "video_port" to "40002".toByteArray(Charsets.UTF_8),
+            "camera_port" to "40003".toByteArray(Charsets.UTF_8),
+        )
+        val info = DesktopDiscovery.desktopInfoFromNsd(
+            "192.168.1.50",
+            39103,
+            "Other Name (abcdef)",
+            attributes,
+        )
+        assertNotNull(info)
+        assertEquals("desk-1234", info!!.desktopId)
+        assertEquals("Studio PC", info.desktopName)
+        assertEquals("192.168.1.50", info.host)
+        assertEquals(40000, info.controlPort)
+        assertEquals(40001, info.imuPort)
+        assertEquals(40002, info.videoPort)
+        assertEquals(40003, info.cameraPort)
+        assertEquals(DesktopDiscovery.TRANSPORT_LAN, info.transport)
+        assertEquals(false, info.paired)
+
+        val fallback = DesktopDiscovery.desktopInfoFromNsd(
+            "192.168.1.51",
+            45000,
+            "Studio PC (abcdef)",
+            mapOf(
+                "DESKTOP_ID" to "desk-5678".toByteArray(Charsets.UTF_8),
+                "control_port" to "70000".toByteArray(Charsets.UTF_8),
+                "imu_port" to "0".toByteArray(Charsets.UTF_8),
+                "video_port" to "-5".toByteArray(Charsets.UTF_8),
+                "camera_port" to "99999".toByteArray(Charsets.UTF_8),
+            ),
+        )
+        assertNotNull(fallback)
+        assertEquals("Studio PC", fallback!!.desktopName)
+        assertEquals(45000, fallback.controlPort)
+        assertEquals(39101, fallback.imuPort)
+        assertEquals(8765, fallback.videoPort)
+        assertEquals(8766, fallback.cameraPort)
+
+        val noSrvPort = DesktopDiscovery.desktopInfoFromNsd(
+            "192.168.1.52",
+            0,
+            "Desk",
+            mapOf("desktop_id" to "desk-9".toByteArray(Charsets.UTF_8)),
+        )
+        assertNotNull(noSrvPort)
+        assertEquals(PairingProtocol.DEFAULT_CONTROL_PORT, noSrvPort!!.controlPort)
+        assertEquals("Desk", noSrvPort.desktopName)
+
+        val loopback = DesktopDiscovery.desktopInfoFromNsd(
+            "127.0.0.1",
+            39103,
+            "Desk (abcdef)",
+            mapOf("desktop_id" to "desk-loop".toByteArray(Charsets.UTF_8)),
+            DesktopDiscovery.TRANSPORT_LAN,
+        )
+        assertNotNull(loopback)
+        assertEquals(DesktopDiscovery.TRANSPORT_USB, loopback!!.transport)
+    }
+
+    @Test
+    fun desktopInfoFromNsdRejectsMissingIdentityAndBadProtocol() {
+        val id = mapOf("desktop_id" to "desk-1".toByteArray(Charsets.UTF_8))
+        assertNull(DesktopDiscovery.desktopInfoFromNsd("", 39103, "Desk", id))
+        assertNull(DesktopDiscovery.desktopInfoFromNsd("   ", 39103, "Desk", id))
+        assertNull(
+            DesktopDiscovery.desktopInfoFromNsd(
+                "192.168.1.50",
+                39103,
+                "Desk",
+                mapOf("desktop_name" to "Desk".toByteArray(Charsets.UTF_8)),
+            ),
+        )
+        assertNull(
+            DesktopDiscovery.desktopInfoFromNsd(
+                "192.168.1.50",
+                39103,
+                "Desk",
+                id + ("protocol" to "1".toByteArray(Charsets.UTF_8)),
+            ),
+        )
+        assertNull(
+            DesktopDiscovery.desktopInfoFromNsd(
+                "192.168.1.50",
+                39103,
+                "Desk",
+                id + ("protocol" to "not-a-number".toByteArray(Charsets.UTF_8)),
+            ),
+        )
+        assertNotNull(
+            DesktopDiscovery.desktopInfoFromNsd(
+                "192.168.1.50",
+                39103,
+                "Desk",
+                id + ("protocol" to " 2 ".toByteArray(Charsets.UTF_8)),
+            ),
+        )
+    }
+
+    @Test
+    fun transportLabelsAndNormalizationKeepOnlyLoopbackOnUsb() {
+        assertEquals("USB", DesktopDiscovery.transportLabel(DesktopDiscovery.TRANSPORT_USB))
+        assertEquals(
+            "Wi\u2011Fi/LAN",
+            DesktopDiscovery.transportLabel(DesktopDiscovery.TRANSPORT_LAN),
+        )
+        assertEquals("", DesktopDiscovery.transportLabel(""))
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_USB,
+            DesktopDiscovery.effectiveTransport("127.0.0.1"),
+        )
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_USB,
+            DesktopDiscovery.effectiveTransport("localhost:39103", ""),
+        )
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_USB,
+            DesktopDiscovery.effectiveTransport("[::1]:39103"),
+        )
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_LAN,
+            DesktopDiscovery.effectiveTransport("192.168.1.20", "usb"),
+        )
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_LAN,
+            DesktopDiscovery.effectiveTransport("192.168.1.20:5555", "usb"),
+        )
+        assertEquals(
+            DesktopDiscovery.TRANSPORT_LAN,
+            DesktopDiscovery.effectiveTransport("desk.local", "usb"),
+        )
+    }
+
     private class Object
 }

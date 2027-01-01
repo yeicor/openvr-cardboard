@@ -10,11 +10,14 @@ for explicit approval and the confirmation code is shown on both ends.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
+import re
 import secrets
 import select
 import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -41,6 +44,475 @@ AUTH_RATE_HZ = 1.0
 AUTH_BURST = 8.0
 PairRequestHandler = Callable[["PairRequest"], bool]
 EventCallback = Callable[[str, dict], None]
+
+# ---------------------------------------------------------------------------
+# Minimal mDNS / DNS-SD responder (stdlib only)
+# ---------------------------------------------------------------------------
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_SERVICE = "_openvrcardboard._tcp"
+MDNS_SERVICE_FQDN = MDNS_SERVICE + ".local."
+DNS_TYPE_A = 1
+DNS_TYPE_PTR = 12
+DNS_TYPE_TXT = 16
+DNS_TYPE_SRV = 33
+DNS_TYPE_ANY = 255
+DNS_CLASS_IN = 1
+DNS_RECORD_TTL = 120
+
+
+def _dns_encode_name(name: str) -> bytes:
+    labels = [label for label in name.strip(".").split(".") if label]
+    parts = bytearray()
+    for label in labels:
+        encoded = label.encode("utf-8")[:63]
+        if not encoded:
+            continue
+        parts.append(len(encoded))
+        parts.extend(encoded)
+    parts.append(0)
+    return bytes(parts)
+
+
+def _dns_decode_name(data: bytes, offset: int) -> tuple[str, int]:
+    """Decode a DNS name, following compression pointers."""
+    labels: list[str] = []
+    jumped = False
+    end_offset = offset
+    visited: set[int] = set()
+    while offset < len(data):
+        if offset in visited:
+            raise ValueError("DNS compression pointer loop")
+        visited.add(offset)
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            if not jumped:
+                end_offset = offset
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data):
+                raise ValueError("truncated DNS pointer")
+            pointer = ((length & 0x3F) << 8) | data[offset + 1]
+            if not jumped:
+                end_offset = offset + 2
+                jumped = True
+            offset = pointer
+            continue
+        if length & 0xC0:
+            raise ValueError("unsupported DNS label type")
+        offset += 1
+        label = data[offset : offset + length].decode("utf-8", "replace")
+        labels.append(label)
+        offset += length
+        if not jumped:
+            end_offset = offset
+    return ".".join(labels), end_offset
+
+
+def _dns_record(
+    name: str,
+    record_type: int,
+    rdata: bytes,
+    ttl: int = DNS_RECORD_TTL,
+    flush: bool = False,
+) -> bytes:
+    record_class = DNS_CLASS_IN | (0x8000 if flush else 0)
+    return (
+        _dns_encode_name(name)
+        + struct.pack(">HHIH", record_type, record_class, int(ttl), len(rdata))
+        + rdata
+    )
+
+
+def _txt_rdata(entries: dict[str, Any]) -> bytes:
+    parts = bytearray()
+    for key, value in entries.items():
+        text = f"{key}={value}".encode("utf-8")
+        if len(text) > 255:
+            text = text[:255]
+        parts.append(len(text))
+        parts.extend(text)
+    if not parts:
+        parts.append(0)
+    return bytes(parts)
+
+
+def _local_ipv4_addresses() -> list[str]:
+    addresses: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        try:
+            parsed = ipaddress.IPv4Address(value)
+        except ValueError:
+            return
+        text = str(parsed)
+        if text in seen or text.startswith("127.") or text.startswith("169.254."):
+            return
+        seen.add(text)
+        addresses.append(text)
+
+    try:
+        for info in socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM
+        ):
+            add(info[4][0])
+    except OSError:
+        pass
+    probe = None
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Connecting a UDP socket only asks the OS which source address it
+        # would use for the LAN route; it sends no packets.
+        probe.connect(("192.0.2.1", 9))
+        add(probe.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        if probe is not None:
+            try:
+                probe.close()
+            except OSError:
+                pass
+    if not addresses:
+        addresses.append("127.0.0.1")
+    return addresses
+
+
+class MdnsResponder:
+    """Advertise the desktop discovery service over multicast DNS.
+
+    The responder answers PTR/SRV/TXT/A queries for
+    ``_openvrcardboard._tcp.local`` and periodically announces the service so
+    Android's ``NsdManager`` can find desktops without relying solely on UDP
+    broadcast (which some networks and Wi-Fi isolates drop).  It is strictly
+    best-effort: if mDNS multicast cannot be joined the rest of discovery
+    keeps working.
+    """
+
+    def __init__(
+        self,
+        info_provider: Callable[[], dict],
+        *,
+        service: str = MDNS_SERVICE_FQDN,
+        hostname: Optional[str] = None,
+        port: int = MDNS_PORT,
+        group: str = MDNS_GROUP,
+        interval: float = 10.0,
+        bind_host: str = "",
+    ):
+        self.info_provider = info_provider
+        self.service = service.rstrip(".") + "."
+        self.hostname = hostname
+        self.requested_port = int(port)
+        self.group = group
+        self.interval = max(0.2, float(interval))
+        self.bind_host = bind_host
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._socket: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        self._port = 0
+
+    @property
+    def running(self) -> bool:
+        with self._lifecycle_lock:
+            return self._running
+
+    @property
+    def port(self) -> int:
+        return int(self._port)
+
+    def _instance_name(self, info: dict) -> str:
+        raw_name = str(info.get("desktop_name") or "Desktop")
+        safe = re.sub(r"[^A-Za-z0-9 _.()-]", "-", raw_name).strip(" .-")
+        if not safe:
+            safe = "Desktop"
+        desktop_id = re.sub(r"[^A-Za-z0-9]", "", str(info.get("desktop_id") or ""))
+        if not desktop_id:
+            desktop_id = f"{id(self):08x}"
+        # Keep the friendly desktop name but append a short id so two
+        # desktops with the same name do not overwrite each other's service.
+        return f"{safe[:40]} ({desktop_id[:6]})"
+
+    def _host_target(self, info: dict) -> str:
+        if self.hostname:
+            return self.hostname
+        desktop_id = re.sub(r"[^A-Za-z0-9]", "", str(info.get("desktop_id") or ""))
+        suffix = (desktop_id[:8] or f"{id(self):08x}").lower()
+        return f"openvrcardboard-{suffix}.local."
+
+    def _records(self, info: dict) -> tuple[list[str], list[bytes]]:  # noqa: C901
+        service = self.service
+        instance = f"{self._instance_name(info)}.{service}"
+        host = self._host_target(info)
+        port = int(info.get("control_port") or 39103)
+        txt = {
+            "desktop_id": info.get("desktop_id", ""),
+            "desktop_name": info.get("desktop_name", "Desktop"),
+            "protocol": info.get("protocol", 2),
+            "control_port": port,
+            "imu_port": int(info.get("imu_port") or 39101),
+            "video_port": int(info.get("video_port") or 8765),
+            "camera_port": int(info.get("camera_port") or 8766),
+        }
+        srv_data = struct.pack(">HHH", 0, 0, max(1, min(65535, port))) + _dns_encode_name(host)
+        answers = [
+            _dns_record(service, DNS_TYPE_PTR, _dns_encode_name(instance)),
+            _dns_record(instance, DNS_TYPE_SRV, srv_data, flush=True),
+            _dns_record(instance, DNS_TYPE_TXT, _txt_rdata(txt), flush=True),
+        ]
+        for address in _local_ipv4_addresses():
+            try:
+                rdata = socket.inet_aton(address)
+            except OSError:
+                continue
+            answers.append(_dns_record(host, DNS_TYPE_A, rdata, flush=True))
+        return [service, instance, host], answers
+
+    def _build_response(
+        self,
+        query_id: int,
+        *,
+        include_service_enumeration: bool = False,
+    ) -> bytes:
+        info = self.info_provider()
+        _names, answers = self._records(info)
+        if include_service_enumeration:
+            answers.append(
+                _dns_record(
+                    "_services._dns-sd._udp.local.",
+                    DNS_TYPE_PTR,
+                    _dns_encode_name(self.service),
+                )
+            )
+        header = struct.pack(
+            ">HHHHHH",
+            query_id & 0xFFFF,
+            0x8400,  # QR=1, AA=1
+            0,
+            len(answers),
+            0,
+            0,
+        )
+        return header + b"".join(answers)
+
+    def _parse_questions(self, data: bytes) -> tuple[int, list[tuple[str, int]]]:
+        if len(data) < 12:
+            raise ValueError("short DNS message")
+        query_id, flags, qdcount, _an, _ns, _ar = struct.unpack_from(">HHHHHH", data, 0)
+        if flags & 0x8000:
+            raise ValueError("DNS response, not a query")
+        offset = 12
+        questions: list[tuple[str, int]] = []
+        for _ in range(min(int(qdcount), 32)):
+            name, offset = _dns_decode_name(data, offset)
+            if offset + 4 > len(data):
+                raise ValueError("truncated DNS question")
+            qtype, _qclass = struct.unpack_from(">HH", data, offset)
+            offset += 4
+            questions.append((name.rstrip(".").lower(), int(qtype)))
+        return int(query_id), questions
+
+    def _should_answer(self, questions: list[tuple[str, int]], info: dict) -> tuple[bool, bool]:
+        service = self.service.rstrip(".").lower()
+        instance = f"{self._instance_name(info)}.{service}".lower()
+        host = self._host_target(info).rstrip(".").lower()
+        enumeration = "_services._dns-sd._udp.local"
+        enumeration_hit = False
+        for name, qtype in questions:
+            if qtype not in (
+                DNS_TYPE_PTR,
+                DNS_TYPE_SRV,
+                DNS_TYPE_TXT,
+                DNS_TYPE_A,
+                DNS_TYPE_ANY,
+            ):
+                continue
+            if name == enumeration and qtype in (DNS_TYPE_PTR, DNS_TYPE_ANY):
+                enumeration_hit = True
+                continue
+            if name == service and qtype in (DNS_TYPE_PTR, DNS_TYPE_ANY):
+                return True, False
+            if name == instance and qtype in (
+                DNS_TYPE_SRV,
+                DNS_TYPE_TXT,
+                DNS_TYPE_ANY,
+            ):
+                return True, False
+            if name == host and qtype in (DNS_TYPE_A, DNS_TYPE_ANY):
+                return True, False
+        return enumeration_hit, enumeration_hit
+
+    def _open_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind((self.bind_host, self.requested_port))
+            if self.group:
+                try:
+                    membership = socket.inet_aton(self.group) + socket.inet_aton(
+                        "0.0.0.0"
+                    )
+                    sock.setsockopt(
+                        socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership
+                    )
+                except OSError as exc:
+                    # Unicast queries on the bound port still work even when
+                    # the container/network refuses multicast membership.
+                    LOGGER.debug("mDNS multicast join failed: %s", exc)
+                try:
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                except OSError:
+                    pass
+            sock.settimeout(0.2)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        return sock
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            sock = self._open_socket()
+            self._socket = sock
+            self._port = int(sock.getsockname()[1])
+            self._stop.clear()
+            self._running = True
+            thread = threading.Thread(
+                target=self._loop,
+                name="openvrcardboard-mdns",
+                daemon=True,
+            )
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._running = False
+                self._socket = None
+                self._thread = None
+                self._stop.set()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
+        LOGGER.info(
+            "mDNS discovery advertising %s on port %d",
+            self.service,
+            self._port,
+        )
+
+    def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._running = False
+            self._stop.set()
+            sock = self._socket
+            self._socket = None
+            thread = self._thread
+            self._thread = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def _send_announcement(self) -> None:
+        sock = self._socket
+        if sock is None:
+            return
+        try:
+            packet = self._build_response(0)
+        except Exception:
+            LOGGER.debug("could not build mDNS announcement", exc_info=True)
+            return
+        targets: list[tuple[str, int]]
+        if self.group:
+            targets = [(self.group, self._port)]
+        else:
+            targets = []
+        for address, port in targets:
+            try:
+                sock.sendto(packet, (address, port))
+            except OSError:
+                pass
+
+    def _loop(self) -> None:
+        last_announce = 0.0
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now - last_announce >= self.interval:
+                    self._send_announcement()
+                    last_announce = now
+                sock = self._socket
+                if sock is None:
+                    break
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    continue
+                try:
+                    data, address = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    continue
+                try:
+                    query_id, questions = self._parse_questions(data)
+                except (ValueError, IndexError):
+                    continue
+                if not questions:
+                    continue
+                try:
+                    info = self.info_provider()
+                    should_answer, enumeration = self._should_answer(questions, info)
+                    if not should_answer:
+                        continue
+                    response = self._build_response(
+                        query_id, include_service_enumeration=enumeration
+                    )
+                except Exception:
+                    LOGGER.debug("failed to answer mDNS query", exc_info=True)
+                    continue
+                source_host = str(address[0])
+                source_port = int(address[1])
+                try:
+                    is_loopback = source_host.startswith("127.") or source_host == "::1"
+                    if is_loopback or source_port != self._port:
+                        sock.sendto(response, address)
+                    elif self.group:
+                        sock.sendto(response, (self.group, self._port))
+                    else:
+                        sock.sendto(response, address)
+                except OSError:
+                    pass
+        finally:
+            with self._lifecycle_lock:
+                if self._thread is threading.current_thread():
+                    self._running = False
+                    self._thread = None
 
 
 @dataclass(slots=True)
@@ -131,6 +603,10 @@ class PhoneDiscoveryServer:
         on_event: Optional[EventCallback] = None,
         host: str = "0.0.0.0",
         max_clients: int = MAX_CLIENT_CONNECTIONS,
+        mdns_enabled: bool = True,
+        mdns_port: int = MDNS_PORT,
+        mdns_group: str = MDNS_GROUP,
+        mdns_interval: float = 10.0,
     ):
         self.config = config
         self.store = store
@@ -141,6 +617,10 @@ class PhoneDiscoveryServer:
         self.host = host
         self.requested_port = int(getattr(config, "discovery_port", 39103))
         self.max_clients = max(1, int(max_clients))
+        self.mdns_enabled = bool(mdns_enabled)
+        self.mdns_port = int(mdns_port)
+        self.mdns_group = str(mdns_group or "")
+        self.mdns_interval = float(mdns_interval)
 
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
@@ -150,6 +630,7 @@ class PhoneDiscoveryServer:
         self._tcp_socket: Optional[socket.socket] = None
         self._udp_thread: Optional[threading.Thread] = None
         self._tcp_thread: Optional[threading.Thread] = None
+        self._mdns: Optional[MdnsResponder] = None
         self._clients: set[socket.socket] = set()
         self._client_threads: list[threading.Thread] = []
         self._udp_port = 0
@@ -186,6 +667,16 @@ class PhoneDiscoveryServer:
 
     def set_pair_request_handler(self, handler: Optional[PairRequestHandler]) -> None:
         self.on_pair_request = handler
+
+    @property
+    def mdns(self) -> Optional[MdnsResponder]:
+        with self._lock:
+            return self._mdns
+
+    @property
+    def mdns_running(self) -> bool:
+        responder = self.mdns
+        return bool(responder is not None and responder.running)
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -236,6 +727,27 @@ class PhoneDiscoveryServer:
                 started.append(self._udp_thread)
                 self._tcp_thread.start()
                 started.append(self._tcp_thread)
+                if self.mdns_enabled and self.mdns_group:
+                    responder = MdnsResponder(
+                        lambda: self.desktop_info(""),
+                        port=self.mdns_port,
+                        group=self.mdns_group,
+                        interval=self.mdns_interval,
+                    )
+                    try:
+                        responder.start()
+                    except Exception as exc:
+                        LOGGER.debug(
+                            "mDNS advertisement unavailable on port %s: %s",
+                            self.mdns_port,
+                            exc,
+                        )
+                        try:
+                            responder.stop()
+                        except Exception:
+                            pass
+                    else:
+                        self._mdns = responder
             except BaseException as exc:
                 failure = exc
                 self._running = False
@@ -244,6 +756,13 @@ class PhoneDiscoveryServer:
                 self._tcp_socket = None
                 self._udp_thread = None
                 self._tcp_thread = None
+                failed_mdns = self._mdns
+                self._mdns = None
+                if failed_mdns is not None:
+                    try:
+                        failed_mdns.stop()
+                    except Exception:
+                        pass
                 for sock in (udp, tcp):
                     if sock is not None:
                         try:
@@ -284,6 +803,13 @@ class PhoneDiscoveryServer:
             self._udp_thread = None
             self._tcp_thread = None
             self._client_threads = []
+            mdns = self._mdns
+            self._mdns = None
+        if mdns is not None:
+            try:
+                mdns.stop()
+            except Exception:
+                LOGGER.debug("mDNS responder stop failed", exc_info=True)
         for sock in [udp, tcp, *clients]:
             if sock is not None:
                 try:

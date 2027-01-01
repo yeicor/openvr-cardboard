@@ -4,8 +4,14 @@
     <string name="panel_title">OpenVR Cardboard</string>
     <string name="panel_subtitle_headset">Wireless stereo headset</string>
     <string name="panel_subtitle_webcam">Phone camera for desktop tracking</string>
-    <string name="desktop_searching_hint">Open the desktop app, then tap Start. This phone finds it automatically over Wi‑Fi, Ethernet or USB. First pairing shows the same 6-digit code on both screens.</string>
+    <string name="desktop_searching_hint">1. Open the desktop app.\n2. Tap Start — this phone finds it automatically over Wi‑Fi, Ethernet or USB.\n3. On the first connection, confirm the same 6-digit code on both screens.</string>
     <string name="connection_section_title">CONNECTION</string>
+    <string name="step_find">1 Find</string>
+    <string name="step_pair">2 Pair</string>
+    <string name="step_stream">3 Stream</string>
+    <string name="step_find_description">Step 1: Find desktop</string>
+    <string name="step_pair_description">Step 2: Pair</string>
+    <string name="step_stream_description">Step 3: Stream</string>
     <string name="advanced_connection_title">ADVANCED CONNECTION</string>
     <string name="manual_mode">Manual host and ports</string>
     <string name="manual_mode_hint">Only needed for custom networks such as Tailscale, or when automatic discovery cannot find the desktop. Enter the desktop address and ports; first connection asks for the 6-digit pairing code.</string>

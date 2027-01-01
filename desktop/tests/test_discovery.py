@@ -2,6 +2,7 @@
 
 import json
 import socket
+import struct
 import threading
 import time
 
@@ -1090,3 +1091,272 @@ def test_pairing_rejects_non_ascii_digits(tmp_path):
         assert not store.is_paired("phone-a")
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# mDNS / DNS-SD responder
+# ---------------------------------------------------------------------------
+
+
+def _dns_query(name: str, qtype: int, query_id: int = 0x1234) -> bytes:
+    from openvrcardboard.discovery import _dns_encode_name
+
+    return (
+        struct.pack(">HHHHHH", query_id, 0, 1, 0, 0, 0)
+        + _dns_encode_name(name)
+        + struct.pack(">HH", qtype, 1)
+    )
+
+
+def _parse_dns_response(data: bytes) -> dict:
+    from openvrcardboard.discovery import _dns_decode_name
+
+    query_id, flags, qdcount, ancount, _ns, _ar = struct.unpack_from(
+        ">HHHHHH", data, 0
+    )
+    offset = 12
+    questions = []
+    for _ in range(qdcount):
+        name, offset = _dns_decode_name(data, offset)
+        qtype, qclass = struct.unpack_from(">HH", data, offset)
+        offset += 4
+        questions.append((name, qtype, qclass))
+    records = []
+    for _ in range(ancount):
+        name, offset = _dns_decode_name(data, offset)
+        rtype, rclass, ttl, rdlength = struct.unpack_from(">HHIH", data, offset)
+        offset += 10
+        rdata_offset = offset
+        rdata = data[offset : offset + rdlength]
+        offset += rdlength
+        value: object = rdata
+        if rtype in (12, 16, 33):
+            if rtype == 12:
+                value = _dns_decode_name(data, rdata_offset)[0]
+            elif rtype == 33:
+                priority, weight, port = struct.unpack_from(">HHH", data, rdata_offset)
+                target = _dns_decode_name(data, rdata_offset + 6)[0]
+                value = (priority, weight, port, target)
+            else:
+                entries = {}
+                cursor = 0
+                while cursor < len(rdata):
+                    length = rdata[cursor]
+                    cursor += 1
+                    item = rdata[cursor : cursor + length].decode("utf-8")
+                    cursor += length
+                    key, _, text = item.partition("=")
+                    entries[key] = text
+                value = entries
+        elif rtype == 1:
+            value = socket.inet_ntoa(rdata)
+        records.append((name.rstrip("."), rtype, rclass, ttl, value))
+    return {
+        "id": query_id,
+        "flags": flags,
+        "questions": questions,
+        "answers": records,
+    }
+
+
+def test_dns_name_codec_round_trips_and_follows_compression_pointers():
+    from openvrcardboard.discovery import _dns_decode_name, _dns_encode_name
+
+    encoded = _dns_encode_name("_openvrcardboard._tcp.local.")
+    name, end = _dns_decode_name(encoded, 0)
+    assert name == "_openvrcardboard._tcp.local"
+    assert end == len(encoded)
+    assert encoded == b"\x10_openvrcardboard\x04_tcp\x05local\x00"
+
+    # A pointer in a suffix must resolve relative to the start of the message.
+    message = encoded + b"\x03abc\xc0\x00"
+    compressed_name, _ = _dns_decode_name(message, len(encoded))
+    assert compressed_name == "abc._openvrcardboard._tcp.local"
+
+    with pytest.raises(ValueError, match="loop"):
+        _dns_decode_name(b"\xc0\x00", 0)
+    with pytest.raises(ValueError, match="truncated"):
+        _dns_decode_name(b"\xc0", 0)
+
+
+def test_mdns_responder_answers_ptr_srv_txt_and_a_queries():
+    from openvrcardboard.discovery import (
+        DNS_TYPE_A,
+        DNS_TYPE_PTR,
+        DNS_TYPE_SRV,
+        DNS_TYPE_TXT,
+        MdnsResponder,
+    )
+
+    info = {
+        "desktop_id": "abcdef1234567890",
+        "desktop_name": "Studio PC",
+        "protocol": 2,
+        "control_port": 39103,
+        "imu_port": 39101,
+        "video_port": 8765,
+        "camera_port": 8766,
+    }
+    responder = MdnsResponder(
+        lambda: info,
+        hostname="studio.local.",
+        port=0,
+        group="",
+        bind_host="127.0.0.1",
+        interval=60.0,
+    )
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    client.settimeout(2.0)
+    try:
+        responder.start()
+        responder.start()  # idempotent
+        assert responder.running
+        assert responder.port > 0
+
+        client.sendto(
+            _dns_query("_openvrcardboard._tcp.local", DNS_TYPE_PTR, 0x4242),
+            ("127.0.0.1", responder.port),
+        )
+        response = _parse_dns_response(client.recvfrom(4096)[0])
+        assert response["id"] == 0x4242
+        assert response["flags"] & 0x8400 == 0x8400
+        answers = response["answers"]
+        by_type = {}
+        for name, rtype, rclass, _ttl, value in answers:
+            assert rclass & 0x7FFF == 1
+            by_type.setdefault(rtype, []).append((name, value))
+
+        ptr_name, ptr_value = by_type[DNS_TYPE_PTR][0]
+        assert ptr_name == "_openvrcardboard._tcp.local"
+        instance = ptr_value
+        assert instance == "Studio PC (abcdef)._openvrcardboard._tcp.local"
+
+        srv_name, srv_value = by_type[DNS_TYPE_SRV][0]
+        assert srv_name == instance
+        priority, weight, port, target = srv_value
+        assert (priority, weight, port) == (0, 0, 39103)
+        assert target == "studio.local"
+
+        txt_name, txt = by_type[DNS_TYPE_TXT][0]
+        assert txt_name == instance
+        assert txt == {
+            "desktop_id": "abcdef1234567890",
+            "desktop_name": "Studio PC",
+            "protocol": "2",
+            "control_port": "39103",
+            "imu_port": "39101",
+            "video_port": "8765",
+            "camera_port": "8766",
+        }
+
+        a_records = by_type[DNS_TYPE_A]
+        assert a_records
+        assert all(name == "studio.local" for name, _value in a_records)
+
+        # Service enumeration returns the service type PTR.
+        client.sendto(
+            _dns_query("_services._dns-sd._udp.local", DNS_TYPE_PTR, 0x1111),
+            ("127.0.0.1", responder.port),
+        )
+        enumeration = _parse_dns_response(client.recvfrom(4096)[0])
+        ptr_names = [
+            value
+            for _name, rtype, _cls, _ttl, value in enumeration["answers"]
+            if rtype == DNS_TYPE_PTR
+        ]
+        assert "_openvrcardboard._tcp.local" in ptr_names
+
+        # Malformed packets are ignored and the responder keeps serving.
+        client.sendto(b"not-dns", ("127.0.0.1", responder.port))
+        client.sendto(
+            _dns_query("_other._tcp.local", DNS_TYPE_PTR, 0x2222),
+            ("127.0.0.1", responder.port),
+        )
+        client.settimeout(0.2)
+        with pytest.raises(socket.timeout):
+            client.recvfrom(4096)
+        client.settimeout(2.0)
+        client.sendto(
+            _dns_query(
+                "Studio PC (abcdef)._openvrcardboard._tcp.local",
+                DNS_TYPE_SRV,
+                0x3333,
+            ),
+            ("127.0.0.1", responder.port),
+        )
+        assert _parse_dns_response(client.recvfrom(4096)[0])["id"] == 0x3333
+    finally:
+        client.close()
+        responder.stop()
+    assert not responder.running
+    responder.stop()  # idempotent
+
+    # Starting again after a stop binds a fresh socket and answers queries.
+    responder.start()
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    client.settimeout(2.0)
+    try:
+        client.sendto(
+            _dns_query("_openvrcardboard._tcp.local", DNS_TYPE_PTR),
+            ("127.0.0.1", responder.port),
+        )
+        assert _parse_dns_response(client.recvfrom(4096)[0])["answers"]
+    finally:
+        client.close()
+        responder.stop()
+
+
+def test_discovery_server_advertises_and_stops_mdns(tmp_path):
+    from openvrcardboard.discovery import MDNS_GROUP, MdnsResponder
+
+    store = PairingStore(tmp_path / "peers.json")
+    store.desktop_name = "Living Room PC"
+    server = PhoneDiscoveryServer(
+        _config(),
+        store,
+        mdns_port=0,
+        mdns_group=MDNS_GROUP,
+        mdns_interval=60.0,
+    )
+    server.start()
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    client.settimeout(2.0)
+    try:
+        assert server.mdns_running
+        responder = server.mdns
+        assert isinstance(responder, MdnsResponder)
+        assert responder.running
+        client.sendto(
+            _dns_query(
+                "_openvrcardboard._tcp.local", 12, 0x7777
+            ),
+            ("127.0.0.1", responder.port),
+        )
+        response = _parse_dns_response(client.recvfrom(4096)[0])
+        assert response["id"] == 0x7777
+        assert any(
+            rtype == 16 and value["desktop_id"] == store.desktop_id
+            for _name, rtype, _cls, _ttl, value in response["answers"]
+        )
+    finally:
+        client.close()
+        server.stop()
+
+    assert server.mdns is None
+    assert not server.mdns_running
+
+    disabled = PhoneDiscoveryServer(
+        _config(),
+        PairingStore(tmp_path / "disabled.json"),
+        mdns_enabled=False,
+    )
+    disabled.start()
+    try:
+        assert disabled.mdns is None
+        assert not disabled.mdns_running
+        assert disabled.running
+    finally:
+        disabled.stop()

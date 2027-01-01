@@ -22,6 +22,7 @@ object Protocol {
     const val TYPE_IMU = 0x20
     const val TYPE_TIME_PING = 0x21
     const val TYPE_TIME_PONG = 0x22
+    const val TYPE_NET_FEEDBACK = 0x23
     const val TYPE_CAMERA_FRAME = 0x30
 
     const val HEADER_SIZE = 12
@@ -29,7 +30,15 @@ object Protocol {
     const val IMU_SIZE = 64
     const val TIME_PING_SIZE = 20
     const val TIME_PONG_SIZE = 28
+    const val NET_FEEDBACK_SIZE = 36
     const val AUTH_SIZE = 16
+    const val MAX_REORDER_DEPTH = 8
+
+    const val FEEDBACK_FLAG_LOSS = 1 shl 0
+    const val FEEDBACK_FLAG_REORDER = 1 shl 1
+    const val FEEDBACK_FLAG_JITTER = 1 shl 2
+    const val FEEDBACK_FLAG_LATE = 1 shl 3
+    const val FEEDBACK_FLAG_DUPLICATE = 1 shl 4
 
     const val LAYOUT_MONO = 0
     const val LAYOUT_SBS = 1
@@ -220,4 +229,55 @@ object Protocol {
         buffer.position(20)
         return buffer.double
     }
+
+    /**
+     * Desktop network telemetry (`NET_FEEDBACK`, type 0x23).
+     *
+     * The payload is three little-endian floats (loss ratio, reorder ratio,
+     * jitter in milliseconds), a recommended reorder depth, a flags byte, one
+     * reserved byte and one reserved 16-bit field, followed by unsigned 32-bit
+     * loss and reorder totals. Invalid or malformed packets return null so an
+     * unexpected datagram can never break the IMU stream.
+     */
+    fun netFeedback(data: ByteArray, length: Int = data.size): NetFeedback? {
+        if (length != NET_FEEDBACK_SIZE) return null
+        if (packetType(data, length) != TYPE_NET_FEEDBACK) return null
+        val buffer = ByteBuffer.wrap(data, 0, length).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.position(HEADER_SIZE)
+        val lossRatio = buffer.float
+        val reorderRatio = buffer.float
+        val jitterMs = buffer.float
+        val reorderDepth = buffer.get().toInt() and 0xFF
+        val flags = buffer.get().toInt() and 0xFF
+        buffer.short // reserved
+        val droppedTotal = buffer.int.toLong() and 0xFFFFFFFFL
+        val reorderedTotal = buffer.int.toLong() and 0xFFFFFFFFL
+        if (!lossRatio.isFinite() || !reorderRatio.isFinite() || !jitterMs.isFinite()) {
+            return null
+        }
+        if (lossRatio !in 0f..1f || reorderRatio !in 0f..1f) return null
+        if (jitterMs < 0f || reorderDepth > MAX_REORDER_DEPTH) return null
+        return NetFeedback(
+            sequence = buffer.getInt(8),
+            lossRatio = lossRatio,
+            reorderRatio = reorderRatio,
+            jitterMs = jitterMs,
+            reorderDepth = reorderDepth,
+            flags = flags,
+            droppedTotal = droppedTotal,
+            reorderedTotal = reorderedTotal,
+        )
+    }
 }
+
+/** Decoded desktop-to-phone network telemetry for one feedback interval. */
+data class NetFeedback(
+    val sequence: Int,
+    val lossRatio: Float,
+    val reorderRatio: Float,
+    val jitterMs: Float,
+    val reorderDepth: Int,
+    val flags: Int,
+    val droppedTotal: Long,
+    val reorderedTotal: Long,
+)

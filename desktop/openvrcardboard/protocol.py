@@ -25,6 +25,11 @@ STATUS = struct.Struct("<5I")
 IMU = struct.Struct("<d4f3f3fB3x")
 TIME_PING = struct.Struct("<d")
 TIME_PONG = struct.Struct("<dd")
+# Desktop -> phone network telemetry used to adapt the sender and reorder
+# buffer.  Floats are loss ratio, reorder ratio and inter-arrival jitter (ms);
+# bytes carry the recommended reorder depth and flags; the two integers count
+# total losses and reorders since the stream started.
+NET_FEEDBACK = struct.Struct("<fffBBHII")
 VIDEO_FRAME = struct.Struct("<BBHHHId")
 STATE_PREFIX = struct.Struct("<4sBBHIdB3xf")
 
@@ -39,6 +44,7 @@ assert CONTROLLER_INPUT.size == 36
 assert HAPTIC.size == 16
 assert STATUS.size == 20
 assert IMU.size == 52
+assert NET_FEEDBACK.size == 24
 assert VIDEO_FRAME.size == 20
 assert STATE_PREFIX.size == HEADER.size + 16
 IMU_PLAIN_SIZE = HEADER.size + IMU.size
@@ -55,6 +61,7 @@ class PacketType(IntEnum):
     IMU = 0x20
     TIME_PING = 0x21
     TIME_PONG = 0x22
+    NET_FEEDBACK = 0x23
 
 
 _PACKET_TYPE_IMU = int(PacketType.IMU)
@@ -186,6 +193,18 @@ class TimePong:
     sequence: int
     client_time: float
     server_time: float
+
+
+@dataclass(slots=True)
+class NetFeedback:
+    sequence: int
+    loss_ratio: float
+    reorder_ratio: float
+    jitter_ms: float
+    reorder_depth: int
+    flags: int = 0
+    dropped_total: int = 0
+    reordered_total: int = 0
 
 
 def _header(packet_type: PacketType, sequence: int) -> bytes:
@@ -435,6 +454,27 @@ def auth_tag(token: str) -> bytes:
     return hashlib.sha256(str(token).encode("utf-8")).digest()[:AUTH_SIZE]
 
 
+def pack_imu_payload(
+    timestamp: float,
+    quaternion: Sequence[float],
+    gyroscope: Sequence[float],
+    acceleration: Sequence[float],
+    accuracy: int,
+    screen_rotation: int = 0,
+) -> bytes:
+    """Serialise the 52-byte IMU payload without the OVRC header or auth tag."""
+    if len(quaternion) != 4 or len(gyroscope) != 3 or len(acceleration) != 3:
+        raise ValueError("invalid IMU vector length")
+    tail = (int(accuracy) & 0x03) | ((int(screen_rotation) & 0x03) << 2)
+    return IMU.pack(
+        float(timestamp),
+        *map(float, quaternion),
+        *map(float, gyroscope),
+        *map(float, acceleration),
+        tail,
+    )
+
+
 def pack_imu(
     sequence: int,
     timestamp: float,
@@ -445,21 +485,23 @@ def pack_imu(
     screen_rotation: int = 0,
     token: str = "",
 ) -> bytes:
-    if len(quaternion) != 4 or len(gyroscope) != 3 or len(acceleration) != 3:
-        raise ValueError("invalid IMU vector length")
-    tail = (int(accuracy) & 0x03) | ((int(screen_rotation) & 0x03) << 2)
-    packet = _header(PacketType.IMU, sequence) + IMU.pack(
-        float(timestamp),
-        *map(float, quaternion),
-        *map(float, gyroscope),
-        *map(float, acceleration),
-        tail,
+    packet = _header(PacketType.IMU, sequence) + pack_imu_payload(
+        timestamp,
+        quaternion,
+        gyroscope,
+        acceleration,
+        accuracy,
+        screen_rotation,
     )
     return packet + auth_tag(token)
 
 
-def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
-    values = IMU.unpack_from(data, HEADER.size)
+def _unpack_imu_values(
+    payload: bytes,
+    sequence: int,
+    auth: bytes = b"",
+) -> PhoneImuPacket:
+    values = IMU.unpack_from(payload, 0)
     (timestamp, qx, qy, qz, qw, gx, gy, gz, ax, ay, az, tail) = values
     isfinite = math.isfinite
     if not isfinite(timestamp):
@@ -477,10 +519,6 @@ def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
         and isfinite(az)
     ):
         raise ProtocolError("non-finite IMU vector")
-    if len(data) > IMU_PLAIN_SIZE:
-        auth = bytes(data[IMU_PLAIN_SIZE : IMU_PLAIN_SIZE + AUTH_SIZE])
-    else:
-        auth = b""
     return PhoneImuPacket(
         sequence=sequence,
         timestamp=timestamp,
@@ -489,8 +527,30 @@ def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
         acceleration=(ax, ay, az),
         accuracy=tail & 0x03,
         screen_rotation=(tail >> 2) & 0x03,
-        auth=auth,
+        auth=bytes(auth),
     )
+
+
+def _unpack_imu_payload(data: bytes, sequence: int) -> PhoneImuPacket:
+    auth = (
+        bytes(data[IMU_PLAIN_SIZE : IMU_PLAIN_SIZE + AUTH_SIZE])
+        if len(data) > IMU_PLAIN_SIZE
+        else b""
+    )
+    return _unpack_imu_values(data[HEADER.size : IMU_PLAIN_SIZE], sequence, auth)
+
+
+def unpack_imu_payload(
+    payload: bytes,
+    sequence: int,
+    auth: bytes = b"",
+) -> PhoneImuPacket:
+    """Validate and decode the 52-byte IMU payload used by RTP IMU packets."""
+    if len(payload) != IMU.size:
+        raise ProtocolError("invalid IMU payload size")
+    if len(auth) not in (0, AUTH_SIZE):
+        raise ProtocolError("invalid IMU auth size")
+    return _unpack_imu_values(payload, sequence, auth)
 
 
 def unpack_imu(data: bytes) -> PhoneImuPacket:
@@ -550,6 +610,80 @@ def unpack_time_pong(data: bytes) -> TimePong:
     return TimePong(sequence=sequence, client_time=client_time, server_time=server_time)
 
 
+def pack_net_feedback(
+    sequence: int,
+    loss_ratio: float,
+    reorder_ratio: float,
+    jitter_ms: float,
+    reorder_depth: int,
+    flags: int = 0,
+    dropped_total: int = 0,
+    reordered_total: int = 0,
+) -> bytes:
+    """Serialise adaptive network feedback from desktop to phone."""
+
+    def clamp01(value: float) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            return 0.0
+        return min(1.0, max(0.0, number))
+
+    jitter = float(jitter_ms)
+    if not math.isfinite(jitter) or jitter < 0.0:
+        jitter = 0.0
+    jitter = min(10000.0, jitter)
+    return _header(PacketType.NET_FEEDBACK, sequence) + NET_FEEDBACK.pack(
+        clamp01(loss_ratio),
+        clamp01(reorder_ratio),
+        jitter,
+        max(0, min(8, int(reorder_depth))),
+        int(flags) & 0xFF,
+        0,
+        max(0, int(dropped_total)) & 0xFFFFFFFF,
+        max(0, int(reordered_total)) & 0xFFFFFFFF,
+    )
+
+
+def unpack_net_feedback(data: bytes) -> NetFeedback:
+    if len(data) < HEADER.size + NET_FEEDBACK.size:
+        raise ProtocolError("truncated NET_FEEDBACK packet")
+    if len(data) != HEADER.size + NET_FEEDBACK.size:
+        raise ProtocolError("invalid NET_FEEDBACK packet size")
+    magic, version, packet_type, _flags, sequence = HEADER.unpack_from(data, 0)
+    if magic != MAGIC or version != VERSION or packet_type != PacketType.NET_FEEDBACK:
+        raise ProtocolError("not a NET_FEEDBACK packet")
+    (
+        loss_ratio,
+        reorder_ratio,
+        jitter_ms,
+        reorder_depth,
+        flags,
+        _reserved,
+        dropped_total,
+        reordered_total,
+    ) = NET_FEEDBACK.unpack_from(data, HEADER.size)
+    if not (
+        math.isfinite(loss_ratio)
+        and math.isfinite(reorder_ratio)
+        and math.isfinite(jitter_ms)
+    ):
+        raise ProtocolError("non-finite NET_FEEDBACK field")
+    if loss_ratio < 0.0 or loss_ratio > 1.0 or reorder_ratio < 0.0 or reorder_ratio > 1.0:
+        raise ProtocolError("NET_FEEDBACK ratio out of range")
+    if jitter_ms < 0.0 or reorder_depth > 8:
+        raise ProtocolError("NET_FEEDBACK value out of range")
+    return NetFeedback(
+        sequence=sequence,
+        loss_ratio=loss_ratio,
+        reorder_ratio=reorder_ratio,
+        jitter_ms=jitter_ms,
+        reorder_depth=reorder_depth,
+        flags=flags,
+        dropped_total=dropped_total,
+        reordered_total=reordered_total,
+    )
+
+
 def parse_packet(data: bytes):
     """Return ``(PacketType, unpacked_object)`` for any known UDP packet."""
     if len(data) < HEADER.size:
@@ -582,6 +716,8 @@ def parse_packet(data: bytes):
         return kind, unpack_time_ping(data)
     if kind == PacketType.TIME_PONG:
         return kind, unpack_time_pong(data)
+    if kind == PacketType.NET_FEEDBACK:
+        return kind, unpack_net_feedback(data)
     raise ProtocolError("unhandled packet type")
 
 

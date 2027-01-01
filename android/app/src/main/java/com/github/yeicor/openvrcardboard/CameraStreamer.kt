@@ -35,6 +35,8 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -61,6 +63,7 @@ class CameraStreamer(
     private val listener: Listener,
     requestedMode: CameraModeRequest = CameraModes.DEFAULT_MODE,
     private val cameraId: String? = null,
+    private val useTcp: Boolean = false,
 ) {
     interface Listener {
         fun onCameraStatus(message: String)
@@ -78,6 +81,7 @@ class CameraStreamer(
         const val RECONNECT_MS = 2500L
         const val FATAL_RECONNECT_MS = 10_000L
         const val MODE_RETRY_MS = 250L
+        const val RTP_FEEDBACK_TIMEOUT_NS = 1_500_000_000L
         // All camera/encoder teardown and setup runs on one serial worker so
         // the UI thread never joins threads or configures MediaCodec, and a
         // restart cannot race the previous camera close.
@@ -164,7 +168,15 @@ class CameraStreamer(
     private var sensorRotation = 0
     private var horizontalFovDeg = 0.0
     private var cameraFacingLabel = "rear"
+    @Volatile
     private var bitrateMbps = DEFAULT_BITRATE_MBPS
+    @Volatile
+    private var cameraTransport = "websocket"
+    @Volatile
+    private var cameraUdpPort = 0
+    @Volatile
+    private var udpSender: RtpUdpSender? = null
+    private val rtpAllowed: Boolean = !useTcp && !DesktopEndpoint.isLoopback(host)
     private var statsAt = 0L
     private val statsFrames = AtomicLong(0)
     @Volatile
@@ -194,6 +206,7 @@ class CameraStreamer(
         disconnecting.set(false)
         modeAttempts = emptyList()
         modeAttemptIndex = 0
+        closeUdpSender()
         val socket = webSocket
         webSocket = null
         try {
@@ -230,6 +243,9 @@ class CameraStreamer(
         val generation = connectionGeneration.incrementAndGet()
         reconnect = null
         lastError = ""
+        closeUdpSender()
+        cameraTransport = "websocket"
+        cameraUdpPort = 0
         val request = try {
             Request.Builder().url(buildUrl()).build()
         } catch (error: Exception) {
@@ -287,6 +303,18 @@ class CameraStreamer(
                                 )
                             }
                         }
+                        val transport = payload.optString(
+                            "camera_transport",
+                            "websocket",
+                        ).lowercase()
+                        val udpPort = payload.optInt("camera_udp_port", 0)
+                        if (rtpAllowed && transport == "rtp_udp" && udpPort in 1..65535) {
+                            cameraTransport = "rtp_udp"
+                            cameraUdpPort = udpPort
+                        } else {
+                            cameraTransport = "websocket"
+                            cameraUdpPort = 0
+                        }
                         // Resolution and FPS come from the phone's own
                         // supported-mode dropdowns; the bitrate above stays
                         // desktop-controlled.
@@ -337,6 +365,9 @@ class CameraStreamer(
         reconnect = null
         modeAttempts = emptyList()
         modeAttemptIndex = 0
+        closeUdpSender()
+        cameraTransport = "websocket"
+        cameraUdpPort = 0
         val socket = webSocket
         webSocket = null
         try {
@@ -1210,76 +1241,203 @@ class CameraStreamer(
 
     private fun startSenderThread(generation: Long) {
         val thread = Thread({
-            while (pipelineCurrent(generation) && encoding.get()) {
-                val frame = synchronized(queueLock) {
-                    while (sendQueue.isEmpty &&
-                        pipelineCurrent(generation) &&
-                        encoding.get()
+            var activeUdp: RtpUdpSender? = null
+            var udpFirstSendNs = 0L
+            var udpFallback = false
+            try {
+                while (pipelineCurrent(generation) && encoding.get()) {
+                    val frame = synchronized(queueLock) {
+                        while (sendQueue.isEmpty &&
+                            pipelineCurrent(generation) &&
+                            encoding.get()
+                        ) {
+                            try {
+                                queueLock.wait(200)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                return@synchronized null
+                            }
+                        }
+                        if (!pipelineCurrent(generation)) null else sendQueue.poll()
+                    } ?: continue
+                    if (!pipelineCurrent(generation)) break
+                    val socket = webSocket ?: continue
+                    val queuedBytes = try {
+                        socket.queueSize()
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    if (queuedBytes > MAX_WEBSOCKET_QUEUE_BYTES) {
+                        // OkHttp buffers outgoing WebSocket frames internally. If
+                        // that queue backs up, discard to the next keyframe rather
+                        // than accumulate latency outside our own send queue.
+                        synchronized(queueLock) {
+                            sendQueue.dropAfterBackpressure()
+                            queueLock.notifyAll()
+                        }
+                        requestKeyframe()
+                        continue
+                    }
+                    val frameId = sequence
+                    val packet = Protocol.cameraPacket(
+                        frameId,
+                        frame.presentationTimeUs / 1_000_000.0,
+                        selectedWidth,
+                        selectedHeight,
+                        frame.payload,
+                        frame.keyframe,
+                    )
+                    sequence = (sequence + 1) and 0x7FFFFFFF
+
+                    var sentOverUdp = false
+                    if (!udpFallback &&
+                        rtpAllowed &&
+                        cameraTransport == "rtp_udp" &&
+                        cameraUdpPort in 1..65535
                     ) {
-                        try {
-                            queueLock.wait(200)
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            return@synchronized null
+                        if (activeUdp == null) {
+                            activeUdp = createUdpSender(generation)
+                            if (activeUdp == null) {
+                                udpFallback = true
+                                requestKeyframe()
+                            } else {
+                                udpFirstSendNs = 0L
+                            }
+                        }
+                        val udp = activeUdp
+                        if (udp != null) {
+                            val nowNs = System.nanoTime()
+                            val feedbackTimedOut = udpFirstSendNs != 0L &&
+                                nowNs - udpFirstSendNs > RTP_FEEDBACK_TIMEOUT_NS &&
+                                !udp.hasRecentFeedback(
+                                    nowNs,
+                                    RTP_FEEDBACK_TIMEOUT_NS / 1_000_000L,
+                                )
+                            if (feedbackTimedOut) {
+                                Log.w(TAG, "camera RTP feedback timeout; falling back to WebSocket")
+                                closeUdpSender()
+                                activeUdp = null
+                                udpFallback = true
+                                requestKeyframe()
+                            } else {
+                                try {
+                                    udp.sendFrame(packet, frameId)
+                                    if (udpFirstSendNs == 0L) udpFirstSendNs = nowNs
+                                    sentOverUdp = true
+                                } catch (exc: Exception) {
+                                    Log.w(
+                                        TAG,
+                                        "camera RTP send failed; falling back to WebSocket: " +
+                                            (exc.message ?: exc.javaClass.simpleName),
+                                    )
+                                    closeUdpSender()
+                                    activeUdp = null
+                                    udpFallback = true
+                                    requestKeyframe()
+                                }
+                            }
                         }
                     }
-                    if (!pipelineCurrent(generation)) null else sendQueue.poll()
-                } ?: continue
-                if (!pipelineCurrent(generation)) break
-                val socket = webSocket ?: continue
-                val queuedBytes = try {
-                    socket.queueSize()
-                } catch (_: Exception) {
-                    0L
-                }
-                if (queuedBytes > MAX_WEBSOCKET_QUEUE_BYTES) {
-                    // OkHttp buffers outgoing WebSocket frames internally. If
-                    // that queue backs up, discard to the next keyframe rather
-                    // than accumulate latency outside our own send queue.
-                    synchronized(queueLock) {
-                        sendQueue.dropAfterBackpressure()
-                        queueLock.notifyAll()
-                    }
-                    requestKeyframe()
-                    continue
-                }
-                val packet = Protocol.cameraPacket(
-                    sequence,
-                    frame.presentationTimeUs / 1_000_000.0,
-                    selectedWidth,
-                    selectedHeight,
-                    frame.payload,
-                    frame.keyframe,
-                )
-                sequence = (sequence + 1) and 0x7FFFFFFF
-                val sendError = try {
-                    if (socket.send(packet.toByteString())) {
+
+                    val sendError = if (sentOverUdp) {
                         null
                     } else {
-                        "desktop closed the camera stream"
+                        try {
+                            if (socket.send(packet.toByteString())) {
+                                null
+                            } else {
+                                "desktop closed the camera stream"
+                            }
+                        } catch (exc: Exception) {
+                            exc.message ?: exc.javaClass.simpleName
+                        }
                     }
-                } catch (exc: Exception) {
-                    exc.message ?: exc.javaClass.simpleName
+                    if (sendError == null) {
+                        sentFrames.incrementAndGet()
+                        statsFrames.incrementAndGet()
+                        reportStats(generation)
+                    } else {
+                        synchronized(queueLock) {
+                            sendQueue.clear()
+                        }
+                        if (pipelineCurrent(generation)) {
+                            val message = "camera upload failed: $sendError"
+                            reportError(message)
+                            handleDisconnect(message)
+                        }
+                        break
+                    }
                 }
-                if (sendError == null) {
-                    sentFrames.incrementAndGet()
-                    statsFrames.incrementAndGet()
-                    reportStats(generation)
-                } else {
-                    synchronized(queueLock) {
-                        sendQueue.clear()
-                    }
-                    if (pipelineCurrent(generation)) {
-                        val message = "camera upload failed: $sendError"
-                        reportError(message)
-                        handleDisconnect(message)
-                    }
-                    break
-                }
+            } finally {
+                if (activeUdp != null) closeUdpSender()
             }
         }, "openvrcardboard-camera-send")
         senderThread = thread
         thread.start()
+    }
+
+    private fun createUdpSender(generation: Long): RtpUdpSender? {
+        if (!rtpAllowed || cameraTransport != "rtp_udp" || cameraUdpPort !in 1..65535) {
+            return null
+        }
+        return try {
+            val endpointHost = DesktopEndpoint.hostPort(host, port).first
+            val destination = InetSocketAddress(
+                InetAddress.getByName(endpointHost),
+                cameraUdpPort,
+            )
+            val sender = RtpUdpSender(
+                destination = destination,
+                payloadType = RtpTransport.PAYLOAD_CAMERA,
+                token = token,
+                fec = true,
+                onReport = { report -> applyAdaptiveBitrate(report) },
+                onKeyframeRequest = {
+                    if (pipelineCurrent(generation)) requestKeyframe()
+                },
+            )
+            if (!sender.start()) {
+                sender.close()
+                null
+            } else {
+                udpSender = sender
+                sender
+            }
+        } catch (exc: Exception) {
+            Log.w(
+                TAG,
+                "could not start camera RTP sender: " +
+                    (exc.message ?: exc.javaClass.simpleName),
+            )
+            null
+        }
+    }
+
+    private fun closeUdpSender() {
+        val sender = udpSender
+        udpSender = null
+        try {
+            sender?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyAdaptiveBitrate(report: RtpReport) {
+        val requested = (report.targetBitrateKbps / 1000.0)
+            .coerceIn(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)
+        val current = bitrateMbps
+        if (abs(requested - current) < maxOf(0.25, current * 0.02)) return
+        bitrateMbps = requested
+        val codec = encoder ?: return
+        try {
+            val params = Bundle()
+            params.putInt(
+                MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,
+                (requested * 1_000_000.0).toInt(),
+            )
+            codec.setParameters(params)
+        } catch (_: Exception) {
+        }
     }
 
     private fun reportStats(generation: Long) {
@@ -1348,6 +1506,7 @@ class CameraStreamer(
     }
 
     private fun finishTeardown() {
+        closeUdpSender()
         val session = captureSession
         captureSession = null
         try {

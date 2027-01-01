@@ -894,3 +894,298 @@ def test_receive_loop_waits_for_pending_reorder_deadline(monkeypatch):
         assert 0.0 <= calls[0] <= receiver._reorder_deadline_s + 1e-6
     finally:
         receiver.stop()
+
+
+def test_receiver_tracks_loss_reordering_recovery_and_sends_feedback():
+    from openvrcardboard.phone_link import FEEDBACK_FLAG_LOSS
+    from openvrcardboard.protocol import unpack_net_feedback
+
+    events = []
+    warnings = []
+    feedback = []
+    receiver = PhoneImuReceiver(
+        port=0,
+        on_sample=events.append,
+        on_warning=warnings.append,
+        feedback_interval_s=0.5,
+    )
+    address = ("10.0.0.2", 2000)
+
+    def send(sequence, now, phone_time):
+        return receiver.handle_datagram(
+            valid_imu(sequence, timestamp=phone_time),
+            address,
+            now=now,
+            reply=feedback.append,
+        )
+
+    try:
+        assert send(1, 1.0, 10.0)
+        assert send(4, 1.2, 10.2)
+        stats = receiver.stats(now=1.2)
+        assert stats.lost_samples == 2
+        assert stats.late_samples == 0
+        assert stats.reorder_depth == 1
+        assert "2 lost" in stats.warning
+        assert warnings and "2 lost" in warnings[0]
+        assert feedback
+        packet = unpack_net_feedback(feedback[-1])
+        assert packet.flags & FEEDBACK_FLAG_LOSS
+        assert packet.dropped_total == 2
+        assert packet.reorder_depth == 1
+        assert packet.loss_ratio > 0.0
+        assert receiver.stats(now=1.2).feedback_sent == 1
+
+        # The missing samples arrive later inside the reorder window, so the
+        # receiver recovers them instead of reporting them lost.
+        assert send(2, 1.24, 10.01)
+        assert send(3, 1.26, 10.02)
+        stats = receiver.stats(now=1.26)
+        assert stats.lost_samples == 0
+        assert stats.reordered_samples == 2
+        assert stats.reorder_depth == 3
+        assert stats.max_reorder_depth == 3
+        assert "reordered" in stats.warning
+        receiver.flush(2.0)
+        assert [sample.sequence for sample in events] == [1, 2, 3, 4]
+    finally:
+        receiver.stop()
+
+
+def test_receiver_records_late_and_duplicate_packets_and_flags_feedback():
+    from openvrcardboard.phone_link import FEEDBACK_FLAG_DUPLICATE, FEEDBACK_FLAG_LATE
+    from openvrcardboard.protocol import unpack_net_feedback
+
+    events = []
+    feedback = []
+    warnings = []
+    receiver = PhoneImuReceiver(
+        port=0,
+        on_sample=events.append,
+        on_warning=warnings.append,
+        feedback_interval_s=0.5,
+    )
+    address = ("10.0.0.2", 3000)
+
+    def send(sequence, now, phone_time):
+        return receiver.handle_datagram(
+            valid_imu(sequence, timestamp=phone_time),
+            address,
+            now=now,
+            reply=feedback.append,
+        )
+
+    try:
+        assert send(10, 1.0, 10.0)
+        receiver.flush(2.0)
+        assert [sample.sequence for sample in events] == [10]
+
+        # Exact duplicate sequence and timestamp.
+        assert not send(10, 1.01, 10.0)
+        # Sequence older than the reorder recovery window.
+        assert not send(1, 1.03, 10.02)
+        # Newer sequence but timestamp already behind the emit watermark.
+        assert not send(11, 1.04, 10.0)
+        stats = receiver.stats(now=1.04)
+        assert stats.duplicate_samples == 1
+        assert stats.late_samples == 2
+        assert stats.lost_samples == 0
+        assert stats.dropped_samples == 3
+        assert "duplicate" in stats.warning
+        assert "late dropped" in stats.warning
+        assert warnings
+
+        # The stream continues and the next feedback carries the flags.
+        assert send(11, 1.2, 10.04)
+        assert feedback
+        packet = unpack_net_feedback(feedback[-1])
+        assert packet.flags & FEEDBACK_FLAG_LATE
+        assert packet.flags & FEEDBACK_FLAG_DUPLICATE
+        receiver.flush(2.0)
+        assert receiver.latest().sequence == 11
+    finally:
+        receiver.stop()
+
+
+def test_receiver_estimates_jitter_and_reports_it():
+    from openvrcardboard.phone_link import FEEDBACK_FLAG_JITTER
+    from openvrcardboard.protocol import unpack_net_feedback
+
+    feedback = []
+    warnings = []
+    receiver = PhoneImuReceiver(
+        port=0,
+        on_warning=warnings.append,
+        feedback_interval_s=0.5,
+    )
+    address = ("10.0.0.2", 4000)
+    try:
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=10.0), address, now=1.0, reply=feedback.append
+        )
+        # The second packet arrives 50 ms later than its sensor cadence.
+        assert receiver.handle_datagram(
+            valid_imu(2, timestamp=10.05), address, now=1.10, reply=feedback.append
+        )
+        stats = receiver.stats(now=1.10)
+        assert stats.jitter_ms == pytest.approx(50.0)
+        assert "jitter" in stats.warning
+        assert warnings and "jitter" in warnings[-1]
+        assert feedback
+        packet = unpack_net_feedback(feedback[-1])
+        assert packet.flags & FEEDBACK_FLAG_JITTER
+        assert packet.jitter_ms == pytest.approx(50.0)
+    finally:
+        receiver.stop()
+
+
+def test_receiver_bounds_reorder_adaptation_and_decays_after_clean_window():
+    events = []
+    receiver = PhoneImuReceiver(port=0, on_sample=events.append)
+    address = ("10.0.0.2", 5000)
+    try:
+        assert receiver.handle_datagram(
+            valid_imu(10, timestamp=10.0), address, now=1.0
+        )
+        # Sequence 6 overtakes 10: the distance would ask for depth 5, clamped
+        # to the maximum of 4 samples.
+        assert receiver.handle_datagram(
+            valid_imu(6, timestamp=9.99), address, now=1.02
+        )
+        stats = receiver.stats(now=1.02)
+        assert stats.reorder_depth == 4
+        assert stats.max_reorder_depth == 4
+        assert receiver._reorder_deadline_s == pytest.approx(0.05)
+        assert receiver._pending_deadline() == pytest.approx(1.02 + 0.05)
+
+        # Samples remain buffered inside the adapted deadline and flush after.
+        receiver.flush(1.06)
+        assert events == []
+        receiver.flush(1.08)
+        assert [sample.sequence for sample in events] == [6, 10]
+
+        # Five seconds without reordering decays one step at a time.
+        for step, now in enumerate((6.2, 11.3, 16.4), start=1):
+            sequence = 10 + step
+            assert receiver.handle_datagram(
+                valid_imu(sequence, timestamp=now + 9.0),
+                address,
+                now=now,
+            )
+            assert receiver.stats(now=now).reorder_depth == 4 - step
+        assert receiver.stats(now=16.4).max_reorder_depth == 4
+        assert receiver._reorder_deadline_s == pytest.approx(0.02)
+    finally:
+        receiver.stop()
+
+
+def test_receiver_rate_limits_updates_and_clears_network_warnings():
+    warnings = []
+    receiver = PhoneImuReceiver(
+        port=0,
+        on_warning=warnings.append,
+        feedback_interval_s=0.5,
+    )
+    address = ("10.0.0.2", 6000)
+    try:
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=10.0), address, now=1.0
+        )
+        assert receiver.handle_datagram(
+            valid_imu(3, timestamp=10.1), address, now=1.1
+        )
+        assert len(warnings) == 1
+        assert "1 lost" in warnings[0]
+
+        assert receiver.handle_datagram(
+            valid_imu(4, timestamp=10.2), address, now=1.2
+        )
+        assert receiver.handle_datagram(
+            valid_imu(6, timestamp=10.3), address, now=1.3
+        )
+        # The callback is rate limited but the stored status still updates.
+        assert len(warnings) == 1
+        assert "2 lost" in receiver.stats(now=1.3).warning
+
+        assert receiver.handle_datagram(
+            valid_imu(7, timestamp=10.4), address, now=1.4
+        )
+        assert receiver.handle_datagram(
+            valid_imu(9, timestamp=11.2), address, now=2.2
+        )
+        assert len(warnings) == 2
+        assert "3 lost" in warnings[1]
+
+        # A clean packet after the clear timeout clears the warning.
+        assert receiver.handle_datagram(
+            valid_imu(10, timestamp=13.5), address, now=4.5
+        )
+        assert receiver.stats(now=4.5).warning == ""
+        assert len(warnings) == 2
+    finally:
+        receiver.stop()
+
+
+def test_receiver_sends_clean_and_loss_feedback_over_udp_when_running():
+    from openvrcardboard.phone_link import FEEDBACK_FLAG_LOSS
+    from openvrcardboard.protocol import unpack_net_feedback
+
+    receiver = PhoneImuReceiver(port=0, feedback_interval_s=0.1)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    client.settimeout(2.0)
+    address = client.getsockname()
+    try:
+        receiver.start()
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=10.0), address, now=1.0
+        )
+        # The first packet establishes the stream window; feedback begins on
+        # the next interval or immediately for meaningful loss.
+        assert receiver.handle_datagram(
+            valid_imu(4, timestamp=10.2), address, now=1.2
+        )
+        first, _ = client.recvfrom(4096)
+        loss = unpack_net_feedback(first)
+        assert loss.flags & FEEDBACK_FLAG_LOSS
+        assert loss.dropped_total == 2
+        assert loss.loss_ratio > 0.0
+        assert loss.reorder_depth == 1
+
+        assert receiver.handle_datagram(
+            valid_imu(5, timestamp=10.4), address, now=1.4
+        )
+        second, _ = client.recvfrom(4096)
+        clean = unpack_net_feedback(second)
+        assert clean.flags == 0
+        assert clean.reorder_depth == 1
+        assert clean.loss_ratio == pytest.approx(0.0)
+        assert receiver.stats(now=1.4).feedback_sent == 2
+    finally:
+        client.close()
+        receiver.stop()
+
+
+def test_receiver_keeps_tcp_clean_streams_free_of_feedback_frames():
+    events = []
+    replies = []
+    receiver = PhoneImuReceiver(port=0, on_sample=events.append)
+    address = ("10.0.0.2", 7000)
+    try:
+        assert receiver.handle_datagram(
+            valid_imu(1, timestamp=10.0),
+            address,
+            now=1.0,
+            reply=replies.append,
+        )
+        assert receiver.handle_datagram(
+            valid_imu(2, timestamp=10.01),
+            address,
+            now=1.01,
+            reply=replies.append,
+        )
+        assert replies == []
+        receiver.flush(2.0)
+        assert [sample.sequence for sample in events] == [1, 2]
+    finally:
+        receiver.stop()

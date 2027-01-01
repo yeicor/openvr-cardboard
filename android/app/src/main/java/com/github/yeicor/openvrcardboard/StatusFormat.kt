@@ -111,4 +111,51 @@ internal object StatusFormat {
         fps,
         dropped,
     )
+
+    /**
+     * User-visible summary of desktop network telemetry. Returns an empty
+     * string for a clean link so callers can append it without altering the
+     * existing status line on healthy streams.
+     */
+    fun networkWarning(feedback: NetFeedback): String {
+        val parts = mutableListOf<String>()
+        val flags = feedback.flags
+        if ((flags and Protocol.FEEDBACK_FLAG_LOSS) != 0 || feedback.lossRatio > 0f) {
+            parts.add(format("%.0f%% lost", feedback.lossRatio * 100.0))
+        }
+        if ((flags and Protocol.FEEDBACK_FLAG_REORDER) != 0 ||
+            feedback.reorderDepth > 1 ||
+            feedback.reorderRatio > 0f
+        ) {
+            parts.add(
+                format(
+                    "%.0f%% reordered (buffer %d)",
+                    feedback.reorderRatio * 100.0,
+                    feedback.reorderDepth,
+                ),
+            )
+        }
+        if ((flags and Protocol.FEEDBACK_FLAG_JITTER) != 0 || feedback.jitterMs >= 10f) {
+            parts.add(format("jitter %.0f ms", feedback.jitterMs))
+        }
+        if ((flags and Protocol.FEEDBACK_FLAG_LATE) != 0) {
+            parts.add("late packets dropped")
+        }
+        if ((flags and Protocol.FEEDBACK_FLAG_DUPLICATE) != 0) {
+            parts.add("duplicate packets")
+        }
+        if (parts.isEmpty()) return ""
+        return "Network warning: " + parts.joinToString(", ")
+    }
+
+    fun frameDropWarning(dropped: Long): String =
+        if (dropped <= 0L) {
+            ""
+        } else {
+            format(
+                "Video warning: %d %s dropped",
+                dropped,
+                if (dropped == 1L) "frame" else "frames",
+            )
+        }
 }

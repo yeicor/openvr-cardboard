@@ -100,6 +100,9 @@ class ImuSender(
     interface Listener {
         fun onImuStatus(message: String)
         fun onImuError(message: String)
+
+        /** Network telemetry warning, or an empty string when the link is clean. */
+        fun onImuWarning(message: String) {}
     }
 
     private val sensorManager: SensorManager
@@ -115,6 +118,9 @@ class ImuSender(
     private var target: InetSocketAddress? = null
     private var receiveThread: Thread? = null
     private var pingThread: Thread? = null
+
+    @Volatile
+    private var rtpImu = false
 
     private var rotationSensor: Sensor? = null
     private var gyroSensor: Sensor? = null
@@ -145,6 +151,33 @@ class ImuSender(
     @Volatile
     var clockOffsetMs: Double = 0.0
         private set
+
+    /** Latest desktop network telemetry, if the desktop has sent any. */
+    @Volatile
+    var lastFeedback: NetFeedback? = null
+        private set
+
+    /**
+     * Switch the IMU sample path to RTP/UDP after the desktop advertises
+     * `imu_transport: "rtp_udp"`. Clock sync and feedback stay on the legacy
+     * OVRC UDP path, and USB/TCP never uses RTP.
+     */
+    fun enableRtpImu() {
+        if (useTcp) return
+        rtpImu = true
+    }
+
+    /** Latest user-visible network warning; empty on a clean link. */
+    @Volatile
+    var networkWarning: String = ""
+        private set
+
+    /** Bounded reorder depth recommended by the desktop (1..8). */
+    @Volatile
+    var recommendedReorderDepth: Int = 1
+        private set
+
+    private var lastNotifiedWarning = ""
 
     private val authTag = Protocol.authTag(token)
     private val buffer = ByteBuffer.allocate(Protocol.IMU_SIZE + authTag.size)
@@ -297,6 +330,7 @@ class ImuSender(
             sensorManager.unregisterListener(this)
             stopSockets()
         }
+        clearFeedbackState()
         quitSensorThread()
         listener.onImuStatus("IMU stopped")
     }
@@ -312,8 +346,19 @@ class ImuSender(
         synchronized(lifecycleLock) {
             stopSockets()
         }
+        clearFeedbackState()
         quitSensorThread()
         listener.onImuError(message)
+    }
+
+    private fun clearFeedbackState() {
+        lastFeedback = null
+        networkWarning = ""
+        recommendedReorderDepth = 1
+        if (lastNotifiedWarning.isNotEmpty()) {
+            lastNotifiedWarning = ""
+            listener.onImuWarning("")
+        }
     }
 
     private fun sensorHz(): Int = 1_000_000 / periodUs
@@ -413,7 +458,7 @@ class ImuSender(
                                 }
                                 break
                             }
-                            applyTimePong(frame, frame.size)
+                            applyControlPacket(frame, frame.size)
                         }
                     } catch (error: Exception) {
                         if (running.get()) {
@@ -429,7 +474,7 @@ class ImuSender(
                         try {
                             val packet = DatagramPacket(receiveBuffer, receiveBuffer.size)
                             sock.receive(packet)
-                            applyTimePong(receiveBuffer, packet.length)
+                            applyControlPacket(packet.data, packet.length)
                         } catch (_: InterruptedException) {
                             break
                         } catch (_: SocketTimeoutException) {
@@ -456,14 +501,31 @@ class ImuSender(
         return true
     }
 
+    private fun applyControlPacket(data: ByteArray, length: Int) {
+        when (Protocol.packetType(data, length)) {
+            Protocol.TYPE_TIME_PONG -> applyTimePong(data, length)
+            Protocol.TYPE_NET_FEEDBACK -> applyNetFeedback(data, length)
+        }
+    }
+
     private fun applyTimePong(data: ByteArray, length: Int) {
-        val type = Protocol.packetType(data, length) ?: return
-        if (type != Protocol.TYPE_TIME_PONG) return
         val client = Protocol.clientTime(data, length) ?: return
         val server = Protocol.serverTime(data, length) ?: return
         val now = SystemClock.elapsedRealtimeNanos() / 1e9
         val offset = clockSync.record(client, server, now) ?: return
         clockOffsetMs = offset
+    }
+
+    private fun applyNetFeedback(data: ByteArray, length: Int) {
+        val feedback = Protocol.netFeedback(data, length) ?: return
+        lastFeedback = feedback
+        recommendedReorderDepth = feedback.reorderDepth.coerceIn(1, Protocol.MAX_REORDER_DEPTH)
+        val warning = StatusFormat.networkWarning(feedback)
+        networkWarning = warning
+        if (warning != lastNotifiedWarning) {
+            lastNotifiedWarning = warning
+            listener.onImuWarning(warning)
+        }
     }
 
     private fun sendPacket(sensorTimestampNs: Long, orientation: FloatArray) {
@@ -476,18 +538,32 @@ class ImuSender(
         // the packet is built.
         val timestamp = sensorTimestampNs / 1e9
         try {
-            Protocol.writeImu(
-                buffer,
-                sendSequence++,
-                timestamp,
-                orientation,
-                gyroscope,
-                acceleration,
-                accuracy,
-                rotationProvider(),
-                authTag,
-            )
-            sendFrame(buffer.array())
+            val packet = if (rtpImu) {
+                RtpTransport.packRtpImu(
+                    sequence = sendSequence++,
+                    timestamp = timestamp,
+                    quaternion = orientation,
+                    gyroscope = gyroscope,
+                    acceleration = acceleration,
+                    accuracy = accuracy,
+                    screenRotation = rotationProvider(),
+                    authTag = authTag,
+                )
+            } else {
+                Protocol.writeImu(
+                    buffer,
+                    sendSequence++,
+                    timestamp,
+                    orientation,
+                    gyroscope,
+                    acceleration,
+                    accuracy,
+                    rotationProvider(),
+                    authTag,
+                )
+                buffer.array()
+            }
+            sendFrame(packet)
             packetsSent += 1
             lastError = ""
             val now = SystemClock.elapsedRealtime()

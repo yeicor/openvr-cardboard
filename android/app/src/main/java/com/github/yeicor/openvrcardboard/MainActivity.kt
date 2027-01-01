@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
@@ -121,6 +122,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var peerStore: PeerStore
     private lateinit var desktopStatusText: TextView
+    private lateinit var stepFind: TextView
+    private lateinit var stepPair: TextView
+    private lateinit var stepStream: TextView
     private lateinit var manualModeSwitch: MaterialSwitch
     private lateinit var manualFields: LinearLayout
     private lateinit var cameraFacingGroup: MaterialButtonToggleGroup
@@ -207,6 +211,8 @@ class MainActivity : AppCompatActivity() {
     private var imuBad = false
     private var videoBad = false
     private var cameraBad = false
+    private var imuNetworkWarning = ""
+    private var videoDropWarning = ""
     private var lastStatusAnnouncement: String? = null
     private var loadingPreferences = false
     private var pendingWebcamStart: (() -> Unit)? = null
@@ -283,7 +289,11 @@ class MainActivity : AppCompatActivity() {
         if (isAccessibilityActive()) return@Runnable
         val bad = imuBad || videoBad
         val summary = "$imuStatus\n$videoStatus"
-        if (bad || isPendingStatus(summary) || controlsScreen.findFocus() != null) {
+        if (bad ||
+            activeWarningText().isNotEmpty() ||
+            isPendingStatus(summary) ||
+            controlsScreen.findFocus() != null
+        ) {
             scheduleAutoHide(AUTO_HIDE_RETRY_MS)
             return@Runnable
         }
@@ -658,6 +668,9 @@ class MainActivity : AppCompatActivity() {
         stopButton = findViewById(R.id.stopButton)
         statusText = findViewById(R.id.statusText)
         desktopStatusText = findViewById(R.id.desktopStatusText)
+        stepFind = findViewById(R.id.stepFind)
+        stepPair = findViewById(R.id.stepPair)
+        stepStream = findViewById(R.id.stepStream)
         manualModeSwitch = findViewById(R.id.manualModeSwitch)
         manualFields = findViewById(R.id.manualFields)
         cameraFacingGroup = findViewById(R.id.cameraFacingGroup)
@@ -1176,12 +1189,13 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 if (savedName.isNotEmpty() || host.isNotEmpty()) {
                     val label = savedName.ifEmpty { host }
-                    val transport = prefs.getString(KEY_LAST_TRANSPORT, "").orEmpty()
-                    val route = when (transport) {
-                        DesktopDiscovery.TRANSPORT_USB -> "USB"
-                        DesktopDiscovery.TRANSPORT_LAN -> "Wi‑Fi/LAN"
-                        else -> ""
+                    val storedTransport = prefs.getString(KEY_LAST_TRANSPORT, "").orEmpty()
+                    val transport = if (host.isNotEmpty()) {
+                        DesktopDiscovery.effectiveTransport(host, storedTransport)
+                    } else {
+                        storedTransport
                     }
+                    val route = DesktopDiscovery.transportLabel(transport)
                     val suffix = if (route.isNotEmpty()) " ($route)" else ""
                     message = "Desktop: $label$suffix — tap Start to connect " +
                         "automatically."
@@ -1193,7 +1207,52 @@ class MainActivity : AppCompatActivity() {
         }
         setTextIfChanged(desktopStatusText, message)
         desktopStatusText.setTextColor(getColor(color))
+        updateConnectionSteps()
     }
+
+    private fun updateConnectionSteps() {
+        if (!::stepFind.isInitialized) return
+        val savedId = prefs.getString(KEY_DESKTOP_ID, "").orEmpty()
+        val host = hostField.text.toString().trim()
+        val tokenDesktopId = activeDesktopId.ifEmpty { savedId }
+        val hasSavedDesktop = savedId.isNotEmpty() || host.isNotEmpty()
+        val hasSavedToken = tokenDesktopId.isNotEmpty() &&
+            peerStore.tokenFor(tokenDesktopId).isNotEmpty()
+        val current = ConnectionGuide.currentStep(
+            running = running,
+            connecting = connecting,
+            pairing = pairingDialog != null,
+            hasSavedDesktop = hasSavedDesktop,
+            hasSavedToken = hasSavedToken,
+            errorText = connectionError,
+            busyText = busyStatus,
+        )
+        val steps = listOf(
+            stepFind to ConnectionStep.FIND_DESKTOP,
+            stepPair to ConnectionStep.PAIR,
+            stepStream to ConnectionStep.STREAM,
+        )
+        for ((view, step) in steps) {
+            val done = step.ordinal < current.ordinal
+            val active = step == current
+            view.setTextColor(
+                getColor(
+                    when {
+                        active -> R.color.accent
+                        done -> R.color.status_good
+                        else -> R.color.on_surface_variant
+                    },
+                ),
+            )
+            view.alpha = if (active || done) 1f else 0.6f
+            view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
+    private fun activeWarningText(): String =
+        listOf(imuNetworkWarning, videoDropWarning)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
 
     private fun startStreaming() {
         cancelPendingAutostart()
@@ -1293,11 +1352,7 @@ class MainActivity : AppCompatActivity() {
         stopButton.isEnabled = true
         showControls()
         updateStatus()
-        val transport = if (isLoopbackHost(host)) {
-            DesktopDiscovery.TRANSPORT_USB
-        } else {
-            DesktopDiscovery.TRANSPORT_LAN
-        }
+        val transport = DesktopDiscovery.effectiveTransport(host)
         probeAndConnect(
             host,
             imuPort,
@@ -1354,6 +1409,7 @@ class MainActivity : AppCompatActivity() {
                     phoneId,
                     discoveryPort,
                     preferredDesktopId = preferredDesktopId,
+                    context = applicationContext,
                 )
             } catch (_: Exception) {
                 emptyList()
@@ -1379,11 +1435,10 @@ class MainActivity : AppCompatActivity() {
             val savedHost = prefs.getString(KEY_HOST, "").orEmpty().trim()
             if (savedHost.isNotEmpty()) {
                 val savedTransport = prefs.getString(KEY_LAST_TRANSPORT, "").orEmpty()
-                val transport = when {
-                    savedTransport.isNotEmpty() -> savedTransport
-                    isLoopbackHost(savedHost) -> DesktopDiscovery.TRANSPORT_USB
-                    else -> DesktopDiscovery.TRANSPORT_LAN
-                }
+                val transport = DesktopDiscovery.effectiveTransport(
+                    savedHost,
+                    savedTransport,
+                )
                 busyStatus = "Finding desktop at $savedHost…"
                 updateStatus()
                 probeAndConnect(
@@ -1412,12 +1467,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val labels = desktops.map { desktop ->
-            val route = if (desktop.transport == DesktopDiscovery.TRANSPORT_USB) {
-                "USB"
+            val route = DesktopDiscovery.transportLabel(desktop.transport)
+                .ifEmpty { desktop.host }
+            if (desktop.transport == DesktopDiscovery.TRANSPORT_LAN) {
+                "${desktop.desktopName} · $route · ${desktop.host}"
             } else {
-                desktop.host
+                "${desktop.desktopName} · $route"
             }
-            "${desktop.desktopName} · $route"
         }.toTypedArray()
         desktopChooserDialog?.dismiss()
         desktopChooserDialog = AlertDialog.Builder(this)
@@ -1727,29 +1783,35 @@ class MainActivity : AppCompatActivity() {
         busyStatus = null
         connectionError = null
         dismissDesktopChooser()
-        activeUseTcp = target.transport == DesktopDiscovery.TRANSPORT_USB ||
-            isLoopbackHost(target.host)
-        hostField.setText(target.host)
-        imuPortField.setText(formatInteger(target.imuPort))
-        videoPortField.setText(formatInteger(target.videoPort))
-        cameraPortField.setText(formatInteger(target.cameraPort))
-        savePreferences(
+        val transport = DesktopDiscovery.effectiveTransport(
             target.host,
-            target.imuPort,
-            target.videoPort,
-            target.cameraPort,
+            target.transport,
+        )
+        val resolved = target.copy(transport = transport)
+        // Only the real loopback ADB tunnel uses TCP; wireless and LAN
+        // desktops stay on the low-latency UDP path.
+        activeUseTcp = transport == DesktopDiscovery.TRANSPORT_USB
+        hostField.setText(resolved.host)
+        imuPortField.setText(formatInteger(resolved.imuPort))
+        videoPortField.setText(formatInteger(resolved.videoPort))
+        cameraPortField.setText(formatInteger(resolved.cameraPort))
+        savePreferences(
+            resolved.host,
+            resolved.imuPort,
+            resolved.videoPort,
+            resolved.cameraPort,
             sensorHz,
             mode,
         )
-        activeDesktopId = target.desktopId
+        activeDesktopId = resolved.desktopId
         prefs.edit {
-            putString(KEY_DESKTOP_ID, target.desktopId)
-            putString(KEY_DESKTOP_NAME, target.desktopName)
-            putString(KEY_LAST_TRANSPORT, target.transport)
+            putString(KEY_DESKTOP_ID, resolved.desktopId)
+            putString(KEY_DESKTOP_NAME, resolved.desktopName)
+            putString(KEY_LAST_TRANSPORT, resolved.transport)
             putBoolean(KEY_USE_TCP, activeUseTcp)
         }
         updateDesktopStatusText()
-        launchResolvedTarget(target, token, mode, sensorHz)
+        launchResolvedTarget(resolved, token, mode, sensorHz)
     }
 
     private fun launchResolvedTarget(
@@ -1808,6 +1870,8 @@ class MainActivity : AppCompatActivity() {
         }
         peerStore.removePeer(desktopId)
         if (running) stopStreaming(showPanel = true)
+        imuNetworkWarning = ""
+        videoDropWarning = ""
         connectionError = message
         startButton.isEnabled = true
         stopButton.isEnabled = false
@@ -1857,6 +1921,8 @@ class MainActivity : AppCompatActivity() {
         imuBad = false
         videoBad = false
         cameraBad = false
+        imuNetworkWarning = ""
+        videoDropWarning = ""
         imuStatus = "IMU starting…"
         videoStatus = "Video connecting…"
         cameraStatus = "Camera mode off"
@@ -1880,6 +1946,12 @@ class MainActivity : AppCompatActivity() {
                 val owner = senderHolder[0] ?: return
                 if (imuSender !== owner) return
                 this@MainActivity.handleImuError(message, owner)
+            }
+
+            override fun onImuWarning(message: String) {
+                val owner = senderHolder[0] ?: return
+                if (imuSender !== owner) return
+                this@MainActivity.handleImuWarning(message, owner)
             }
         }
         val sender = ImuSender(
@@ -1936,6 +2008,20 @@ class MainActivity : AppCompatActivity() {
                 if (videoClient !== owner) return
                 this@MainActivity.handleVideoRecenter(owner)
             }
+
+            override fun onVideoDrops(dropped: Long) {
+                val owner = videoHolder[0] ?: return
+                if (videoClient !== owner) return
+                this@MainActivity.handleVideoDrops(dropped, owner)
+            }
+
+            override fun onImuTransport(transport: String) {
+                val owner = senderHolder[0] ?: return
+                if (imuSender !== owner) return
+                if (transport == "rtp_udp" && !activeUseTcp) {
+                    owner.enableRtpImu()
+                }
+            }
         }
         val client = VideoClient(
             host,
@@ -1945,6 +2031,7 @@ class MainActivity : AppCompatActivity() {
             metrics.widthPixels,
             metrics.heightPixels,
             videoListener,
+            useTcp,
         )
         videoHolder[0] = client
         videoClient = client
@@ -1970,12 +2057,15 @@ class MainActivity : AppCompatActivity() {
         displayStatsFrames = 0L
         activeHost = host
         activeCameraPort = port
-        activeUseTcp = isLoopbackHost(host)
+        activeUseTcp = DesktopDiscovery.effectiveTransport(host) ==
+            DesktopDiscovery.TRANSPORT_USB
         activeCameraId = cameraId
         Log.i(TAG, "camera streaming requested: ${mode.width}x${mode.height}@${mode.fps}")
         imuBad = false
         videoBad = false
         cameraBad = false
+        imuNetworkWarning = ""
+        videoDropWarning = ""
         imuStatus = "IMU off (camera mode)"
         videoStatus = "Display off (camera mode)"
         cameraStatus = "Camera connecting…"
@@ -2010,7 +2100,15 @@ class MainActivity : AppCompatActivity() {
                 this@MainActivity.handleCameraFormat(width, height, fps, owner)
             }
         }
-        val streamer = CameraStreamer(host, port, token, cameraListener, mode, cameraId)
+        val streamer = CameraStreamer(
+            host,
+            port,
+            token,
+            cameraListener,
+            mode,
+            cameraId,
+            activeUseTcp,
+        )
         streamerHolder[0] = streamer
         cameraStreamer = streamer
         streamer.start()
@@ -2076,6 +2174,8 @@ class MainActivity : AppCompatActivity() {
         imuBad = false
         videoBad = false
         cameraBad = false
+        imuNetworkWarning = ""
+        videoDropWarning = ""
         startButton.isEnabled = true
         stopButton.isEnabled = false
         // The pure viewer must never stay on screen after streaming stops.
@@ -2130,8 +2230,23 @@ class MainActivity : AppCompatActivity() {
             if (destroyed || imuSender !== owner) return@post
             imuBad = true
             imuStatus = message
+            imuNetworkWarning = ""
             showControls()
             updateStatus()
+        }
+    }
+
+    private fun handleImuWarning(message: String, owner: ImuSender) {
+        mainHandler.post {
+            if (destroyed || imuSender !== owner) return@post
+            if (imuNetworkWarning == message) return@post
+            imuNetworkWarning = message
+            if (message.isNotEmpty()) {
+                Log.w(TAG, "imu network: $message")
+                showControls()
+            }
+            updateStatus()
+            scheduleAutoHide(1500)
         }
     }
 
@@ -2159,6 +2274,7 @@ class MainActivity : AppCompatActivity() {
             }
             videoBad = true
             videoStatus = message
+            videoDropWarning = ""
             Log.w(TAG, "video error: $message")
             showControls()
             updateStatus()
@@ -2250,6 +2366,21 @@ class MainActivity : AppCompatActivity() {
     private fun handleVideoRecenter(owner: VideoClient) {
         mainHandler.post {
             if (!destroyed && videoClient === owner) toast("Desktop recentered")
+        }
+    }
+
+    private fun handleVideoDrops(dropped: Long, owner: VideoClient) {
+        mainHandler.post {
+            if (destroyed || videoClient !== owner) return@post
+            val warning = StatusFormat.frameDropWarning(dropped)
+            if (videoDropWarning == warning) return@post
+            videoDropWarning = warning
+            if (warning.isNotEmpty()) {
+                Log.w(TAG, warning)
+                showControls()
+            }
+            updateStatus()
+            scheduleAutoHide(1500)
         }
     }
 
@@ -2511,16 +2642,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val webcam = isWebcamMode()
+        val warnings = activeWarningText()
         val summary = if (webcam) {
-            cameraStatus
+            listOf(cameraStatus, warnings)
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
         } else {
-            "$imuStatus\n$videoStatus"
+            listOf(imuStatus, videoStatus, warnings)
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
         }
         setTextIfChanged(statusText, summary)
         val bad = if (webcam) cameraBad else imuBad || videoBad
+        val hasWarning = running && warnings.isNotEmpty()
         val pending = isPendingStatus(summary)
         val color = when {
             bad -> R.color.status_error
+            hasWarning -> R.color.status_warning
             running && pending -> R.color.status_warning
             running -> R.color.status_good
             else -> R.color.on_surface_variant
@@ -2541,6 +2679,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "IMU error: $imuStatus"
             }
+            hasWarning -> warnings
             pending -> if (webcam) "Camera connecting" else "Connecting to desktop"
             webcam -> "Camera streaming"
             else -> "Streaming to desktop"

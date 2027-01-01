@@ -359,3 +359,90 @@ def test_bridge_rediscovers_adb_after_it_is_installed(monkeypatch):
     bridge._tick()
     assert bridge._adb_path == "adb"
     assert calls == [("adb", ["devices"])]
+
+
+@pytest.mark.parametrize(
+    ("serial", "transport"),
+    [
+        ("SERIAL1", adb_bridge.TRANSPORT_USB),
+        ("emulator-5554", adb_bridge.TRANSPORT_USB),
+        ("", adb_bridge.TRANSPORT_USB),
+        ("192.168.1.20:5555", adb_bridge.TRANSPORT_WIRELESS),
+        ("[fe80::1]:5555", adb_bridge.TRANSPORT_WIRELESS),
+        ("adb-ABC123._adb-tls-connect._tcp", adb_bridge.TRANSPORT_WIRELESS),
+        ("adb-ABC123._adb-tls-connect._tcp.", adb_bridge.TRANSPORT_WIRELESS),
+        ("adb-ABC123._adb-tls-connect._tcp=fe80::1", adb_bridge.TRANSPORT_USB),
+        ("[fe80::1]", adb_bridge.TRANSPORT_USB),
+        ("host:notaport", adb_bridge.TRANSPORT_USB),
+        ("host:99999", adb_bridge.TRANSPORT_USB),
+    ],
+)
+def test_classify_adb_serial_detects_wireless_devices(serial, transport):
+    assert adb_bridge.classify_adb_serial(serial) == transport
+
+
+def test_parse_adb_devices_handles_headers_banners_and_states():
+    output = (
+        "* daemon not running; starting now at tcp:5037\n"
+        "* daemon started successfully\n"
+        "List of devices attached\n"
+        "\n"
+        "SERIAL1\tdevice\n"
+        "192.168.1.20:5555\tdevice\n"
+        "emulator-5554\toffline\n"
+        "adb-XYZ._adb-tls-connect._tcp.\tunauthorized\n"
+    )
+    assert adb_bridge.parse_adb_devices(output) == {
+        "SERIAL1": "device",
+        "192.168.1.20:5555": "device",
+        "emulator-5554": "offline",
+        "adb-XYZ._adb-tls-connect._tcp.": "unauthorized",
+    }
+
+
+def test_bridge_forwards_usb_only_and_reports_wireless_devices():
+    config = PhoneConfig(
+        discovery_port=39103,
+        imu_port=39101,
+        video_port=8765,
+        camera_enabled=False,
+    )
+    bridge = AdbBridge(config, interval=0.2)
+    fake = FakeAdb(
+        "List of devices attached\n"
+        "SERIAL1\tdevice\n"
+        "192.168.1.20:5555\tdevice\n"
+        "adb-WIRELESS._adb-tls-connect._tcp.\tdevice\n"
+        "SERIAL2\toffline\n"
+    )
+    bridge._adb_path = "adb"
+    bridge._adb_checked = True
+    bridge._run = fake
+
+    bridge._tick()
+    assert bridge.devices == {
+        "SERIAL1": "usb",
+        "192.168.1.20:5555": "wireless",
+        "adb-WIRELESS._adb-tls-connect._tcp.": "wireless",
+    }
+    assert bridge.wireless_serials == [
+        "192.168.1.20:5555",
+        "adb-WIRELESS._adb-tls-connect._tcp.",
+    ]
+    reverse = fake.reverse_calls()
+    assert reverse
+    assert all(call[1] == "SERIAL1" for call in reverse)
+    assert all(call[0:3] == ["-s", "SERIAL1", "reverse"] for call in reverse)
+    assert bridge._applied == {"SERIAL1": {39103, 39101, 8765}}
+
+    # Once the wired device disappears, only the wireless Phone remains and
+    # no reverse forwarding is attempted for it.
+    fake.calls.clear()
+    fake.devices = (
+        "List of devices attached\n"
+        "192.168.1.20:5555\tdevice\n"
+    )
+    bridge._tick()
+    assert fake.reverse_calls() == []
+    assert bridge._applied == {}
+    assert bridge.wireless_serials == ["192.168.1.20:5555"]

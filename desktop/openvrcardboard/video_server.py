@@ -11,6 +11,7 @@ import json
 import logging
 import secrets
 import socket
+import struct
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -22,6 +23,7 @@ from .config import PhoneConfig
 from .encoder import create_stream_encoder, parameter_sets
 from .pairing import TokenRegistry
 from .protocol import pack_video_frame
+from .rtp_transport import RTP_MTU, RTP_PAYLOAD_VIDEO, RtpUdpSender
 from .video import (
     VideoError,
     VideoSource,
@@ -48,6 +50,11 @@ class _Client:
         default_factory=lambda: Queue(maxsize=32)
     )
     wake: threading.Event = field(default_factory=threading.Event)
+    token: str = ""
+    rtp_sender: Optional[Any] = None
+    rtp_lock: threading.Lock = field(default_factory=threading.Lock)
+    rtp_report: Optional[Any] = None
+    rtp_keyframe_requests: int = 0
 
 
 class _I420StreamPipeline:
@@ -160,6 +167,7 @@ class VideoStreamServer:
     """Capture/encode thread plus a WebSocket server for the phone app."""
 
     _CLIENT_IO_TIMEOUT = 2.0
+    _RTP_FEEDBACK_TIMEOUT_S = 2.5
 
     def __init__(
         self,
@@ -306,6 +314,7 @@ class VideoStreamServer:
         for client in clients:
             client.active = False
             client.wake.set()
+            self._disable_client_rtp(client)
             self._abort_connection(client.connection)
 
         if server is not None:
@@ -446,13 +455,12 @@ class VideoStreamServer:
             self._control_send(connection, {"type": "error", "message": "unknown path"})
             connection.close()
             return
-        if self._tokens_required():
-            query = parse_qs(parsed.query)
-            supplied = (query.get("token") or [""])[0]
-            if not self._token_authorized(supplied):
-                self._control_send(connection, {"type": "error", "message": "invalid pairing token"})
-                connection.close()
-                return
+        query = parse_qs(parsed.query)
+        supplied = (query.get("token") or [""])[0]
+        if self._tokens_required() and not self._token_authorized(supplied):
+            self._control_send(connection, {"type": "error", "message": "invalid pairing token"})
+            connection.close()
+            return
 
         client = _Client(
             connection=connection,
@@ -460,6 +468,7 @@ class VideoStreamServer:
             send_lock=threading.Lock(),
             address=str(getattr(connection, "remote_address", "")),
             info={},
+            token=str(supplied or ""),
         )
         LOGGER.info("phone video client connected: %s", client.address)
         sender = None
@@ -490,6 +499,9 @@ class VideoStreamServer:
                             "type": "welcome",
                             "protocol": 2,
                             "session": self._session,
+                            "video_transport": "rtp_udp",
+                            "imu_transport": "rtp_udp",
+                            "rtp_mtu": RTP_MTU,
                             "video": {
                                 "codec": codec,
                                 "layout": self.layout,
@@ -538,6 +550,7 @@ class VideoStreamServer:
         finally:
             client.active = False
             client.wake.set()
+            self._disable_client_rtp(client)
             with self._clients_lock:
                 if client in self._clients:
                     self._clients.remove(client)
@@ -573,6 +586,27 @@ class VideoStreamServer:
             self._client_send_text(client, {"type": "pong", "t": payload.get("t")})
         elif kind == "stats":
             LOGGER.debug("phone stats: %s", payload)
+        elif kind == "video_transport":
+            transport = str(payload.get("transport", "") or "").strip().lower()
+            if transport == "rtp_udp":
+                try:
+                    port = int(payload.get("port", 0))
+                except (TypeError, ValueError, OverflowError):
+                    port = 0
+                remote = getattr(client.connection, "remote_address", None)
+                host = ""
+                if isinstance(remote, (tuple, list)) and remote:
+                    host = str(remote[0])
+                if 1 <= port <= 65535 and host:
+                    self._enable_client_rtp(client, host, port)
+                else:
+                    LOGGER.warning(
+                        "phone requested invalid RTP video endpoint %s:%s",
+                        host,
+                        port,
+                    )
+            elif transport in ("websocket", "ws", "tcp", ""):
+                self._disable_client_rtp(client)
         elif kind == "video_fallback":
             # The phone has no decoder for the negotiated codec (or its
             # hardware decoder rejected the stream). Switch the whole session
@@ -583,6 +617,66 @@ class VideoStreamServer:
                     "phone requested JPEG fallback: %s",
                     payload.get("reason", "no compatible decoder"),
                 )
+
+    def _enable_client_rtp(self, client: _Client, host: str, port: int) -> None:
+        try:
+            sender = RtpUdpSender(
+                (host, int(port)),
+                payload_type=RTP_PAYLOAD_VIDEO,
+                token=client.token,
+                on_report=lambda report: self._record_client_rtp_report(client, report),
+                on_keyframe_request=lambda frame_id: self._record_client_keyframe(
+                    client, frame_id
+                ),
+            )
+            sender.start()
+        except Exception as exc:
+            LOGGER.warning(
+                "could not start RTP video sender to %s:%s: %s", host, port, exc
+            )
+            return
+        old: Optional[Any] = None
+        with client.rtp_lock:
+            old = client.rtp_sender
+            client.rtp_sender = sender
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        # Do not leave stale WebSocket frames queued for a client that is now
+        # on the low-latency UDP path.
+        while True:
+            try:
+                client.queue.get_nowait()
+            except Empty:
+                break
+        LOGGER.info(
+            "phone video switched to RTP/UDP: %s -> %s:%s",
+            client.address,
+            host,
+            port,
+        )
+
+    def _disable_client_rtp(self, client: _Client) -> None:
+        sender: Optional[Any] = None
+        with client.rtp_lock:
+            sender = client.rtp_sender
+            client.rtp_sender = None
+        if sender is not None:
+            try:
+                sender.close()
+            except Exception:
+                pass
+            LOGGER.info("phone video RTP/UDP disabled: %s", client.address)
+
+    def _record_client_rtp_report(self, client: _Client, report: Any) -> None:
+        with client.rtp_lock:
+            client.rtp_report = report
+
+    def _record_client_keyframe(self, client: _Client, frame_id: int) -> None:
+        with client.rtp_lock:
+            client.rtp_keyframe_requests += 1
 
     def _control_send(self, connection, payload: dict) -> None:
         try:
@@ -1039,9 +1133,37 @@ class VideoStreamServer:
     def _broadcast(self, packet: bytes) -> None:
         with self._clients_lock:
             clients = list(self._clients)
+        frame_id = self._sequence
+        if len(packet) >= 12:
+            frame_id = struct.unpack_from("<I", packet, 8)[0]
+        now = time.monotonic()
         for client in clients:
             if not client.active:
                 continue
+            with client.rtp_lock:
+                sender = client.rtp_sender
+            if sender is not None:
+                healthy = getattr(sender, "is_healthy", None)
+                if callable(healthy) and not healthy(
+                    now=now, timeout_s=self._RTP_FEEDBACK_TIMEOUT_S
+                ):
+                    LOGGER.warning(
+                        "RTP video feedback from %s timed out, falling back to WebSocket",
+                        client.address,
+                    )
+                    self._disable_client_rtp(client)
+                    sender = None
+            if sender is not None:
+                try:
+                    sender.send_frame(packet, frame_id)
+                    continue
+                except Exception as exc:
+                    LOGGER.warning(
+                        "RTP video send to %s failed, falling back to WebSocket: %s",
+                        client.address,
+                        exc,
+                    )
+                    self._disable_client_rtp(client)
             try:
                 client.queue.get_nowait()
             except Empty:
