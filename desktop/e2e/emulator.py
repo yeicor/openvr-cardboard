@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -853,12 +854,18 @@ class EmulatorE2E:
         target = self.frames + max(1, int(count))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            log_text = self._read_phone_log()
             counts = [
                 int(value)
-                for value in re.findall(
-                    r"displayed (\d+) video frames", self._read_phone_log()
-                )
+                for value in re.findall(r"displayed (\d+) video frames", log_text)
             ]
+            # StatusFormat.displayLog emits the exact frame count every two
+            # seconds; the periodic ``displayed`` line only advances every 30
+            # frames, which is slow to wait for on a software-rendered emulator.
+            counts.extend(
+                int(value)
+                for value in re.findall(r"display [0-9.]+ fps · (\d+) frames", log_text)
+            )
             if counts:
                 self.frames = max(self.frames, max(counts))
             # Keep sampling while the phone renders the extra frames so pose
@@ -873,32 +880,116 @@ class EmulatorE2E:
             "capturing anyway"
         )
 
+    def _ui_hierarchy(self) -> str:
+        """Return the visible Android view hierarchy as XML, or an empty string."""
+        remote = "/sdcard/ovrc-e2e-window.xml"
+        self._adb("shell", "rm", "-f", remote, check=False, timeout=15)
+        dump = self._adb(
+            "shell", "uiautomator", "dump", remote, check=False, timeout=30
+        )
+        if dump.returncode != 0:
+            return ""
+        result = self._adb("shell", "cat", remote, check=False, timeout=15)
+        if result.returncode != 0 or not result.stdout.startswith("<?xml"):
+            return ""
+        return result.stdout
+
+    @staticmethod
+    def _node_center(hierarchy: str, resource_id: str) -> Optional[tuple[int, int]]:
+        """Return the screen centre of a visible view node, if present."""
+        if not hierarchy:
+            return None
+        try:
+            root = ET.fromstring(hierarchy)
+        except ET.ParseError:
+            return None
+        for node in root.iter("node"):
+            if node.get("resource-id") != resource_id:
+                continue
+            match = re.fullmatch(
+                r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", "")
+            )
+            if match is None:
+                return None
+            x1, y1, x2, y2 = (int(value) for value in match.groups())
+            if x2 <= x1 or y2 <= y1:
+                return None
+            return ((x1 + x2) // 2, (y1 + y2) // 2)
+        return None
+
+    def _viewer_visible(self) -> bool:
+        return (
+            self._node_center(
+                self._ui_hierarchy(), f"{PACKAGE}:id/viewerScreen"
+            )
+            is not None
+        )
+
+    def _ensure_viewer_visible(self, timeout: float = 10.0) -> None:
+        """Show the pure stereo viewer, dismissing frame-drop/status controls.
+
+        Slow software-rendered emulators legitimately drop decoder frames and
+        the app surfaces that warning as its controls panel. Tap the app's
+        own "return to video" button (the same action a user takes) so the
+        screenshots verify the live stereo view instead of the warning UI.
+        """
+        deadline = time.monotonic() + timeout
+        viewer_id = f"{PACKAGE}:id/viewerScreen"
+        button_id = f"{PACKAGE}:id/returnToViewerButton"
+        while time.monotonic() < deadline:
+            hierarchy = self._ui_hierarchy()
+            if self._node_center(hierarchy, viewer_id) is not None:
+                return
+            center = self._node_center(hierarchy, button_id)
+            if center is not None:
+                x, y = center
+                _log(f"dismissing phone controls to show the stereo viewer ({x},{y})")
+                self._adb(
+                    "shell", "input", "tap", str(x), str(y), check=False, timeout=15
+                )
+            time.sleep(0.25)
+        raise E2EError("the phone stereo viewer did not become visible")
+
+    def _capture_viewer_screen(self, target: Path, attempts: int = 5) -> None:
+        for _ in range(attempts):
+            self._ensure_viewer_visible()
+            self._screencap(target)
+            if self._viewer_visible():
+                return
+        raise E2EError("the phone stereo viewer disappeared during screenshot capture")
+
     def _capture_screenshots(self) -> None:
         first = self.artifact_dir / "android-screenshot-1.png"
         second = self.artifact_dir / "android-screenshot-2.png"
-        self._screencap(first)
-        # Require fresh animation frames between the captures: software
-        # emulators can render only a few frames per second, and a fixed sleep
-        # can otherwise compare two identical frames.
-        self._wait_for_more_frames(5)
-        self._screencap(second)
         try:
             import numpy as np
             from PIL import Image
         except ImportError as exc:  # pragma: no cover - dependencies are installed by the image
             raise E2EError(f"Pillow and NumPy are required for screenshots: {exc}") from exc
-        left = np.asarray(Image.open(first).convert("RGB"), dtype=np.float32)
-        right = np.asarray(Image.open(second).convert("RGB"), dtype=np.float32)
-        difference = np.abs(left - right)
+        for _ in range(3):
+            self._capture_viewer_screen(first)
+            # Require fresh animation frames between the captures: software
+            # emulators can render only a few frames per second, and a fixed
+            # sleep can otherwise compare two identical frames.
+            self._wait_for_more_frames(5)
+            self._capture_viewer_screen(second)
+            left = np.asarray(Image.open(first).convert("RGB"), dtype=np.float32)
+            right = np.asarray(Image.open(second).convert("RGB"), dtype=np.float32)
+            difference = np.abs(left - right)
+            changed_pixels = int((difference.max(axis=2) > 16.0).sum())
+            if changed_pixels >= 2000:
+                break
+            _log(
+                f"screenshots are nearly identical ({changed_pixels} changed pixels); "
+                "retrying"
+            )
         self.screenshot_mean = float(left.mean())
         self.screenshot_std = float(left.std())
         self.screenshot_diff = float(difference.mean())
         # The example's scene is sparse (a few cubes on a flat background), so
         # the mean difference stays small even when the cubes visibly rotate.
         # Count strongly changed pixels instead.
-        self.screenshot_changed_pixels = int(
-            (difference.max(axis=2) > 16.0).sum()
-        )
+        self.screenshot_changed_pixels = changed_pixels
         middle = left.shape[1] // 2
         eye_left = left[:, :middle]
         eye_right = left[:, middle : middle * 2]

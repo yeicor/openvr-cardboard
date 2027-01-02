@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -243,6 +244,67 @@ def test_harness_enlarges_avd_resources(tmp_path):
     config.unlink()
     harness._ensure_avd_resources(avd)
     assert config.read_text() == "disk.dataPartition.size=6G\nhw.ramSize=4096M\n"
+
+
+def test_harness_follows_exact_display_frame_count_between_screenshots(tmp_path):
+    from e2e.emulator import EmulatorE2E
+
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
+    harness.frames = 60
+    harness._sample_status = lambda: None  # type: ignore[method-assign]
+    harness._read_phone_log = lambda: (  # type: ignore[method-assign]
+        "I OpenVRCardboard: display 6.5 fps · 68 frames · 1200x540 layout=1"
+    )
+
+    harness._wait_for_more_frames(5)
+    assert harness.frames == 68
+
+
+def test_harness_dismisses_warning_controls_before_screenshots(tmp_path):
+    from types import SimpleNamespace
+
+    from e2e.emulator import EmulatorE2E
+
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
+    controls = (
+        '<?xml version="1.0" encoding="UTF-8"?><hierarchy>'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/controlsScreen" '
+        'bounds="[0,0][1920,1080]">'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/returnToViewerButton" '
+        'bounds="[1600,60][1700,140]"/></node></hierarchy>'
+    )
+    viewer = (
+        '<?xml version="1.0" encoding="UTF-8"?><hierarchy>'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/viewerScreen" '
+        'bounds="[0,0][1920,1080]"/></hierarchy>'
+    )
+    hierarchy = iter([controls, viewer])
+    harness._ui_hierarchy = lambda: next(hierarchy, viewer)  # type: ignore[method-assign]
+    commands: list[tuple[str, ...]] = []
+
+    def fake_adb(*args, **kwargs):
+        commands.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    harness._adb = fake_adb  # type: ignore[method-assign]
+    harness._ensure_viewer_visible()
+    assert ("shell", "input", "tap", "1650", "100") in commands
+
+
+def test_harness_viewer_capture_retries_when_warning_overlay_returns(tmp_path):
+    from e2e.emulator import EmulatorE2E
+
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
+    target = tmp_path / "screen.png"
+    targets: list[Path] = []
+    harness._ensure_viewer_visible = lambda timeout=10.0: None  # type: ignore[method-assign]
+    harness._screencap = lambda path: (targets.append(path), path.write_bytes(b"png"))  # type: ignore[method-assign]
+    visible = iter([False, True])
+    harness._viewer_visible = lambda: next(visible, True)  # type: ignore[method-assign]
+
+    harness._capture_viewer_screen(target)
+    assert targets == [target, target]
+    assert target.read_bytes() == b"png"
 
 
 def test_harness_probe_time_samples_active_streaming_window():
