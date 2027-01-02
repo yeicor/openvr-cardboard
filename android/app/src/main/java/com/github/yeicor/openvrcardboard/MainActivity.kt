@@ -180,6 +180,8 @@ class MainActivity : AppCompatActivity() {
     private var cameraStatus = "Camera idle"
     private var imuBad = false
     private var videoBad = false
+    @Volatile
+    private var videoConnected = false
     private var cameraBad = false
     private var imuNetworkWarning = ""
     private var videoDropWarning = ""
@@ -1854,6 +1856,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "headset streaming requested")
         imuBad = false
         videoBad = false
+        videoConnected = false
         cameraBad = false
         imuNetworkWarning = ""
         videoDropWarning = ""
@@ -1996,6 +1999,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "camera streaming requested: ${mode.width}x${mode.height}@${mode.fps}")
         imuBad = false
         videoBad = false
+        videoConnected = false
         cameraBad = false
         imuNetworkWarning = ""
         videoDropWarning = ""
@@ -2105,6 +2109,7 @@ class MainActivity : AppCompatActivity() {
         cameraStatus = "Camera stopped"
         imuBad = false
         videoBad = false
+        videoConnected = false
         cameraBad = false
         imuNetworkWarning = ""
         videoDropWarning = ""
@@ -2188,6 +2193,12 @@ class MainActivity : AppCompatActivity() {
             if (destroyed || videoClient !== owner) return@post
             if (message.startsWith("Video connected") || message.startsWith("Stream ")) {
                 videoBad = false
+                videoConnected = true
+            } else if (
+                message.startsWith("Video closed") ||
+                message.startsWith("Video stopped")
+            ) {
+                videoConnected = false
             }
             videoStatus = message
             Log.i(TAG, "video: $message")
@@ -2203,6 +2214,7 @@ class MainActivity : AppCompatActivity() {
                 return@post
             }
             videoBad = true
+            videoConnected = false
             videoStatus = message
             videoDropWarning = ""
             Log.w(TAG, "video error: $message")
@@ -2523,7 +2535,10 @@ class MainActivity : AppCompatActivity() {
         if (!::controlsScreen.isInitialized) return
         mountControls()
         controlsScreen.visibility = View.VISIBLE
-        viewerScreen.visibility = View.GONE
+        // Keep the headset stream underneath the controls so the slightly
+        // translucent menu makes it clear that the stream is already live.
+        viewerScreen.visibility =
+            if (running && !isWebcamMode()) View.VISIBLE else View.GONE
         returnToViewerButton.visibility =
             if (running && !isWebcamMode()) View.VISIBLE else View.GONE
     }
@@ -2542,7 +2557,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isViewerVisible(): Boolean =
-        ::viewerScreen.isInitialized && viewerScreen.visibility == View.VISIBLE
+        ::viewerScreen.isInitialized &&
+            ::controlsScreen.isInitialized &&
+            viewerScreen.visibility == View.VISIBLE &&
+            controlsScreen.visibility != View.VISIBLE
 
     private fun scheduleAutoHide(delayMs: Long) {
         mainHandler.removeCallbacks(autoHidePanel)
@@ -2576,6 +2594,7 @@ class MainActivity : AppCompatActivity() {
                 running = running,
                 connecting = connecting,
                 busy = connecting || busyStatus != null,
+                videoConnected = videoConnected && running && !isWebcamMode(),
             )
         }
         updateDesktopStatusText()

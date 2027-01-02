@@ -6,25 +6,6 @@
     android:layout_height="match_parent"
     android:background="@color/surface_container">
 
-    <!-- Guided setup UI is built with Jetpack Compose in GuidedSetupUi.kt. -->
-    <androidx.compose.ui.platform.ComposeView
-        android:id="@+id/controlsScreen"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <ImageButton
-        android:id="@+id/returnToViewerButton"
-        android:layout_width="44dp"
-        android:layout_height="44dp"
-        android:layout_gravity="top|end"
-        android:layout_marginTop="12dp"
-        android:layout_marginEnd="16dp"
-        android:background="?attr/selectableItemBackgroundBorderless"
-        android:contentDescription="@string/return_to_video"
-        android:src="@drawable/ic_back_to_video"
-        android:visibility="gone"
-        app:tint="@color/on_surface" />
-
     <!-- Pure stereo viewer: no HUD, scrim, controls or other Android overlay. -->
     <FrameLayout
         android:id="@+id/viewerScreen"
@@ -49,4 +30,23 @@
             android:layout_gravity="center"
             android:visibility="gone" />
     </FrameLayout>
+    <!-- Guided setup UI is built with Jetpack Compose in GuidedSetupUi.kt. -->
+    <androidx.compose.ui.platform.ComposeView
+        android:id="@+id/controlsScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <ImageButton
+        android:id="@+id/returnToViewerButton"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="12dp"
+        android:layout_marginEnd="16dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/return_to_video"
+        android:src="@drawable/ic_back_to_video"
+        android:visibility="gone"
+        app:tint="@color/on_surface" />
+
 </FrameLayout>

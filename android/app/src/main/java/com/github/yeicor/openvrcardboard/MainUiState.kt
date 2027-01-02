@@ -54,6 +54,7 @@ data class MainUiState(
     val busy: Boolean = false,
     val running: Boolean = false,
     val connecting: Boolean = false,
+    val videoConnected: Boolean = false,
     val startEnabled: Boolean = true,
     val stopEnabled: Boolean = false,
     val version: String = "",

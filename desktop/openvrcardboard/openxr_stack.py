@@ -13,6 +13,7 @@ desktop test suite and the Android emulator harness can use it.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -290,6 +291,7 @@ class OpenXRStack:
         extra_env: Optional[dict[str, str]] = None,
         capture_fps: int = 120,
         capture_quality: int = 80,
+        use_runtime_manifest_shim: bool = False,
     ):
         configured = prefix or find_openxr_prefix()
         if configured is None:
@@ -307,6 +309,7 @@ class OpenXRStack:
         self.capture_quality = max(20, min(95, int(capture_quality)))
         self.display = display or os.environ.get("DISPLAY", "")
         self.extra_env = dict(extra_env or {})
+        self.use_runtime_manifest_shim = bool(use_runtime_manifest_shim)
         self._service: Optional[subprocess.Popen] = None
         self._example: Optional[subprocess.Popen] = None
         self._temporary_runtime_dir: Optional[Path] = None
@@ -417,7 +420,36 @@ class OpenXRStack:
         env["XDG_CONFIG_HOME"] = str(config_home)
         env["XDG_RUNTIME_DIR"] = str(runtime_dir)
         env["XDG_CACHE_HOME"] = str(cache_home)
-        env["XR_RUNTIME_JSON"] = str(self.runtime_manifest)
+        if self.use_runtime_manifest_shim:
+            manifest_path = self.work_dir / "openxr-shim-runtime.json"
+            manifest = json.loads(
+                self.runtime_manifest.read_text(encoding="utf-8")
+            )
+            runtime_section = dict(manifest.get("runtime", {}))
+            runtime_section["library_path"] = str(self.shim.resolve())
+            monado = runtime_section.get("MND_libmonado_path")
+            if monado:
+                candidate = Path(str(monado)).expanduser()
+                if not candidate.is_absolute():
+                    candidate = self.runtime_manifest.parent / candidate
+                runtime_section["MND_libmonado_path"] = str(candidate.resolve())
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "file_format_version": manifest.get(
+                            "file_format_version", "1.0.0"
+                        ),
+                        "runtime": runtime_section,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env["XR_RUNTIME_JSON"] = str(manifest_path)
+        else:
+            env["XR_RUNTIME_JSON"] = str(self.runtime_manifest)
         env["XRT_COMPOSITOR_NULL"] = "1"
         env["XRT_COMPOSITOR_NULL_FPS"] = str(max(30, min(240, self.capture_fps)))
         env["P_OVERRIDE_ACTIVE_CONFIG"] = "remote"
@@ -476,7 +508,8 @@ class OpenXRStack:
                 )
 
             example_env = dict(env)
-            example_env["LD_PRELOAD"] = str(self.shim)
+            if not self.use_runtime_manifest_shim:
+                example_env["LD_PRELOAD"] = str(self.shim)
             example_env["OVRC_CAPTURE_HOST"] = "127.0.0.1"
             example_env["OVRC_CAPTURE_PORT"] = str(self.capture_port)
             example_env["OVRC_CAPTURE_FPS"] = str(self.capture_fps)

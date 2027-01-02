@@ -992,16 +992,21 @@ class Runtime:
     # Generic OpenXR application launching
     # ------------------------------------------------------------------
     def _watch_capture_requests(self) -> None:
-        """Watch for local capture activation requests from CLI launches.
+        """Watch for local capture activation requests and capture clients.
 
         ``openvrcardboard --launch-xr`` can reuse an already-running runtime
         (its Monado and capture ports are open) without owning the video
         server. It creates an empty request file while the XR application is
-        running; this loop temporarily switches the running video server to
-        the OpenXR capture source and restores it when the file disappears.
+        running. Independently, an OpenXR application launched outside this
+        app (for example WayVR from the desktop menu) connects directly to
+        the capture shim server; treat that connection as a request too.
+        This loop temporarily switches the running video server to the OpenXR
+        capture source and restores it when both the request and the client
+        disappear.
         """
         directory = self.base_dir / "xr-capture-requests"
         held: set[str] = set()
+        client_request = "__openxr_capture_client__"
         while not self._capture_request_stop.wait(0.15):
             try:
                 if directory.is_dir():
@@ -1014,6 +1019,15 @@ class Runtime:
                     names = set()
             except OSError:
                 continue
+            try:
+                capture_connected = bool(
+                    self.config.openxr.enabled
+                    and self.openxr.capture.stats().connected
+                )
+            except Exception:
+                capture_connected = False
+            if capture_connected:
+                names.add(client_request)
             if self._capture_request_stop.is_set():
                 break
             for name in sorted(names - held):

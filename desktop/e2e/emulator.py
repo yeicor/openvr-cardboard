@@ -917,13 +917,16 @@ class EmulatorE2E:
             return ((x1 + x2) // 2, (y1 + y2) // 2)
         return None
 
-    def _viewer_visible(self) -> bool:
+    def _pure_viewer_visible(self, hierarchy: str) -> bool:
+        controls_id = f"{PACKAGE}:id/controlsScreen"
+        viewer_id = f"{PACKAGE}:id/viewerScreen"
         return (
-            self._node_center(
-                self._ui_hierarchy(), f"{PACKAGE}:id/viewerScreen"
-            )
-            is not None
+            self._node_center(hierarchy, controls_id) is None
+            and self._node_center(hierarchy, viewer_id) is not None
         )
+
+    def _viewer_visible(self) -> bool:
+        return self._pure_viewer_visible(self._ui_hierarchy())
 
     def _ensure_viewer_visible(self, timeout: float = 10.0) -> None:
         """Show the pure stereo viewer, dismissing frame-drop/status controls.
@@ -934,11 +937,10 @@ class EmulatorE2E:
         screenshots verify the live stereo view instead of the warning UI.
         """
         deadline = time.monotonic() + timeout
-        viewer_id = f"{PACKAGE}:id/viewerScreen"
         button_id = f"{PACKAGE}:id/returnToViewerButton"
         while time.monotonic() < deadline:
             hierarchy = self._ui_hierarchy()
-            if self._node_center(hierarchy, viewer_id) is not None:
+            if self._pure_viewer_visible(hierarchy):
                 return
             center = self._node_center(hierarchy, button_id)
             if center is not None:

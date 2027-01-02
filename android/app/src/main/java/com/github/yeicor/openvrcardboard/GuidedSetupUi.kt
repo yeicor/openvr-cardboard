@@ -1,7 +1,13 @@
 package com.github.yeicor.openvrcardboard
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -140,9 +147,18 @@ fun GuidedSetupScreen(
     LaunchedEffect(state.keyboardDismissToken) {
         if (state.keyboardDismissToken > 0) focusManager.clearFocus()
     }
+    val menuAlpha = if (
+        state.mode == AppMode.HEADSET &&
+        state.running &&
+        state.videoConnected
+    ) {
+        0.9f
+    } else {
+        1f
+    }
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = AppBackground,
+        color = AppBackground.copy(alpha = menuAlpha),
     ) {
         BoxWithConstraints(
             modifier = Modifier
@@ -1132,21 +1148,15 @@ private fun StreamStep(
                 }
             }
             Spacer(Modifier.height(12.dp))
+            if (state.running && !webcam) {
+                OpenStereoViewButton(onClick = actions.onShowViewer)
+                Spacer(Modifier.height(10.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (state.running && !webcam) {
-                    OutlinedButton(
-                        onClick = actions.onShowViewer,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Text(stringResource(R.string.guided_show_stereo_view))
-                    }
-                } else if (!state.running && !connecting) {
+                if (!state.running && !connecting) {
                     OutlinedButton(
                         onClick = { actions.onStageChange(SetupStage.CONNECT) },
                         modifier = Modifier
@@ -1193,6 +1203,65 @@ private fun StreamStep(
             }
         },
     )
+}
+
+@Composable
+private fun OpenStereoViewButton(onClick: () -> Unit) {
+    val transition = rememberInfiniteTransition(label = "openStereoView")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "openStereoViewPulse",
+    )
+    val scale = 1f + pulse * 0.03f
+    val glow = 0.35f + pulse * 0.55f
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Button(
+            onClick = onClick,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .border(
+                    width = 2.dp,
+                    color = Color.White.copy(alpha = glow),
+                    shape = RoundedCornerShape(16.dp),
+                ),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AppAccent,
+                contentColor = AppOnAccent,
+            ),
+            elevation = ButtonDefaults.buttonElevation(
+                defaultElevation = 8.dp,
+                pressedElevation = 2.dp,
+            ),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_headset),
+                contentDescription = null,
+                tint = AppOnAccent,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.guided_show_stereo_view),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+            )
+        }
+    }
 }
 
 @Composable

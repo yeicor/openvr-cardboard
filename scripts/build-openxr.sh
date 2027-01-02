@@ -233,8 +233,14 @@ build_shim() {
         echo "error: OpenXR headers are missing from ${PREFIX}/include" >&2
         exit 1
     fi
+    # Bind our exported hook and proc-address symbols inside the shim even
+    # when it is loaded as the active OpenXR runtime while an application has
+    # already loaded libopenxr_loader. Otherwise the loader's trampolines
+    # preempt the shim's own xrGetInstanceProcAddr and hook pointers, which
+    # deadlocks the loader on its recursive initialization mutex.
     cc -shared -fPIC -O2 -Wall -Wextra \
         -I"${PREFIX}/include" \
+        -Wl,-Bsymbolic-functions \
         -o "${target}" "${source}" \
         -ljpeg -ldl -lpthread -lm
 }

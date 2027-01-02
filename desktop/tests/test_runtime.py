@@ -1565,6 +1565,95 @@ def test_runtime_watcher_activates_and_releases_cli_capture_requests(
         runtime.stop()
 
 
+def test_runtime_watcher_activates_for_external_capture_client(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        capture_port = int(probe.getsockname()[1])
+
+    config = make_config()
+    config.openxr.enabled = True
+    config.openxr.capture_port = capture_port
+    config.phone.video_enabled = True
+    config.phone.video_port = 39557
+    config.phone.capture_source = "test"
+    runtime = Runtime(config, config_path=tmp_path / "config.json")
+    runtime._running = True
+
+    class FakeVideo:
+        running = True
+
+        def __init__(self, source):
+            self.source = source
+
+    def fake_start_video():
+        runtime.video = FakeVideo(config.phone.capture_source)
+
+    def fake_stop_video():
+        if runtime.video is not None:
+            runtime.video.running = False
+        runtime.video = None
+
+    monkeypatch.setattr(runtime, "start_video", fake_start_video)
+    monkeypatch.setattr(runtime, "stop_video", fake_stop_video)
+    runtime.video = FakeVideo("test")
+
+    def wait_for(predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    runtime.openxr.capture.start()
+    client = None
+    runtime._capture_request_stop.clear()
+    watcher = threading.Thread(
+        target=runtime._watch_capture_requests, daemon=True
+    )
+    watcher.start()
+    try:
+        client = socket.create_connection(
+            ("127.0.0.1", capture_port), timeout=2.0
+        )
+        assert wait_for(
+            lambda: config.phone.capture_source == "openxr"
+            and runtime.video is not None
+            and runtime.video.source == "openxr"
+        )
+        request = tmp_path / "xr-capture-requests" / "1234-test.req"
+        request.parent.mkdir(parents=True, exist_ok=True)
+        request.write_text("1234", encoding="utf-8")
+        time.sleep(0.25)
+        client.close()
+        client = None
+        time.sleep(0.25)
+        # The temporary request keeps OpenXR active after the external client
+        # disconnects.
+        assert config.phone.capture_source == "openxr"
+        assert runtime.video is not None
+        assert runtime.video.source == "openxr"
+        request.unlink()
+        assert wait_for(
+            lambda: config.phone.capture_source == "test"
+            and runtime.video is not None
+            and runtime.video.source == "test"
+        )
+    finally:
+        if client is not None:
+            client.close()
+        request = tmp_path / "xr-capture-requests" / "1234-test.req"
+        request.unlink(missing_ok=True)
+        runtime._capture_request_stop.set()
+        watcher.join(timeout=2.0)
+        runtime.openxr.capture.stop()
+        runtime.stop()
+
+
 def test_cli_xr_launch_posts_capture_request_while_reusing_runtime(
     tmp_path, monkeypatch
 ):

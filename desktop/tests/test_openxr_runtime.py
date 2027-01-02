@@ -20,6 +20,7 @@ import pytest
 from PIL import Image
 
 from openvrcardboard.config import AppConfig, validate_config
+from openvrcardboard.openxr import OpenXRCaptureServer
 from openvrcardboard.openxr_stack import OpenXRStack, find_openxr_prefix
 from openvrcardboard.runtime import Runtime
 
@@ -198,6 +199,42 @@ def test_runtime_drives_real_openxr_application(tmp_path):
     finally:
         stack.stop()
         runtime.stop()
+
+
+def test_runtime_manifest_shim_drives_example_without_preload(tmp_path):
+    """The registered runtime manifest must work while the loader is loaded.
+
+    This is the external-application path (WayVR, Unity, etc.): the shim is
+    loaded as the active OpenXR runtime instead of through ``LD_PRELOAD``.
+    """
+    remote_port = _free_port()
+    capture_port = _free_port()
+    capture = OpenXRCaptureServer(port=capture_port)
+    stack = OpenXRStack(
+        prefix=PREFIX,
+        work_dir=tmp_path / "openxr",
+        remote_port=remote_port,
+        capture_port=capture_port,
+        display=os.environ.get("DISPLAY"),
+        use_runtime_manifest_shim=True,
+    )
+    try:
+        capture.start()
+        stack.start()
+        stack.wait_example_connected(timeout=15.0)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            stats = capture.stats()
+            if stats.connected and stats.frames >= 1:
+                break
+            time.sleep(0.05)
+        stats = capture.stats()
+        assert stats.connected
+        assert stats.frames >= 1
+        assert stack._example is not None and stack._example.poll() is None
+    finally:
+        stack.stop()
+        capture.stop()
 
 
 def test_monado_service_supervisor_starts_the_bundled_runtime(tmp_path, monkeypatch):
