@@ -2654,6 +2654,7 @@ class MainActivity : AppCompatActivity() {
             it.copy(
                 updateButtonText = text.toString(),
                 updateButtonEnabled = enabled,
+                updateAction = action,
             )
         }
         updateAction = action

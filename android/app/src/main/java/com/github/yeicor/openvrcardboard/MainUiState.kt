@@ -62,6 +62,7 @@ data class MainUiState(
     val updateButtonEnabled: Boolean = true,
     val updateProgressVisible: Boolean = false,
     val updateProgress: Int = 0,
+    val updateAction: UpdateAction = UpdateAction.CHECK,
     val keyboardDismissToken: Int = 0,
 )
 

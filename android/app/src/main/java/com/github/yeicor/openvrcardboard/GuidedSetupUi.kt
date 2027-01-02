@@ -8,9 +8,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,8 +26,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -36,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -130,6 +136,7 @@ fun GuidedSetupScreen(
     actions: GuidedActions,
 ) {
     val focusManager = LocalFocusManager.current
+    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.keyboardDismissToken) {
         if (state.keyboardDismissToken > 0) focusManager.clearFocus()
     }
@@ -137,43 +144,57 @@ fun GuidedSetupScreen(
         modifier = Modifier.fillMaxSize(),
         color = AppBackground,
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
+                .padding(horizontal = 24.dp, vertical = 10.dp),
         ) {
-            GuidedHeader(state)
-            Spacer(Modifier.height(8.dp))
-            StepIndicator(state.stage)
-            Spacer(Modifier.height(10.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                Column(
+            val wide = maxWidth >= 700.dp && maxHeight >= 300.dp
+            Column(modifier = Modifier.fillMaxSize()) {
+                GuidedHeader(
+                    state = state,
+                    onUpdateClick = { showUpdateDialog = true },
+                )
+                Spacer(Modifier.height(if (wide) 4.dp else 8.dp))
+                StepIndicator(state.stage)
+                Spacer(Modifier.height(if (wide) 6.dp else 10.dp))
+                Box(
                     modifier = Modifier
-                        .widthIn(max = 720.dp)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 12.dp),
+                        .weight(1f),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    when (state.stage) {
-                        SetupStage.USE -> UseStep(state, actions)
-                        SetupStage.CONNECT -> ConnectStep(state, actions)
-                        SetupStage.STREAM -> StreamStep(state, actions)
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .widthIn(max = 1120.dp)
+                            .fillMaxWidth()
+                            .fillMaxHeight(),
+                    ) {
+                        val sideWidth = (maxWidth * 0.31f).coerceIn(220.dp, 300.dp)
+                        when (state.stage) {
+                            SetupStage.USE -> UseStep(state, actions, wide, sideWidth)
+                            SetupStage.CONNECT -> ConnectStep(state, actions, wide, sideWidth)
+                            SetupStage.STREAM -> StreamStep(state, actions, wide, sideWidth)
+                        }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    AboutAccordion(state, actions.onUpdateClick)
                 }
             }
         }
     }
+    if (showUpdateDialog) {
+        UpdateDialog(
+            state = state,
+            onUpdateClick = actions.onUpdateClick,
+            onDismiss = { showUpdateDialog = false },
+        )
+    }
 }
 
 @Composable
-private fun GuidedHeader(state: MainUiState) {
+private fun GuidedHeader(
+    state: MainUiState,
+    onUpdateClick: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -234,9 +255,204 @@ private fun GuidedHeader(state: MainUiState) {
                     fontWeight = FontWeight.Medium,
                 )
             }
+            Spacer(Modifier.width(8.dp))
         }
+        UpdateChip(state = state, onClick = onUpdateClick)
         if (state.running && state.mode == AppMode.HEADSET) {
             Spacer(Modifier.width(52.dp))
+        }
+    }
+}
+
+@Composable
+private fun UpdateChip(
+    state: MainUiState,
+    onClick: () -> Unit,
+) {
+    val action = state.updateAction
+    val checkingText = stringResource(R.string.update_checking)
+    val label = when (action) {
+        UpdateAction.CHECK -> stringResource(
+            R.string.guided_update_chip_version,
+            state.version.ifBlank { "?" },
+        )
+        UpdateAction.DOWNLOAD -> stringResource(R.string.guided_update_chip_available)
+        UpdateAction.GRANT_PERMISSION -> stringResource(R.string.guided_update_chip_finish)
+        UpdateAction.RETRY_INSTALL -> stringResource(R.string.guided_update_chip_retry)
+        UpdateAction.BUSY -> when {
+            state.updateProgressVisible -> stringResource(
+                R.string.guided_update_chip_progress,
+                state.updateProgress.coerceIn(0, 100),
+            )
+            state.updateButtonText == checkingText ->
+                stringResource(R.string.guided_update_chip_checking)
+            else -> stringResource(R.string.guided_update_chip_busy)
+        }
+    }
+    val highlighted = action != UpdateAction.CHECK
+    val container = if (highlighted) AppAccentContainer else AppSurfaceHigh
+    val contentColor = if (highlighted) AppAccent else AppMuted
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(container)
+            .border(
+                width = 1.dp,
+                color = if (highlighted) AppAccent.copy(alpha = 0.55f) else AppOutlineVariant,
+                shape = shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        when {
+            action == UpdateAction.BUSY && !state.updateProgressVisible -> {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor,
+                )
+            }
+            action == UpdateAction.CHECK -> {
+                Icon(
+                    painter = painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    tint = AppGood,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            else -> {
+                Icon(
+                    painter = painterResource(R.drawable.ic_update),
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            color = if (action == UpdateAction.CHECK) AppText else contentColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun UpdateDialog(
+    state: MainUiState,
+    onUpdateClick: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AppSurface,
+        titleContentColor = AppText,
+        textContentColor = AppText,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Column {
+                Text(
+                    text = stringResource(R.string.guided_updates_title),
+                    color = AppText,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = stringResource(R.string.guided_updates_subtitle, state.version),
+                    color = AppMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        },
+        text = {
+            Column {
+                Text(
+                    text = stringResource(R.string.guided_updates_hint),
+                    color = AppMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = state.updateStatus,
+                    color = AppText,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+                if (state.updateProgressVisible) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { state.updateProgress.coerceIn(0, 100) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = AppAccent,
+                        trackColor = AppSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onUpdateClick,
+                enabled = state.updateButtonEnabled,
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(state.updateButtonText)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.guided_close))
+            }
+        },
+    )
+}
+
+@Composable
+private fun StepLayout(
+    wide: Boolean,
+    sideWidth: Dp,
+    heading: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    if (wide) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(sideWidth)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                heading()
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 4.dp),
+            ) {
+                content()
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 12.dp),
+        ) {
+            heading()
+            content()
         }
     }
 }
@@ -335,49 +551,62 @@ private fun StepHeading(title: String, subtitle: String) {
 }
 
 @Composable
-private fun UseStep(state: MainUiState, actions: GuidedActions) {
-    StepHeading(
-        title = stringResource(R.string.guided_use_title),
-        subtitle = stringResource(R.string.guided_use_subtitle),
+private fun UseStep(
+    state: MainUiState,
+    actions: GuidedActions,
+    wide: Boolean,
+    sideWidth: Dp,
+) {
+    StepLayout(
+        wide = wide,
+        sideWidth = sideWidth,
+        heading = {
+            StepHeading(
+                title = stringResource(R.string.guided_use_title),
+                subtitle = stringResource(R.string.guided_use_subtitle),
+            )
+        },
+        content = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                ModeCard(
+                    modifier = Modifier.weight(1f),
+                    selected = state.mode == AppMode.HEADSET,
+                    icon = R.drawable.ic_headset,
+                    title = stringResource(R.string.guided_mode_headset_title),
+                    description = stringResource(R.string.guided_mode_headset_description),
+                    onClick = { actions.onModeSelected(AppMode.HEADSET) },
+                )
+                ModeCard(
+                    modifier = Modifier.weight(1f),
+                    selected = state.mode == AppMode.WEBCAM,
+                    icon = R.drawable.ic_camera,
+                    title = stringResource(R.string.guided_mode_webcam_title),
+                    description = stringResource(R.string.guided_mode_webcam_description),
+                    onClick = { actions.onModeSelected(AppMode.WEBCAM) },
+                )
+            }
+            if (state.mode == AppMode.WEBCAM) {
+                Spacer(Modifier.height(10.dp))
+                CameraQualityAccordion(state, actions)
+            }
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = { actions.onStageChange(SetupStage.CONNECT) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.guided_continue),
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
     )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        ModeCard(
-            modifier = Modifier.weight(1f),
-            selected = state.mode == AppMode.HEADSET,
-            icon = R.drawable.ic_headset,
-            title = stringResource(R.string.guided_mode_headset_title),
-            description = stringResource(R.string.guided_mode_headset_description),
-            onClick = { actions.onModeSelected(AppMode.HEADSET) },
-        )
-        ModeCard(
-            modifier = Modifier.weight(1f),
-            selected = state.mode == AppMode.WEBCAM,
-            icon = R.drawable.ic_camera,
-            title = stringResource(R.string.guided_mode_webcam_title),
-            description = stringResource(R.string.guided_mode_webcam_description),
-            onClick = { actions.onModeSelected(AppMode.WEBCAM) },
-        )
-    }
-    if (state.mode == AppMode.WEBCAM) {
-        Spacer(Modifier.height(10.dp))
-        CameraQualityAccordion(state, actions)
-    }
-    Spacer(Modifier.height(14.dp))
-    Button(
-        onClick = { actions.onStageChange(SetupStage.CONNECT) },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp),
-        shape = RoundedCornerShape(14.dp),
-    ) {
-        Text(
-            text = stringResource(R.string.guided_continue),
-            fontWeight = FontWeight.Bold,
-        )
-    }
 }
 
 @Composable
@@ -547,151 +776,164 @@ private fun CameraQualityAccordion(state: MainUiState, actions: GuidedActions) {
 }
 
 @Composable
-private fun ConnectStep(state: MainUiState, actions: GuidedActions) {
+private fun ConnectStep(
+    state: MainUiState,
+    actions: GuidedActions,
+    wide: Boolean,
+    sideWidth: Dp,
+) {
     val webcam = state.mode == AppMode.WEBCAM
-    StepHeading(
-        title = stringResource(R.string.guided_connect_title),
-        subtitle = stringResource(R.string.guided_connect_subtitle),
-    )
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(AppSurface)
-            .border(1.dp, AppOutlineVariant, RoundedCornerShape(18.dp))
-            .padding(14.dp),
-    ) {
-        Text(
-            text = stringResource(R.string.guided_connection_status_label),
-            color = AppMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(8.dp))
-        ConnectionProgress(state.connectionStep)
-        Spacer(Modifier.height(10.dp))
-        StatusMessageBox(
-            message = state.desktopMessage,
-            tone = state.desktopTone,
-        )
-    }
-    Spacer(Modifier.height(12.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        OutlinedButton(
-            onClick = { actions.onStageChange(SetupStage.USE) },
-            modifier = Modifier.height(48.dp),
-            shape = RoundedCornerShape(14.dp),
-            enabled = !state.connecting && !state.running,
-        ) {
-            Text(stringResource(R.string.guided_back))
-        }
-        Button(
-            onClick = actions.onStart,
-            modifier = Modifier
-                .weight(1f)
-                .height(48.dp),
-            shape = RoundedCornerShape(14.dp),
-            enabled = state.startEnabled,
-        ) {
-            Text(
-                text = stringResource(
-                    if (webcam) R.string.guided_start_camera
-                    else R.string.guided_start_headset,
-                ),
-                fontWeight = FontWeight.Bold,
+    StepLayout(
+        wide = wide,
+        sideWidth = sideWidth,
+        heading = {
+            StepHeading(
+                title = stringResource(R.string.guided_connect_title),
+                subtitle = stringResource(R.string.guided_connect_subtitle),
             )
-        }
-    }
-    Spacer(Modifier.height(10.dp))
-    AccordionCard(
-        title = stringResource(R.string.guided_connection_settings_title),
-        subtitle = stringResource(R.string.guided_connection_settings_summary),
-        initiallyExpanded = state.manualMode,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+        },
+        content = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(AppSurface)
+                    .border(1.dp, AppOutlineVariant, RoundedCornerShape(18.dp))
+                    .padding(14.dp),
+            ) {
                 Text(
-                    text = stringResource(R.string.manual_mode),
-                    color = AppText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    text = stringResource(R.string.guided_manual_connection_hint),
+                    text = stringResource(R.string.guided_connection_status_label),
                     color = AppMuted,
-                    fontSize = 12.sp,
-                )
-            }
-            Switch(
-                checked = state.manualMode,
-                onCheckedChange = actions.onManualModeChange,
-            )
-        }
-        AnimatedVisibility(visible = state.manualMode) {
-            Column(modifier = Modifier.padding(top = 10.dp)) {
-                OutlinedTextField(
-                    value = state.host,
-                    onValueChange = actions.onHostChange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { actions.onFieldFocusChanged(it.isFocused) },
-                    label = { Text(stringResource(R.string.host_label)) },
-                    placeholder = { Text("192.168.1.20") },
-                    singleLine = true,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.height(8.dp))
+                ConnectionProgress(state.connectionStep)
+                Spacer(Modifier.height(10.dp))
+                StatusMessageBox(
+                    message = state.desktopMessage,
+                    tone = state.desktopTone,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { actions.onStageChange(SetupStage.USE) },
+                    modifier = Modifier.height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    enabled = !state.connecting && !state.running,
+                ) {
+                    Text(stringResource(R.string.guided_back))
+                }
+                Button(
+                    onClick = actions.onStart,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    enabled = state.startEnabled,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (webcam) R.string.guided_start_camera
+                            else R.string.guided_start_headset,
+                        ),
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            AccordionCard(
+                title = stringResource(R.string.guided_connection_settings_title),
+                subtitle = stringResource(R.string.guided_connection_settings_summary),
+                initiallyExpanded = state.manualMode,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (webcam) {
-                        PortField(
-                            value = state.cameraPort,
-                            onValueChange = actions.onCameraPortChange,
-                            label = stringResource(R.string.camera_port_label),
-                            modifier = Modifier.weight(1f),
-                            onFocusChanged = actions.onFieldFocusChanged,
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.manual_mode),
+                            color = AppText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
                         )
-                    } else {
-                        PortField(
-                            value = state.imuPort,
-                            onValueChange = actions.onImuPortChange,
-                            label = stringResource(R.string.imu_port_label),
-                            modifier = Modifier.weight(1f),
-                            onFocusChanged = actions.onFieldFocusChanged,
+                        Text(
+                            text = stringResource(R.string.guided_manual_connection_hint),
+                            color = AppMuted,
+                            fontSize = 12.sp,
                         )
-                        PortField(
-                            value = state.videoPort,
-                            onValueChange = actions.onVideoPortChange,
-                            label = stringResource(R.string.video_port_label),
-                            modifier = Modifier.weight(1f),
-                            onFocusChanged = actions.onFieldFocusChanged,
+                    }
+                    Switch(
+                        checked = state.manualMode,
+                        onCheckedChange = actions.onManualModeChange,
+                    )
+                }
+                AnimatedVisibility(visible = state.manualMode) {
+                    Column(modifier = Modifier.padding(top = 10.dp)) {
+                        OutlinedTextField(
+                            value = state.host,
+                            onValueChange = actions.onHostChange,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { actions.onFieldFocusChanged(it.isFocused) },
+                            label = { Text(stringResource(R.string.host_label)) },
+                            placeholder = { Text("192.168.1.20") },
+                            singleLine = true,
                         )
-                        PortField(
-                            value = state.sensorHz,
-                            onValueChange = actions.onSensorHzChange,
-                            label = stringResource(R.string.sensor_hz_label),
-                            modifier = Modifier.weight(1f),
-                            onFocusChanged = actions.onFieldFocusChanged,
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (webcam) {
+                                PortField(
+                                    value = state.cameraPort,
+                                    onValueChange = actions.onCameraPortChange,
+                                    label = stringResource(R.string.camera_port_label),
+                                    modifier = Modifier.weight(1f),
+                                    onFocusChanged = actions.onFieldFocusChanged,
+                                )
+                            } else {
+                                PortField(
+                                    value = state.imuPort,
+                                    onValueChange = actions.onImuPortChange,
+                                    label = stringResource(R.string.imu_port_label),
+                                    modifier = Modifier.weight(1f),
+                                    onFocusChanged = actions.onFieldFocusChanged,
+                                )
+                                PortField(
+                                    value = state.videoPort,
+                                    onValueChange = actions.onVideoPortChange,
+                                    label = stringResource(R.string.video_port_label),
+                                    modifier = Modifier.weight(1f),
+                                    onFocusChanged = actions.onFieldFocusChanged,
+                                )
+                                PortField(
+                                    value = state.sensorHz,
+                                    onValueChange = actions.onSensorHzChange,
+                                    label = stringResource(R.string.sensor_hz_label),
+                                    modifier = Modifier.weight(1f),
+                                    onFocusChanged = actions.onFieldFocusChanged,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = stringResource(R.string.manual_mode_hint),
+                            color = AppMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
                         )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = stringResource(R.string.manual_mode_hint),
-                    color = AppMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                )
             }
-        }
-    }
+        },
+    )
 }
 
 @Composable
@@ -801,7 +1043,12 @@ private fun StatusMessageBox(message: String, tone: StatusTone) {
 }
 
 @Composable
-private fun StreamStep(state: MainUiState, actions: GuidedActions) {
+private fun StreamStep(
+    state: MainUiState,
+    actions: GuidedActions,
+    wide: Boolean,
+    sideWidth: Dp,
+) {
     val webcam = state.mode == AppMode.WEBCAM
     val connecting = state.connecting || (state.busy && !state.running)
     val title: String
@@ -828,116 +1075,124 @@ private fun StreamStep(state: MainUiState, actions: GuidedActions) {
             description = stringResource(R.string.guided_stream_idle_text)
         }
     }
-    StepHeading(title = title, subtitle = description)
-    if (connecting) {
-        LinearProgressIndicator(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp)
-                .clip(RoundedCornerShape(50)),
-            color = AppAccent,
-            trackColor = AppSurfaceVariant,
-        )
-        Spacer(Modifier.height(12.dp))
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(AppSurface)
-            .border(1.dp, AppOutlineVariant, RoundedCornerShape(18.dp))
-            .padding(14.dp),
-    ) {
-        ConnectionProgress(
-            when {
-                state.running -> ConnectionStep.STREAM
-                state.connecting -> state.connectionStep
-                else -> ConnectionStep.STREAM
-            },
-        )
-        if (state.statusTone == StatusTone.ERROR && state.statusMessage.isNotBlank()) {
-            Spacer(Modifier.height(10.dp))
-            StatusMessageBox(state.statusMessage, StatusTone.ERROR)
-        }
-        Spacer(Modifier.height(10.dp))
-        AccordionCard(
-            title = stringResource(R.string.guided_live_details),
-            subtitle = when {
-                state.running -> stringResource(R.string.status_title)
-                connecting -> stringResource(R.string.guided_layer_connecting_subtitle)
-                else -> stringResource(R.string.guided_layer_idle_subtitle)
-            },
-            initiallyExpanded = false,
-            nested = true,
-        ) {
-            Text(
-                text = state.statusMessage.ifBlank { "—" },
-                color = AppMuted,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-            )
-        }
-    }
-    Spacer(Modifier.height(12.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (state.running && !webcam) {
-            OutlinedButton(
-                onClick = actions.onShowViewer,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-            ) {
-                Text(stringResource(R.string.guided_show_stereo_view))
-            }
-        } else if (!state.running && !connecting) {
-            OutlinedButton(
-                onClick = { actions.onStageChange(SetupStage.CONNECT) },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-            ) {
-                Text(stringResource(R.string.guided_back_to_connection))
-            }
-        }
-        if (state.running || connecting || state.stopEnabled) {
-            Button(
-                onClick = actions.onStop,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                enabled = state.stopEnabled,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AppError,
-                    contentColor = Color(0xFF2D0806),
-                ),
-            ) {
-                Text(
-                    text = stringResource(R.string.stop),
-                    fontWeight = FontWeight.Bold,
+    StepLayout(
+        wide = wide,
+        sideWidth = sideWidth,
+        heading = {
+            StepHeading(title = title, subtitle = description)
+        },
+        content = {
+            if (connecting) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = AppAccent,
+                    trackColor = AppSurfaceVariant,
                 )
+                Spacer(Modifier.height(12.dp))
             }
-        } else if (state.statusTone == StatusTone.ERROR) {
-            Button(
-                onClick = actions.onStart,
+            Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                enabled = state.startEnabled,
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(AppSurface)
+                    .border(1.dp, AppOutlineVariant, RoundedCornerShape(18.dp))
+                    .padding(14.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.guided_try_again),
-                    fontWeight = FontWeight.Bold,
+                ConnectionProgress(
+                    when {
+                        state.running -> ConnectionStep.STREAM
+                        state.connecting -> state.connectionStep
+                        else -> ConnectionStep.STREAM
+                    },
                 )
+                if (state.statusTone == StatusTone.ERROR && state.statusMessage.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    StatusMessageBox(state.statusMessage, StatusTone.ERROR)
+                }
+                Spacer(Modifier.height(10.dp))
+                AccordionCard(
+                    title = stringResource(R.string.guided_live_details),
+                    subtitle = when {
+                        state.running -> stringResource(R.string.status_title)
+                        connecting -> stringResource(R.string.guided_layer_connecting_subtitle)
+                        else -> stringResource(R.string.guided_layer_idle_subtitle)
+                    },
+                    initiallyExpanded = false,
+                    nested = true,
+                ) {
+                    Text(
+                        text = state.statusMessage.ifBlank { "—" },
+                        color = AppMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
             }
-        }
-    }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (state.running && !webcam) {
+                    OutlinedButton(
+                        onClick = actions.onShowViewer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text(stringResource(R.string.guided_show_stereo_view))
+                    }
+                } else if (!state.running && !connecting) {
+                    OutlinedButton(
+                        onClick = { actions.onStageChange(SetupStage.CONNECT) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text(stringResource(R.string.guided_back_to_connection))
+                    }
+                }
+                if (state.running || connecting || state.stopEnabled) {
+                    Button(
+                        onClick = actions.onStop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        enabled = state.stopEnabled,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AppError,
+                            contentColor = Color(0xFF2D0806),
+                        ),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.stop),
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                } else if (state.statusTone == StatusTone.ERROR) {
+                    Button(
+                        onClick = actions.onStart,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        enabled = state.startEnabled,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.guided_try_again),
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -1007,51 +1262,6 @@ private fun AccordionCard(
                     content()
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun AboutAccordion(state: MainUiState, onUpdateClick: () -> Unit) {
-    AccordionCard(
-        title = stringResource(R.string.guided_updates_title),
-        subtitle = stringResource(R.string.guided_updates_subtitle, state.version),
-        initiallyExpanded = false,
-    ) {
-        Text(
-            text = stringResource(R.string.guided_updates_hint),
-            color = AppMuted,
-            fontSize = 12.sp,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = state.updateStatus,
-            color = AppText,
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-        )
-        if (state.updateProgressVisible) {
-            Spacer(Modifier.height(8.dp))
-            LinearProgressIndicator(
-                progress = { state.updateProgress.coerceIn(0, 100) / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(50)),
-                color = AppAccent,
-                trackColor = AppSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.height(10.dp))
-        OutlinedButton(
-            onClick = onUpdateClick,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp),
-            shape = RoundedCornerShape(12.dp),
-            enabled = state.updateButtonEnabled,
-        ) {
-            Text(state.updateButtonText)
         }
     }
 }
