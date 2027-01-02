@@ -291,6 +291,53 @@ def test_harness_dismisses_warning_controls_before_screenshots(tmp_path):
     assert ("shell", "input", "tap", "1650", "100") in commands
 
 
+def test_harness_caches_pure_viewer_between_screenshots(tmp_path):
+    from e2e.emulator import EmulatorE2E
+
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
+    viewer = (
+        '<?xml version="1.0" encoding="UTF-8"?><hierarchy>'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/viewerScreen" '
+        'bounds="[0,0][1920,1080]"/></hierarchy>'
+    )
+    calls = 0
+
+    def fake_hierarchy():
+        nonlocal calls
+        calls += 1
+        return viewer
+
+    harness._ui_hierarchy = fake_hierarchy  # type: ignore[method-assign]
+    harness._ensure_viewer_visible()
+    assert harness._viewer_visible() is True
+    harness._ensure_viewer_visible()
+    assert calls == 1
+
+
+def test_harness_waits_for_pure_viewer_after_dismissing_controls(tmp_path):
+    from types import SimpleNamespace
+
+    from e2e.emulator import E2EError, EmulatorE2E
+
+    harness = EmulatorE2E(E2EConfig(artifacts=tmp_path))
+    controls = (
+        '<?xml version="1.0" encoding="UTF-8"?><hierarchy>'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/controlsScreen" '
+        'bounds="[0,0][1920,1080]">'
+        '<node resource-id="com.github.yeicor.openvrcardboard:id/returnToViewerButton" '
+        'bounds="[1600,60][1700,140]"/></node></hierarchy>'
+    )
+    hierarchy = iter([controls, controls])
+    harness._ui_hierarchy = lambda: next(hierarchy, controls)  # type: ignore[method-assign]
+    harness._adb = lambda *args, **kwargs: SimpleNamespace(  # type: ignore[method-assign]
+        returncode=0, stdout="", stderr=""
+    )
+
+    with pytest.raises(E2EError, match="did not become visible"):
+        harness._ensure_viewer_visible(timeout=0.05)
+    assert harness._viewer_visible_until == 0.0
+
+
 def test_harness_viewer_capture_retries_when_warning_overlay_returns(tmp_path):
     from e2e.emulator import EmulatorE2E
 

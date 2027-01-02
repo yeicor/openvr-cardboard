@@ -271,6 +271,7 @@ class EmulatorE2E:
         self._run_started = 0.0
         self._screen_record_started = False
         self._frames_ready_at = 0.0
+        self._viewer_visible_until = 0.0
 
         self.frames = 0
         self.decode_fps: list[float] = []
@@ -925,22 +926,38 @@ class EmulatorE2E:
             and self._node_center(hierarchy, viewer_id) is not None
         )
 
-    def _viewer_visible(self) -> bool:
-        return self._pure_viewer_visible(self._ui_hierarchy())
+    def _remember_pure_viewer(self) -> None:
+        self._viewer_visible_until = time.monotonic() + 30.0
 
-    def _ensure_viewer_visible(self, timeout: float = 10.0) -> None:
+    def _viewer_visible(self) -> bool:
+        if time.monotonic() < self._viewer_visible_until:
+            return True
+        visible = self._pure_viewer_visible(self._ui_hierarchy())
+        if visible:
+            self._remember_pure_viewer()
+        return visible
+
+    def _ensure_viewer_visible(self, timeout: float = 60.0) -> None:
         """Show the pure stereo viewer, dismissing frame-drop/status controls.
 
         Slow software-rendered emulators legitimately drop decoder frames and
         the app surfaces that warning as its controls panel. Tap the app's
         own "return to video" button (the same action a user takes) so the
         screenshots verify the live stereo view instead of the warning UI.
+
+        UiAutomator dumps are expensive on the software-rendered emulator and
+        can time out while the freshly booted system is still busy. Once the
+        pure viewer is confirmed, remember it briefly so back-to-back
+        screenshots do not need another accessibility round-trip.
         """
+        if time.monotonic() < self._viewer_visible_until:
+            return
         deadline = time.monotonic() + timeout
         button_id = f"{PACKAGE}:id/returnToViewerButton"
         while time.monotonic() < deadline:
             hierarchy = self._ui_hierarchy()
             if self._pure_viewer_visible(hierarchy):
+                self._remember_pure_viewer()
                 return
             center = self._node_center(hierarchy, button_id)
             if center is not None:
@@ -949,6 +966,10 @@ class EmulatorE2E:
                 self._adb(
                     "shell", "input", "tap", str(x), str(y), check=False, timeout=15
                 )
+            elif not hierarchy:
+                # Give a busy system_server time to recover before launching
+                # another UiAutomation connection.
+                time.sleep(1.0)
             time.sleep(0.25)
         raise E2EError("the phone stereo viewer did not become visible")
 
