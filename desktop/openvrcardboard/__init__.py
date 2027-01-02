@@ -9,5 +9,5 @@ The package is split into testable, dependency-light modules:
 * ``gamepad`` - Xbox-style controller input for each hand.
 """
 
-__version__ = "1.3.4"
+__version__ = "1.3.5"
 APP_NAME = "OpenVR Cardboard"
