@@ -289,11 +289,9 @@ class MainActivity : AppCompatActivity() {
         if (isAccessibilityActive()) return@Runnable
         val bad = imuBad || videoBad
         val summary = "$imuStatus\n$videoStatus"
-        if (bad ||
-            activeWarningText().isNotEmpty() ||
-            isPendingStatus(summary) ||
-            controlsScreen.findFocus() != null
-        ) {
+        // Warnings stay in the status text while the panel is open, but they
+        // must not keep the controls over the stereo viewer indefinitely.
+        if (bad || isPendingStatus(summary) || controlsScreen.findFocus() != null) {
             scheduleAutoHide(AUTO_HIDE_RETRY_MS)
             return@Runnable
         }
@@ -2243,7 +2241,6 @@ class MainActivity : AppCompatActivity() {
             imuNetworkWarning = message
             if (message.isNotEmpty()) {
                 Log.w(TAG, "imu network: $message")
-                showControls()
             }
             updateStatus()
             scheduleAutoHide(1500)
@@ -2377,7 +2374,6 @@ class MainActivity : AppCompatActivity() {
             videoDropWarning = warning
             if (warning.isNotEmpty()) {
                 Log.w(TAG, warning)
-                showControls()
             }
             updateStatus()
             scheduleAutoHide(1500)
