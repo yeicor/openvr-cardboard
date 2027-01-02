@@ -9,7 +9,6 @@ import android.content.SharedPreferences
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
@@ -26,26 +25,21 @@ import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.google.android.material.button.MaterialButtonToggleGroup
-import com.google.android.material.materialswitch.MaterialSwitch
-import com.google.android.material.textfield.MaterialAutoCompleteTextView
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
@@ -95,51 +89,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun formatInteger(value: Int): String = String.format(Locale.US, "%d", value)
 
-    private lateinit var hostField: EditText
-    private lateinit var imuPortField: EditText
-    private lateinit var videoPortField: EditText
-    private lateinit var sensorHzField: EditText
-    private lateinit var cameraPortField: EditText
-    private lateinit var cameraResolutionField: MaterialAutoCompleteTextView
-    private lateinit var cameraFpsField: MaterialAutoCompleteTextView
-    private lateinit var startButton: Button
-    private lateinit var stopButton: Button
-    private lateinit var statusText: TextView
-    private lateinit var controlsScreen: View
+    private lateinit var viewModel: MainViewModel
+    private lateinit var guidedActions: GuidedActions
+    private lateinit var controlsScreen: ComposeView
     private lateinit var viewerScreen: View
     private lateinit var returnToViewerButton: View
-    private lateinit var panelSubtitle: TextView
-    private lateinit var versionBadge: TextView
-    private lateinit var updateStatusText: TextView
-    private lateinit var updateProgress: ProgressBar
-    private lateinit var updateButton: Button
-    private lateinit var headsetFields: LinearLayout
-    private lateinit var cameraFields: View
-    private lateinit var modeGroup: MaterialButtonToggleGroup
-    private lateinit var helpText: TextView
     private lateinit var videoView: StereoView
     private lateinit var videoSurface: VideoSurfaceView
     private lateinit var prefs: SharedPreferences
     private lateinit var peerStore: PeerStore
-    private lateinit var desktopStatusText: TextView
-    private lateinit var stepFind: TextView
-    private lateinit var stepPair: TextView
-    private lateinit var stepStream: TextView
-    private lateinit var manualModeSwitch: MaterialSwitch
-    private lateinit var manualFields: LinearLayout
-    private lateinit var cameraFacingGroup: MaterialButtonToggleGroup
     private lateinit var cameraPermission: ActivityResultLauncher<String>
     private lateinit var localNetworkPermission: ActivityResultLauncher<String>
     private lateinit var notificationPermission: ActivityResultLauncher<String>
     private lateinit var installPermissionLauncher: ActivityResultLauncher<Intent>
     private lateinit var updateManager: UpdateManager
+    private var formFieldFocused = false
 
-    private enum class UpdateAction {
-        CHECK,
-        DOWNLOAD,
-        GRANT_PERMISSION,
-        RETRY_INSTALL,
-        BUSY,
+    private fun uiState(): MainUiState = viewModel.state.value
+
+    private fun updateUi(transform: (MainUiState) -> MainUiState) {
+        viewModel.update(transform)
     }
 
     private var updateAction = UpdateAction.CHECK
@@ -214,21 +183,12 @@ class MainActivity : AppCompatActivity() {
     private var imuNetworkWarning = ""
     private var videoDropWarning = ""
     private var lastStatusAnnouncement: String? = null
-    private var loadingPreferences = false
     private var pendingWebcamStart: (() -> Unit)? = null
     private var pendingLocalNetworkStart: (() -> Unit)? = null
-    private var cameraCatalog: CameraCatalog = CameraModes.fallbackCatalog
     private var catalogGeneration = 0
     private var webcamRestartPending = false
     private var webcamRestartToken = 0
     private var pendingAutostart: Runnable? = null
-    private lateinit var resolutionAdapter: ArrayAdapter<String>
-    private lateinit var fpsAdapter: ArrayAdapter<String>
-    private var cameraResolutionIndex = 0
-    private var cameraFpsIndex = 0
-    private lateinit var imuPortLayout: View
-    private lateinit var videoPortLayout: View
-    private lateinit var cameraPortLayout: View
 
     private val stopStreamingReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -291,7 +251,7 @@ class MainActivity : AppCompatActivity() {
         val summary = "$imuStatus\n$videoStatus"
         // Warnings stay in the status text while the panel is open, but they
         // must not keep the controls over the stereo viewer indefinitely.
-        if (bad || isPendingStatus(summary) || controlsScreen.findFocus() != null) {
+        if (bad || isPendingStatus(summary) || formFieldFocused) {
             scheduleAutoHide(AUTO_HIDE_RETRY_MS)
             return@Runnable
         }
@@ -362,6 +322,8 @@ class MainActivity : AppCompatActivity() {
 
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         peerStore = PeerStore(prefs)
+        viewModel = ViewModelProvider(this)[MainViewModel::class.java]
+
         cameraPermission = registerForActivityResult(
             ActivityResultContracts.RequestPermission(),
         ) { granted ->
@@ -372,7 +334,7 @@ class MainActivity : AppCompatActivity() {
                     pending.invoke()
                 } else {
                     busyStatus = null
-                    startButton.isEnabled = true
+                    updateUi { it.copy(startEnabled = true) }
                     updateStatus()
                 }
             } else {
@@ -382,8 +344,7 @@ class MainActivity : AppCompatActivity() {
                 cameraStatus =
                     "Camera permission denied — allow Camera in Android Settings " +
                         "to use Camera mode."
-                startButton.isEnabled = true
-                stopButton.isEnabled = false
+                updateUi { it.copy(startEnabled = true, stopEnabled = false) }
                 showControls()
                 updateStatus()
                 toast("Camera permission is required for Camera mode")
@@ -415,7 +376,7 @@ class MainActivity : AppCompatActivity() {
                     pending.invoke()
                 } else {
                     busyStatus = null
-                    startButton.isEnabled = true
+                    updateUi { it.copy(startEnabled = true) }
                     updateStatus()
                 }
             } else {
@@ -428,6 +389,30 @@ class MainActivity : AppCompatActivity() {
             resolvePendingInstallPermission()
         }
         bindViews()
+        guidedActions = GuidedActions(
+            onModeSelected = { mode -> selectMode(mode) },
+            onStageChange = { stage -> setStage(stage) },
+            onStart = { startStreaming() },
+            onStop = { stopFromUi() },
+            onShowViewer = { showViewerIfStreaming() },
+            onManualModeChange = { checked -> onManualModeChanged(checked) },
+            onHostChange = { value -> updateUi { it.copy(host = value) } },
+            onImuPortChange = { value -> updateUi { it.copy(imuPort = value) } },
+            onVideoPortChange = { value -> updateUi { it.copy(videoPort = value) } },
+            onCameraPortChange = { value -> updateUi { it.copy(cameraPort = value) } },
+            onSensorHzChange = { value -> updateUi { it.copy(sensorHz = value) } },
+            onCameraFacingChange = { facing -> onCameraFacingSelected(facing) },
+            onCameraResolutionChange = { index -> onCameraResolutionSelected(index) },
+            onCameraFpsChange = { index -> onCameraFpsSelected(index) },
+            onUpdateClick = { onUpdateButtonClicked() },
+            onFieldFocusChanged = { focused -> formFieldFocused = focused },
+        )
+        controlsScreen.setContent {
+            OpenVrCardboardTheme {
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                GuidedSetupScreen(state, guidedActions)
+            }
+        }
         ContextCompat.registerReceiver(
             this,
             stopStreamingReceiver,
@@ -440,14 +425,8 @@ class MainActivity : AppCompatActivity() {
             IntentFilter(UpdateManager.ACTION_INSTALL_STATUS),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        setupCameraSelectors()
         loadPreferences()
-        manualModeSwitch.setOnCheckedChangeListener { _, checked ->
-            if (loadingPreferences) return@setOnCheckedChangeListener
-            prefs.edit { putBoolean(KEY_MANUAL_MODE, checked) }
-            updateModeVisibility()
-            updateDesktopStatusText()
-        }
+        setupCameraSelectors()
         applyIntentOverrides()
         updateKeepScreenOn()
         enterImmersiveMode()
@@ -456,8 +435,6 @@ class MainActivity : AppCompatActivity() {
         displayRotation = resolveDisplay()?.rotation ?: Surface.ROTATION_0
         applyPreferredRefreshRate()
 
-        startButton.setOnClickListener { startStreaming() }
-        stopButton.setOnClickListener { stopStreaming() }
         viewerScreen.setOnClickListener {
             if (running) {
                 mainHandler.removeCallbacks(autoHidePanel)
@@ -465,26 +442,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
         returnToViewerButton.setOnClickListener { showViewerIfStreaming() }
-        updateButton.setOnClickListener { onUpdateButtonClicked() }
         updateManager = UpdateManager(this) { event -> handleUpdateEvent(event) }
         currentVersion = updateManager.currentVersionName()
-        versionBadge.text = getString(R.string.version_badge, currentVersion)
+        updateUi { it.copy(version = currentVersion) }
         setUpdateStatus(getString(R.string.update_version, currentVersion))
+        setUpdateButton(getString(R.string.update_check), UpdateAction.CHECK)
         updateManager.check(currentVersion, manual = false)
-        modeGroup.addOnButtonCheckedListener { _, _, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            if (!loadingPreferences) {
-                pendingWebcamStart = null
-                pendingLocalNetworkStart = null
-            }
-            updateModeVisibility()
-            updateKeepScreenOn()
-            if (!loadingPreferences && (running || connecting)) {
-                stopStreaming()
-            } else {
-                updateStatus()
-            }
-        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -492,11 +455,19 @@ class MainActivity : AppCompatActivity() {
                     if (!isWebcamMode() && !isViewerVisible()) {
                         showViewerIfStreaming()
                     } else {
-                        stopStreaming()
+                        stopFromUi()
                     }
+                } else if (connecting || busyStatus != null) {
+                    stopFromUi()
                 } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                    when (uiState().stage) {
+                        SetupStage.STREAM -> setStage(SetupStage.CONNECT)
+                        SetupStage.CONNECT -> setStage(SetupStage.USE)
+                        SetupStage.USE -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
+                    }
                 }
             }
         })
@@ -542,26 +513,47 @@ class MainActivity : AppCompatActivity() {
         val intent = intent ?: return
         var changed = false
         if (intent.hasExtra("manual")) {
-            manualModeSwitch.isChecked = intent.getBooleanExtra("manual", false)
+            val manual = intent.getBooleanExtra("manual", false)
+            updateUi { it.copy(manualMode = manual) }
+            prefs.edit { putBoolean(KEY_MANUAL_MODE, manual) }
             changed = true
         }
         if (intent.hasExtra("host")) {
-            hostField.setText(intent.getStringExtra("host") ?: "")
-            if (!intent.hasExtra("manual")) manualModeSwitch.isChecked = true
+            val host = intent.getStringExtra("host") ?: ""
+            val forceManual = !intent.hasExtra("manual")
+            updateUi {
+                it.copy(
+                    host = host,
+                    manualMode = if (forceManual) true else it.manualMode,
+                )
+            }
+            if (forceManual) prefs.edit { putBoolean(KEY_MANUAL_MODE, true) }
             changed = true
         }
         if (intent.hasExtra("imu_port")) {
-            imuPortField.setText(formatInteger(intent.getIntExtra("imu_port", DEFAULT_IMU_PORT)))
+            updateUi {
+                it.copy(
+                    imuPort = formatInteger(intent.getIntExtra("imu_port", DEFAULT_IMU_PORT)),
+                )
+            }
             changed = true
         }
         if (intent.hasExtra("video_port")) {
-            videoPortField.setText(formatInteger(intent.getIntExtra("video_port", DEFAULT_VIDEO_PORT)))
+            updateUi {
+                it.copy(
+                    videoPort = formatInteger(intent.getIntExtra("video_port", DEFAULT_VIDEO_PORT)),
+                )
+            }
             changed = true
         }
         if (intent.hasExtra("camera_port")) {
-            cameraPortField.setText(
-                formatInteger(intent.getIntExtra("camera_port", DEFAULT_CAMERA_PORT)),
-            )
+            updateUi {
+                it.copy(
+                    cameraPort = formatInteger(
+                        intent.getIntExtra("camera_port", DEFAULT_CAMERA_PORT),
+                    ),
+                )
+            }
             changed = true
         }
         if (intent.hasExtra("camera_facing") || intent.hasExtra("camera_id")) {
@@ -607,40 +599,51 @@ class MainActivity : AppCompatActivity() {
                 current.fps
             }
             selectCameraMode(
-                cameraCatalog.selectionOrDefault(width, height, fps),
+                uiState().cameraCatalog.selectionOrDefault(width, height, fps),
             )
             changed = true
         }
         if (intent.hasExtra("mode")) {
             val mode = intent.getStringExtra("mode") ?: MODE_HEADSET
-            if (mode.equals(MODE_WEBCAM, ignoreCase = true)) {
-                modeGroup.check(R.id.webcamModeButton)
-            } else {
-                modeGroup.check(R.id.headsetModeButton)
+            updateUi {
+                it.copy(
+                    mode = if (mode.equals(MODE_WEBCAM, ignoreCase = true)) {
+                        AppMode.WEBCAM
+                    } else {
+                        AppMode.HEADSET
+                    },
+                )
             }
-            updateModeVisibility()
             changed = true
         }
         if (intent.hasExtra("sensor_hz")) {
-            sensorHzField.setText(formatInteger(intent.getIntExtra("sensor_hz", DEFAULT_SENSOR_HZ)))
+            updateUi {
+                it.copy(
+                    sensorHz = formatInteger(intent.getIntExtra("sensor_hz", DEFAULT_SENSOR_HZ)),
+                )
+            }
             changed = true
         }
-        updateModeVisibility()
-        updateDesktopStatusText()
+        val state = uiState()
         if (changed) {
-            val imuPort = imuPortField.text.toString().toIntOrNull() ?: DEFAULT_IMU_PORT
-            val videoPort = videoPortField.text.toString().toIntOrNull() ?: DEFAULT_VIDEO_PORT
-            val cameraPort = cameraPortField.text.toString().toIntOrNull() ?: DEFAULT_CAMERA_PORT
-            val sensorHz = sensorHzField.text.toString().toIntOrNull() ?: DEFAULT_SENSOR_HZ
+            val imuPort = state.imuPort.trim().toIntOrNull() ?: DEFAULT_IMU_PORT
+            val videoPort = state.videoPort.trim().toIntOrNull() ?: DEFAULT_VIDEO_PORT
+            val cameraPort = state.cameraPort.trim().toIntOrNull() ?: DEFAULT_CAMERA_PORT
+            val sensorHz = state.sensorHz.trim().toIntOrNull() ?: DEFAULT_SENSOR_HZ
             savePreferences(
-                hostField.text.toString().trim(),
+                state.host.trim(),
                 imuPort,
                 videoPort,
                 cameraPort,
                 sensorHz,
-                if (isWebcamMode()) MODE_WEBCAM else MODE_HEADSET,
+                if (state.mode == AppMode.WEBCAM) MODE_WEBCAM else MODE_HEADSET,
             )
+            if (!running && !connecting) {
+                setStage(SetupStage.CONNECT)
+            }
         }
+        updateKeepScreenOn()
+        updateDesktopStatusText()
         if (intent.getBooleanExtra("autostart", false)) {
             val runnable = Runnable {
                 pendingAutostart = null
@@ -649,41 +652,13 @@ class MainActivity : AppCompatActivity() {
             pendingAutostart = runnable
             mainHandler.postDelayed(runnable, 600)
         }
+        updateStatus()
     }
 
     private fun bindViews() {
-        hostField = findViewById(R.id.hostField)
-        imuPortField = findViewById(R.id.imuPortField)
-        videoPortField = findViewById(R.id.videoPortField)
-        imuPortLayout = findViewById(R.id.imuPortLayout)
-        videoPortLayout = findViewById(R.id.videoPortLayout)
-        cameraPortLayout = findViewById(R.id.cameraPortLayout)
-        sensorHzField = findViewById(R.id.sensorHzField)
-        cameraPortField = findViewById(R.id.cameraPortField)
-        cameraResolutionField = findViewById(R.id.cameraResolutionField)
-        cameraFpsField = findViewById(R.id.cameraFpsField)
-        startButton = findViewById(R.id.startButton)
-        stopButton = findViewById(R.id.stopButton)
-        statusText = findViewById(R.id.statusText)
-        desktopStatusText = findViewById(R.id.desktopStatusText)
-        stepFind = findViewById(R.id.stepFind)
-        stepPair = findViewById(R.id.stepPair)
-        stepStream = findViewById(R.id.stepStream)
-        manualModeSwitch = findViewById(R.id.manualModeSwitch)
-        manualFields = findViewById(R.id.manualFields)
-        cameraFacingGroup = findViewById(R.id.cameraFacingGroup)
         controlsScreen = findViewById(R.id.controlsScreen)
         viewerScreen = findViewById(R.id.viewerScreen)
         returnToViewerButton = findViewById(R.id.returnToViewerButton)
-        panelSubtitle = findViewById(R.id.panelSubtitle)
-        versionBadge = findViewById(R.id.versionBadge)
-        updateStatusText = findViewById(R.id.updateStatusText)
-        updateProgress = findViewById(R.id.updateProgress)
-        updateButton = findViewById(R.id.updateButton)
-        headsetFields = findViewById(R.id.headsetFields)
-        cameraFields = findViewById(R.id.cameraFields)
-        modeGroup = findViewById(R.id.modeGroup)
-        helpText = findViewById(R.id.helpText)
         videoView = findViewById(R.id.videoView)
         videoSurface = findViewById(R.id.videoSurface)
         videoSurface.holder.addCallback(object : SurfaceHolder.Callback {
@@ -707,24 +682,67 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadPreferences() {
-        loadingPreferences = true
-        hostField.setText(prefs.getString(KEY_HOST, ""))
-        imuPortField.setText(formatInteger(prefs.getInt(KEY_IMU_PORT, DEFAULT_IMU_PORT)))
-        videoPortField.setText(formatInteger(prefs.getInt(KEY_VIDEO_PORT, DEFAULT_VIDEO_PORT)))
-        cameraPortField.setText(
-            formatInteger(prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT)),
-        )
-        sensorHzField.setText(formatInteger(prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ)))
-        manualModeSwitch.isChecked = prefs.getBoolean(KEY_MANUAL_MODE, false)
-        if (prefs.getString(KEY_MODE, MODE_HEADSET) == MODE_WEBCAM) {
-            modeGroup.check(R.id.webcamModeButton)
-        } else {
-            modeGroup.check(R.id.headsetModeButton)
+        val webcam = prefs.getString(KEY_MODE, MODE_HEADSET) == MODE_WEBCAM
+        updateUi {
+            it.copy(
+                host = prefs.getString(KEY_HOST, "").orEmpty(),
+                imuPort = formatInteger(prefs.getInt(KEY_IMU_PORT, DEFAULT_IMU_PORT)),
+                videoPort = formatInteger(prefs.getInt(KEY_VIDEO_PORT, DEFAULT_VIDEO_PORT)),
+                cameraPort = formatInteger(prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT)),
+                sensorHz = formatInteger(prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ)),
+                manualMode = prefs.getBoolean(KEY_MANUAL_MODE, false),
+                mode = if (webcam) AppMode.WEBCAM else AppMode.HEADSET,
+                stopEnabled = false,
+            )
         }
-        loadingPreferences = false
-        updateModeVisibility()
         updateDesktopStatusText()
-        stopButton.isEnabled = false
+    }
+
+    private fun selectMode(mode: AppMode) {
+        if (uiState().mode == mode) return
+        pendingWebcamStart = null
+        pendingLocalNetworkStart = null
+        updateUi { it.copy(mode = mode) }
+        prefs.edit {
+            putString(KEY_MODE, if (mode == AppMode.WEBCAM) MODE_WEBCAM else MODE_HEADSET)
+        }
+        updateKeepScreenOn()
+        if (running || connecting) {
+            stopStreaming()
+        } else {
+            updateStatus()
+        }
+    }
+
+    private fun setStage(stage: SetupStage) {
+        if (stage != SetupStage.CONNECT) formFieldFocused = false
+        if (uiState().stage != stage) {
+            updateUi { it.copy(stage = stage) }
+        }
+    }
+
+    private fun onManualModeChanged(checked: Boolean) {
+        updateUi { it.copy(manualMode = checked) }
+        prefs.edit { putBoolean(KEY_MANUAL_MODE, checked) }
+        updateDesktopStatusText()
+    }
+
+    private fun stopFromUi() {
+        formFieldFocused = false
+        stopStreaming()
+        setStage(SetupStage.CONNECT)
+    }
+
+    private fun onCameraFacingSelected(facing: String) {
+        if (facing == cameraFacing) return
+        if (!setCameraFacing(
+                facing,
+                persist = true,
+                restartActive = running && isWebcamMode(),
+            )
+        ) {
+            toast("Front camera is not available")
+        }
     }
 
     private fun cameraPrefKey(base: String, facing: String): String =
@@ -734,35 +752,6 @@ class MainActivity : AppCompatActivity() {
         CameraCatalogScanner.cameraIdFor(this, facing)
 
     private fun setupCameraSelectors() {
-        resolutionAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_1,
-            mutableListOf<String>(),
-        )
-        cameraResolutionField.setAdapter(resolutionAdapter)
-        cameraResolutionField.setOnClickListener { cameraResolutionField.showDropDown() }
-        fpsAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_1,
-            mutableListOf<String>(),
-        )
-        cameraFpsField.setAdapter(fpsAdapter)
-        cameraFpsField.setOnClickListener { cameraFpsField.showDropDown() }
-
-        cameraResolutionField.setOnItemClickListener { _, _, position, _ ->
-            val resolution = cameraCatalog.resolutions.getOrNull(position)
-                ?: return@setOnItemClickListener
-            val currentFps = selectedCameraMode().fps
-            cameraResolutionIndex = position
-            updateFpsOptions(resolution, preferredFps = currentFps)
-            onCameraSelectionChanged()
-        }
-        cameraFpsField.setOnItemClickListener { _, _, position, _ ->
-            val rates = selectedResolution().frameRates
-            cameraFpsIndex = position.coerceIn(rates.indices)
-            onCameraSelectionChanged()
-        }
-
         val savedFacing = prefs.getString(KEY_CAMERA_FACING, CameraCatalogScanner.FACING_BACK)
         val requested = if (savedFacing == CameraCatalogScanner.FACING_FRONT) {
             CameraCatalogScanner.FACING_FRONT
@@ -778,32 +767,7 @@ class MainActivity : AppCompatActivity() {
         }
         cameraFacing = initialFacing
         selectedCameraId = resolveCameraId(initialFacing)
-        cameraFacingGroup.check(
-            if (cameraFacing == CameraCatalogScanner.FACING_FRONT) {
-                R.id.frontCameraButton
-            } else {
-                R.id.rearCameraButton
-            },
-        )
-        cameraFacingGroup.addOnButtonCheckedListener { _, buttonId, isChecked ->
-            if (!isChecked || loadingPreferences) return@addOnButtonCheckedListener
-            val facing = if (buttonId == R.id.frontCameraButton) {
-                CameraCatalogScanner.FACING_FRONT
-            } else {
-                CameraCatalogScanner.FACING_BACK
-            }
-            if (facing == cameraFacing) return@addOnButtonCheckedListener
-            if (!setCameraFacing(facing, persist = true, restartActive = running && isWebcamMode())) {
-                toast("Front camera is not available")
-                cameraFacingGroup.check(
-                    if (cameraFacing == CameraCatalogScanner.FACING_FRONT) {
-                        R.id.frontCameraButton
-                    } else {
-                        R.id.rearCameraButton
-                    },
-                )
-            }
-        }
+        updateUi { it.copy(cameraFacing = initialFacing) }
         loadCameraCatalogForFacing(cameraFacing, restorePrefs = true)
     }
 
@@ -824,14 +788,7 @@ class MainActivity : AppCompatActivity() {
         if (persist) {
             prefs.edit { putString(KEY_CAMERA_FACING, normalized) }
         }
-        val targetButton = if (normalized == CameraCatalogScanner.FACING_FRONT) {
-            R.id.frontCameraButton
-        } else {
-            R.id.rearCameraButton
-        }
-        if (cameraFacingGroup.checkedButtonId != targetButton) {
-            cameraFacingGroup.check(targetButton)
-        }
+        updateUi { it.copy(cameraFacing = normalized) }
         loadCameraCatalogForFacing(normalized, restorePrefs = true)
         if (restartActive && changed) restartActiveWebcam()
         return true
@@ -867,10 +824,6 @@ class MainActivity : AppCompatActivity() {
         catalog: CameraCatalog,
         restorePrefs: Boolean,
     ) {
-        cameraCatalog = catalog
-        resolutionAdapter.clear()
-        resolutionAdapter.addAll(cameraCatalog.resolutions.map { it.label })
-        resolutionAdapter.notifyDataSetChanged()
         val width = if (restorePrefs) {
             prefs.getInt(cameraPrefKey(KEY_CAMERA_WIDTH, facing), -1)
         } else {
@@ -887,15 +840,29 @@ class MainActivity : AppCompatActivity() {
             -1
         }
         val mode = if (width > 0 && height > 0 && fps > 0) {
-            cameraCatalog.selectionOrDefault(width, height, fps)
+            catalog.selectionOrDefault(width, height, fps)
         } else {
-            cameraCatalog.defaultMode
+            catalog.defaultMode
         }
-        selectCameraMode(mode)
+        val normalized = catalog.selectionOrDefault(mode.width, mode.height, mode.fps)
+        val selected = catalog.resolutions.indexOfFirst {
+            it.width == normalized.width && it.height == normalized.height
+        }.coerceAtLeast(0)
+        val resolution = catalog.resolutions.getOrElse(selected) {
+            catalog.defaultResolution
+        }
+        updateUi {
+            it.copy(
+                cameraCatalog = catalog,
+                cameraFacing = facing,
+                cameraResolutionIndex = selected,
+                cameraFpsIndex = fpsIndexFor(resolution, normalized.fps),
+            )
+        }
         Log.i(
             TAG,
             "camera $facing ($id) options: " +
-                cameraCatalog.resolutions.joinToString("; ") { resolution ->
+                catalog.resolutions.joinToString("; ") { resolution ->
                     "${resolution.label}@" + resolution.frameRates.joinToString("/")
                 },
         )
@@ -904,6 +871,25 @@ class MainActivity : AppCompatActivity() {
     private fun onCameraSelectionChanged() {
         saveCameraSelection()
         if (running && isWebcamMode()) restartActiveWebcam()
+    }
+
+    private fun onCameraResolutionSelected(index: Int) {
+        val resolution = uiState().cameraCatalog.resolutions.getOrNull(index) ?: return
+        val currentFps = selectedCameraMode().fps
+        updateUi {
+            it.copy(
+                cameraResolutionIndex = index,
+                cameraFpsIndex = fpsIndexFor(resolution, currentFps),
+            )
+        }
+        onCameraSelectionChanged()
+    }
+
+    private fun onCameraFpsSelected(index: Int) {
+        val rates = selectedResolution().frameRates
+        if (rates.isEmpty()) return
+        updateUi { it.copy(cameraFpsIndex = index.coerceIn(rates.indices)) }
+        onCameraSelectionChanged()
     }
 
     private fun restartActiveWebcam() {
@@ -927,8 +913,7 @@ class MainActivity : AppCompatActivity() {
                     val token = peerStore.tokenFor(activeDesktopId)
                     if (token.isEmpty()) {
                         connectionError = DesktopControl.PAIRING_EXPIRED_MESSAGE
-                        startButton.isEnabled = true
-                        stopButton.isEnabled = false
+                        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
                         showControls()
                         updateStatus()
                         return@post
@@ -945,44 +930,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectedResolution(): CameraResolutionOption =
-        cameraCatalog.resolutions.getOrElse(cameraResolutionIndex) {
-            cameraCatalog.defaultResolution
+    private fun selectedResolution(): CameraResolutionOption {
+        val state = uiState()
+        return state.cameraCatalog.resolutions.getOrElse(state.cameraResolutionIndex) {
+            state.cameraCatalog.defaultResolution
         }
+    }
 
-    private fun updateFpsOptions(
+    private fun fpsIndexFor(
         resolution: CameraResolutionOption,
         preferredFps: Int? = null,
-    ) {
+    ): Int {
         val rates = resolution.frameRates
-        if (rates.isEmpty()) return
+        if (rates.isEmpty()) return 0
         val preferredIndex = preferredFps?.let { rates.indexOf(it) } ?: -1
-        cameraFpsIndex = if (preferredIndex >= 0) preferredIndex else 0
-        fpsAdapter.clear()
-        fpsAdapter.addAll(rates.map { CameraModes.fpsLabel(it) })
-        fpsAdapter.notifyDataSetChanged()
-        cameraFpsField.setText(
-            CameraModes.fpsLabel(rates[cameraFpsIndex]),
-            false,
-        )
+        return if (preferredIndex >= 0) preferredIndex else 0
     }
 
     private fun selectCameraMode(mode: CameraModeRequest) {
-        val normalized = cameraCatalog.selectionOrDefault(mode.width, mode.height, mode.fps)
-        val selected = cameraCatalog.resolutions.indexOfFirst {
+        val catalog = uiState().cameraCatalog
+        val normalized = catalog.selectionOrDefault(mode.width, mode.height, mode.fps)
+        val selected = catalog.resolutions.indexOfFirst {
             it.width == normalized.width && it.height == normalized.height
         }.coerceAtLeast(0)
-        cameraResolutionIndex = selected
-        val resolution = cameraCatalog.resolutions.getOrElse(selected) {
-            cameraCatalog.defaultResolution
+        val resolution = catalog.resolutions.getOrElse(selected) {
+            catalog.defaultResolution
         }
-        cameraResolutionField.setText(resolution.label, false)
-        updateFpsOptions(resolution, preferredFps = normalized.fps)
+        updateUi {
+            it.copy(
+                cameraResolutionIndex = selected,
+                cameraFpsIndex = fpsIndexFor(resolution, normalized.fps),
+            )
+        }
     }
 
     private fun selectedCameraMode(): CameraModeRequest {
         val resolution = selectedResolution()
-        val fps = resolution.frameRates.getOrElse(cameraFpsIndex) {
+        val state = uiState()
+        val fps = resolution.frameRates.getOrElse(state.cameraFpsIndex) {
             resolution.frameRates.firstOrNull() ?: CameraModes.DEFAULT_FPS
         }
         return resolution.mode(fps)
@@ -999,7 +984,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isWebcamMode(): Boolean =
-        modeGroup.checkedButtonId == R.id.webcamModeButton
+        uiState().mode == AppMode.WEBCAM
 
     private fun savePreferences(
         host: String,
@@ -1018,44 +1003,18 @@ class MainActivity : AppCompatActivity() {
             putString(KEY_MODE, mode)
             putString(KEY_CAMERA_FACING, cameraFacing)
         }
+        updateUi {
+            it.copy(
+                host = host,
+                imuPort = formatInteger(imuPort),
+                videoPort = formatInteger(videoPort),
+                cameraPort = formatInteger(cameraPort),
+                sensorHz = formatInteger(sensorHz),
+                mode = if (mode == MODE_WEBCAM) AppMode.WEBCAM else AppMode.HEADSET,
+                cameraFacing = cameraFacing,
+            )
+        }
         saveCameraSelection()
-    }
-
-    private fun updateModeVisibility() {
-        val webcam = isWebcamMode()
-        val manual = manualModeSwitch.isChecked
-        manualFields.visibility = if (manual) View.VISIBLE else View.GONE
-        imuPortLayout.visibility = if (webcam) View.GONE else View.VISIBLE
-        videoPortLayout.visibility = if (webcam) View.GONE else View.VISIBLE
-        cameraPortLayout.visibility = if (webcam) View.VISIBLE else View.GONE
-        headsetFields.visibility = if (webcam) View.GONE else View.VISIBLE
-        cameraFields.visibility = if (webcam) View.VISIBLE else View.GONE
-        panelSubtitle.setText(
-            if (webcam) R.string.panel_subtitle_webcam else R.string.panel_subtitle_headset,
-        )
-        if (!webcam) {
-            // The camera port is hidden in headset mode. Do not let an invalid
-            // value typed in camera mode block a headset start.
-            val text = cameraPortField.text.toString().trim()
-            if (text.isNotEmpty() && (text.toIntOrNull() ?: 0) !in 1..65535) {
-                cameraPortField.setText(
-                    formatInteger(prefs.getInt(KEY_CAMERA_PORT, DEFAULT_CAMERA_PORT)),
-                )
-            }
-        }
-        if (webcam || !manual) {
-            // Sensor Hz only applies to a manual headset connection. When the
-            // field is hidden, never let a stale/invalid value block Start.
-            val text = sensorHzField.text.toString().trim()
-            if (text.isNotEmpty() && (text.toIntOrNull() ?: 0) !in 10..400) {
-                sensorHzField.setText(
-                    formatInteger(
-                        prefs.getInt(KEY_SENSOR_HZ, DEFAULT_SENSOR_HZ).coerceIn(10, 400),
-                    ),
-                )
-            }
-        }
-        helpText.setText(if (webcam) R.string.help_webcam else R.string.help)
     }
 
     // ------------------------------------------------------------------
@@ -1077,7 +1036,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pendingLocalNetworkStart = action
-        startButton.isEnabled = false
+        updateUi { it.copy(startEnabled = false) }
         busyStatus = "Waiting for nearby devices permission…"
         showControls()
         if (isWebcamMode()) {
@@ -1096,8 +1055,7 @@ class MainActivity : AppCompatActivity() {
     private fun showLocalNetworkDenied() {
         running = false
         busyStatus = null
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
         showControls()
         val denied = "Nearby devices permission denied — allow it in Android " +
             "Settings to reach the desktop."
@@ -1147,21 +1105,22 @@ class MainActivity : AppCompatActivity() {
         DesktopEndpoint.isLoopback(host)
 
     private fun updateDesktopStatusText() {
-        if (!::desktopStatusText.isInitialized) return
-        val manual = manualModeSwitch.isChecked
-        val host = hostField.text.toString().trim()
+        if (!::viewModel.isInitialized) return
+        val state = uiState()
+        val manual = state.manualMode
+        val host = state.host.trim()
         val savedName = prefs.getString(KEY_DESKTOP_NAME, "").orEmpty().trim()
         val message: String
-        val color: Int
+        val tone: StatusTone
         when {
             connectionError != null && !connecting && !running -> {
                 message = "${connectionError}\nTap Start to try again, or open " +
-                    "Advanced connection below."
-                color = R.color.status_error
+                    "Connection settings below."
+                tone = StatusTone.ERROR
             }
             connecting || (busyStatus != null && !running) -> {
                 message = busyStatus ?: "Searching for your desktop…"
-                color = R.color.status_warning
+                tone = StatusTone.WARNING
             }
             running -> {
                 val target = when {
@@ -1172,16 +1131,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 message = "Connection active: $target — tap the video to hide or " +
                     "show these controls."
-                color = R.color.status_good
+                tone = StatusTone.GOOD
             }
             manual -> {
                 if (host.isEmpty()) {
                     message = "Manual connection: enter the desktop address and " +
                         "ports below."
-                    color = R.color.status_warning
+                    tone = StatusTone.WARNING
                 } else {
                     message = "Manual connection to $host — tap Start to connect."
-                    color = R.color.on_surface_variant
+                    tone = StatusTone.NEUTRAL
                 }
             }
             else -> {
@@ -1200,18 +1159,18 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     message = getString(R.string.desktop_searching_hint)
                 }
-                color = R.color.on_surface_variant
+                tone = StatusTone.NEUTRAL
             }
         }
-        setTextIfChanged(desktopStatusText, message)
-        desktopStatusText.setTextColor(getColor(color))
+        updateUi { it.copy(desktopMessage = message, desktopTone = tone) }
         updateConnectionSteps()
     }
 
     private fun updateConnectionSteps() {
-        if (!::stepFind.isInitialized) return
+        if (!::viewModel.isInitialized) return
+        val state = uiState()
         val savedId = prefs.getString(KEY_DESKTOP_ID, "").orEmpty()
-        val host = hostField.text.toString().trim()
+        val host = state.host.trim()
         val tokenDesktopId = activeDesktopId.ifEmpty { savedId }
         val hasSavedDesktop = savedId.isNotEmpty() || host.isNotEmpty()
         val hasSavedToken = tokenDesktopId.isNotEmpty() &&
@@ -1225,26 +1184,7 @@ class MainActivity : AppCompatActivity() {
             errorText = connectionError,
             busyText = busyStatus,
         )
-        val steps = listOf(
-            stepFind to ConnectionStep.FIND_DESKTOP,
-            stepPair to ConnectionStep.PAIR,
-            stepStream to ConnectionStep.STREAM,
-        )
-        for ((view, step) in steps) {
-            val done = step.ordinal < current.ordinal
-            val active = step == current
-            view.setTextColor(
-                getColor(
-                    when {
-                        active -> R.color.accent
-                        done -> R.color.status_good
-                        else -> R.color.on_surface_variant
-                    },
-                ),
-            )
-            view.alpha = if (active || done) 1f else 0.6f
-            view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-        }
+        updateUi { it.copy(connectionStep = current) }
     }
 
     private fun activeWarningText(): String =
@@ -1256,7 +1196,8 @@ class MainActivity : AppCompatActivity() {
         cancelPendingAutostart()
         if (running || connecting) return
         val webcam = isWebcamMode()
-        val manual = manualModeSwitch.isChecked
+        val state = uiState()
+        val manual = state.manualMode
         val mode = if (webcam) MODE_WEBCAM else MODE_HEADSET
         // The sensor rate field is hidden in Camera mode and in automatic
         // connection mode. Never let a stale hidden value block Start.
@@ -1271,6 +1212,7 @@ class MainActivity : AppCompatActivity() {
         }
         hideKeyboard()
         connectionError = null
+        setStage(SetupStage.STREAM)
         withLocalNetworkPermission {
             beginAutoConnect(mode, sensorHz)
         }
@@ -1278,13 +1220,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun startManualStreaming(mode: String, sensorHz: Int) {
         val webcam = mode == MODE_WEBCAM
-        val host = hostField.text.toString().trim()
+        val state = uiState()
+        val host = state.host.trim()
         if (host.isEmpty()) {
             toast("Enter the desktop IP address")
-            hostField.requestFocus()
             return
         }
-        val checkedCameraPort = parsePort(cameraPortField, DEFAULT_CAMERA_PORT) ?: return
+        val checkedCameraPort = parsePort(state.cameraPort, DEFAULT_CAMERA_PORT) ?: return
         val checkedImuPort: Int
         val checkedVideoPort: Int
         if (webcam) {
@@ -1292,21 +1234,19 @@ class MainActivity : AppCompatActivity() {
                 DesktopEndpoint.parse(host, checkedCameraPort, "/camera")
             } catch (error: Exception) {
                 toast(error.message ?: "Invalid desktop address")
-                hostField.requestFocus()
                 return
             }
-            checkedImuPort = imuPortField.text.toString().trim().toIntOrNull()
+            checkedImuPort = state.imuPort.trim().toIntOrNull()
                 ?.takeIf { it in 1..65535 } ?: DEFAULT_IMU_PORT
-            checkedVideoPort = videoPortField.text.toString().trim().toIntOrNull()
+            checkedVideoPort = state.videoPort.trim().toIntOrNull()
                 ?.takeIf { it in 1..65535 } ?: DEFAULT_VIDEO_PORT
         } else {
-            checkedImuPort = parsePort(imuPortField, DEFAULT_IMU_PORT) ?: return
-            checkedVideoPort = parsePort(videoPortField, DEFAULT_VIDEO_PORT) ?: return
+            checkedImuPort = parsePort(state.imuPort, DEFAULT_IMU_PORT) ?: return
+            checkedVideoPort = parsePort(state.videoPort, DEFAULT_VIDEO_PORT) ?: return
             try {
                 DesktopEndpoint.parse(host, checkedImuPort)
             } catch (error: Exception) {
                 toast(error.message ?: "Invalid desktop address")
-                hostField.requestFocus()
                 return
             }
         }
@@ -1320,6 +1260,7 @@ class MainActivity : AppCompatActivity() {
         )
         hideKeyboard()
         updateDesktopStatusText()
+        setStage(SetupStage.STREAM)
         withLocalNetworkPermission {
             beginManualConnect(
                 host,
@@ -1346,8 +1287,7 @@ class MainActivity : AppCompatActivity() {
         val generation = connectGeneration
         busyStatus = "Finding desktop at $host…"
         connectionError = null
-        startButton.isEnabled = false
-        stopButton.isEnabled = true
+        updateUi { it.copy(startEnabled = false, stopEnabled = true) }
         showControls()
         updateStatus()
         val transport = DesktopDiscovery.effectiveTransport(host)
@@ -1374,7 +1314,7 @@ class MainActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
         ) {
             pendingWebcamStart = { startWebcam(host, port, token, mode, cameraId) }
-            startButton.isEnabled = false
+            updateUi { it.copy(startEnabled = false) }
             busyStatus = "Waiting for camera permission…"
             cameraBad = false
             cameraStatus = "Waiting for camera permission…"
@@ -1393,8 +1333,7 @@ class MainActivity : AppCompatActivity() {
         val generation = connectGeneration
         busyStatus = "Searching for your desktop…"
         connectionError = null
-        startButton.isEnabled = false
-        stopButton.isEnabled = true
+        updateUi { it.copy(startEnabled = false, stopEnabled = true) }
         showControls()
         updateStatus()
         val phoneId = peerStore.phoneId()
@@ -1745,8 +1684,7 @@ class MainActivity : AppCompatActivity() {
         pairingAbort = null
         dismissPairingDialog()
         dismissDesktopChooser()
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
         showControls()
         updateStatus()
     }
@@ -1789,10 +1727,14 @@ class MainActivity : AppCompatActivity() {
         // Only the real loopback ADB tunnel uses TCP; wireless and LAN
         // desktops stay on the low-latency UDP path.
         activeUseTcp = transport == DesktopDiscovery.TRANSPORT_USB
-        hostField.setText(resolved.host)
-        imuPortField.setText(formatInteger(resolved.imuPort))
-        videoPortField.setText(formatInteger(resolved.videoPort))
-        cameraPortField.setText(formatInteger(resolved.cameraPort))
+        updateUi {
+            it.copy(
+                host = resolved.host,
+                imuPort = formatInteger(resolved.imuPort),
+                videoPort = formatInteger(resolved.videoPort),
+                cameraPort = formatInteger(resolved.cameraPort),
+            )
+        }
         savePreferences(
             resolved.host,
             resolved.imuPort,
@@ -1850,8 +1792,7 @@ class MainActivity : AppCompatActivity() {
         pairingDecision = null
         dismissPairingDialog()
         dismissDesktopChooser()
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
         if (error) {
             connectionError = message
         } else {
@@ -1871,8 +1812,7 @@ class MainActivity : AppCompatActivity() {
         imuNetworkWarning = ""
         videoDropWarning = ""
         connectionError = message
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
         showControls()
         updateStatus()
         toast(message)
@@ -1924,8 +1864,7 @@ class MainActivity : AppCompatActivity() {
         imuStatus = "IMU starting…"
         videoStatus = "Video connecting…"
         cameraStatus = "Camera mode off"
-        startButton.isEnabled = false
-        stopButton.isEnabled = true
+        updateUi { it.copy(startEnabled = false, stopEnabled = true) }
         showControls()
         updateKeepScreenOn()
         videoSurface.visibility = View.GONE
@@ -2067,8 +2006,7 @@ class MainActivity : AppCompatActivity() {
         imuStatus = "IMU off (camera mode)"
         videoStatus = "Display off (camera mode)"
         cameraStatus = "Camera connecting…"
-        startButton.isEnabled = false
-        stopButton.isEnabled = true
+        updateUi { it.copy(startEnabled = false, stopEnabled = true) }
         showControls()
         updateKeepScreenOn()
         videoView.clear()
@@ -2174,36 +2112,35 @@ class MainActivity : AppCompatActivity() {
         cameraBad = false
         imuNetworkWarning = ""
         videoDropWarning = ""
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        updateUi { it.copy(startEnabled = true, stopEnabled = false) }
         // The pure viewer must never stay on screen after streaming stops.
         showControls()
         updateStatus()
     }
 
-    private fun parsePort(field: EditText, fallback: Int): Int? {
-        val text = field.text.toString().trim()
-        val value = if (text.isEmpty()) fallback else text.toIntOrNull()
+    private fun parsePort(text: String, fallback: Int): Int? {
+        val trimmed = text.trim()
+        val value = if (trimmed.isEmpty()) fallback else trimmed.toIntOrNull()
         if (value == null || value !in 1..65535) {
             toast("Ports must be between 1 and 65535")
-            field.requestFocus()
             return null
         }
         return value
     }
 
     private fun parseSensorRate(): Int? {
-        val text = sensorHzField.text.toString().trim()
+        val text = uiState().sensorHz.trim()
         val value = if (text.isEmpty()) DEFAULT_SENSOR_HZ else text.toIntOrNull()
         if (value == null || value !in 10..400) {
             toast("Sensor rate must be between 10 and 400 Hz")
-            sensorHzField.requestFocus()
             return null
         }
         return value
     }
 
     private fun hideKeyboard() {
+        formFieldFocused = false
+        updateUi { it.copy(keyboardDismissToken = it.keyboardDismissToken + 1) }
         val focus = currentFocus ?: return
         val manager = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         manager.hideSoftInputFromWindow(focus.windowToken, 0)
@@ -2568,12 +2505,6 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
-    private fun setTextIfChanged(view: TextView, text: CharSequence) {
-        if (view.text.toString() != text.toString()) {
-            view.text = text
-        }
-    }
-
     private fun showControls() {
         if (!::controlsScreen.isInitialized) return
         controlsScreen.visibility = View.VISIBLE
@@ -2620,19 +2551,24 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun updateStatus() {
+        updateUi {
+            it.copy(
+                running = running,
+                connecting = connecting,
+                busy = connecting || busyStatus != null,
+            )
+        }
         updateDesktopStatusText()
         val busy = busyStatus
         if (busy != null) {
-            setTextIfChanged(statusText, busy)
-            statusText.setTextColor(getColor(R.color.status_warning))
+            updateUi { it.copy(statusMessage = busy, statusTone = StatusTone.WARNING) }
             announceStatusIfChanged(busy)
             return
         }
         if (!running) {
             val error = connectionError
             if (error != null) {
-                setTextIfChanged(statusText, error)
-                statusText.setTextColor(getColor(R.color.status_error))
+                updateUi { it.copy(statusMessage = error, statusTone = StatusTone.ERROR) }
                 announceStatusIfChanged("Connection failed: $error")
                 return
             }
@@ -2648,18 +2584,17 @@ class MainActivity : AppCompatActivity() {
                 .filter { it.isNotEmpty() }
                 .joinToString("\n")
         }
-        setTextIfChanged(statusText, summary)
         val bad = if (webcam) cameraBad else imuBad || videoBad
         val hasWarning = running && warnings.isNotEmpty()
         val pending = isPendingStatus(summary)
-        val color = when {
-            bad -> R.color.status_error
-            hasWarning -> R.color.status_warning
-            running && pending -> R.color.status_warning
-            running -> R.color.status_good
-            else -> R.color.on_surface_variant
+        val tone = when {
+            bad -> StatusTone.ERROR
+            hasWarning -> StatusTone.WARNING
+            running && pending -> StatusTone.WARNING
+            running -> StatusTone.GOOD
+            else -> StatusTone.NEUTRAL
         }
-        statusText.setTextColor(getColor(color))
+        updateUi { it.copy(statusMessage = summary, statusTone = tone) }
         val announcement = when {
             !running && connectionError != null -> "Connection failed: $connectionError"
             !running && bad -> if (webcam) cameraStatus else "$imuStatus\n$videoStatus"
@@ -2687,7 +2622,7 @@ class MainActivity : AppCompatActivity() {
     // In-app update (GitHub release APK)
     // ------------------------------------------------------------------
     private fun setUpdateStatus(text: CharSequence) {
-        setTextIfChanged(updateStatusText, text)
+        updateUi { it.copy(updateStatus = text.toString()) }
     }
 
     private fun setUpdateButton(
@@ -2695,8 +2630,12 @@ class MainActivity : AppCompatActivity() {
         action: UpdateAction,
         enabled: Boolean = true,
     ) {
-        updateButton.text = text
-        updateButton.isEnabled = enabled
+        updateUi {
+            it.copy(
+                updateButtonText = text.toString(),
+                updateButtonEnabled = enabled,
+            )
+        }
         updateAction = action
     }
 
@@ -2725,7 +2664,7 @@ class MainActivity : AppCompatActivity() {
         installPendingConfirmation = false
         permissionApk = null
         permissionVersion = ""
-        updateProgress.visibility = View.GONE
+        updateUi { it.copy(updateProgressVisible = false) }
         setUpdateButton(getString(R.string.update_installing), UpdateAction.BUSY, enabled = false)
         updateManager.install(apk, version)
     }
@@ -2794,8 +2733,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             is UpdateManager.Event.Downloading -> {
-                updateProgress.visibility = View.VISIBLE
-                updateProgress.progress = 0
+                updateUi { it.copy(updateProgressVisible = true, updateProgress = 0) }
                 setUpdateStatus(getString(R.string.update_downloading, event.version))
                 setUpdateButton(
                     getString(R.string.update_downloading, event.version),
@@ -2809,8 +2747,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     0
                 }
-                updateProgress.visibility = View.VISIBLE
-                updateProgress.progress = percent
+                updateUi {
+                    it.copy(updateProgressVisible = true, updateProgress = percent)
+                }
                 setUpdateStatus(
                     getString(R.string.update_downloading_progress, event.version, percent),
                 )
@@ -2819,12 +2758,12 @@ class MainActivity : AppCompatActivity() {
                 downloadedApk = event.apk
                 downloadedVersion = event.release.version
                 latestRelease = event.release
-                updateProgress.visibility = View.GONE
+                updateUi { it.copy(updateProgressVisible = false) }
                 setUpdateStatus(getString(R.string.update_downloaded, event.release.version))
                 startUpdateInstall(event.apk, event.release.version)
             }
             is UpdateManager.Event.DownloadFailed -> {
-                updateProgress.visibility = View.GONE
+                updateUi { it.copy(updateProgressVisible = false) }
                 setUpdateStatus(getString(R.string.update_download_failed, event.message))
                 if (latestRelease?.apk != null) {
                     setUpdateButton(getString(R.string.update_download), UpdateAction.DOWNLOAD)
@@ -2837,7 +2776,7 @@ class MainActivity : AppCompatActivity() {
                 downloadedVersion = event.version
                 permissionApk = event.apk
                 permissionVersion = event.version
-                updateProgress.visibility = View.GONE
+                updateUi { it.copy(updateProgressVisible = false) }
                 setUpdateStatus(getString(R.string.update_permission_required))
                 setUpdateButton(
                     getString(R.string.update_grant_permission),
@@ -2865,7 +2804,7 @@ class MainActivity : AppCompatActivity() {
             }
             is UpdateManager.Event.InstallFailed -> {
                 installPendingConfirmation = false
-                updateProgress.visibility = View.GONE
+                updateUi { it.copy(updateProgressVisible = false) }
                 setUpdateStatus(getString(R.string.update_install_failed, event.message))
                 if (downloadedApk?.isFile == true) {
                     setUpdateButton(
@@ -2878,9 +2817,9 @@ class MainActivity : AppCompatActivity() {
             }
             is UpdateManager.Event.InstallSucceeded -> {
                 installPendingConfirmation = false
-                updateProgress.visibility = View.GONE
+                updateUi { it.copy(updateProgressVisible = false) }
                 currentVersion = updateManager.currentVersionName()
-                versionBadge.text = getString(R.string.version_badge, currentVersion)
+                updateUi { it.copy(version = currentVersion) }
                 setUpdateStatus(getString(R.string.update_install_success))
                 setUpdateButton(getString(R.string.update_check), UpdateAction.CHECK)
             }
