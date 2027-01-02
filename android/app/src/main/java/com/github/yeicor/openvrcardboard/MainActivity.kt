@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var installPermissionLauncher: ActivityResultLauncher<Intent>
     private lateinit var updateManager: UpdateManager
     private var formFieldFocused = false
+    private var controlsComposed = false
 
     private fun uiState(): MainUiState = viewModel.state.value
 
@@ -407,12 +408,7 @@ class MainActivity : AppCompatActivity() {
             onUpdateClick = { onUpdateButtonClicked() },
             onFieldFocusChanged = { focused -> formFieldFocused = focused },
         )
-        controlsScreen.setContent {
-            OpenVrCardboardTheme {
-                val state by viewModel.state.collectAsStateWithLifecycle()
-                GuidedSetupScreen(state, guidedActions)
-            }
-        }
+        mountControls()
         ContextCompat.registerReceiver(
             this,
             stopStreamingReceiver,
@@ -2499,14 +2495,33 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         mainHandler.removeCallbacksAndMessages(null)
+        unmountControls()
         super.onDestroy()
     }
 
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+    private fun mountControls() {
+        if (controlsComposed) return
+        controlsScreen.setContent {
+            OpenVrCardboardTheme {
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                GuidedSetupScreen(state, guidedActions)
+            }
+        }
+        controlsComposed = true
+    }
+
+    private fun unmountControls() {
+        if (!controlsComposed) return
+        controlsScreen.disposeComposition()
+        controlsComposed = false
+    }
+
     private fun showControls() {
         if (!::controlsScreen.isInitialized) return
+        mountControls()
         controlsScreen.visibility = View.VISIBLE
         viewerScreen.visibility = View.GONE
         returnToViewerButton.visibility =
@@ -2515,6 +2530,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun showViewerIfStreaming(): Boolean {
         if (!running || isWebcamMode() || !::viewerScreen.isInitialized) return false
+        // Dispose the Compose composition while the pure stereo viewer is
+        // visible. Keeping it composed with continuous status updates emits
+        // accessibility events that prevent UiAutomator from ever going idle.
+        unmountControls()
         controlsScreen.visibility = View.GONE
         viewerScreen.visibility = View.VISIBLE
         returnToViewerButton.visibility = View.GONE
@@ -2542,6 +2561,7 @@ class MainActivity : AppCompatActivity() {
         if (previous == message) return
         lastStatusAnnouncement = message
         if (previous == null || message.isEmpty()) return
+        if (controlsScreen.visibility != View.VISIBLE) return
         controlsScreen.announceForAccessibility(message)
     }
 
