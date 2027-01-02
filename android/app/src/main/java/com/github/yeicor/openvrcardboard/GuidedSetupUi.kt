@@ -1,12 +1,9 @@
 package com.github.yeicor.openvrcardboard
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -1207,18 +1205,29 @@ private fun StreamStep(
 
 @Composable
 private fun OpenStereoViewButton(onClick: () -> Unit) {
-    val transition = rememberInfiniteTransition(label = "openStereoView")
-    val pulse by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "openStereoViewPulse",
-    )
-    val scale = 1f + pulse * 0.03f
-    val glow = 0.35f + pulse * 0.55f
+    val pulse = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        // Bounded pulse instead of an endless animation so accessibility and
+        // UiAutomator can return to an idle state once the button settles.
+        repeat(3) {
+            pulse.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 550,
+                    easing = FastOutSlowInEasing,
+                ),
+            )
+            pulse.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(
+                    durationMillis = 550,
+                    easing = FastOutSlowInEasing,
+                ),
+            )
+        }
+    }
+    val scale = 1f + pulse.value * 0.03f
+    val glow = 0.35f + pulse.value * 0.55f
     Box(
         modifier = Modifier
             .fillMaxWidth()
