@@ -256,11 +256,12 @@ class TrackingConfig:
     smoothing_min_cutoff: float = 2.0
     smoothing_beta: float = 0.25
     orientation_cutoff: float = 4.0
-    # The driver is the single prediction owner. The prediction horizon is
-    # derived adaptively from the measured capture age and the actual processed
-    # pipeline frame interval, then scaled by this 0-100% strength and sent as
-    # the STATE packet horizon (mapped to ``poseTimeOffset`` by the driver).
-    # No tracker or composer adds its own hidden prediction horizon.
+    # The driver is the single prediction owner. Poses already arrive
+    # propagated to the composition tick, so the prediction horizon is derived
+    # adaptively from the actual processed pipeline frame interval only, then
+    # scaled by this 0-100% strength and sent as the STATE packet horizon
+    # (mapped to ``poseTimeOffset`` by the driver). Neither the composer nor
+    # the tracker adds capture latency a second time.
     pose_prediction_strength: int = 100
     # Board tracker: hold/lost timeouts, state-machine reacquisition, filter
     # noise and measurement quality thresholds.

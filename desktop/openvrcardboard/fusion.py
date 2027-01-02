@@ -1059,10 +1059,13 @@ def prediction_horizon_ms(
 ) -> float:
     """Derive the driver prediction horizon from measured pipeline timing.
 
-    The base horizon is the current capture-to-composition age plus one
-    interval of the actually processed pipeline frame rate.  This predicts
-    across both the latency already spent before the fusion tick and the
-    expected wait until the next processed camera frame.  ``strength_percent``
+    Composed poses are already propagated to the fusion tick, so
+    ``capture_age_ms`` must not be added again: doing so would stack an extra
+    copy of camera/network latency on top of the tracker's extrapolation and
+    make a stalled frame fling the driver pose far past the measured pose.
+    The base horizon is therefore one interval of the actually processed
+    pipeline frame rate.  ``capture_age_ms`` is kept in the signature for
+    compatibility with existing callers and diagnostics.  ``strength_percent``
     scales the result from 0% (pose sent exactly as measured) to 100%; the
     final horizon is clamped to the protocol's 0..1000 ms range.
     """
@@ -1073,13 +1076,6 @@ def prediction_horizon_ms(
     if not _ISFINITE(strength) or strength <= 0.0:
         return 0.0
     strength = min(100.0, strength) / 100.0
-
-    try:
-        age_ms = float(capture_age_ms)
-    except (TypeError, ValueError, OverflowError):
-        age_ms = 0.0
-    if not _ISFINITE(age_ms) or age_ms < 0.0:
-        age_ms = 0.0
 
     try:
         fps = float(processed_fps)
@@ -1093,7 +1089,7 @@ def prediction_horizon_ms(
     if not _ISFINITE(fps) or fps <= 0.0:
         fps = 0.0
     frame_interval_ms = 1000.0 / fps if fps > 0.0 else 0.0
-    horizon = (age_ms + frame_interval_ms) * strength
+    horizon = frame_interval_ms * strength
     if not _ISFINITE(horizon):
         return 0.0
     return max(0.0, min(MAX_PREDICTION_MS, horizon))

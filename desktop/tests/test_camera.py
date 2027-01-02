@@ -594,3 +594,21 @@ def test_frame_rate_meter_ignores_overflowing_timestamp():
     meter = FrameRateMeter(window_s=0.5)
     assert meter.update(0.0) == pytest.approx(0.0)
     assert meter.update(10**400) == pytest.approx(0.0)
+
+
+def test_frame_rate_meter_restart_keeps_rate_until_a_fresh_window():
+    meter = FrameRateMeter(window_s=0.5)
+    now = 10.0
+    for _ in range(20):
+        rate = meter.update(now)
+        now += 1.0 / 30.0
+    assert rate == pytest.approx(30.0, rel=0.1)
+    previous = meter.rate
+    # A long stall ends with a restart: the old rate is held until the new
+    # window has collected enough samples instead of dipping for 0.5 s.
+    restarted = meter.restart(now + 0.35)
+    assert restarted == pytest.approx(previous)
+    assert meter.rate == pytest.approx(previous)
+    assert meter.update(now + 0.351) == pytest.approx(previous)
+    assert meter.update(float("nan")) == pytest.approx(previous)
+    assert meter.restart(float("inf")) == pytest.approx(previous)

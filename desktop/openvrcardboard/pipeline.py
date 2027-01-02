@@ -53,9 +53,15 @@ _BACKPRESSURE_ENTER_WAIT_S = 0.008
 _BACKPRESSURE_RELEASE_WAIT_S = 0.004
 # While tracking is genuinely behind, keep the preview alive but at most 10 Hz.
 _BACKPRESSURE_PREVIEW_INTERVAL_S = 0.1
-# Smooth capture-to-tracking latency so one delayed frame cannot swing the
-# driver prediction horizon; the first sample is used directly.
+# Smooth capture-to-tracking latency for status/diagnostics; the first sample
+# is used directly.
 _CAPTURE_AGE_EMA_ALPHA = 0.2
+# A gap well beyond the current processed cadence is a tracking stall/catch-up,
+# not a new steady frame rate.  Restart the rate window at the first frame
+# after the stall so recovery does not temporarily inflate the prediction
+# horizon.
+_PROCESSED_STALL_GAP_MIN_S = 0.15
+_PROCESSED_STALL_GAP_RATE_FACTOR = 3.0
 _UNSET = object()
 
 
@@ -715,12 +721,13 @@ class TrackingWorker:
         )
         self.frames_processed = 0
         self.frames_skipped = 0
-        # Actual processed (not delivered) frame rate and smoothed capture age
-        # feed the adaptive prediction horizon.  Skipped frames never update
-        # the processed-rate meter.
+        # Actual processed (not delivered) frame rate feeds the adaptive
+        # prediction horizon and smoothed capture age is reported for
+        # diagnostics.  Skipped frames never update the processed-rate meter.
         self.processed_fps = 0.0
         self.capture_age_ms = 0.0
         self._processed_meter = FrameRateMeter()
+        self._last_processed_at: Optional[float] = None
         self._capture_age_ema: Optional[float] = None
         self._preview_timings: deque[float] = deque(maxlen=240)
         self._preview_timing_lock = threading.Lock()
@@ -819,6 +826,7 @@ class TrackingWorker:
         self.processed_fps = 0.0
         self.capture_age_ms = 0.0
         self._processed_meter.reset()
+        self._last_processed_at = None
         self._capture_age_ema = None
         self.state.set_tracking_timing(0.0, 0.0)
         try:
@@ -1445,6 +1453,20 @@ class TrackingWorker:
                     self._enter_backpressure()
                     continue
 
+    def _update_processed_fps(self, finished_at: float) -> float:
+        """Update the processed-frame rate while bridging tracking stalls."""
+        last = self._last_processed_at
+        self._last_processed_at = finished_at
+        rate = self.processed_fps
+        gap_limit = _PROCESSED_STALL_GAP_MIN_S
+        if rate > 0.0:
+            gap_limit = max(
+                gap_limit, _PROCESSED_STALL_GAP_RATE_FACTOR / rate
+            )
+        if last is not None and finished_at - last > gap_limit:
+            return self._processed_meter.restart(finished_at)
+        return self._processed_meter.update(finished_at)
+
     def _observe_prepared_wait(self, wait_s: float) -> None:
         """Track preparation-queue wait and throttle preview only under load.
 
@@ -1585,7 +1607,7 @@ class TrackingWorker:
                     raw_age_ms - self._capture_age_ema
                 ) * _CAPTURE_AGE_EMA_ALPHA
             self.capture_age_ms = max(0.0, self._capture_age_ema)
-            self.processed_fps = self._processed_meter.update(finished_at)
+            self.processed_fps = self._update_processed_fps(finished_at)
             self.state.set_tracking_timing(self.capture_age_ms, self.processed_fps)
 
             stats = self.camera.stats()

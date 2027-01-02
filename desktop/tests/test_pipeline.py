@@ -1045,6 +1045,57 @@ def test_tracking_worker_publishes_smoothed_capture_age_and_timing():
         worker.stop()
 
 
+def test_tracking_worker_bridges_processed_rate_across_a_stall():
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame = CameraFrame(
+        image=image,
+        timestamp=time.monotonic(),
+        sequence=1,
+        width=6,
+        height=4,
+        source="webcam",
+    )
+    config = AppConfig()
+    config.tracking.markers_enabled = False
+    config.tracking.hands_enabled = False
+    config.tracking.body_enabled = False
+    worker = TrackingWorker(
+        SharedState(),
+        config,
+        CameraModel.estimate(6, 4, 60.0),
+        [0.0, 1.5, -1.5],
+        [0.0, 1.0, 0.0, 0.0],
+        camera=_SingleFrameCamera(frame),
+    )
+    now = 10.0
+    for _ in range(30):
+        worker.processed_fps = worker._update_processed_fps(now)
+        now += 1.0 / 30.0
+    steady = worker.processed_fps
+    assert steady == pytest.approx(30.0, rel=0.1)
+
+    # A 0.35 s stall followed by catch-up frames must not depress the processed
+    # rate (which would temporarily inflate the adaptive prediction horizon).
+    now += 0.35
+    recovery_rates = []
+    for _ in range(4):
+        worker.processed_fps = worker._update_processed_fps(now)
+        recovery_rates.append(worker.processed_fps)
+        now += 0.001
+    assert all(rate == pytest.approx(steady) for rate in recovery_rates)
+    for _ in range(30):
+        worker.processed_fps = worker._update_processed_fps(now)
+        now += 1.0 / 30.0
+        assert worker.processed_fps >= steady * 0.9
+    assert worker.processed_fps == pytest.approx(30.0, rel=0.1)
+
+    # A genuinely sustained slower cadence is still reported eventually.
+    for _ in range(25):
+        worker.processed_fps = worker._update_processed_fps(now)
+        now += 0.1
+    assert worker.processed_fps == pytest.approx(10.0, rel=0.2)
+
+
 def test_tracking_worker_reports_visible_marker_counts_per_board():
     image = np.zeros((4, 6, 3), dtype=np.uint8)
     frame = CameraFrame(
@@ -1497,7 +1548,8 @@ def test_fusion_worker_publishes_adaptive_prediction_horizon():
     config.camera.fps = 50
     config.tracking.pose_prediction_strength = 100
     state = SharedState()
-    # 20 ms capture age + one 20 ms processed-frame interval = 40 ms.
+    # One 20 ms processed-frame interval; the pose is already propagated to
+    # the fusion tick, so the 20 ms capture age is not added again.
     state.set_tracking_timing(20.0, 50.0)
     driver = _StubDriver(prediction_ms=42.5)
     composer = PoseComposer(config.tracking)
@@ -1511,19 +1563,25 @@ def test_fusion_worker_publishes_adaptive_prediction_horizon():
     published_frame, publish_time, prediction_ms = published
     assert published_frame is frame
     assert publish_time == 10.0
-    assert prediction_ms == pytest.approx(40.0)
-    assert worker.prediction_ms == pytest.approx(40.0)
+    assert prediction_ms == pytest.approx(20.0)
+    assert worker.prediction_ms == pytest.approx(20.0)
     assert driver.frames and driver.frames[0][0] is frame
-    assert driver.prediction_ms == pytest.approx(40.0)
+    assert driver.prediction_ms == pytest.approx(20.0)
     status = state.status()
     assert status.driver_connected
     assert status.driver_packets == 1
-    assert status.prediction_ms == pytest.approx(40.0)
+    assert status.prediction_ms == pytest.approx(20.0)
+
+    # A long capture age (stall) does not inflate the published horizon.
+    state.set_tracking_timing(500.0, 50.0)
+    worker.step(now=10.002)
+    assert state.driver_frame()[2] == pytest.approx(20.0)
+    state.set_tracking_timing(20.0, 50.0)
 
     # Strength scales the derived horizon; zero is exactly zero.
     config.tracking.pose_prediction_strength = 50
     worker.step(now=10.004)
-    assert state.driver_frame()[2] == pytest.approx(20.0)
+    assert state.driver_frame()[2] == pytest.approx(10.0)
     config.tracking.pose_prediction_strength = 0
     worker.step(now=10.008)
     assert state.driver_frame()[2] == 0.0

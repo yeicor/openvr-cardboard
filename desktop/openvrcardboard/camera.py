@@ -51,6 +51,25 @@ class FrameRateMeter:
     def rate(self) -> float:
         return float(self._rate)
 
+    def restart(self, now: float) -> float:
+        """Start a fresh window while keeping the last published rate.
+
+        A long stall followed by fresh frames would otherwise depress the
+        windowed rate for a full window and make consumers overreact during
+        recovery.  Keeping the previous rate until a fresh window completes
+        lets the caller bridge known stalls without a transient rate drop.
+        """
+        try:
+            stamp = float(now)
+        except (TypeError, ValueError, OverflowError):
+            return self._rate
+        if not math.isfinite(stamp):
+            return self._rate
+        self._times.clear()
+        self._times.append(stamp)
+        self._started = stamp
+        return self._rate
+
     def update(self, now: float) -> float:
         try:
             stamp = float(now)

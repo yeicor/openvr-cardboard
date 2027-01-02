@@ -1439,7 +1439,7 @@ class SettingsDialog(QDialog):
             "Pose smoothing & prediction",
             "Prediction strength and movement smoothness are independent. "
             "The driver owns the single prediction horizon, derived adaptively "
-            "from measured capture latency and the actual processed frame rate.",
+            "from the actual processed frame rate.",
         )
         self.prediction_strength_slider = SliderField("", 0, 100, "%")
         self.prediction_strength_slider.slider.setAccessibleName(
@@ -1454,8 +1454,8 @@ class SettingsDialog(QDialog):
         smoothing.row(
             "Prediction strength",
             self.prediction_strength_slider,
-            "Scales the adaptive latency/frame-rate horizon from 0% (poses "
-            "sent exactly as measured) to 100%.",
+            "Scales the adaptive frame-rate horizon from 0% (poses sent "
+            "exactly as measured) to 100%.",
         )
         self.motion_smoothness_slider = SliderField(
             "", 0, 100, "%", value_formatter=smoothness_label
